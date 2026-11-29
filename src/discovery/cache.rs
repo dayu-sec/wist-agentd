@@ -95,6 +95,8 @@ pub fn load_snapshot(
             origins: meta.origins,
             resources,
             targets,
+            // 缓存只存采集原料；治理软件是**派生结论**，下次刷新时会重算。
+            governed_software: Vec::new(),
         }),
         None,
     )
@@ -208,6 +210,7 @@ pub async fn load_snapshot_async(
             origins: meta.origins,
             resources,
             targets,
+            governed_software: Vec::new(),
         }),
         None,
     )

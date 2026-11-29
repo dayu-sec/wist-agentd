@@ -1923,11 +1923,12 @@ async fn send_discovery_snapshot_report(
     };
     match report_discovery_snapshot(sink, config, snapshot, next_seq, global_seq_path).await {
         Ok(()) => log::info!(
-            "event=DiscoverySnapshotSent agent_id={agent_id} snapshot_id={} revision={} resources={} targets={}",
+            "event=DiscoverySnapshotSent agent_id={agent_id} snapshot_id={} revision={} resources={} targets={} software={}",
             snapshot.snapshot_id,
             snapshot.revision,
             snapshot.resources.len(),
-            snapshot.targets.len()
+            snapshot.targets.len(),
+            snapshot.governed_software.len()
         ),
         Err(err) => log::warn!("wist-agentd discovery snapshot uplink failed: {err}"),
     }
@@ -1947,6 +1948,11 @@ async fn report_discovery_snapshot(
     let agent_id = config.agent.agent_id.as_deref().unwrap_or("unknown");
     let instance_id = config.agent.instance_name.as_deref().unwrap_or_default();
     let reported_at = now_rfc3339();
+    // 治理软件是**派生结论**：每次发帧前从当前快照算一遍（包索引有 30 分钟缓存），
+    // 不落本地缓存（缓存只存采集原料）。
+    let governed = crate::discovery::governed::build(snapshot);
+    let mut snapshot = snapshot.clone();
+    snapshot.governed_software = governed;
     let report = DiscoveryReport::new(
         format!("disc_{agent_id}_{}", now_ts_ms()),
         agent_id.to_string(),
@@ -1954,7 +1960,7 @@ async fn report_discovery_snapshot(
         1,
         DiscoveryReportMode::FullSnapshot,
         reported_at.clone(),
-        snapshot.clone(),
+        snapshot,
     );
     let body = serde_json::to_vec(&report)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;

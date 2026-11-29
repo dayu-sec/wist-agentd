@@ -9,6 +9,7 @@ pub mod container;
 // 运行时判据、凭据 key。
 pub mod db_source;
 pub mod endpoint;
+pub mod governed;
 pub mod host;
 pub mod k8s;
 // Kafka 集群自探：从进程证据 + broker 配置推出端点/协议/机制，作为候选上报。
