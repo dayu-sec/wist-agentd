@@ -1,6 +1,6 @@
 [package]
 name = "wist-agentd"
-version = "0.46.0" #@gxl:set(version)
+version = "0.47.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 
@@ -138,6 +138,9 @@ path = "src/bin/wist-upgrader.rs"
 # 2026-11-28：`collection_reason_kind::NO_TARGETS`（指标域“空集”不再算阻塞项）与
 # `ContainerMetrics` 来源 kind 是 contracts 的追加内容 —— 联调期先走 path；contracts
 # **0.16.1 已于 2026-11-28 发布**，patch 已切回 registry（保留注释，否则 CI 报
+# `patch location ... does not contain packages`）。
+# 2026-11-29：`governed_software`（DSNAP 里的治理软件子集）是 contracts 的追加内容 —— 联调期走 path；
+# contracts **0.16.2 已于 2026-11-29 发布**，patch 已切回 registry（保留注释，否则 CI 报
 # `patch location ... does not contain packages`）。
 # wist-contracts = { path = "../wist-contracts" }
 # wist-api = { path = "../wist-api" }

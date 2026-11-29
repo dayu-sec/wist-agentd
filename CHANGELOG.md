@@ -3,6 +3,34 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.47.0-alpha] - 2026-11-29
+
+### 新增（DSNAP 携带「值得管的软件」）
+
+主机上跑着什么软件，以前要么靠全量包清单（噪声大），要么只能看进程表（没有版本）。
+现在 DSNAP 增加 `governed_software[]`：**在主机侧就筛出值得管的软件**，带包名与版本，
+随发现快照走数据面到 atlas，不再单独开帧。
+
+- 筛选口径：**A 档**对外监听（稳定端口 + 非回环 bind）；**C 档**按治理类目
+  （agent / middleware / runtime / business_runtime）。两者取并集。
+- 按**部署位**聚合，不按进程：同一 systemd unit / 容器的多个进程（fork、多 worker）
+  收敛成一行；锚点优先级 `systemd_unit → container → app_bundle → argv0`。
+- 版本是**声称值**：dpkg / rpm 包索引反查（一次读 `status`、一次批量 `-S`，30 min TTL；
+  读失败 60 s 后重试）。本期不计算 hash，取不到版本就留空。
+- 容器内的软件**不借宿主包库**：宿主 `dpkg-query -S` 查到的是宿主自己的包，借了就是错归。
+  容器这个部署位本期标 unknown。
+- macOS：锚点是 `.app` bundle；包名与版本读 bundle 自己的 `Contents/Info.plist`
+  （`CFBundleDisplayName` / `CFBundleName`，`CFBundleShortVersionString` 回落 `CFBundleVersion`，
+  用 `plutil` 读，XML / 二进制 plist 都支持），`source = probe`（自报，不冒充包管理器）。
+  `Info.plist` 读不到就不猜：这条只带锚点，到中心后计入「认不出包名」。
+- 上限 256 行/快照，截断记 `event=GovernedSoftwareTruncated`；发送日志里带 `software={n}`。
+- 不发全量包清单（2026-11-07 已定）。
+
+### 修复
+
+- `rpm` 不存在时（macOS / Debian）不再对**每个**候选可执行文件各 spawn 一次 `rpm -qf`：
+  spawn 失败就直接收手。以前每帧会白白 ENOENT 几十次，且空结果按 60s 重试。
+
 ## [0.46.0-alpha] - 2026-11-28
 
 ### 新增（主机流记录只采「一端是公网」的流量）
