@@ -609,6 +609,14 @@ pub struct LogFileInputSection {
     /// init / sidecar / 平台自身的容器，不该只能靠把业务名写进 pattern 来避开。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_globs: Vec<String>,
+    /// 只采文件名以这些**后缀**结尾的文件（默认空 = 不按后缀筛）。
+    ///
+    /// 只对**文件族**（目录 / glob）目标有意义：目录里通常混着归档、锁文件、socket。
+    /// 显式单文件目标不按后缀筛 —— 那是“我就要这个文件”。后缀的形状与匹配语义取自
+    /// 契约（[`wist_contracts::work::validate_suffixes`] / `file_name_matches_suffixes`）。
+    /// 空的时候**不序列化**（与 `exclude_globs` / `filters` 同一条纪律）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suffixes: Vec<String>,
     /// 容器选源的结构化过滤器（默认空，只对容器选源有意义）。
     ///
     /// 与 `exclude_globs` 的区别：它是**结构化**的（namespace / pod），不随集群漂移；

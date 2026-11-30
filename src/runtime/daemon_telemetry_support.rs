@@ -102,6 +102,7 @@ pub(super) fn build_file_input_config(
         origin: origin.clone(),
         source_path,
         exclude_globs: input.exclude_globs.clone(),
+        suffixes: input.suffixes.clone(),
         filters: input.filters.clone(),
         drop_if_contains: input.drop_if_contains.clone(),
         max_files: DEFAULT_MAX_FILES_PER_INPUT,
@@ -317,10 +318,12 @@ pub(super) fn truncated_failure(input: &LogFileInputSection, lines: usize) -> Te
     }
 }
 
-/// 按容器过滤器剔掉文件的记录（`filters` 真的生效了）。
+/// 选择层（容器过滤器 / 文件名后缀）剔掉文件的记录 —— 配置真的生效了。
 ///
 /// `detail` 稳定（去重按 `kind|input_id|path|detail`）；量放 `magnitude`，且把
 /// “身份读不到”单独列出来 —— 它是排除式静默 no-op / 包含式一条不收的唯一线索。
+/// 后缀筛与过滤器共用 `excluded` 计数：两者都是“配置主动剔掉”，分开计数只会让
+/// “为什么少采”多一处要对账。
 pub(super) fn selection_filtered_failure(
     input: &LogFileInputSection,
     filtered: usize,
@@ -330,7 +333,7 @@ pub(super) fn selection_filtered_failure(
         kind: TelemetryFailureKind::SelectionFiltered,
         input_id: input.input_id.clone(),
         path: input.path.clone(),
-        detail: "filters excluded files".to_string(),
+        detail: "selection excluded files".to_string(),
         magnitude: Some(format!(
             "excluded={filtered} identity_unknown={identity_unknown}"
         )),
@@ -421,6 +424,7 @@ mod tests {
             startup_position: "head".to_string(),
             multiline_mode: "none".to_string(),
             exclude_globs: Vec::new(),
+            suffixes: Vec::new(),
             filters: Default::default(),
             drop_if_contains: Vec::new(),
         }
@@ -623,7 +627,7 @@ mod tests {
         let input = input();
         let failure = selection_filtered_failure(&input, 2, 1);
         assert_eq!(failure.kind, TelemetryFailureKind::SelectionFiltered);
-        assert_eq!(failure.detail, "filters excluded files");
+        assert_eq!(failure.detail, "selection excluded files");
         assert_eq!(
             failure.magnitude.as_deref(),
             Some("excluded=2 identity_unknown=1")

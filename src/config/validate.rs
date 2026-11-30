@@ -135,6 +135,10 @@ fn validate_logs_section(logs: &LogsSection) -> Result<(), ValidationError> {
                 return Err(ValidationError::new("invalid_log_input_exclude_glob"));
             }
         }
+        // 后缀是**字面文件名尾巴**，不是 pattern：形状判据与网关装载期 / 管理 API 共用
+        // 契约里那一份（否则会出现“网关能写、本机启不来”）。
+        wist_contracts::work::validate_suffixes(&input.suffixes)
+            .map_err(|_| ValidationError::new("invalid_log_input_suffixes"))?;
         // 容器过滤器是**精确名字**：空串 / 空白 / 通配符都永远匹配不上，当面拒掉。
         // （这里只能给 code，不带 detail —— `ValidationError` 就是这个形状；
         //   填错的具体原因在网关装载目录时会带着单元 id 报出来。）
@@ -220,6 +224,7 @@ mod tests {
                 startup_position: "tail".to_string(),
                 multiline_mode: "none".to_string(),
                 exclude_globs: Vec::new(),
+                suffixes: Vec::new(),
                 filters: Default::default(),
                 drop_if_contains: Vec::new(),
             }],
@@ -546,10 +551,26 @@ mod tests {
         );
         assert_code(
             validate_config(&with_inputs(|input| {
+                input.suffixes = vec!["*.log".to_string()]
+            })),
+            "invalid_log_input_suffixes",
+        );
+        assert_code(
+            validate_config(&with_inputs(|input| {
                 input.drop_if_contains = vec![" padded ".to_string()]
             })),
             "invalid_log_input_drop_if_contains",
         );
+    }
+
+    #[test]
+    fn a_custom_log_directory_accepts_optional_suffixes() {
+        // 自定义采集目录：目录 + 可选后缀（带不带前导点都可以）。
+        let mut logs = valid_logs();
+        logs.file_inputs[0].path = "/data/logs/myproj".to_string();
+        logs.file_inputs[0].suffixes = vec![".log".to_string(), "txt".to_string()];
+        let config = base_config().with_telemetry(TelemetrySection { logs });
+        validate_config(&config).expect("directory input with suffixes");
     }
 
     #[test]

@@ -867,6 +867,7 @@ mod tests {
                         target: "auto".to_string(),
                         multiline: "none".to_string(),
                         exclude_globs: Vec::new(),
+                        suffixes: Vec::new(),
                         filters: Default::default(),
                         drop_if_contains: Vec::new(),
                     }],

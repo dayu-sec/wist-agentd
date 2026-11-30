@@ -52,28 +52,44 @@ impl FamilySelection {
 
 /// 解析一个文件族目标。
 ///
-/// `filters` 在**发现阶段**求值（展开 → 剔 exclude → 剔 filters），读取器不参与：
-/// 它只决定“哪些文件进工作集”，不影响 tail / checkpoint / 轮转。
+/// `filters` / `suffixes` 在**发现阶段**求值（展开 → 剔 exclude → 剔后缀 → 剔 filters），
+/// 读取器不参与：它只决定“哪些文件进工作集”，不影响 tail / checkpoint / 轮转。
+///
+/// 后缀 / 过滤器剔掉的**现存路径都会进 `deselected`**：它们持续增长时靠“排空到 EOF”
+/// 永远排不完，必须在当轮就停（与 `filters` 同一条纪律）。
 pub(super) async fn resolve_family_paths(
     target: &Path,
     exclude_globs: &[String],
+    suffixes: &[String],
     filters: &ContainerFilters,
     max_paths: usize,
 ) -> io::Result<FamilySelection> {
     let target_text = target.display().to_string();
     reject_recursive_glob(&target_text)?;
-    // 选择层（排除项 + 结构化过滤器）在**收集时**求值：`max_paths` 必须只数“留下的”。
+    // 选择层（排除项 + 后缀 + 结构化过滤器）在**收集时**求值：`max_paths` 必须只数“留下的”。
     //
     // 否则目录里候选很多时会先被截断、再被过滤 —— 留下的可能远少于上限（甚至为空），
     // 而“超过上限”又被当成正常状态，没人会发现少采了。
-    let gate = SelectionGate::new(exclude_globs, filters)?;
-    let keep = |path: &Path| gate.keep(path);
+    let gate = SelectionGate::new(exclude_globs, suffixes, filters)?;
     let selected = if has_glob(&target_text) {
-        resolve_glob(&target_text, max_paths, &keep).await?
+        resolve_glob(&target_text, max_paths, &gate).await?
     } else {
-        resolve_explicit_or_dir(target, max_paths, &keep).await?
+        resolve_explicit_or_dir(target, max_paths, &gate).await?
     };
     Ok(gate.finish(selected))
+}
+
+/// 这个**候选路径**的文件名是否命中后缀筛（空表 = 全收）。
+///
+/// 只看文件名，所以不能拿去判“显式单文件目标”—— 那是“我就要这个文件”，
+/// 与“在这个目录里挑”是两件事（调用点分开）。
+fn suffix_matches(path: &Path, suffixes: &[String]) -> bool {
+    if suffixes.is_empty() {
+        return true;
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| wist_contracts::work::file_name_matches_suffixes(name, suffixes))
 }
 
 /// `**` 不支持：整棵树递归展开不在方案内（深度与代价都不可控）。
@@ -87,19 +103,20 @@ fn reject_recursive_glob(target: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// 发现阶段的**选择层**：排除 glob + 结构化过滤器，并在收集过程中累计自观测计数。
+/// 发现阶段的**选择层**：排除 glob + 文件名后缀 + 结构化过滤器，并在收集过程中累计自观测计数。
 ///
-/// 为什么是结构体而不是内联闭包：判定要用到「排除项 + 过滤器 + 两个计数器」四份状态，
-/// 而遍历把它当 `&dyn Fn` 传入（同一轮里会被反复调用），所以计数用互斥量做内部可变性 ——
+/// 为什么是结构体而不是内联闭包：判定要用到「排除项 + 后缀 + 过滤器 + 计数器」四份状态，
+/// 而遍历把它当引用传入（同一轮里会被反复调用），所以计数用互斥量做内部可变性 ——
 /// 与旧实现的 `Mutex` + 闭包逐字等价，只是把「判定」和「记账」收进同一处。
 struct SelectionGate<'a> {
     filters: &'a ContainerFilters,
+    suffixes: &'a [String],
     excludes: Vec<GlobMatcher>,
     deselected: Mutex<BTreeSet<String>>,
     stats: Mutex<SelectionStats>,
 }
 
-/// 选择层自观测：被结构化过滤器剔掉的候选数，其中「取不到容器身份」的候选数。
+/// 选择层自观测：被选择层（后缀 / 结构化过滤器）剔掉的候选数，其中「取不到容器身份」的候选数。
 #[derive(Debug, Default, Clone, Copy)]
 struct SelectionStats {
     filtered: usize,
@@ -107,19 +124,39 @@ struct SelectionStats {
 }
 
 impl<'a> SelectionGate<'a> {
-    fn new(exclude_globs: &[String], filters: &'a ContainerFilters) -> io::Result<Self> {
+    fn new(
+        exclude_globs: &[String],
+        suffixes: &'a [String],
+        filters: &'a ContainerFilters,
+    ) -> io::Result<Self> {
         Ok(Self {
             filters,
+            suffixes,
             excludes: compile_excludes(exclude_globs)?,
             deselected: Mutex::new(BTreeSet::new()),
             stats: Mutex::new(SelectionStats::default()),
         })
     }
 
+    /// **目录 / glob 发现出来**的候选：先过后缀，再过排除项与过滤器。
+    ///
+    /// 后缀未命中也记 `deselected` + `filtered`：已跟踪的文件会因此**当轮停读**，
+    /// 否则“收紧后缀”对一个一直在长的文件永远不生效（排空永远追不上写入）。
+    fn keep_discovered(&self, path: &Path) -> bool {
+        if !suffix_matches(path, self.suffixes) {
+            self.bump(|stats| stats.filtered += 1);
+            self.reject(path);
+            return false;
+        }
+        self.keep(path)
+    }
+
+    /// 显式单文件目标：**不按后缀筛**（那是“我就要这个文件”，不是“在目录里挑”）。
+    ///
     /// 这条候选进不进工作集；被剔掉的现存路径记进 `deselected`。
     fn keep(&self, path: &Path) -> bool {
         if self.is_excluded(path) {
-            // 排除项**不**计入 `filtered`：那个计数只回答“结构化过滤器剔了多少”。
+            // 排除项**不**计入 `filtered`：那个计数回答“选择层剔了多少”（后缀 + 过滤器）。
             self.reject(path);
             return false;
         }
@@ -336,10 +373,12 @@ pub(super) fn has_glob(target: &str) -> bool {
 }
 
 /// 目录或显式文件（两者都不含 glob 元字符）。
+///
+/// 后缀筛只作用于**目录展开出来的**候选：显式单文件是“我就要这个文件”，不按后缀再筛一道。
 async fn resolve_explicit_or_dir(
     target: &Path,
     max_paths: usize,
-    keep: &(dyn Fn(&Path) -> bool + Sync),
+    gate: &SelectionGate<'_>,
 ) -> io::Result<Vec<PathBuf>> {
     let metadata = match tokio::fs::metadata(target).await {
         Ok(metadata) => metadata,
@@ -347,9 +386,10 @@ async fn resolve_explicit_or_dir(
         Err(err) => return Err(err),
     };
     if metadata.is_dir() {
-        return list_dir_files(target, max_paths, keep).await;
+        return list_dir_files(target, max_paths, gate).await;
     }
-    if keep(target) {
+    // 显式单文件：不按后缀筛（只过排除项 / 过滤器）。
+    if gate.keep(target) {
         Ok(vec![target.to_path_buf()])
     } else {
         Ok(Vec::new())
@@ -360,7 +400,7 @@ async fn resolve_explicit_or_dir(
 async fn list_dir_files(
     dir: &Path,
     max_paths: usize,
-    keep: &(dyn Fn(&Path) -> bool + Sync),
+    gate: &SelectionGate<'_>,
 ) -> io::Result<Vec<PathBuf>> {
     let mut out = BTreeSet::new();
     let mut entries = tokio::fs::read_dir(dir).await?;
@@ -368,23 +408,20 @@ async fn list_dir_files(
         if out.len() >= max_paths {
             break;
         }
-        collect_file(&entry.path(), &mut out, keep).await;
+        collect_file(&entry.path(), &mut out, gate).await;
     }
     Ok(out.into_iter().collect())
 }
 
-/// 跟随 symlink 后确实是普通文件、且通过选择层时收进集合。
+/// 跟随 symlink 后确实是普通文件、命中后缀、且通过选择层时收进集合。
 ///
-/// 断链 / 无权限的单条目直接跳过，不拖垮整个目录。
-async fn collect_file(
-    path: &Path,
-    out: &mut BTreeSet<PathBuf>,
-    keep: &(dyn Fn(&Path) -> bool + Sync),
-) {
+/// 断链 / 无权限的单条目直接跳过，不拖垮整个目录。**非普通文件永远不收**
+/// （子目录 / FIFO / socket / 指向目录的 symlink）：这是目录采集的固定语义，与后缀无关。
+async fn collect_file(path: &Path, out: &mut BTreeSet<PathBuf>, gate: &SelectionGate<'_>) {
     let Ok(metadata) = tokio::fs::metadata(path).await else {
         return;
     };
-    if metadata.is_file() && keep(path) {
+    if metadata.is_file() && gate.keep_discovered(path) {
         out.insert(path.to_path_buf());
     }
 }
@@ -393,15 +430,15 @@ async fn collect_file(
 async fn resolve_glob(
     pattern: &str,
     max_paths: usize,
-    keep: &(dyn Fn(&Path) -> bool + Sync),
+    gate: &SelectionGate<'_>,
 ) -> io::Result<Vec<PathBuf>> {
     let (base, wildcard_components) = split_pattern(pattern);
     if wildcard_components.is_empty() {
         // 没有元字符（调用方已判定有 glob，这里只做防御）：按显式路径处理。
-        return resolve_explicit_or_dir(&base, max_paths, keep).await;
+        return resolve_explicit_or_dir(&base, max_paths, gate).await;
     }
     let mut out = BTreeSet::new();
-    walk_components(&base, &wildcard_components, max_paths, &mut out, keep).await?;
+    walk_components(&base, &wildcard_components, max_paths, &mut out, gate).await?;
     Ok(out.into_iter().collect())
 }
 
@@ -427,7 +464,7 @@ async fn walk_components(
     remaining: &[&str],
     max_paths: usize,
     out: &mut BTreeSet<PathBuf>,
-    keep: &(dyn Fn(&Path) -> bool + Sync),
+    gate: &SelectionGate<'_>,
 ) -> io::Result<()> {
     if remaining.is_empty() || out.len() >= max_paths {
         return Ok(());
@@ -441,7 +478,7 @@ async fn walk_components(
         if out.len() >= max_paths {
             break;
         }
-        walk_entry(&entry, &matcher, remaining, max_paths, out, keep).await?;
+        walk_entry(&entry, &matcher, remaining, max_paths, out, gate).await?;
     }
     Ok(())
 }
@@ -453,7 +490,7 @@ async fn walk_entry(
     remaining: &[&str],
     max_paths: usize,
     out: &mut BTreeSet<PathBuf>,
-    keep: &(dyn Fn(&Path) -> bool + Sync),
+    gate: &SelectionGate<'_>,
 ) -> io::Result<()> {
     let Some((path, metadata)) = matched_child(entry, matcher).await else {
         return Ok(());
@@ -465,13 +502,13 @@ async fn walk_entry(
                 &remaining[1..],
                 max_paths,
                 out,
-                keep,
+                gate,
             ))
             .await?;
         }
         return Ok(());
     }
-    if metadata.is_file() && keep(&path) {
+    if metadata.is_file() && gate.keep_discovered(&path) {
         out.insert(path);
     }
     Ok(())
@@ -555,7 +592,19 @@ mod tests {
         filters: &ContainerFilters,
         max_paths: usize,
     ) -> io::Result<Vec<PathBuf>> {
-        let selection = resolve_family_paths(target, excludes, filters, max_paths).await?;
+        resolve_selected_with_suffixes(target, excludes, &[], filters, max_paths).await
+    }
+
+    /// 同上，但带后缀筛选。
+    async fn resolve_selected_with_suffixes(
+        target: &Path,
+        excludes: &[String],
+        suffixes: &[String],
+        filters: &ContainerFilters,
+        max_paths: usize,
+    ) -> io::Result<Vec<PathBuf>> {
+        let selection =
+            resolve_family_paths(target, excludes, suffixes, filters, max_paths).await?;
         Ok(selection.selected)
     }
 
@@ -655,6 +704,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn suffixes_narrow_a_directory_to_matching_file_names() {
+        let dir = temp_dir("dir-suffixes");
+        fs::write(dir.join("app.log"), "a\n").unwrap();
+        fs::write(dir.join("app.txt"), "b\n").unwrap();
+        fs::write(dir.join("dump.bin"), "c\n").unwrap();
+        fs::write(dir.join("app.log.1"), "d\n").unwrap();
+
+        // 空后缀表 = 全收（普通文件）。
+        let all = resolve_selected(&dir, &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert_eq!(
+            names(&all),
+            vec!["app.log", "app.log.1", "app.txt", "dump.bin"]
+        );
+
+        // 带前导点与不带的写法等价；`app.log.1` 不命中 `log`（必须是完整后缀）。
+        let picked = resolve_selected_with_suffixes(
+            &dir,
+            &[],
+            &[".log".to_string(), "txt".to_string()],
+            &no_filters(),
+            512,
+        )
+        .await
+        .unwrap();
+        assert_eq!(names(&picked), vec!["app.log", "app.txt"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn suffixes_also_narrow_a_glob_target() {
+        let dir = temp_dir("glob-suffixes");
+        fs::write(dir.join("a.log"), "a\n").unwrap();
+        fs::write(dir.join("a.csv"), "b\n").unwrap();
+
+        let paths = resolve_selected_with_suffixes(
+            &dir.join("a.*"),
+            &[],
+            &["log".to_string()],
+            &no_filters(),
+            512,
+        )
+        .await
+        .unwrap();
+        assert_eq!(names(&paths), vec!["a.log"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_target_never_collects_non_files() {
+        // 目录里什么都有：FIFO / socket / 指向目录的 symlink / 断链 symlink。
+        // 采集端只收**跟随 symlink 后的普通文件**，其余一律跳过（不是报错）。
+        let dir = temp_dir("nf");
+        fs::write(dir.join("app.log"), "a\n").unwrap();
+        fs::create_dir_all(dir.join("subdir")).unwrap();
+        std::os::unix::fs::symlink(dir.join("subdir"), dir.join("link-to-dir.log")).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone.log"), dir.join("broken.log")).unwrap();
+        let fifo = dir.join("pipe.log");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: 只创建一个临时目录里的 FIFO，与任何并发无关。
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        // socket 也是普通目录项，但不是普通文件：`metadata.is_file()` 为 false。
+        // Unix socket 路径上限很短（SUN_LEN ≈ 104）：临时目录名过长时建不出来，
+        // 这一段就跳过（FIFO 已覆盖同一条 `is_file()` 判定）。
+        let socket = dir.join("sock.log");
+        let _listener = (socket.to_string_lossy().len() < 100)
+            .then(|| std::os::unix::net::UnixListener::bind(&socket).expect("bind unix socket"));
+
+        let paths = resolve_selected(&dir, &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert_eq!(names(&paths), vec!["app.log"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_file_target_ignores_the_suffix_filter() {
+        // 显式单文件是“我就要这个文件”，与“在这个目录里挑”是两件事。
+        let dir = temp_dir("explicit-suffix");
+        let file = dir.join("app.conf");
+        fs::write(&file, "a\n").unwrap();
+
+        let paths =
+            resolve_selected_with_suffixes(&file, &[], &["log".to_string()], &no_filters(), 512)
+                .await
+                .unwrap();
+        assert_eq!(names(&paths), vec!["app.conf"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn no_match_is_empty_not_an_error() {
         let dir = temp_dir("no-match");
         let paths = resolve_selected(&dir.join("*.log"), &[], &no_filters(), 512)
@@ -702,7 +844,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_recursive_globs() {
         let dir = temp_dir("recursive");
-        let err = resolve_family_paths(&dir.join("**.log"), &[], &no_filters(), 512)
+        let err = resolve_family_paths(&dir.join("**.log"), &[], &[], &no_filters(), 512)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -714,9 +856,15 @@ mod tests {
     async fn an_invalid_exclude_is_reported() {
         let dir = temp_dir("bad-exclude");
         fs::write(dir.join("a.log"), "a\n").unwrap();
-        let err = resolve_family_paths(&dir.join("*.log"), &["[".to_string()], &no_filters(), 512)
-            .await
-            .unwrap_err();
+        let err = resolve_family_paths(
+            &dir.join("*.log"),
+            &["[".to_string()],
+            &[],
+            &no_filters(),
+            512,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -999,15 +1147,17 @@ mod tests {
         assert!(selected[0].to_string_lossy().contains(id_unknown));
 
         // 选择层的自观测：剔了多少、其中多少是“身份读不到”要能分开报。
-        let selection = resolve_family_paths(&pattern, &[], &name_filters(&["mysql"], &[]), 512)
-            .await
-            .expect("selection");
+        let selection =
+            resolve_family_paths(&pattern, &[], &[], &name_filters(&["mysql"], &[]), 512)
+                .await
+                .expect("selection");
         assert_eq!(selection.filtered, 1, "身份未知的那个要被算作被剔");
         assert_eq!(selection.identity_unknown, 1);
 
-        let selection = resolve_family_paths(&pattern, &[], &name_filters(&[], &["mysql"]), 512)
-            .await
-            .expect("selection");
+        let selection =
+            resolve_family_paths(&pattern, &[], &[], &name_filters(&[], &["mysql"]), 512)
+                .await
+                .expect("selection");
         assert_eq!(selection.filtered, 1, "mysql 被剔掉");
         assert_eq!(
             selection.identity_unknown, 1,
@@ -1187,7 +1337,7 @@ mod tests {
         }
         let excludes = vec![format!("{}/*skip-1*", dir.display())];
 
-        let selection = resolve_family_paths(&dir, &excludes, &filters(&["prod"], &[]), 512)
+        let selection = resolve_family_paths(&dir, &excludes, &[], &filters(&["prod"], &[]), 512)
             .await
             .expect("selection");
         assert_eq!(names(&selection.selected), vec!["keep-1_prod_nginx-a.log"]);

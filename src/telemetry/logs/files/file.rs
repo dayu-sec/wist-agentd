@@ -70,6 +70,8 @@ pub struct FileInputConfig {
     pub source_path: PathBuf,
     /// 文件族排除的路径（glob）；只对 glob/目录目标生效。
     pub exclude_globs: Vec<String>,
+    /// 只采文件名命中这些后缀的文件（空 = 不按后缀筛）；只对 glob/目录目标生效。
+    pub suffixes: Vec<String>,
     /// 容器选源的结构化过滤器（默认空）；在**发现阶段**求值，只影响“哪些文件进工作集”。
     pub filters: wist_contracts::work::ContainerFilters,
     /// 含这些**子串**的记录整条丢弃（默认空 = 不丢）；在**进闸门之前**求值。
@@ -850,6 +852,7 @@ where
             let selection = resolve_family_paths(
                 &self.config.source_path,
                 &self.config.exclude_globs,
+                &self.config.suffixes,
                 &self.config.filters,
                 // 扫描上限 ≠ 跟踪上限：匹配集要足够全，否则「超过 max_files 的已跟踪文件」
                 // 会被当作“不再匹配”错误清理。

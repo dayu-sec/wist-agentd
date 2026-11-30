@@ -377,6 +377,88 @@ fn a_directory_target_reads_direct_files() {
 }
 
 #[test]
+fn a_directory_target_with_suffixes_reads_only_matching_regular_files() {
+    // 自定义采集目录（`/data/logs/myproj` 那种）：目录里混着非日志文件与子目录，
+    // 只采命中后缀的**普通文件**；子目录 / FIFO / 断链一律不采、也不报错。
+    let root = temp_dir("family-dir-suffixes");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    fs::create_dir_all(root.join("archive")).expect("create archive");
+    fs::write(root.join("app.log"), "app\n").expect("write app");
+    fs::write(root.join("worker.LOG"), "upper\n").expect("write upper");
+    fs::write(root.join("app.log.1"), "rotated\n").expect("write rotated");
+    fs::write(root.join("dump.bin"), "bin\n").expect("write bin");
+    fs::write(root.join("archive").join("old.log"), "old\n").expect("write old");
+    #[cfg(unix)]
+    {
+        let fifo = root.join("pipe.log");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: 只创建一个临时目录里的 FIFO。
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink(root.join("missing.log"), root.join("broken.log"))
+            .expect("symlink broken");
+    }
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root);
+    cfg.startup_position = StartupPosition::Head;
+    cfg.suffixes = vec!["log".to_string()];
+    let mut processor = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    let outcome = processor.process_once().expect("process");
+
+    // 只有 `app.log`：`worker.LOG` 大小写不命中，`app.log.1` 不是完整后缀，
+    // 子目录 / FIFO / 断链都不是普通文件。
+    assert_eq!(outcome.records_processed, 1);
+    assert_eq!(read_output_records(&output)[0].body, "app\n");
+    // checkpoint 里也只该有它：后缀剔掉的不管是不是普通文件，都不进跟踪集。
+    let tracked: Vec<String> = read_state(&root)
+        .files
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    assert_eq!(tracked, vec![root.join("app.log").display().to_string()]);
+}
+
+#[test]
+fn tightening_suffixes_stops_reading_an_already_tracked_growing_file() {
+    // 与 `tightening_filters_...` 同一条纪律：后缀收紧后，已跟踪且**还在增长**的文件
+    // 必须当轮就停 —— 靠“排空到 EOF”永远排不完（日志一直在写）。
+    let root = temp_dir("family-suffix-drop");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let kept = root.join("app.log");
+    let dropped = root.join("app.txt");
+    fs::write(&kept, "k1\n").expect("write kept");
+    fs::write(&dropped, "d1\n").expect("write dropped");
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root);
+    cfg.startup_position = StartupPosition::Head;
+    // 第一轮：不筛后缀 → 两个都进跟踪集。
+    let mut first = FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+    assert_eq!(first.process_once().expect("first").records_processed, 2);
+    assert_eq!(read_state(&root).files.len(), 2);
+
+    // 第二轮：收紧后缀，同时被剔的那个文件**又长了**。
+    cfg.suffixes = vec!["log".to_string()];
+    fs::write(&dropped, "d1\nd2\n").expect("append dropped");
+    let mut second = FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+    let outcome = second.process_once().expect("second");
+    assert_eq!(outcome.records_processed, 0, "后缀不再命中后不该再读它");
+    let bodies: Vec<String> = read_output_records(&output)
+        .into_iter()
+        .map(|record| record.body)
+        .collect();
+    assert!(!bodies.iter().any(|body| body == "d2\n"), "{bodies:?}");
+
+    // checkpoint 也要放掉：否则状态里永远挂着一条没人读的文件。
+    let tracked: Vec<String> = read_state(&root)
+        .files
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    assert_eq!(tracked, vec![kept.display().to_string()]);
+}
+
+#[test]
 fn a_deleted_tracked_file_is_skipped_not_failed() {
     let root = temp_dir("family-deleted");
     fs::create_dir_all(root.join("state")).expect("create state");

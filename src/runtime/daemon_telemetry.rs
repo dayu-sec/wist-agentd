@@ -1082,6 +1082,7 @@ mod tests {
             startup_position: "tail".to_string(),
             multiline_mode: "none".to_string(),
             exclude_globs: Vec::new(),
+            suffixes: Vec::new(),
             filters: Default::default(),
             drop_if_contains: Vec::new(),
         }
@@ -1159,6 +1160,7 @@ mod tests {
                         target: source.display().to_string(),
                         multiline: "none".to_string(),
                         exclude_globs: Vec::new(),
+                        suffixes: Vec::new(),
                         filters: Default::default(),
                         drop_if_contains: Vec::new(),
                     }],

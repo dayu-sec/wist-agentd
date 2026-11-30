@@ -1,6 +1,6 @@
 [package]
 name = "wist-agentd"
-version = "0.47.0" #@gxl:set(version)
+version = "0.48.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 
@@ -49,11 +49,11 @@ tokio = { version = "1.48", features = ["full"] }
 # 下限必须是 0.10.4：本仓用 `AgentLocalStandingWork.collection`（采集面采集结果），
 # 0.10.3 没这个字段。写成 `0.10.3` 时一个 `cargo update -Z minimal-versions`
 # 或 CI 的最小版本任务就能解析到编译不过的版本。
-wist-contracts = { version = "0.16" }
+wist-contracts = { version = "0.17" }
 # 本地联调：切 path（整条链一起切）
 #wist-contracts = { version = "0.12", path = "../wist-contracts" }
 # 跨进程 seam 报文（enrollment / agent_status / gateway / work / agent_uplink）。
-wist-api = { version = "0.15" }
+wist-api = { version = "0.16" }
 # 本地联调：切 path（整条链一起切）
 #wist-api = { version = "0.13", path = "../wist-api" }
 # 规范指标名 / label 键 / 单位换算（与网关写入侧共用）。
@@ -88,7 +88,7 @@ sqlx = { version = "0.9", default-features = false, features = [
 ] }
 wist-log = { version = "0.1" }
 #wist-log = { version = "0.1", path = "../wist-log" }
-wist-validate = { version = "0.14" }
+wist-validate = { version = "0.15" }
 # 本地联调：切 path（整条链一起切）
 #wist-validate = { version = "0.10", path = "../wist-validate" }
 
@@ -127,6 +127,9 @@ path = "src/bin/wist-upgrader.rs"
 # 2026-11-10：采集状态改多字段正交模型 → `wist-contracts` 0.11.0 / `wist-api` 0.11.0 /
 # `wist-metrics` 0.19.0 / `wist-validate` 0.9.0 均已上 crates.io，patch 保持注释。
 [patch.crates-io]
+# 2026-11-30：自定义采集目录（`WorkSpecSource.suffixes` / `LogsCapabilities.suffixes`）是
+# contracts 的追加内容 —— 联调期整条链走 path；发布顺序 contracts → api/metrics/validate →
+# agentd/gateway，全部上 crates.io 后把下面几行注回 registry。
 # E0（`ActionPlanStep.args`）: contracts 0.13 / validate 0.11 / api 0.13.1 / metrics 0.20.1
 # 尚未全部发布，本地联调先走 path。发布完成后逐行注释回来。
 # 2026-11-22：四个 crate 已全部上 crates.io（contracts 0.14.0 / api 0.13.2 / metrics 0.20.2 /
@@ -142,6 +145,10 @@ path = "src/bin/wist-upgrader.rs"
 # 2026-11-29：`governed_software`（DSNAP 里的治理软件子集）是 contracts 的追加内容 —— 联调期走 path；
 # contracts **0.16.2 已于 2026-11-29 发布**，patch 已切回 registry（保留注释，否则 CI 报
 # `patch location ... does not contain packages`）。
+#
+# 2026-11-30：`WorkSpecSource.suffixes` / `LogsCapabilities.suffixes`（自定义采集目录）是 contracts
+# 的追加内容 —— 联调期走 path；四个版本**已全部发布**（contracts 0.17.0 / api 0.16.0 /
+# metrics 0.22.1 / validate 0.15.0），patch 切回 registry 并保持注释。
 # wist-contracts = { path = "../wist-contracts" }
 # wist-api = { path = "../wist-api" }
 # wist-validate = { path = "../wist-validate" }

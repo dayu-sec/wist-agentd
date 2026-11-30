@@ -206,6 +206,7 @@ fn file_input(input_id: &str, input_path: &std::path::Path) -> LogFileInputSecti
         startup_position: "head".to_string(),
         multiline_mode: "none".to_string(),
         exclude_globs: Vec::new(),
+        suffixes: Vec::new(),
         filters: Default::default(),
         drop_if_contains: Vec::new(),
     }

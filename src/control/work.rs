@@ -698,6 +698,8 @@ impl AppliedWorkGrant {
                             // 不是本机偏好。结构化过滤器（W2）同理：namespace / pod 的选择
                             // 是**策展结论**，不是 agent 本地调整。
                             exclude_globs: source.exclude_globs.clone(),
+                            // 后缀筛也是策展结论（“这个目录里哪些算日志”），跟单元一起走。
+                            suffixes: source.suffixes.clone(),
                             filters: source.filters.clone(),
                             // W4 的噪音行子串：也是**策展结论**（哪些行对这条面没信息量），
                             // 跟单元一起发下去；agentd 不自己维护一份“噪音词典”。
@@ -2614,6 +2616,24 @@ mod tests {
         assert_eq!(
             inputs[0].input.exclude_globs,
             vec!["/var/log/containers/*_kube-system_*.log".to_string()]
+        );
+    }
+
+    #[test]
+    fn suffixes_travel_from_the_spec_into_the_input() {
+        // 自定义采集目录：目录 + 可选后缀是**工作内容**，agentd 不自己猜“哪些算日志”。
+        let spec_text = r#"{"units":[{"unit_id":"application-log","capability":"collect_logs","rule_ref":"agent_uplink","requires_privilege":"none","sources":[{"kind":"FileGlob","target":"/data/logs/myproj","multiline":"none","suffixes":["log",".txt"]}]}]}"#;
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![standing("work-1", "ApplicationLog", 1, "active", spec_text)],
+        ));
+        let inputs = applied.log_inputs();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].input.path, "/data/logs/myproj");
+        assert_eq!(
+            inputs[0].input.suffixes,
+            vec!["log".to_string(), ".txt".to_string()]
         );
     }
 

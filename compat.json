@@ -1,6 +1,8 @@
 {
   "component": "wist-agentd",
-  "requires": { "wist-gateway": ">=0.27.0" },
+  "requires": {
+    "wist-gateway": ">=0.62.0"
+  },
   "supports": {},
   "coexists_with": {},
   "compat_mode": false,

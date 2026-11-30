@@ -3,6 +3,40 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.48.0-alpha] - 2026-11-30
+
+### 新增（自定义采集目录：目录 + 可选后缀）
+
+- **`[[telemetry.logs.file_inputs]].suffixes`** / 工作来源 `suffixes`：只采文件名命中这些
+  **字面后缀**的文件（目录 / glob 目标生效；显式单文件目标不筛）。典型用法：
+  `path = "/data/logs/myproj"` + `suffixes = ["log"]`，等价于 `/data/logs/myproj/*.log`，
+  但可以一次给多个后缀，不必把 glob 语法写进路径。
+  - 大小写敏感、整段结尾；`log` 与 `.log` 等价；`app.log.1` 不命中 `log`。
+  - 形状与匹配语义取自 `wist_contracts::work`（与网关装载期 / 管理 API 同一份）。
+- **能力上报 `suffixes: ["literal"]`**：网关据此决定能不能把带后缀的来源派给这台机器。
+- **非普通文件**（子目录 / FIFO / socket / 指向目录的 symlink / 断链）在目录目标下
+  永远不采 —— 本就如此，本次用集成测试钉住（含 `mkfifo`）。
+
+### 修复
+
+- **收紧后缀现在会当轮停读已跟踪的文件**：不再命中的路径进 `deselected`（与 `filters` 同一
+  纪律）。以前只作用于“新发现”，一个还在增长的文件会因为“永远没读完”而继续被 tail。
+- 后缀剔掉的文件数进选择层自观测（`SelectionFiltered` 的 `excluded`），失败文案改为
+  `selection excluded files`（过滤器与后缀共用同一个计数）。
+
+### 升级顺序（重要）
+
+- **网关必须先升到 ≥ 0.62.0，再升 agentd**。本版会在状态报文里上报
+  `logs_capabilities.suffixes`，而 `AgentStatusReport` 是 `deny_unknown_fields` 的 ——
+  旧网关收到会整份拒收（机器在线、上报全丢、管理面显示离线）。`compat.json` 已抬到
+  `requires wist-gateway >= 0.62.0`。
+
+### 内部
+
+- 文件族发现链（`glob_match`）多带一层后缀筛：目录列表与 glob 最后一层都按文件名判；
+  显式单文件目标不按后缀筛；非普通文件（子目录 / FIFO / socket / 断链）永不采。
+- 依赖 `wist-contracts 0.17` / `wist-api 0.16` / `wist-validate 0.15`。
+
 ## [0.47.0-alpha] - 2026-11-29
 
 ### 新增（DSNAP 携带「值得管的软件」）

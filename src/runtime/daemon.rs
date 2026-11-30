@@ -27,7 +27,7 @@ use wist_contracts::local_work::{
 use wist_contracts::telemetry_record::DataFrame;
 use wist_contracts::work::{
     CONTAINER_FILTERS, DROP_IF_CONTAINS_MODES, EXPORTER_IDS, FILE_INPUT_ABSOLUTE_PATH,
-    FILE_INPUT_GLOB, MULTILINE_MODES,
+    FILE_INPUT_GLOB, MULTILINE_MODES, SUFFIX_MODES,
 };
 use wist_shared::time::{now_rfc3339, now_ts_ms};
 
@@ -519,6 +519,8 @@ fn declared_logs_capabilities() -> LogsCapabilities {
             .iter()
             .map(|mode| mode.to_string())
             .collect(),
+        // 文件名后缀筛选：目前只有字面后缀一种求值方式。
+        suffixes: SUFFIX_MODES.iter().map(|mode| mode.to_string()).collect(),
         ..LogsCapabilities::default()
     }
 }
@@ -4507,6 +4509,9 @@ mod tests {
                 "{mode}"
             );
         }
+        for mode in SUFFIX_MODES {
+            assert!(caps.suffixes.iter().any(|value| value == mode), "{mode}");
+        }
         for id in EXPORTER_IDS {
             assert!(caps.exporters.iter().any(|value| value == id), "{id}");
         }
@@ -6307,6 +6312,7 @@ mod tests {
                         target: "/Library/Logs/DiagnosticReports/crash.ips".to_string(),
                         multiline: "none".to_string(),
                         exclude_globs: Vec::new(),
+                        suffixes: Vec::new(),
                         filters: Default::default(),
                         drop_if_contains: Vec::new(),
                     }],
@@ -6398,6 +6404,7 @@ mod tests {
                 startup_position: "tail".to_string(),
                 multiline_mode: "none".to_string(),
                 exclude_globs: Vec::new(),
+                suffixes: Vec::new(),
                 filters: Default::default(),
                 drop_if_contains: Vec::new(),
             }];

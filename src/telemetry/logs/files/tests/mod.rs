@@ -72,6 +72,7 @@ fn config(root: &Path, source_path: &Path) -> FileInputConfig {
         origin: crate::telemetry::logs::InputOrigin::default(),
         source_path: source_path.to_path_buf(),
         exclude_globs: Vec::new(),
+        suffixes: Vec::new(),
         filters: Default::default(),
         drop_if_contains: Vec::new(),
         max_files: super::DEFAULT_MAX_FILES_PER_INPUT,
