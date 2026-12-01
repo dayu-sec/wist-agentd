@@ -101,6 +101,10 @@
   `deny_unknown_fields` 当场拒掉。
 - **非普通文件永不采**：子目录、FIFO、socket、指向目录的 symlink、断链 symlink 一律跳过
   （跟随 symlink 到**普通文件**才算）。与后缀无关，这是目录采集的固定语义。
+- **非文本文件自动过滤**：按扩展名（`.gz` / `.tar` / `.zip` / `.pcap` / `.sqlite` / 可执行与媒体等）
+  在**发现阶段**就跳过；读取前再按**首字节**兜底（NUL / gzip / ELF / zip 等魔数，
+  包括不带后缀的 `core` 与被当成 `.log` 的压缩轮转）。两个轮转文件 `.log.1` / `.log.2`
+  仍是纯文本，照常采。
 - **硬黑名单（不可配，优先于一切选择规则）**：`.ssh` / `.gnupg` / `.aws` / `.kube` / `.docker` /
   `.password-store` 目录下的文件，`/proc` `/sys` `/dev` `/run/secrets`，以及
   `id_rsa*` / `id_ed25519*` / `*.pem` / `*.key` / `*.p12` / `*.pfx` / `*.env` / `.pgpass` 这类

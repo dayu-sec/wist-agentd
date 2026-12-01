@@ -3,6 +3,16 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [0.48.4-alpha] - 2026-12-01
+
+**非文本文件自动过滤：不需要人去写排除项。**
+
+- 发现阶段按扩展名跳过：压缩包 / 归档（`gz` `bz2` `xz` `zst` `tar` `zip` `7z` …）、
+  可执行/目标文件（`so` `dll` `exe` `o` `a` …）、数据库/抓包（`sqlite` `db` `pcap` …）、
+  误放进日志目录的媒体文件。`.log.1` / `.log.2` 这类**轮转纯文本**不受影响。
+- 读取前再按**首字节**兜底：NUL 字节与常见魔数（gzip / xz / zstd / zip / ELF / Mach-O /
+  SQLite / PDF 等）—— 覆盖不带后缀的 `core`、被轮转脚本写成 gzip 的 `.log`。
+
 ## [0.48.3-alpha] - 2026-12-01
 
 **硬黑名单补上历史命令文件；确认家目录下的业务日志可采。**

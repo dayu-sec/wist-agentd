@@ -379,6 +379,41 @@ async fn read_prefix_async(file: &mut File) -> io::Result<Vec<u8>> {
     Ok(prefix)
 }
 
+/// 首字节是否像**二进制**（NUL 字节 / 已知魔数）。
+///
+/// 为什么不能只靠扩展名：`core`、`dump` 这类可能不带后缀；反过来 `.log` 也可能被轮转脚本
+/// 直接写成 gzip。32 字节就够判 NUL 与常见魔数，代价可忽略。
+pub fn prefix_looks_binary(prefix: &[u8]) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    if prefix.contains(&0) {
+        return true;
+    }
+    const MAGICS: &[&[u8]] = &[
+        b"\x1f\x8b",            // gzip
+        b"BZh",                 // bzip2
+        b"\xfd7zXZ\x00",        // xz
+        b"\x28\xb5\x2f\xfd",    // zstd
+        b"PK\x03\x04",          // zip
+        b"7z\xbc\xaf\x27\x1c",  // 7z
+        b"\x04\x22\x4d\x18",    // lz4
+        b"\x7fELF",             // ELF
+        b"\xcf\xfa\xed\xfe",    // Mach-O 64
+        b"\xca\xfe\xba\xbe",    // Mach-O fat / Java class
+        b"\x89PNG",             // PNG
+        b"SQLite format 3\x00", // SQLite
+        b"%PDF",                // PDF
+    ];
+    MAGICS.iter().any(|magic| prefix.starts_with(magic))
+}
+
+/// 已打开的文件首字节是否像二进制（读完把游标留在前面，调用方会重新 seek）。
+pub async fn open_looks_binary_async(file: &mut OpenLogFile) -> io::Result<bool> {
+    let prefix = read_prefix_async(&mut file.file).await?;
+    Ok(prefix_looks_binary(&prefix))
+}
+
 #[cfg(unix)]
 fn device_id(metadata: &fs::Metadata) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
@@ -433,8 +468,8 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        ObservedFileIdentity, ReadLimits, checkpoint_probe, inspect_path, read_from_offset,
-        stable_file_id,
+        ObservedFileIdentity, ReadLimits, checkpoint_probe, inspect_path, prefix_looks_binary,
+        read_from_offset, stable_file_id,
     };
 
     fn temp_file(name: &str) -> PathBuf {
@@ -746,5 +781,22 @@ mod tests {
         assert_eq!(read.truncated_lines, 1);
         assert_eq!(read.committed_end_offset, 3);
         fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn binary_prefixes_are_detected() {
+        // 常见魔数：gzip / ELF / SQLite / xz / zip。
+        assert!(prefix_looks_binary(&[0x1f, 0x8b, 0x08, 0x00]));
+        assert!(prefix_looks_binary(b"\x7fELF\x02\x01"));
+        assert!(prefix_looks_binary(b"SQLite format 3\x00"));
+        assert!(prefix_looks_binary(b"\xfd7zXZ\x00"));
+        assert!(prefix_looks_binary(b"PK\x03\x04"));
+        // 前缀里出现 NUL（无头二进制的常见特征）。
+        assert!(prefix_looks_binary(b"abc\0def"));
+        // 文本（含 UTF-8 中文、JSON）不能被误判。
+        assert!(!prefix_looks_binary(b"2026-12-01T02:00:00Z INFO hello\n"));
+        assert!(!prefix_looks_binary("应用启动完成\n".as_bytes()));
+        assert!(!prefix_looks_binary(b"{\"level\":\"info\"}\n"));
+        assert!(!prefix_looks_binary(b""));
     }
 }

@@ -16,7 +16,7 @@ use crate::telemetry::logs::InputOrigin;
 use crate::telemetry::logs::files::file_handles::LogFileHandles;
 use crate::telemetry::logs::files::file_reader::{
     ObservedFileIdentity, ReadFromOffset, ReadLimits, checkpoint_probe_on, inspect_open_async,
-    read_from_open_async,
+    open_looks_binary_async, read_from_open_async,
 };
 use crate::telemetry::logs::files::file_watcher::{StartupPosition, decide_resume_on_async};
 use crate::telemetry::logs::gate::{UplinkGate, Withheld};
@@ -985,14 +985,23 @@ where
         let tracked = checkpoint_for_path(&runtime.log_state, display);
         // 观测走持有句柄（只 `stat` 判身份，不 `open`）。
         let current = match handles.acquire(display).await {
-            Ok(file) => match inspect_open_async(file).await {
-                Ok(current) => current,
-                Err(err) => {
-                    // `fstat` / 读头部失败也可能是 fd 级的：摘掉句柄，下批重开。
-                    handles.invalidate(display);
-                    return Err(err);
+            Ok(file) => {
+                // 非文本（压缩包 / ELF / 抓包 / 含 NUL）直接跳过：不进账、不占 spool。
+                // 扩展名在发现阶段已挡一层（`.gz` 等），这里按**首字节**兜底：
+                // `core` 这类不带后缀、或被轮转脚本直接写成 gzip 的 `.log`。
+                if open_looks_binary_async(file).await.unwrap_or(false) {
+                    log::debug!("log source: skipping non-text file: {}", display.display());
+                    return Ok(());
                 }
-            },
+                match inspect_open_async(file).await {
+                    Ok(current) => current,
+                    Err(err) => {
+                        // `fstat` / 读头部失败也可能是 fd 级的：摘掉句柄，下批重开。
+                        handles.invalidate(display);
+                        return Err(err);
+                    }
+                }
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 if let Some(previous) = tracked.as_ref() {
                     let drained = self

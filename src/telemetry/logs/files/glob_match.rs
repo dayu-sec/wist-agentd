@@ -169,6 +169,32 @@ fn sensitive_path_reason(path: &Path) -> Option<&'static str> {
     None
 }
 
+/// 明显**非文本**的扩展名：发现阶段自动跳过（不需要策划去写 `exclude_globs`）。
+///
+/// 判据是“这类后缀按定义就不是可读文本”。`.log.1` / `.log.2` 这类**轮转出来的纯文本**
+/// 不在此列（它们不是 `.gz`），所以“按后缀采”仍然能采到轮转文件。
+const NON_TEXT_EXTENSIONS: &[&str] = &[
+    // 压缩 / 归档
+    "gz", "bz2", "xz", "zst", "lz4", "z", "tgz", "tar", "zip", "7z", "rar", "jar", "war",
+    // 可执行 / 目标文件
+    "exe", "dll", "so", "dylib", "bin", "o", "a", "class", "pyc", "obj",
+    // 数据库 / 抓包 / 转储
+    "sqlite", "sqlite3", "db", "mdb", "pcap", "pcapng", "core", "dmp", "img", "iso",
+    // 媒体（误放进日志目录时）
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "pdf", "woff", "woff2", "ttf", "otf", "mp3",
+    "mp4",
+];
+
+/// 非文本扩展名判定（返回命中的扩展名，用于日志）。
+fn non_text_extension(path: &Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let (_, extension) = name.rsplit_once('.')?;
+    NON_TEXT_EXTENSIONS
+        .iter()
+        .find(|candidate| **candidate == extension)
+        .copied()
+}
+
 /// 发现阶段的**选择层**：排除 glob + 文件名后缀 + 结构化过滤器，并在收集过程中累计自观测计数。
 ///
 /// 为什么是结构体而不是内联闭包：判定要用到「排除项 + 后缀 + 过滤器 + 计数器」四份状态，
@@ -225,6 +251,17 @@ impl<'a> SelectionGate<'a> {
         if let Some(reason) = sensitive_path_reason(path) {
             log::debug!(
                 "log source: skipping sensitive path ({reason}): {}",
+                path.display()
+            );
+            self.bump(|stats| stats.filtered += 1);
+            self.reject(path);
+            return false;
+        }
+        // 非文本（`.gz` / `.tar` / `.pcap` …）自动跳过：它们永远不是日志正文，
+        // 不该要求配目录的人再去写一遍排除项。
+        if let Some(extension) = non_text_extension(path) {
+            log::debug!(
+                "log source: skipping non-text file (`.{extension}`): {}",
                 path.display()
             );
             self.bump(|stats| stats.filtered += 1);
@@ -784,6 +821,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn non_text_files_are_skipped_automatically() {
+        // 压缩包 / 抓包 / 不在扩展名表里的二进制，都不该进工作集；
+        // `.log.1` 是**轮转出来的纯文本**，必须照常采。
+        let dir = temp_dir("non-text");
+        fs::write(dir.join("app.log"), "a\n").unwrap();
+        fs::write(dir.join("app.log.1"), "b\n").unwrap();
+        fs::write(dir.join("app.log.gz"), [0x1f, 0x8b, 0x08, 0x00]).unwrap();
+        fs::write(dir.join("dump.pcap"), [0x0a, 0x0d, 0x0d, 0x0a]).unwrap();
+
+        let paths = resolve_selected(&dir, &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert_eq!(names(&paths), vec!["app.log", "app.log.1"], "{paths:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn a_wildcard_directory_segment_expands_one_level() {
         // Docker 容器日志：`containers/<id>/<id>-json.log*` —— 通配在**中间段**（容器 id 是目录名）。
         // 目录里的 `linux-docker-container-stdout` 就靠这个形态，它必须能展开，
@@ -848,7 +902,7 @@ mod tests {
         let dir = temp_dir("dir-suffixes");
         fs::write(dir.join("app.log"), "a\n").unwrap();
         fs::write(dir.join("app.txt"), "b\n").unwrap();
-        fs::write(dir.join("dump.bin"), "c\n").unwrap();
+        fs::write(dir.join("dump.dat"), "c\n").unwrap();
         fs::write(dir.join("app.log.1"), "d\n").unwrap();
 
         // 空后缀表 = 全收（普通文件）。
@@ -857,7 +911,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             names(&all),
-            vec!["app.log", "app.log.1", "app.txt", "dump.bin"]
+            vec!["app.log", "app.log.1", "app.txt", "dump.dat"]
         );
 
         // 带前导点与不带的写法等价；`app.log.1` 不命中 `log`（必须是完整后缀）。
