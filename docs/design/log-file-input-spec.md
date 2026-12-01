@@ -101,6 +101,12 @@
   `deny_unknown_fields` 当场拒掉。
 - **非普通文件永不采**：子目录、FIFO、socket、指向目录的 symlink、断链 symlink 一律跳过
   （跟随 symlink 到**普通文件**才算）。与后缀无关，这是目录采集的固定语义。
+- **硬黑名单（不可配，优先于一切选择规则）**：`.ssh` / `.gnupg` / `.aws` / `.kube` / `.docker` /
+  `.password-store` 目录下的文件，`/proc` `/sys` `/dev` `/run/secrets`，以及
+  `id_rsa*` / `id_ed25519*` / `*.pem` / `*.key` / `*.p12` / `*.pfx` / `*.env` / `.pgpass` 这类
+  凭据材料，**永远不采** —— 即使显式点名这个文件。
+  它和网关的目录级黑名单是**同一张表的两层**：网关判“目录在哪”，这里判“具体哪个文件”
+  （一个目录里同时有 `app.log` 与 `id_rsa` 时，只有这一层能拦住后者）。
 - 典型用法（自定义目录）：网关配置 `dir = "/data/logs/myproj"` + `suffixes = ["log"]`，
   工作 spec 下发后等价于 `path = "/data/logs/myproj/*.log"`，但后缀可以给多个
   （`["log", "out"]`），也不必把 glob 语法写进路径（目录本身就是个合法的绝对路径）。

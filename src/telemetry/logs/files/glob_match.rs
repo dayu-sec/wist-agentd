@@ -103,6 +103,62 @@ fn reject_recursive_glob(target: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// **硬黑名单**（不可配置）：即使目录 / 后缀 / 显式目标指到这里，也永不读。
+///
+/// 与网关的目录级黑名单是**同一张表的两层**（网关判“目录在哪”，这里判“具体哪个文件”）：
+/// 一个目录里同时有 `app.log` 与 `id_rsa` 时，网关那一层管不到后者。
+/// 为什么不可配：读到私钥/口令就出事，不该随现场的目录配置变化。
+fn sensitive_path_reason(path: &Path) -> Option<&'static str> {
+    const DENIED_SEGMENTS: &[&str] = &[
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        ".docker",
+        ".password-store",
+    ];
+    for component in path.components() {
+        if let std::path::Component::Normal(name) = component {
+            let name = name.to_string_lossy();
+            if DENIED_SEGMENTS.iter().any(|denied| *denied == name) {
+                return Some("凭据目录");
+            }
+        }
+    }
+
+    let text = path.to_string_lossy();
+    for prefix in ["/proc", "/sys", "/dev", "/run/secrets"] {
+        if text == prefix
+            || text
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Some("伪文件系统 / 密钥挂载");
+        }
+    }
+
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if name.starts_with("id_rsa")
+        || name.starts_with("id_dsa")
+        || name.starts_with("id_ecdsa")
+        || name.starts_with("id_ed25519")
+    {
+        return Some("SSH 私钥");
+    }
+    if matches!(
+        name.as_str(),
+        ".netrc" | ".pgpass" | ".my.cnf" | ".git-credentials"
+    ) {
+        return Some("凭据文件");
+    }
+    for extension in [".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"] {
+        if name.ends_with(extension) {
+            return Some("私钥 / 证书材料");
+        }
+    }
+    None
+}
+
 /// 发现阶段的**选择层**：排除 glob + 文件名后缀 + 结构化过滤器，并在收集过程中累计自观测计数。
 ///
 /// 为什么是结构体而不是内联闭包：判定要用到「排除项 + 后缀 + 过滤器 + 计数器」四份状态，
@@ -155,6 +211,16 @@ impl<'a> SelectionGate<'a> {
     ///
     /// 这条候选进不进工作集；被剔掉的现存路径记进 `deselected`。
     fn keep(&self, path: &Path) -> bool {
+        // 硬黑名单在**所有其它规则之前**：连“显式点名要这个文件”也不放行。
+        if let Some(reason) = sensitive_path_reason(path) {
+            log::debug!(
+                "log source: skipping sensitive path ({reason}): {}",
+                path.display()
+            );
+            self.bump(|stats| stats.filtered += 1);
+            self.reject(path);
+            return false;
+        }
         if self.is_excluded(path) {
             // 排除项**不**计入 `filtered`：那个计数回答“选择层剔了多少”（后缀 + 过滤器）。
             self.reject(path);
@@ -641,6 +707,66 @@ mod tests {
             .unwrap();
         assert_eq!(names(&paths), vec!["a.log", "b.log"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sensitive_files_are_never_selected() {
+        // 目录里同时有业务日志与凭据材料：只应选中 `app.log`。
+        let dir = temp_dir("sensitive");
+        fs::create_dir_all(dir.join(".ssh")).unwrap();
+        fs::write(dir.join("app.log"), "ok\n").unwrap();
+        fs::write(dir.join("id_rsa"), "key\n").unwrap();
+        fs::write(dir.join("cert.pem"), "cert\n").unwrap();
+        fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(dir.join(".ssh/config"), "Host *\n").unwrap();
+
+        let paths = resolve_selected(&dir, &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert_eq!(names(&paths), vec!["app.log"], "{paths:?}");
+
+        // 显式点名敏感文件也不放行（硬黑名单在“显式目标不筛后缀”之前）。
+        let explicit = resolve_selected(&dir.join("id_rsa"), &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert!(explicit.is_empty(), "显式目标也不能绕过硬黑名单");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sensitive_path_rules_cover_credentials_but_not_sibling_names() {
+        for path in [
+            "/home/app/.ssh/id_rsa",
+            "/home/app/.aws/credentials",
+            "/data/.kube/config",
+            "/data/cert.pem",
+            "/data/app.key",
+            "/data/store.p12",
+            "/data/.env",
+            "/data/app.env",
+            "/data/.pgpass",
+            "/proc/1/environ",
+            "/run/secrets/db",
+        ] {
+            assert!(
+                sensitive_path_reason(Path::new(path)).is_some(),
+                "{path} 应当命中硬黑名单"
+            );
+        }
+        // 前缀相似的兄弟目录/文件不能误伤。
+        for path in [
+            "/var/log/app/app.log",
+            "/home/app/logs/stdout.log",
+            "/data/procfs/app.log",
+            "/data/environment.log",
+            "/data/pem.log",
+        ] {
+            assert!(
+                sensitive_path_reason(Path::new(path)).is_none(),
+                "{path} 不应命中硬黑名单"
+            );
+        }
     }
 
     #[tokio::test]

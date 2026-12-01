@@ -3,6 +3,17 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [0.48.2-alpha] - 2026-12-01
+
+**发现阶段加硬黑名单（不可配）：凭据目录/文件永不采。**
+
+- `.ssh` / `.gnupg` / `.aws` / `.kube` / `.docker` / `.password-store` 目录段、
+  `/proc` `/sys` `/dev` `/run/secrets` 前缀，以及 `id_rsa*` / `id_dsa*` / `id_ecdsa*` /
+  `id_ed25519*` / `*.pem` / `*.key` / `*.p12` / `*.pfx` / `*.jks` / `*.keystore` / `*.env` /
+  `.netrc` / `.pgpass` / `.my.cnf` / `.git-credentials` 一律跳过 —— **显式点名也不放行**。
+- 与网关 `0.62.3` 的目录级黑名单是同一张表的两层：
+  网关判“目录在哪”，这里判“具体哪个文件”（目录里同时有 `app.log` 与 `id_rsa` 时靠这一层拦）。
+
 ## [0.48.1-alpha] - 2026-12-01
 
 **收回配置面的后缀入口：采哪个目录、哪些后缀只由网关下发。**
