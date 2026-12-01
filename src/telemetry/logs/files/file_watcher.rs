@@ -278,6 +278,7 @@ mod tests {
             rotated_from_path: None,
             real_path: String::new(),
             pending_multiline: None,
+            skip_non_text: false,
         }
     }
 
@@ -446,6 +447,7 @@ mod tests {
             rotated_from_path: None,
             real_path: String::new(),
             pending_multiline: None,
+            skip_non_text: false,
         };
         fs::write(&path, "1234567890abcdef\nnew-tail\nmore\n").expect("rewrite file");
 

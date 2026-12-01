@@ -141,15 +141,33 @@ pub fn inspect_path(path: &Path) -> io::Result<ObservedFileIdentity> {
 
 /// 从**已打开**的句柄观测 identity：`fstat` + 头部 32 字节指纹，不 `open`。
 pub async fn inspect_open_async(file: &mut OpenLogFile) -> io::Result<ObservedFileIdentity> {
+    Ok(inspect_open_full_async(file).await?.0)
+}
+
+/// 一次读头部同时拿到 identity 与“首字节是否像二进制”。
+///
+/// 拆成两次（二进制探测 + inspect）会把同一段 32 字节读两遍，而调用点本来两者都要；
+/// 合并后每文件每批少一次 `seek + read`。二进制判定失败时**向上报错**，而不是静默当文本：
+/// fd 级读错误应由调用方摘句柄重开（与 `inspect` 的失败处理同一条路径）。
+pub async fn inspect_open_full_async(
+    file: &mut OpenLogFile,
+) -> io::Result<(ObservedFileIdentity, bool)> {
     let metadata = file.file.metadata().await?;
     let prefix = read_prefix_async(&mut file.file).await?;
-    Ok(identity_from_metadata(&metadata, prefix))
+    let looks_binary = prefix_looks_binary(&prefix);
+    Ok((identity_from_metadata(&metadata, prefix), looks_binary))
 }
 
 /// 路径现在指向的 `(device, inode)`（只 `stat`，不 `open`）。
 pub async fn path_identity_async(path: &Path) -> io::Result<(Option<u64>, Option<u64>)> {
     let metadata = tokio::fs::metadata(path).await?;
     Ok((device_id(&metadata), inode(&metadata)))
+}
+
+/// 只 `stat`（不 `open`）：`(device, inode, len)`，供“还是同一个文件”的快速判定。
+pub async fn path_signature_async(path: &Path) -> io::Result<(Option<u64>, Option<u64>, u64)> {
+    let metadata = tokio::fs::metadata(path).await?;
+    Ok((device_id(&metadata), inode(&metadata), metadata.len()))
 }
 
 /// 从 `start_offset` 起读取完整行。
@@ -406,12 +424,6 @@ pub fn prefix_looks_binary(prefix: &[u8]) -> bool {
         b"%PDF",                // PDF
     ];
     MAGICS.iter().any(|magic| prefix.starts_with(magic))
-}
-
-/// 已打开的文件首字节是否像二进制（读完把游标留在前面，调用方会重新 seek）。
-pub async fn open_looks_binary_async(file: &mut OpenLogFile) -> io::Result<bool> {
-    let prefix = read_prefix_async(&mut file.file).await?;
-    Ok(prefix_looks_binary(&prefix))
 }
 
 #[cfg(unix)]

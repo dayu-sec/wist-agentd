@@ -16,7 +16,7 @@ use crate::telemetry::logs::InputOrigin;
 use crate::telemetry::logs::files::file_handles::LogFileHandles;
 use crate::telemetry::logs::files::file_reader::{
     ObservedFileIdentity, ReadFromOffset, ReadLimits, checkpoint_probe_on, inspect_open_async,
-    open_looks_binary_async, read_from_open_async,
+    inspect_open_full_async, path_signature_async, read_from_open_async,
 };
 use crate::telemetry::logs::files::file_watcher::{StartupPosition, decide_resume_on_async};
 use crate::telemetry::logs::gate::{UplinkGate, Withheld};
@@ -35,7 +35,7 @@ mod state_support;
 
 use checkpoint_support::{
     CheckpointUpdate, checkpoint_for_path, checkpoint_real_path, find_rotated_path_async,
-    relocate_checkpoint_path, upsert_checkpoint_async,
+    mark_non_text_async, relocate_checkpoint_path, upsert_checkpoint_async,
 };
 
 #[cfg(test)]
@@ -132,9 +132,15 @@ pub struct ProcessOutcome {
     /// 为什么要它：多行读法下这可能是**整台机器一条数据都采不到**的唯一线索
     /// （容器的应用日志格式不在起始行表里），而以前这个数只活在界定器里、从不上报。
     pub headless_lines: usize,
-    /// 本轮被 `filters` 剔掉的现存路径数（`exclude_globs` 不算）。
+    /// 本轮被**配置**剔除的现存路径数（后缀筛 + 容器过滤器；`exclude_globs` 不算）。
     /// 非 0 = 配置的选择层真的在起作用；用于回答“为什么这个 input 少了很多文件”。
     pub selection_filtered: usize,
+    /// 本轮命中**硬黑名单**（凭据 / 系统敏感路径）而剔除的现存路径数。
+    /// 与 `selection_filtered` 分开：那是配置主动剔，这是安全兜底。
+    pub selection_sensitive: usize,
+    /// 本轮因**非文本**（`.gz` / 二进制）自动跳过的现存路径数。
+    /// 分开计数，“正常跳过”与“配置剔错”才分得清。
+    pub selection_non_text: usize,
     /// 其中因为**取不到容器身份**而作判定的条数（包含式不命中 / 排除式保留）。
     /// 非 0 说明 `config.v2.json` 读不到（权限 / 非 json-file 驱动 / 容器创建中）。
     pub identity_unknown: usize,
@@ -191,6 +197,8 @@ impl ProcessOutcome {
             dropped_noise: 0,
             headless_lines: 0,
             selection_filtered: 0,
+            selection_sensitive: 0,
+            selection_non_text: 0,
             identity_unknown: 0,
         }
     }
@@ -223,6 +231,8 @@ impl ProcessOutcome {
             dropped_noise: 0,
             headless_lines: 0,
             selection_filtered: 0,
+            selection_sensitive: 0,
+            selection_non_text: 0,
             identity_unknown: 0,
             rotated: false,
             paused: false,
@@ -251,6 +261,8 @@ impl ProcessOutcome {
             dropped_noise: 0,
             headless_lines: 0,
             selection_filtered: 0,
+            selection_sensitive: 0,
+            selection_non_text: 0,
             identity_unknown: 0,
             rotated: false,
             paused: true,
@@ -761,6 +773,8 @@ where
             dropped_noise,
             headless_lines,
             selection_filtered,
+            selection_sensitive,
+            selection_non_text,
             identity_unknown,
             rotated,
             truncated,
@@ -804,6 +818,8 @@ where
         outcome.dropped_noise = dropped_noise;
         outcome.headless_lines = headless_lines;
         outcome.selection_filtered = selection_filtered;
+        outcome.selection_sensitive = selection_sensitive;
+        outcome.selection_non_text = selection_non_text;
         outcome.identity_unknown = identity_unknown;
         Ok(outcome)
     }
@@ -871,6 +887,8 @@ where
         // 选择层的自观测（只在真扫了的那一轮取值）：被 filters 剔了多少、
         // 其中多少是因为容器身份读不到而作的判定。
         batch.selection_filtered = selection.filtered;
+        batch.selection_sensitive = selection.sensitive;
+        batch.selection_non_text = selection.non_text;
         batch.identity_unknown = selection.identity_unknown;
         let matched_keys: BTreeSet<String> = matched
             .iter()
@@ -983,24 +1001,37 @@ where
         handles: &mut LogFileHandles,
     ) -> io::Result<()> {
         let tracked = checkpoint_for_path(&runtime.log_state, display);
+        // 已判定为非文本、且文件没变（同 `(device, inode, size)`）：直接跳过 ——
+        // 不 `open`、不读首字节、不占 fd。轮转 / 截断 / 被改写才会重新探测。
+        if let Some(entry) = tracked.as_ref()
+            && entry.skip_non_text
+            && still_skippable(display, entry).await
+        {
+            return Ok(());
+        }
         // 观测走持有句柄（只 `stat` 判身份，不 `open`）。
         let current = match handles.acquire(display).await {
             Ok(file) => {
-                // 非文本（压缩包 / ELF / 抓包 / 含 NUL）直接跳过：不进账、不占 spool。
-                // 扩展名在发现阶段已挡一层（`.gz` 等），这里按**首字节**兜底：
-                // `core` 这类不带后缀、或被轮转脚本直接写成 gzip 的 `.log`。
-                if open_looks_binary_async(file).await.unwrap_or(false) {
-                    log::debug!("log source: skipping non-text file: {}", display.display());
-                    return Ok(());
-                }
-                match inspect_open_async(file).await {
-                    Ok(current) => current,
+                // 一次读头部同时拿到 identity 与「是否像二进制」：扩展名在发现阶段已挡一层
+                // （`.gz` 等），这里按**首字节**兜底 `core` 这类无后缀、或被轮转脚本直接写成
+                // gzip 的 `.log`。命中二进制直接跳过：不进账、不占 spool。
+                let (current, looks_binary) = match inspect_open_full_async(file).await {
+                    Ok(pair) => pair,
                     Err(err) => {
                         // `fstat` / 读头部失败也可能是 fd 级的：摘掉句柄，下批重开。
                         handles.invalidate(display);
                         return Err(err);
                     }
+                };
+                if looks_binary {
+                    log::debug!("log source: skipping non-text file: {}", display.display());
+                    // 记住这个判定：下次靠 checkpoint 直接跳过，不再 open / 读首字节。
+                    mark_non_text_async(&mut runtime.log_state, display, &current).await;
+                    // 判过就不再需要这个句柄：不放着 fd。
+                    handles.invalidate(display);
+                    return Ok(());
                 }
+                current
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 if let Some(previous) = tracked.as_ref() {
@@ -1342,8 +1373,12 @@ struct FamilyBatch {
     dropped_noise: usize,
     /// 本批因“没有头”被丢掉的行数（跨文件累计，进自观测）。
     headless_lines: usize,
-    /// 本轮被 `filters` 剔掉的现存路径数（不含 `exclude_globs`）。
+    /// 本轮被**配置**剔掉的现存路径数（不含 `exclude_globs`）。
     selection_filtered: usize,
+    /// 本轮命中硬黑名单而剔掉的现存路径数。
+    selection_sensitive: usize,
+    /// 本轮因非文本自动跳过的现存路径数。
+    selection_non_text: usize,
     /// 其中因为“取不到容器身份”而作判定的条数（进自观测）。
     identity_unknown: usize,
     rotated: bool,
@@ -1366,6 +1401,8 @@ impl FamilyBatch {
             dropped_noise: 0,
             headless_lines: 0,
             selection_filtered: 0,
+            selection_sensitive: 0,
+            selection_non_text: 0,
             identity_unknown: 0,
             rotated: false,
             truncated: false,
@@ -1393,6 +1430,17 @@ fn migrate_input_pending_to_files(state: &mut LogCheckpointState) -> Option<Pend
         }
         Some(_) => Some(pending),
         None => Some(pending),
+    }
+}
+
+/// 非文本跳过是否仍然成立：文件还是同一份（`(device, inode, size)` 一致）。
+/// 路径没了 / 读不了 → `false`，交给常规流程（会走 404 排空 / 重探）。
+async fn still_skippable(display: &Path, entry: &TrackedFileCheckpoint) -> bool {
+    match path_signature_async(display).await {
+        Ok((device, inode, len)) => {
+            device == entry.device_id && inode == entry.inode && Some(len) == entry.last_size
+        }
+        Err(_) => false,
     }
 }
 

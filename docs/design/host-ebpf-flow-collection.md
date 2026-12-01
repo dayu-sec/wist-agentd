@@ -228,15 +228,25 @@ tc clsact 的 egress 与 ingress 两个 hook，分别对应 `direction=out` / `i
 ### 7.3 窗口
 
 - 固定 **60s**，UTC 整分对齐：`start = floor(now/60)*60`，`end = start+60`；
+- **对齐发生在 BPF 侧**：用户态把「墙钟 − 单调时钟」的偏移写进 `clock_offset` map（start 时写、
+  之后每拍刷新，跟随 NTP 慢速纠偏），BPF 用 `window_id = (ktime_ns + offset) / 60e9` 分桶。
+  于是 `window_id` 就是 **UTC 整分序号**，`start = window_id * 60` —— 用户态不再按「桶差」回推时间。
+  写不进去就不采：宁可不采，也不要发出一批时间错位的记录；
 - 半开区间 `[start, end)`，按包到达 hook 的时刻归窗；
 - **只有窗口内有字节才发记录**。零流量窗口不发（空闲长连接每窗发 `bytes=0` 会爆量；"长连接持续产出"的口径即"有流量的窗口持续产出"）；
 - flush 延迟 1 个窗口：只 flush `window_id <= current_window - 2` 的桶，给迟到包留收敛时间；
 - 迟到包落进已 flush 的旧窗口 → 该桶被重建 → 用户态读到 `window_id < flush_horizon` 的桶时，计入当前窗口的 `dropped` 并删除，**不再补发**（避免同一幂等键出现两条记录）；
 - 每拍最多上送 4096 条（其余桶留在表里下拍继续，见 §11）；
-- **墙钟跳变**（NTP 步进 / 手改时间）：窗口归属靠「单调桶差 + 当前墙钟」换算，墙钟一跳映射就断。
-  判据是「拿上一拍锚点外推的墙钟」与真实墙钟相差 ≥ 半个窗口；命中后按**旧锚点外推的时间**
-  给这些桶归窗（它们确实是那一刻采的；按新墙钟重算会撞已发的幂等键），并标
-  `partial_reason=clock_changed`，下一窗重新锚定。
+- **墙钟跳变**（NTP 步进 / 手改时间）：`window_id` 在包到达那一刻就钉死了，所以跳变前采到的桶
+  就是「旧时间线上的过去」。判据是「拿上一拍锚点（墙钟秒 + **单调秒**）加上两拍之间的
+  单调秒差，外推出现在的墙钟」与真实墙钟相差 ≥ 半个窗口；命中后先把表里的桶**按旧时间线**
+  全部发出去并标 `partial_reason=clock_changed`（`window_seconds` 也按旧时间线的「现在」算），
+  再刷新 `clock_offset` 让新桶对齐到新的墙钟。
+  单调侧**必须用秒而不是 `window_id` 桶**：桶是 60s 量化，跨桶那一拍会凭空多出 60s 的
+  预期增量，每跨一次桶边界都误报一次跳变（v0.48.x 之前 100% 的帧带 `clock_changed` 的根因）。
+- 时钟**回拨**时，回到的那几分钟（`window_id ≤ flushed_through`）已经发过，同一个
+  `(五元组, start)` 不允许出现第二条记录 —— 这段包计入 `late_dropped`（可见，不补发）。
+  这是幂等键的唯一性优先于完整性：重发会让下游把同一段流量算两次。
 
 ### 7.4 聚合键与幂等键
 
@@ -321,6 +331,8 @@ tc clsact 的 egress 与 ingress 两个 hook，分别对应 `direction=out` / `i
 - 聚合在 `BPF_MAP_TYPE_LRU_HASH` 里完成，**不逐包发 ringbuf**（高连接数主机上逐包事件会直接压垮用户态）；
 - key 含 `window_id`，value 是 `{packets, bytes, wire_bytes, skb_count, gso_skb_count, dropped}` 的累加器；
 - 用一个 `ARRAY` map 或 `.rodata` 存放 `window_seconds` 等常量；
+- `window_id` 要**墙钟对齐**：另用一个 `ARRAY` map（`clock_offset`，u64 纳秒）存「墙钟 − 单调时钟」，
+  `window_id = (ktime_ns + offset) / 60e9`，桶边界因此落在 UTC 整分上（§7.3）；
 - 用户态每 tick 遍历 map：`window_id < flush_horizon` 的桶 → 编码成记录 → 删除；删除后若桶被重建（迟到包）→ 计入 `dropped`。
 
 ### 9.4 用户态

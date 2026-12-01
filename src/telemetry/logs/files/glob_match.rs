@@ -29,8 +29,14 @@ use wist_contracts::work::ContainerFilters;
 pub(super) struct FamilySelection {
     pub selected: Vec<PathBuf>,
     pub deselected: BTreeSet<String>,
-    /// 本轮被 `filters` 剔掉的现存路径数（`exclude_globs` 不计）。
+    /// 本轮被**配置**剔除的现存路径数（后缀筛 + 容器过滤器；`exclude_globs` 不计）。
     pub filtered: usize,
+    /// 本轮命中**硬黑名单**（凭据 / 系统敏感路径）而剔除的现存路径数。
+    /// 与 `filtered` 分开：那是配置主动剔，这是安全兜底，现场含义完全不同。
+    pub sensitive: usize,
+    /// 本轮因**非文本**（`.gz` / 二进制等）自动跳过的现存路径数。
+    /// 这不是“配置剔错了”，分开计数才不会让人把正常跳过当成少采。
+    pub non_text: usize,
     /// 本轮因为**取不到容器身份**而作判定的候选数（包含式不命中 / 排除式保留都在内）。
     ///
     /// 为什么单独计数：身份来自 `config.v2.json`，权限 / 驱动 / 容器创建中都会让它读不到，
@@ -45,6 +51,8 @@ impl FamilySelection {
             selected: Vec::new(),
             deselected: BTreeSet::new(),
             filtered: 0,
+            sensitive: 0,
+            non_text: 0,
             identity_unknown: 0,
         }
     }
@@ -128,12 +136,23 @@ fn sensitive_path_reason(path: &Path) -> Option<&'static str> {
 
     let text = path.to_string_lossy();
     for prefix in ["/proc", "/sys", "/dev", "/run/secrets"] {
-        if text == prefix
-            || text
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('/'))
-        {
+        if is_at_or_under(&text, prefix) {
             return Some("伪文件系统 / 密钥挂载");
+        }
+    }
+    // 与网关的**目录级**黑名单（`wist_gateway::app::log_source::sensitive_dir_reason`）对齐：
+    // agentd 是最后一道，运营把 `/etc` 之类加进 roots 后，目录目标会在这里逐个文件求值，
+    // 这一层不能比网关更松。
+    for prefix in [
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "/etc/sudoers.d",
+        "/etc/ssh",
+        "/var/lib/docker",
+    ] {
+        if is_at_or_under(&text, prefix) {
+            return Some("系统口令 / 提权配置 / 容器运行时数据");
         }
     }
 
@@ -169,10 +188,29 @@ fn sensitive_path_reason(path: &Path) -> Option<&'static str> {
     None
 }
 
+/// `path` 是否等于 `prefix` 或位于其下（`/etc/ssh` 命中 `/etc/ssh/x`，不命中 `/etc/sshfs`）。
+fn is_at_or_under(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// 硬黑名单判定：**显示路径与真实路径任一命中都拦**。
+///
+/// 发现阶段会跟随符号链接（`collect_file` / `walk_entry` 用的是 `fs::metadata`），
+/// 只判显示路径会被 `app.log -> ~/.ssh/id_rsa` 这类链接绕过；真实路径由调用方在
+/// 异步上下文里 `canonicalize` 后传进来。
+fn sensitive_reason(path: &Path, real: Option<&Path>) -> Option<&'static str> {
+    sensitive_path_reason(path).or_else(|| real.and_then(sensitive_path_reason))
+}
+
 /// 明显**非文本**的扩展名：发现阶段自动跳过（不需要策划去写 `exclude_globs`）。
 ///
 /// 判据是“这类后缀按定义就不是可读文本”。`.log.1` / `.log.2` 这类**轮转出来的纯文本**
-/// 不在此列（它们不是 `.gz`），所以“按后缀采”仍然能采到轮转文件。
+/// 不在此列（它们不是 `.gz`），所以**不配后缀**（目录目标全收）时能采到轮转文件。
+/// 注意：一旦配了后缀（如 `suffixes=["log"]`），`app.log.1` 因不以 `.log` 结尾会被
+/// 后缀筛先剔掉 —— 那是后缀筛的字面语义，不是这张表决定的。
 const NON_TEXT_EXTENSIONS: &[&str] = &[
     // 压缩 / 归档
     "gz", "bz2", "xz", "zst", "lz4", "z", "tgz", "tar", "zip", "7z", "rar", "jar", "war",
@@ -208,10 +246,12 @@ struct SelectionGate<'a> {
     stats: Mutex<SelectionStats>,
 }
 
-/// 选择层自观测：被选择层（后缀 / 结构化过滤器）剔掉的候选数，其中「取不到容器身份」的候选数。
+/// 选择层自观测：配置剔除 / 敏感命中 / 非文本跳过 / 身份读不到 分开计数。
 #[derive(Debug, Default, Clone, Copy)]
 struct SelectionStats {
     filtered: usize,
+    sensitive: usize,
+    non_text: usize,
     identity_unknown: usize,
 }
 
@@ -234,37 +274,40 @@ impl<'a> SelectionGate<'a> {
     ///
     /// 后缀未命中也记 `deselected` + `filtered`：已跟踪的文件会因此**当轮停读**，
     /// 否则“收紧后缀”对一个一直在长的文件永远不生效（排空永远追不上写入）。
-    fn keep_discovered(&self, path: &Path) -> bool {
+    fn keep_discovered(&self, path: &Path, real: Option<&Path>) -> bool {
         if !suffix_matches(path, self.suffixes) {
             self.bump(|stats| stats.filtered += 1);
             self.reject(path);
             return false;
         }
-        self.keep(path)
+        self.keep(path, real)
     }
 
     /// 显式单文件目标：**不按后缀筛**（那是“我就要这个文件”，不是“在目录里挑”）。
     ///
     /// 这条候选进不进工作集；被剔掉的现存路径记进 `deselected`。
-    fn keep(&self, path: &Path) -> bool {
+    fn keep(&self, path: &Path, real: Option<&Path>) -> bool {
         // 硬黑名单在**所有其它规则之前**：连“显式点名要这个文件”也不放行。
-        if let Some(reason) = sensitive_path_reason(path) {
+        // 显示路径与真实路径都要看：symlink 的目标同样可能是凭据材料。
+        if let Some(reason) = sensitive_reason(path, real) {
             log::debug!(
                 "log source: skipping sensitive path ({reason}): {}",
                 path.display()
             );
-            self.bump(|stats| stats.filtered += 1);
+            self.bump(|stats| stats.sensitive += 1);
             self.reject(path);
             return false;
         }
         // 非文本（`.gz` / `.tar` / `.pcap` …）自动跳过：它们永远不是日志正文，
         // 不该要求配目录的人再去写一遍排除项。
-        if let Some(extension) = non_text_extension(path) {
+        if let Some(extension) =
+            non_text_extension(path).or_else(|| real.and_then(non_text_extension))
+        {
             log::debug!(
                 "log source: skipping non-text file (`.{extension}`): {}",
                 path.display()
             );
-            self.bump(|stats| stats.filtered += 1);
+            self.bump(|stats| stats.non_text += 1);
             self.reject(path);
             return false;
         }
@@ -307,6 +350,8 @@ impl<'a> SelectionGate<'a> {
             selected,
             deselected: self.deselected.into_inner().expect("deselected set"),
             filtered: stats.filtered,
+            sensitive: stats.sensitive,
+            non_text: stats.non_text,
             identity_unknown: stats.identity_unknown,
         }
     }
@@ -501,8 +546,10 @@ async fn resolve_explicit_or_dir(
     if metadata.is_dir() {
         return list_dir_files(target, max_paths, gate).await;
     }
-    // 显式单文件：不按后缀筛（只过排除项 / 过滤器）。
-    if gate.keep(target) {
+    // 显式单文件：不按后缀筛（只过排除项 / 过滤器）。真实路径一并交给选择层：
+    // 目标是 symlink 时，凭据黑名单要按它指向的真实文件判定。
+    let real = tokio::fs::canonicalize(target).await.ok();
+    if gate.keep(target, real.as_deref()) {
         Ok(vec![target.to_path_buf()])
     } else {
         Ok(Vec::new())
@@ -534,7 +581,12 @@ async fn collect_file(path: &Path, out: &mut BTreeSet<PathBuf>, gate: &Selection
     let Ok(metadata) = tokio::fs::metadata(path).await else {
         return;
     };
-    if metadata.is_file() && gate.keep_discovered(path) {
+    if !metadata.is_file() {
+        return;
+    }
+    // 真实路径交给选择层：`app.log -> ~/.ssh/id_rsa` 这类 symlink 只看名字会漏判。
+    let real = tokio::fs::canonicalize(path).await.ok();
+    if gate.keep_discovered(path, real.as_deref()) {
         out.insert(path.to_path_buf());
     }
 }
@@ -621,8 +673,12 @@ async fn walk_entry(
         }
         return Ok(());
     }
-    if metadata.is_file() && gate.keep_discovered(&path) {
-        out.insert(path);
+    if metadata.is_file() {
+        // 同 `collect_file`：symlink 的真实路径也要过黑名单。
+        let real = tokio::fs::canonicalize(&path).await.ok();
+        if gate.keep_discovered(&path, real.as_deref()) {
+            out.insert(path);
+        }
     }
     Ok(())
 }
@@ -797,6 +853,13 @@ mod tests {
             "/home/app/.mysql_history",
             "/proc/1/environ",
             "/run/secrets/db",
+            // 系统口令 / 提权配置 / 容器运行时：与网关目录级黑名单对齐。
+            "/etc/shadow",
+            "/etc/gshadow",
+            "/etc/sudoers",
+            "/etc/sudoers.d/app",
+            "/etc/ssh/ssh_host_rsa_key",
+            "/var/lib/docker/containers/abc/abc.log",
         ] {
             assert!(
                 sensitive_path_reason(Path::new(path)).is_some(),
@@ -812,6 +875,10 @@ mod tests {
             "/data/procfs/app.log",
             "/data/environment.log",
             "/data/pem.log",
+            // 前缀相似但不能误伤：`/etc/sshfs` 不在 `/etc/ssh` 下，普通 `docker` 目录也不拦。
+            "/data/docker/app.log",
+            "/etc/sshfs/app.log",
+            "/data/shadow.log",
         ] {
             assert!(
                 sensitive_path_reason(Path::new(path)).is_none(),
@@ -835,6 +902,90 @@ mod tests {
             .unwrap();
         assert_eq!(names(&paths), vec!["app.log", "app.log.1"], "{paths:?}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 显式点名一个非文本文件也不采：`non_text_extension` 在 `keep` 里，
+    /// 与“显式目标不按后缀筛”无关。
+    #[tokio::test]
+    async fn an_explicit_non_text_target_is_not_selected() {
+        let dir = temp_dir("explicit-gz");
+        let gz = dir.join("app.log.gz");
+        fs::write(&gz, [0x1f, 0x8b, 0x08, 0x00]).unwrap();
+
+        let paths = resolve_selected(&gz, &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert!(paths.is_empty(), "显式点名的 `.gz` 也不能采：{paths:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 配了后缀时，轮转出来的 `app.log.1` 不以 `.log` 结尾 → 被后缀筛剔掉。
+    /// 这是后缀筛的**字面语义**（`file_name_matches_suffixes`），不是 bug，但要被钉住，
+    /// 否则“为什么 `.log.1` 没采”会被当成回归。不配后缀（目录全收）时则照常采。
+    #[tokio::test]
+    async fn a_suffix_filter_excludes_rotated_numeric_tails() {
+        let dir = temp_dir("suffix-rotation");
+        fs::write(dir.join("app.log"), "a\n").unwrap();
+        fs::write(dir.join("app.log.1"), "b\n").unwrap();
+        fs::write(dir.join("app.txt"), "c\n").unwrap();
+        let suffixes = vec!["log".to_string()];
+
+        let filtered = resolve_selected_with_suffixes(&dir, &[], &suffixes, &no_filters(), 512)
+            .await
+            .unwrap();
+        assert_eq!(names(&filtered), vec!["app.log"], "{filtered:?}");
+
+        let all = resolve_selected(&dir, &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert_eq!(
+            names(&all),
+            vec!["app.log", "app.log.1", "app.txt"],
+            "不配后缀时目录全收"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// symlink 指向凭据文件：名字看着是日志，但真实路径命中黑名单 → 不采。
+    /// 这条是“只判显示路径会被绕过”的回归锁。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlink_to_a_sensitive_file_is_not_selected() {
+        let dir = temp_dir("symlink-file");
+        let secrets = temp_dir("symlink-file-secrets");
+        let secret = secrets.join("id_rsa");
+        fs::write(&secret, "KEY\n").unwrap();
+        fs::write(dir.join("app.log"), "ok\n").unwrap();
+        // 文件名完全正常，只有真实目标敏感。
+        std::os::unix::fs::symlink(&secret, dir.join("app.log.1")).unwrap();
+
+        let paths = resolve_selected(&dir, &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert_eq!(names(&paths), vec!["app.log"], "{paths:?}");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&secrets);
+    }
+
+    /// glob 跨过一个指向凭据目录的 symlink：显示路径里没有 `.ssh`，但真实路径有。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_glob_crossing_a_symlinked_sensitive_dir_is_not_selected() {
+        let dir = temp_dir("symlink-dir");
+        let secrets = temp_dir("symlink-dir-secrets");
+        let ssh = secrets.join(".ssh");
+        fs::create_dir_all(&ssh).unwrap();
+        fs::write(ssh.join("app.log"), "secret\n").unwrap();
+        // `/tmp/.../creds -> .../.ssh`，名字不含 `.ssh`。
+        std::os::unix::fs::symlink(&ssh, dir.join("creds")).unwrap();
+
+        let pattern = dir.join("*").join("app.log");
+        let paths = resolve_selected(&pattern, &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert!(paths.is_empty(), "symlink 目录下的凭据不能被采：{paths:?}");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&secrets);
     }
 
     #[tokio::test]

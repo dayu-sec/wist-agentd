@@ -5,6 +5,8 @@
  * - 只在 `__sk_buff` 暴露的字段上取值（len / gso_segs），**不用 CO-RE**，
  *   因此不依赖目标内核的 BTF；
  * - 在 BPF 侧按 (窗口, 网卡, 方向, 五元组) 聚合，用户态按窗口扫表 —— 不逐包上送；
+ * - `window_id` 是 **UTC 整分序号**（`floor(epoch/60)`）：单调时钟加上用户态写入的
+ *   墙钟偏移，桶边界因此落在整分上，用户态不需要再按「桶差」回推窗口时间。
  * - 不认识的协议、链路本地/组播、ICMPv6 邻居发现一律丢掉，并计入 drops。
  *
  * 方向由程序入口决定（两个程序分别挂 egress / ingress），不靠 skb 字段推断。
@@ -77,6 +79,18 @@ struct {
     __type(key, struct flow_key);
     __type(value, struct flow_val);
 } flow_map SEC(".maps");
+
+/* 「墙钟 − 单调时钟」的偏移（纳秒，u64 补码），用户态在 start 时写入、之后每拍刷新。
+ *
+ * `window_id = (bpf_ktime_get_ns() + offset) / 60e9` 就是 `floor(epoch/60)` —— 桶边界
+ * 落在 UTC 整分上。刷新是为了跟随 NTP 慢速纠偏：只写一次的话，ppm 级偏差一小时后
+ * 就能让桶边界偏出好几秒。 */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} clock_offset SEC(".maps");
 
 /* 每次 flush 由用户态读走并清零：非零 → 这一批记录不完整（表满被淘汰）。 */
 struct {
@@ -213,6 +227,22 @@ static __always_inline int keep_in_scope(struct flow_key *key)
     return 0;
 }
 
+/* UTC 整分序号的桶：`(单调时钟 + 墙钟偏移) / 60s`。
+ *
+ * 直接算 `floor(epoch/60)`，桶边界就是 UTC 整分 —— 用户态拿到 `window_id` 乘 60 就是
+ * 窗口起点，不需要再按「桶差」回推。偏移读不到（理论上不该发生）时退化为单调分桶，
+ * 并给这一批记录标上 `truncated`，而不是静默换一种时间口径。 */
+static __always_inline __u64 wall_window_id(void)
+{
+    __u32 zero = 0;
+    __u64 *offset = bpf_map_lookup_elem(&clock_offset, &zero);
+    if (!offset) {
+        note_drop();
+        return bpf_ktime_get_ns() / FLOW_WINDOW_NS;
+    }
+    return (bpf_ktime_get_ns() + *offset) / FLOW_WINDOW_NS;
+}
+
 /* 只收三个参数：BPF inline 函数超过 5 个参数 clang 会退化成栈传参而拒绝编译。
  *
  * `l2_len` 必须传进来：tc 上 `skb->len` **包含以太头**（实测 57 = 14 + 43），
@@ -226,7 +256,7 @@ static __always_inline int account(struct __sk_buff *skb, struct flow_key *key, 
         return TC_ACT_OK;
     }
 
-    key->window_id = bpf_ktime_get_ns() / FLOW_WINDOW_NS;
+    key->window_id = wall_window_id();
     key->ifindex = skb->ifindex;
 
     __u32 segments = skb->gso_segs ? skb->gso_segs : 1;

@@ -198,6 +198,47 @@ fn checkpoint_from_observation(
         rotated_from_path: update.rotated_from_path,
         real_path: update.real_path.to_string(),
         pending_multiline: update.pending_multiline.cloned(),
+        skip_non_text: false,
+    }
+}
+
+/// 把一个“非文本”文件的判定记进 checkpoint。
+///
+/// 之后 `read_one_file` 看到 `skip_non_text` 且 `(device, inode, size)` 没变，就直接跳过：
+/// 不 `open`、不读首字节、不占 fd。只有轮转 / 截断 / 被改写（签名变了）才重新探测。
+/// `last_size` 存的就是探测时的 `file_len`，用作“还是同一个文件”的尺寸判据。
+pub(super) async fn mark_non_text_async(
+    state: &mut LogCheckpointState,
+    source_path: &Path,
+    identity: &ObservedFileIdentity,
+) {
+    let source_path = source_path.display().to_string();
+    let file_id = stable_file_id_async(Path::new(&source_path), identity).await;
+    let entry = TrackedFileCheckpoint {
+        file_id,
+        path: source_path.clone(),
+        device_id: identity.device_id,
+        inode: identity.inode,
+        fingerprint: identity.fingerprint.clone(),
+        checkpoint_offset: 0,
+        checkpoint_probe: None,
+        last_size: Some(identity.file_len),
+        last_read_at: None,
+        last_commit_point_at: None,
+        rotated_from_path: None,
+        real_path: String::new(),
+        pending_multiline: None,
+        skip_non_text: true,
+    };
+    // 同一路径上已有条目（之前当文本读过 / 探测过）：就地替换，避免同一路径两份。
+    if let Some(existing) = state
+        .files
+        .iter_mut()
+        .find(|entry| entry.path == source_path)
+    {
+        *existing = entry;
+    } else {
+        state.files.push(entry);
     }
 }
 
@@ -319,6 +360,7 @@ mod tests {
             rotated_from_path: None,
             real_path: String::new(),
             pending_multiline: None,
+            skip_non_text: false,
         }
     }
 

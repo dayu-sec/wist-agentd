@@ -72,6 +72,53 @@ fn a_second_family_batch_reuses_every_open_handle() {
     );
 }
 
+/// 非文本兜底只判一次：首字节是 gzip 的 `.log` 被跳过并记进 checkpoint，下一批不再 `open`。
+///
+/// 名字是 `.log`（发现期放行），但内容是真 gzip —— 只有读取期首字节兜底能拦。
+#[test]
+fn a_binary_file_is_skipped_once_and_not_reopened() {
+    let root = temp_dir("family-binary-skip");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let text = root.join("a.log");
+    let blob = root.join("blob.log");
+    fs::write(&text, "ok\n").expect("write text");
+    fs::write(&blob, [0x1f, 0x8b, 0x08, 0x00, 0x00]).expect("write gzip");
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root.join("*.log"));
+    cfg.startup_position = StartupPosition::Head;
+    let mut handles = LogFileHandles::new();
+    let mut next_seq = 0;
+
+    let mut first = FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+    super::block_on(first.process_once_with_handles_async(&mut next_seq, &mut handles))
+        .expect("first batch");
+    // 正文只有 a.log 的一条；二进制不进账。
+    let records = read_output_records(&output);
+    assert_eq!(records.len(), 1, "只有 a.log 的正文被采");
+    assert_eq!(records[0].source_path, text.display().to_string());
+    let opened = handles.open_count();
+    assert_eq!(opened, 2, "两个文件首次各 open 一次");
+
+    let state = read_state(&root);
+    let blob_entry = state
+        .files
+        .iter()
+        .find(|entry| entry.path == blob.display().to_string())
+        .expect("二进制应有一条 skip 条目");
+    assert!(blob_entry.skip_non_text, "二进制应被标记为非文本跳过");
+
+    // 第二批：文本句柄复用；二进制靠 checkpoint 直接跳过，不再 open。
+    let mut second = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    super::block_on(second.process_once_with_handles_async(&mut next_seq, &mut handles))
+        .expect("second batch");
+    assert_eq!(
+        handles.open_count(),
+        opened,
+        "被判定为非文本的文件第二批不能再 open"
+    );
+}
+
 fn read_state(root: &Path) -> LogCheckpointState {
     read_json(&checkpoint_path(root)).expect("read checkpoint")
 }
@@ -1001,6 +1048,7 @@ fn tracked(
                 completion: records::Completion::Boundary,
             },
         }),
+        skip_non_text: false,
     }
 }
 

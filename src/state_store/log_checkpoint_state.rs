@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize};
 use wist_contracts::SCHEMA_VERSION_V1;
 use wist_shared::records::Record;
 
+/// serde 用：`false` 时不序列化这个字段（旧状态里没有它是常态）。
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]
 #[serde(deny_unknown_fields)]
 #[jumo(kind = "struct", domain = "Discovery", module = "Discovery.Collect")]
@@ -76,4 +81,11 @@ pub(crate) struct TrackedFileCheckpoint {
     /// 否则两个文件交错写入时会把块粘错。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_multiline: Option<PendingMultilineState>,
+    /// 首字节已判定为**非文本**（无扩展名 `core` / 被轮转脚本写成 gzip 的 `.log` 等）。
+    ///
+    /// 为 true 时 `read_one_file` 直接跳过，**不再 `open` / 读首字节**，也不再占 fd ——
+    /// 直到文件的 `(device, inode, size)` 变化（轮转 / 截断 / 被改写）才重新探测。
+    /// 发现期已按扩展名挡过一层（`.gz` 等），这里是**无扩展名二进制**的兜底。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_non_text: bool,
 }

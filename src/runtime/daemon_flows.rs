@@ -22,8 +22,8 @@ use crate::state_store::flows as flows_state;
 use crate::state_store::log_seq_state;
 use crate::telemetry::flows::iface::{is_flow_addr, select_observed};
 use crate::telemetry::flows::record::{
-    HostFlowRecord, MAX_FLOWS_PER_FLUSH, PartialReason, WINDOW_SECONDS, WindowCtx, is_flushable,
-    record_from_window, window_from_bucket,
+    HostFlowRecord, MAX_FLOWS_PER_FLUSH, PartialReason, WINDOW_SECONDS, WindowCtx, bucket_at,
+    is_flushable, record_from_window, window_of_bucket,
 };
 use crate::telemetry::flows::scope::FlowScope;
 use crate::telemetry::flows::support::{FlowSupport, Unavailable};
@@ -42,6 +42,8 @@ const IFACE_RECHECK: Duration = Duration::from_secs(30);
 /// 墙钟与单调时钟的偏差超过这个值就当成**跳变**（NTP 步进 / 手改时间）。
 ///
 /// 取半个窗口：慢速纠偏（每分钟几十毫秒）碰不到它，而真正的跳变至少差一个整分。
+/// 注意基准必须是**单调秒**而不是窗口桶 —— 桶是 60s 量化，用它外推会自带 0~60s 误差，
+/// 每跨一次桶边界都会误报一次跳变。
 const CLOCK_JUMP_SECS: i64 = (WINDOW_SECONDS / 2) as i64;
 
 /// 运行态快照（`state/flows/status.json`）的落盘节流。
@@ -58,13 +60,10 @@ struct WindowCut {
     reason: PartialReason,
 }
 
-/// 拿旧锚点外推「这个桶在墙钟上应该是哪一秒」。饱和运算：桶倒退（时钟读数异常）不会 panic。
-fn extrapolate(anchor_wall: u64, anchor_bucket: u64, bucket: u64) -> u64 {
-    anchor_wall.saturating_add(
-        bucket
-            .saturating_sub(anchor_bucket)
-            .saturating_mul(WINDOW_SECONDS),
-    )
+/// 拿旧锚点外推「与锚点相隔 `elapsed` 秒的那一刻，墙钟应该是几点」。饱和运算：
+/// 单调时钟倒退（读数异常）不会 panic。
+fn extrapolate(anchor_wall: u64, anchor_mono: u64, now_mono: u64) -> u64 {
+    anchor_wall.saturating_add(now_mono.saturating_sub(anchor_mono))
 }
 
 /// 一条流采集失败（`kind` 已映射到 `collection-status.md` 的原因闭集）。
@@ -134,7 +133,8 @@ pub(super) struct FlowRuntime {
     /// 有一窗被**人为截断**（采集器启动 / 墙钟跳变）：那个窗口的 `window_seconds` 不足 60。
     /// `None` = 没有待处理的截断。
     cut: Option<WindowCut>,
-    /// 上一拍的 `(墙钟秒, 单调桶)`：用来发现墙钟跳变（见 [`FlowRuntime::clock_jump`]）。
+    /// 上一拍的 `(墙钟秒, 单调秒)`：用来发现墙钟跳变（见 [`FlowRuntime::clock_jump`]）。
+    /// 单调侧必须是**秒**，不能是窗口桶 —— 桶的 60s 量化会让每跨一次桶边界都误报跳变。
     anchor: Option<(u64, u64)>,
     /// 自观测计数器（累计到这次运行结束）。
     counters: flows_state::FlowCounters,
@@ -273,19 +273,23 @@ impl FlowRuntime {
         self.start_if_needed(&mut report);
 
         let now_secs = now_secs();
-        let now_bucket = flows::monotonic_bucket();
-        // 墙钟跳变：窗口归属靠「单调桶差 + 当前墙钟」，跳了就不能按新墙钟重算（会撞幂等键）。
+        let now_mono = flows::monotonic_secs();
+        // 桶号 = 当前时刻的 UTC 整分序号（BPF 侧的 `window_id` 是同一个坐标系）。
+        let now_bucket = bucket_at(now_secs);
+        // 墙钟跳变：判据是「单调秒差 + 当前墙钟」，跳了就不能当成正常时间在走。
         if self.collector.is_some()
-            && let Some(drift) = self.clock_jump(now_secs, now_bucket)
+            && let Some(drift) = self.clock_jump(now_secs, now_mono)
         {
             self.counters.clock_jumps = self.counters.clock_jumps.saturating_add(1);
             log::warn!(
-                "event=HostFlowClockJump drift_secs={drift} detail=\"墙钟跳变：本轮按旧锚点外推归窗并标 partial=clock_changed，下一窗重新锚定\""
+                "event=HostFlowClockJump drift_secs={drift} detail=\"墙钟跳变：本轮按旧时间线把在途窗口发出去并标 partial=clock_changed，之后重新对齐\""
             );
-            let map_wall = self.extrapolated_wall(now_secs, now_bucket);
+            // 旧时间线的「现在」：表里的桶号是按**跳变前**的墙钟算出来的，截断窗口的
+            // `window_seconds` 必须按那一刻算（用新墙钟会虚增/下溢）。
+            let old_now = self.extrapolated_wall(now_secs, now_mono);
             self.collect_and_upload_with(
                 Some(PartialReason::ClockChanged),
-                Some(map_wall),
+                Some(old_now),
                 host,
                 sink,
                 next_seq,
@@ -303,29 +307,42 @@ impl FlowRuntime {
             self.collect_and_upload(host, sink, next_seq, global_seq_path, &mut report)
                 .await;
         }
+        // 刷新 BPF 侧的墙钟偏移：**必须在 flush 之后** —— 跳变那一拍表里还是旧时间线的桶，
+        // 新偏移要等它们发完才生效（否则这批桶会按新墙钟重新对齐一遍）。
+        if let Some(collector) = self.collector.as_mut() {
+            collector.sync_clock();
+        }
         // 锚点每拍都更新（采集器没在跑也更新）：否则停一段再起来会被当成跳变。
-        self.anchor = Some((now_secs, now_bucket));
+        self.anchor = Some((now_secs, now_mono));
         report.collecting = self.collector.is_some();
         report
     }
 
     /// 墙钟与单调时钟对不上多少秒（`None` = 没跳 / 无法判定）。
     ///
-    /// 判据：拿上一拍的 `(墙钟, 桶)` 外推出「现在应该是几点」，与真实墙钟比。
-    /// 慢速 NTP 纠偏（每分钟几十毫秒）不会触发；只有**跳**（回拨/手改时间）会。
-    fn clock_jump(&self, now_wall: u64, now_bucket: u64) -> Option<i64> {
-        let (anchor_wall, anchor_bucket) = self.anchor?;
-        let expected = extrapolate(anchor_wall, anchor_bucket, now_bucket);
+    /// 判据：拿上一拍的 `(墙钟, 单调秒)` 加上两拍之间的**单调秒差**外推出「现在应该是几点」，
+    /// 与真实墙钟比。慢速 NTP 纠偏（每分钟几十毫秒）不会触发；只有**跳**（回拨/手改时间）会。
+    ///
+    /// 单调侧必须用秒而不是窗口桶：桶是 60s 量化，跨桶那一拍会凭空多出 60s 的「预期增量」，
+    /// 在每一分钟边界上都误报成跳变（旧实现的 bug：频率高到 100% 的帧都被标 `clock_changed`）。
+    fn clock_jump(&self, now_wall: u64, now_mono: u64) -> Option<i64> {
+        let (anchor_wall, anchor_mono) = self.anchor?;
+        if anchor_mono == 0 || now_mono == 0 {
+            // 单调时钟读失败：没基准可比，不妄下结论（与 `monotonic_secs` 的 0 兜底同口径）。
+            return None;
+        }
+        let expected = extrapolate(anchor_wall, anchor_mono, now_mono);
         let drift = now_wall as i64 - expected as i64;
         (drift.abs() >= CLOCK_JUMP_SECS).then_some(drift)
     }
 
-    /// 按**旧锚点**外推的墙钟：跳变那一拍用它给桶归窗。
-    fn extrapolated_wall(&self, now_wall: u64, now_bucket: u64) -> u64 {
+    /// 按**旧锚点**外推的墙钟：跳变那一拍用它当「现在」。
+    ///
+    /// 表里的桶号是按跳变**前**的墙钟算出来的，所以截断窗口的 `window_seconds` 与
+    /// flush 水位都得以那一刻为准（用新墙钟算会虚增或下溢）。
+    fn extrapolated_wall(&self, now_wall: u64, now_mono: u64) -> u64 {
         match self.anchor {
-            Some((anchor_wall, anchor_bucket)) => {
-                extrapolate(anchor_wall, anchor_bucket, now_bucket)
-            }
+            Some((anchor_wall, anchor_mono)) => extrapolate(anchor_wall, anchor_mono, now_mono),
             None => now_wall,
         }
     }
@@ -453,9 +470,9 @@ impl FlowRuntime {
         match attempt {
             Ok(collector) => {
                 let now_secs = now_secs();
-                let start_bucket = flows::monotonic_bucket();
-                let offset = now_secs % WINDOW_SECONDS;
-                self.cut = (offset != 0).then_some(WindowCut {
+                // 起采落在 UTC 整分中间 → 这一窗只盖了后半段（标 agent_start）。
+                let start_bucket = bucket_at(now_secs);
+                self.cut = (!now_secs.is_multiple_of(WINDOW_SECONDS)).then_some(WindowCut {
                     bucket: start_bucket,
                     from_secs: now_secs,
                     reason: PartialReason::AgentStart,
@@ -602,25 +619,27 @@ impl FlowRuntime {
 
     /// `force = Some(reason)` 表示停采：把在途窗口也取出来，并标记截断原因。
     ///
-    /// `map_wall` 是**给桶归窗用**的墙钟（`None` = 用真实当前时间）。只有墙钟跳变那一拍
-    /// 会传入「按旧锚点外推的时间」—— 那些桶是跳变**之前**采的，按新墙钟重算会撞幂等键。
+    /// `as_of` 是**当作「现在」的墙钟**（`None` = 真实当前时间）。窗口起点由桶号直接决定
+    /// （`bucket * 60`），这个参数只用于「截断窗口盖了多少秒」与 `flush` 的水位 ——
+    /// 墙钟跳变那一拍要传**旧时间线**的现在：表里的桶是按跳变前的墙钟归的。
     #[allow(clippy::too_many_arguments)]
     async fn collect_and_upload_with(
         &mut self,
         force: Option<PartialReason>,
-        map_wall: Option<u64>,
+        as_of: Option<u64>,
         host: &FlowHostContext<'_>,
         sink: &mut TelemetryRecordSink,
         next_seq: &mut u64,
         global_seq_path: &Path,
         report: &mut FlowReport,
     ) {
-        let now_secs = map_wall.unwrap_or_else(now_secs);
-        let (now_bucket, flushed, deferred, watched, late, filtered) = {
+        let now_secs = as_of.unwrap_or_else(now_secs);
+        // 水位用同一坐标系的桶号：否则跳变那一拍会按新墙钟判「已 settle」。
+        let now_bucket = bucket_at(now_secs);
+        let (flushed, deferred, watched, late, filtered) = {
             let Some(collector) = self.collector.as_mut() else {
                 return;
             };
-            let now_bucket = flows::monotonic_bucket();
             let (flushed, deferred) = match force {
                 // 停采：一次取完（采集器马上要被 drop，剩下的就真丢了）。
                 Some(_) => (collector.flush_all(now_bucket), false),
@@ -632,7 +651,6 @@ impl FlowRuntime {
             let filtered = collector.take_filtered();
             let late = collector.take_late_dropped();
             (
-                now_bucket,
                 flushed,
                 deferred,
                 collector.watched().to_vec(),
@@ -663,7 +681,9 @@ impl FlowRuntime {
                 lost += 1;
                 continue;
             };
-            let start = window_from_bucket(now_secs, now_bucket, flow.window_bucket);
+            // 窗口起点**只由桶号决定**：BPF 已经把墙钟写进桶号（UTC 整分对齐），
+            // 这里拿当前墙钟去「回推」只会把时间搞错。
+            let start = window_of_bucket(flow.window_bucket);
             let (partial, seconds) = self.window_shape(flow.window_bucket, start, now_secs, force);
             if flow.agg.truncated {
                 report.truncated_windows += 1;
@@ -1049,9 +1069,11 @@ mod tests {
     #[test]
     fn window_shape_reports_truncated_start_and_forced_windows() {
         let mut runtime = FlowRuntime::new(FlowScope::All);
+        // 桶号就是 UTC 整分序号：窗口起点 = 桶号 × 60（两者必须自洽）。
+        let bucket = 1_700_000_040u64 / WINDOW_SECONDS;
+        let window = window_of_bucket(bucket);
+        assert_eq!(window, 1_700_000_040);
         // 采集器在 `:30` 才起来 → 那个窗口只覆盖后 30 秒。
-        let bucket = 10u64;
-        let window = 1_700_000_040u64;
         runtime.cut = Some(WindowCut {
             bucket,
             from_secs: 1_700_000_070,
@@ -1083,57 +1105,90 @@ mod tests {
         );
 
         // 停采时被强制取出的在途窗口：覆盖 [窗口开始, 现在)。
-        let in_flight = 1_700_000_240u64;
+        let in_flight = window_of_bucket(bucket + 3);
+        assert_eq!(in_flight, 1_700_000_220);
         assert_eq!(
             runtime.window_shape(
                 bucket + 3,
                 in_flight,
-                1_700_000_270,
+                1_700_000_250,
                 Some(PartialReason::Paused)
             ),
             (Some(PartialReason::Paused), 30)
         );
     }
 
-    /// 墙钟跳变：用**旧锚点**外推的时间判断，桶没动、墙钟回拨也不能当成正常。
+    /// 墙钟跳变：用**旧锚点**的单调秒外推的时间判断，单调没动、墙钟回拨也不能当成正常。
     #[test]
-    fn a_wall_clock_jump_is_detected_against_the_monotonic_bucket() {
+    fn a_wall_clock_jump_is_detected_against_the_monotonic_clock() {
         let mut runtime = FlowRuntime::new(FlowScope::All);
-        runtime.anchor = Some((1_700_000_100, 10));
-        // 同桶、墙钟走 10s：正常（慢速纠偏在这个量级）。
-        assert_eq!(runtime.clock_jump(1_700_000_110, 10), None);
-        // 桶进 1（=60s），墙钟走 70s：+10s，仍正常。
-        assert_eq!(runtime.clock_jump(1_700_000_170, 11), None);
-        // 桶进 1，墙钟却走了 100s：+40s → 跳变。
-        assert_eq!(runtime.clock_jump(1_700_000_200, 11), Some(40));
-        // 回拨 150s：负数也要认出来。
-        assert_eq!(runtime.clock_jump(1_700_000_010, 11), Some(-150));
+        // 锚点：(墙钟 1_700_000_100, 单调 600s)。
+        runtime.anchor = Some((1_700_000_100, 600));
+        // 单调走 3s、墙钟走 3s：正常（慢速纠偏在这个量级）。
+        assert_eq!(runtime.clock_jump(1_700_000_103, 603), None);
+        // 单调走 63s（跨了一个窗口桶）、墙钟也走 63s：仍正常。
+        // 旧实现拿桶差外推会算出 expected=+60，把这里误报成 -57。
+        assert_eq!(runtime.clock_jump(1_700_000_163, 663), None);
+        // 单调走 63s，墙钟却走了 103s：+40s → 跳变。
+        assert_eq!(runtime.clock_jump(1_700_000_203, 663), Some(40));
+        // 回拨 210s：负数也要认出来。
+        assert_eq!(runtime.clock_jump(1_699_999_953, 663), Some(-210));
         // 没有锚点（刚启动）：无从判定，不报跳变。
         let fresh = FlowRuntime::new(FlowScope::All);
-        assert_eq!(fresh.clock_jump(1_700_000_010, 11), None);
+        assert_eq!(fresh.clock_jump(1_700_000_010, 663), None);
     }
 
-    /// 跳变那一拍必须按**旧锚点**归窗：按新墙钟重算会把桶挪回 60s×N，撞上已发的幂等键。
+    /// 回归（issue #51）：跨单调桶边界不得误报跳变（3s 一拍、连续 10 分钟）。
+    ///
+    /// 旧实现拿窗口桶外推（bucket+1 ⇒ expected+60），而实际只走了 3s，
+    /// drift≈-57 命中阈值 —— 每 60s 误报一次，那一拍会把在途桶按「+1 分钟」提前 flush，
+    /// 只带出桶刚开始那几秒的增量，并给帧标上 `partial_reason=clock_changed`。
     #[test]
-    fn a_jump_maps_the_in_flight_window_on_the_old_timeline() {
+    fn crossing_a_monotonic_bucket_is_not_a_clock_jump() {
         let mut runtime = FlowRuntime::new(FlowScope::All);
-        runtime.anchor = Some((1_700_000_100, 10));
-        let jumped_wall = 1_700_000_010; // 回拨 90s
-        let old_timeline = runtime.extrapolated_wall(jumped_wall, 10);
-        assert_eq!(old_timeline, 1_700_000_100);
+        // 锚点落在桶边界前 1s（单调 599s ⇒ 桶 9），之后每 3s 一拍。
+        runtime.anchor = Some((1_700_000_040, 599));
+        // 200 拍 = 600s：期间跨过 9 次单调桶边界、也跨过 9 次 UTC 整分。
+        for step in 1..=200u64 {
+            let mono = 599 + step * 3;
+            let wall = 1_700_000_040 + step * 3;
+            assert_eq!(runtime.clock_jump(wall, mono), None, "mono={mono}");
+        }
+    }
 
-        let mapped = window_from_bucket(old_timeline, 10, 9);
-        let naive = window_from_bucket(jumped_wall, 10, 9);
-        assert_ne!(mapped, naive, "按新墙钟重算会落到别的窗口");
-        assert_eq!(mapped, 1_700_000_040);
+    /// 跳变那一拍照旧时间线给窗口定形：起点由桶号直接决定，但「盖了多少秒」要用
+    /// 跳变**前**的现在 —— 用新墙钟会因为前移/回拨而虚增或下溢。
+    #[test]
+    fn a_jump_shapes_the_window_on_the_old_timeline() {
+        let mut runtime = FlowRuntime::new(FlowScope::All);
+        runtime.anchor = Some((1_700_000_100, 600));
+        let jumped_wall = 1_700_000_010; // 回拨 90s
+        let old_now = runtime.extrapolated_wall(jumped_wall, 603); // 单调只走了 3s
+        assert_eq!(old_now, 1_700_000_103);
+
+        // 窗口起点只看桶号，与「现在」无关。
+        let bucket = 1_700_000_040u64 / WINDOW_SECONDS;
+        let window = window_of_bucket(bucket);
+        assert_eq!(window, 1_700_000_040);
+
+        runtime.cut = Some(WindowCut {
+            bucket,
+            from_secs: 1_700_000_060,
+            reason: PartialReason::ClockChanged,
+        });
+        // 覆盖到窗口结束（:100）为止：40 秒；按回拨后的墙钟（1_699_999_9xx）算会下溢成 1。
+        assert_eq!(
+            runtime.window_shape(bucket, window, old_now, Some(PartialReason::ClockChanged)),
+            (Some(PartialReason::ClockChanged), 40)
+        );
     }
 
     /// 跳变后的这一窗同样是“截断”的：原因要写成 `clock_changed` 而不是 `agent_start`。
     #[test]
     fn a_clock_changed_window_says_so() {
         let mut runtime = FlowRuntime::new(FlowScope::All);
-        let bucket = 10u64;
-        let window = 1_700_000_040u64;
+        let bucket = 1_700_000_040u64 / WINDOW_SECONDS;
+        let window = window_of_bucket(bucket);
         runtime.cut = Some(WindowCut {
             bucket,
             from_secs: 1_700_000_070,

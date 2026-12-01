@@ -1,9 +1,9 @@
 //! tc/eBPF 采集器（Linux + 构建期有 clang 时编译）。
 //!
 //! 只做三件事：加载/挂载、按窗口扫表、把原始累计量还原成 [`FlowKey`] + [`WindowAgg`]。
-//! 窗口的**墙钟归属**由调用方用「桶差」换算（见 [`crate::telemetry::flows::window_from_bucket`]）：
-//! BPF 侧用 `bpf_ktime_get_ns()` 分桶（单调时钟），用户态把当前桶对齐到 UTC 整分，
-//! 其余桶按差值回推 —— 不需要把墙钟写进 BPF。
+//! 窗口时间由 **BPF 侧**决定：用户态把「墙钟 − 单调」的偏移写进 `clock_offset` map，
+//! BPF 的 `window_id` 因此就是 UTC 整分序号（`floor(epoch/60)`），窗口起点 = `id * 60`。
+//! 这样桶边界天然落在整分上，用户态不需要（也不应该）再按「桶差」回推窗口时间。
 
 use crate::telemetry::flows::iface::{
     IfaceSnapshot, parse_default_routes_v4, parse_default_routes_v6,
@@ -38,6 +38,7 @@ const MAP_NAME: &str = "flow_map";
 const MAP_DROPS: &str = "drops";
 const MAP_SCOPE: &str = "scope_mode";
 const MAP_FILTERED: &str = "filtered";
+const MAP_CLOCK: &str = "clock_offset";
 
 /// BPF map 的键（与 `flow.bpf.c` 的 `struct flow_key` 逐字节一致）。
 #[repr(C, packed)]
@@ -129,6 +130,8 @@ pub(crate) struct Collector {
     flushed_through: u64,
     /// 迟到包数（补发会破坏「一个键一个窗口一条记录」，所以只记数）。
     late_dropped: u64,
+    /// 上次刷新偏移失败的原因（只在**变化**时告警，不每拍刷屏）。
+    clock_error: Option<String>,
 }
 
 fn attach_error(ifname: &str, err: ProgramError) -> Unavailable {
@@ -271,6 +274,15 @@ fn detach_stale_filters(
     }
 }
 
+/// 把「墙钟 − 单调」偏移写进 BPF（桶号 = UTC 整分序号就靠它）。
+fn write_clock_offset(bpf: &mut Ebpf, offset: u64) -> Result<(), String> {
+    let map = bpf
+        .map_mut(MAP_CLOCK)
+        .ok_or_else(|| "clock_offset map missing from flow.bpf.o".to_string())?;
+    let mut array = Array::<_, u64>::try_from(map).map_err(|err| err.to_string())?;
+    array.set(0, &offset, 0).map_err(|err| err.to_string())
+}
+
 impl Collector {
     /// `scope` 决定 BPF 侧是否只保留「一端是公网」的流量（见 [`FlowScope`]）。
     /// 必须在**挂之前**写进 map。
@@ -296,6 +308,16 @@ impl Collector {
                 scope.as_str()
             );
         }
+
+        // 墙钟对齐：不写这个偏移，桶号就是纯单调计数，记录里的窗口时间会全错 ——
+        // 与 scope 不同，这里**写不进去就不采**：宁可不采，也不要发出一批时间错位的记录。
+        let offset =
+            crate::telemetry::flows::clock_offset_ns().ok_or_else(|| Unavailable::LoadFailed {
+                detail: "读不到 CLOCK_REALTIME/CLOCK_MONOTONIC，无法把窗口对齐到 UTC 整分"
+                    .to_string(),
+            })?;
+        write_clock_offset(&mut bpf, offset)
+            .map_err(|detail| Unavailable::LoadFailed { detail })?;
 
         // 先各加载一次（挂到多张网卡时复用同一个已加载程序）。
         for name in [PROG_EGRESS, PROG_INGRESS] {
@@ -344,6 +366,7 @@ impl Collector {
             last_filtered: 0,
             flushed_through: 0,
             late_dropped: 0,
+            clock_error: None,
             ifaces: ifaces
                 .iter()
                 .map(|iface| WatchedIface {
@@ -401,6 +424,9 @@ impl Collector {
 
     /// flush 掉已经结束满 `FLUSH_LAG_WINDOWS` 个窗口的桶，**最多** `max` 条。
     ///
+    /// `now_bucket` 是**当前时刻的 UTC 整分序号**（`floor(epoch/60)`）——
+    /// 与表里的 `window_id` 同一坐标系。
+    ///
     /// 超出的桶留在 BPF 表里（`FlushBatch::deferred`），下一拍照着取 —— 见
     /// [`plan_take`] 的两条性质。
     pub(crate) fn flush(&mut self, now_bucket: u64, max: usize) -> FlushBatch {
@@ -415,6 +441,34 @@ impl Collector {
     /// 所以这里宁可一次取完（停采是一次性事件，不是每 3s 的稳态开销）。
     pub(crate) fn flush_all(&mut self, now_bucket: u64) -> Vec<FlushedFlow> {
         self.take_buckets(|_| true, now_bucket, 0).flows
+    }
+
+    /// 刷新 BPF 侧的「墙钟 − 单调」偏移（每拍一次）。
+    ///
+    /// 为什么不是只写一次：墙钟与单调时钟会以 ppm 级速度相互漂移（NTP slewing），
+    /// 只写一次的话桶边界会慢慢偏出整分来。写一次是一句 `bpf_map_update_elem`，
+    /// 比让窗口时间缓慢漂移便宜得多。
+    ///
+    /// 失败只告警：本次按上一次的偏移继续算。
+    pub(crate) fn sync_clock(&mut self) {
+        let Some(offset) = crate::telemetry::flows::clock_offset_ns() else {
+            self.note_clock_error("读不到 CLOCK_REALTIME/CLOCK_MONOTONIC".to_string());
+            return;
+        };
+        match write_clock_offset(&mut self.bpf, offset) {
+            Ok(()) => self.clock_error = None,
+            Err(err) => self.note_clock_error(err),
+        }
+    }
+
+    /// 同一个错因只告警一次：每 3s 重复一句只会把日志刷满。
+    fn note_clock_error(&mut self, err: String) {
+        if self.clock_error.as_deref() != Some(err.as_str()) {
+            log::warn!(
+                "event=HostFlowClockOffsetUnavailable detail=\"{err}\"（窗口时间仍按上一次的偏移换算）"
+            );
+            self.clock_error = Some(err);
+        }
     }
 
     fn take_buckets(&mut self, want: impl Fn(u64) -> bool, horizon: u64, max: usize) -> FlushBatch {
@@ -808,6 +862,7 @@ fn build_tagged_udp6(
 mod tests {
     use super::*;
     use crate::telemetry::flows::iface::{self, select_observed};
+    use crate::telemetry::flows::record::{WINDOW_SECONDS, window_of_bucket};
     use std::mem::{offset_of, size_of};
 
     /// C 与 Rust 两边的结构必须逐字节一致：改了任一边而没改另一边，map 会解析出垃圾。
@@ -1189,6 +1244,67 @@ mod tests {
             "三层 tag 必须让 drops 增长（否则这段流量就是无声消失）"
         );
         assert!(echo.agg.bytes >= 3 * (20 + 8), "ICMP 至少含 IP + ICMP 头");
+    }
+
+    /// 真机验收（issue #51）：窗口桶必须落在 **UTC 整分**上。
+    ///
+    /// 发一个 UDP 包再把它那个桶取出来：`window_id * 60` 必须是整分，且就是发包那一分钟
+    /// （恰好跨整分时邻居一分钟也算对）。这条用例是「`start` 前移 1 分钟」的反向回归 ——
+    /// 桶边界由 BPF 侧（`clock_offset` + `ktime`）决定，用户态只乘 60。
+    #[test]
+    #[ignore = "需要 root + tc + 真实流量（在 Linux 真机上跑）"]
+    fn windows_land_on_utc_minute_boundaries() {
+        let _exclusive = crate::telemetry::flows::REAL_NIC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot = interfaces();
+        let chosen = select_observed(&snapshot);
+        let iface = (*chosen.first().expect("默认出口网卡")).clone();
+        let ifaces = [iface.clone()];
+        let refs: Vec<&IfaceSnapshot> = ifaces.iter().collect();
+        // 发往默认网关是内网流量：必须显式 `All`，否则默认的 `internet` 范围会把它过滤掉。
+        let mut collector = Collector::start(&refs, FlowScope::All).expect("attach tc");
+
+        // 目的地址用 TEST-NET-1（RFC 5737）：不会打到真实主机，但会走默认路由、
+        // 必定从被观测网卡发出去 —— 用例只需要“包真的经过 tc egress hook”。
+        // （不用默认网关做目的地址：云上很多虚拟网关自己不可达，包在邻居层就被丢了，
+        // 根本到不了 tc hook。）
+        let dst: std::net::Ipv4Addr = [192, 0, 2, 1].into();
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind");
+        // 固定一个不常用的目的端口：避免与真机上其他流量归到同一个键。
+        let port = 45678u16;
+        socket.send_to(&[b'x'; 32], (dst, port)).expect("send");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        // 刷新偏移（daemon 每拍做一次），再把所有桶一次取出来。
+        collector.sync_clock();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let flows = collector.flush_all(now / WINDOW_SECONDS);
+        let flow = flows
+            .iter()
+            .find(|flow| flow.ifindex == iface.ifindex && flow.key.dst_port == port)
+            .unwrap_or_else(|| {
+                panic!(
+                    "没数到出向 UDP 到 {dst}:{port}；已看到 {:?}",
+                    flows
+                        .iter()
+                        .map(|flow| (flow.key.direction, flow.key.dst_port, flow.window_bucket))
+                        .collect::<Vec<_>>()
+                )
+            });
+
+        let start = window_of_bucket(flow.window_bucket);
+        assert_eq!(start % WINDOW_SECONDS, 0, "窗口起点必须整分对齐：{start}");
+        // 桶号 = UTC 整分序号：发包那一分钟（跨整分时邻居一分钟也算对）。
+        let expected = now / WINDOW_SECONDS;
+        assert!(
+            flow.window_bucket.abs_diff(expected) <= 1,
+            "窗口桶 {} 与当前 UTC 整分 {expected} 差得太远（offset 没生效？）",
+            flow.window_bucket
+        );
     }
 
     /// `internet` 范围（**默认且唯一的生产行为**）：只要**一端是公网**就留，内网两端才丢。

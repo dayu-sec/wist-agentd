@@ -136,13 +136,17 @@ pub(crate) fn plan_take(windows_ascending: &[u64], horizon: u64, max: usize) -> 
     }
 }
 
-/// 把 BPF 的**单调桶**换算成 UTC 对齐的窗口起点。
+/// 桶号换算成窗口起点：`window_id` 就是 UTC 整分序号，直接乘回窗口长度。
 ///
-/// BPF 侧只拿得到 `bpf_ktime_get_ns()`（单调时钟），它分出的桶边界不对齐墙钟。
-/// 桶与桶之间永远是 60s，所以「落后几个桶」等价于「往前几个 UTC 整分窗口」。
-pub(crate) fn window_from_bucket(now_wall: u64, now_bucket: u64, bucket: u64) -> u64 {
-    let behind = now_bucket.saturating_sub(bucket);
-    window_start(now_wall.saturating_sub(behind.saturating_mul(WINDOW_SECONDS)))
+/// BPF 侧已把单调时钟加上「墙钟偏移」再除以窗口长度（见 `flow.bpf.c`），所以桶边界
+/// 天然落在 UTC 整分上，这里不再需要拿当前墙钟做「桶差回推」。
+pub(crate) const fn window_of_bucket(bucket: u64) -> u64 {
+    bucket.saturating_mul(WINDOW_SECONDS)
+}
+
+/// 某一时刻落在哪个桶（UTC 整分序号）：[`window_of_bucket`] 的反向。
+pub(crate) const fn bucket_at(now_secs: u64) -> u64 {
+    window_start(now_secs) / WINDOW_SECONDS
 }
 
 /// 一条记录的观测上下文（同一窗口内所有记录共享）。
@@ -198,9 +202,10 @@ pub(crate) enum PartialReason {
     Shutdown,
     /// 墙钟跳变（NTP 回拨/手动改时间）。
     ///
-    /// 窗口归属靠「单调桶差 + 当前墙钟」换算（见 [`window_from_bucket`]）；墙钟一变，
-    /// 映射就断了。处理方式：按**旧锚点外推**的时间把这些桶归窗（它们确实是那一刻采的，
-    /// 按新墙钟重算会撞幂等键），并标成本原因；下一窗重新锚定。
+    /// `window_id` 是 UTC 整分序号，被写进 key 的那一刻就固定了（见 [`window_of_bucket`]）；
+    /// 墙钟一跳，那些桶就是「旧时间线上的过去」。处理方式：**照旧时间线**把它们发出
+    /// （它们确实是那一刻采的，按新墙钟重算会撞幂等键，或掉进一段已经被发过的窗口），
+    /// 并标成本原因；之后新桶自然按新墙钟对齐。
     ClockChanged,
 }
 
@@ -369,16 +374,72 @@ mod tests {
     }
 
     #[test]
-    fn bucket_maps_back_to_utc_aligned_windows() {
-        let now_wall = 1_789_469_820; // 正好落在 UTC 整分
-        let now_bucket = 100;
-        assert_eq!(window_from_bucket(now_wall, now_bucket, 100), 1_789_469_820);
+    fn a_bucket_is_its_utc_minute_window() {
+        // 桶号就是 UTC 整分序号：乘回去就是窗口起点，与「现在是几点」无关。
+        let start = window_start(1_789_469_820);
+        assert_eq!(window_of_bucket(start / WINDOW_SECONDS), start);
+        assert_eq!(window_of_bucket(0), 0);
+        // 桶号对得上实际时间：窗口起点 + 60 就是下一个整分。
         assert_eq!(
-            window_from_bucket(now_wall, now_bucket, 98),
-            window_start(now_wall) - 120
+            window_of_bucket(start / WINDOW_SECONDS + 1),
+            start + WINDOW_SECONDS
         );
-        // 桶差比实际时间差距大（重启/时钟异常）时不能下溢。
-        assert_eq!(window_from_bucket(10, 100, 0), 0);
+        // 异常桶号不能溢出（下溢/上溢都只可能是表里的垃圾键）。
+        assert_eq!(window_of_bucket(u64::MAX), u64::MAX);
+    }
+
+    /// 桶号与窗口起点必须是**严格互逆**的，且与整分对齐一致。
+    ///
+    /// 这条不变量是 issue #51 里“窗口时间前移 1 分钟”的反面：只要
+    /// `window_of_bucket(bucket_at(t)) == window_start(t)`，记录里的 `start`
+    /// 就不可能落到“下一个整分”。
+    #[test]
+    fn buckets_and_windows_are_inverse_around_utc_minutes() {
+        for now in [
+            0u64,
+            1,
+            59,
+            WINDOW_SECONDS,
+            1_700_000_000,
+            1_700_000_040,
+            1_700_000_099,
+            1_789_469_820,
+        ] {
+            let bucket = bucket_at(now);
+            assert_eq!(window_of_bucket(bucket), window_start(now), "now={now}");
+            // 窗口起点永远整分对齐，且不晚于 now（绝不能 ceil 到未来）。
+            assert_eq!(window_of_bucket(bucket) % WINDOW_SECONDS, 0, "now={now}");
+            assert!(window_of_bucket(bucket) <= now, "now={now}");
+            // 同一个窗口内的任意时刻都落回同一个桶。
+            assert_eq!(bucket_at(window_of_bucket(bucket)), bucket, "now={now}");
+            assert_eq!(
+                bucket_at(window_of_bucket(bucket) + WINDOW_SECONDS - 1),
+                bucket,
+                "now={now}"
+            );
+        }
+    }
+
+    /// flush 水位用「桶」判、`is_flushable` 用「窗口秒」判，两者必须等价 —— 否则
+    /// 一次 flush 会把还在收敛的窗口提前交出去（正是 issue #51 的数据量偏小）。
+    #[test]
+    fn flush_horizon_in_buckets_matches_the_window_based_check() {
+        for now in [
+            1_700_000_040u64, // 整分上
+            1_700_000_099,    // 整分前一秒
+            1_700_000_100,    // 下一个整分
+            1_700_000_123,
+        ] {
+            let now_bucket = bucket_at(now);
+            for behind in 0..4u64 {
+                let bucket = now_bucket - behind;
+                assert_eq!(
+                    is_flushable(window_of_bucket(bucket), now),
+                    bucket <= now_bucket.saturating_sub(FLUSH_LAG_WINDOWS),
+                    "now={now} behind={behind}"
+                );
+            }
+        }
     }
 
     #[test]

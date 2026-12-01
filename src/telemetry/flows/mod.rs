@@ -90,16 +90,32 @@ pub(crate) fn probe() -> FlowSupport {
     }
 }
 
-/// 单调时钟的 60s 桶（与 BPF 侧 `bpf_ktime_get_ns()/60e9` 同一口径）。
+/// 单调时钟的秒数（与 BPF 侧 `bpf_ktime_get_ns()` 同一台钟）。取不到返回 0。
 ///
-/// 只用来算**桶差**：桶边界本身不对齐 UTC，墙钟归属由 [`record::window_from_bucket`] 换算。
-pub(crate) fn monotonic_bucket() -> u64 {
+/// 只给**墙钟跳变检测**用：算「两拍之间单调时钟走了几秒」。不能拿桶差来算 ——
+/// 桶是 60s 量化，跨桶那一拍会把「走了 3 秒」读成「走了 60 秒」，凭空判成跳变。
+pub(crate) fn monotonic_secs() -> u64 {
+    clock_ns(libc::CLOCK_MONOTONIC)
+        .map(|ns| ns / 1_000_000_000)
+        .unwrap_or(0)
+}
+
+/// 「墙钟 − 单调时钟」的偏移（纳秒，按 u64 补码算）。
+///
+/// 写进 BPF 的 `clock_offset` 后，`(ktime_ns + offset) / 60e9` 就是 `floor(epoch/60)` ——
+/// 桶边界落在 UTC 整分上。
+pub(crate) fn clock_offset_ns() -> Option<u64> {
+    let wall = clock_ns(libc::CLOCK_REALTIME)?;
+    let mono = clock_ns(libc::CLOCK_MONOTONIC)?;
+    Some(wall.wrapping_sub(mono))
+}
+
+fn clock_ns(clock: libc::clockid_t) -> Option<u64> {
     let mut now: libc::timespec = unsafe { std::mem::zeroed() };
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
-        return 0;
+    if unsafe { libc::clock_gettime(clock, &mut now) } != 0 {
+        return None;
     }
-    let seconds = now.tv_sec.max(0) as u64;
-    seconds / record::WINDOW_SECONDS
+    Some((now.tv_sec.max(0) as u64).saturating_mul(1_000_000_000) + now.tv_nsec.max(0) as u64)
 }
 
 /// 本机网卡快照（采集层事实）。非 Linux / 没编进 BPF 对象时为空。
@@ -198,6 +214,17 @@ impl Collector {
         }
     }
 
+    /// 刷新 BPF 侧的「墙钟 − 单调」偏移（桶边界靠它落到 UTC 整分上）。
+    ///
+    /// 失败只告警：窗口时间会按上一次的偏移继续算（偏差随时间缓慢增长），
+    /// 不值得为此停采。
+    pub(crate) fn sync_clock(&mut self) {
+        #[cfg(all(target_os = "linux", have_flow_bpf))]
+        {
+            self.inner.sync_clock();
+        }
+    }
+
     /// 被采集范围过滤掉的包数（增量）。`scope = internet` 时它回答「有没有东西被丢」。
     pub(crate) fn take_filtered(&mut self) -> u64 {
         #[cfg(all(target_os = "linux", have_flow_bpf))]
@@ -220,5 +247,47 @@ impl Collector {
         {
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod clock_offset_tests {
+    use super::*;
+    use crate::telemetry::flows::record::{WINDOW_SECONDS, bucket_at};
+
+    /// 墙钟偏移必须真的把单调时钟搬到 UTC 整分上 —— BPF 只会做
+    /// `(ktime_ns + offset) / 60e9`，所以等式必须在这里就成立。
+    #[test]
+    fn the_offset_maps_the_monotonic_clock_onto_utc_minutes() {
+        let bucket_ns = WINDOW_SECONDS * 1_000_000_000;
+        let offset = clock_offset_ns().expect("clock_gettime");
+        let mono = clock_ns(libc::CLOCK_MONOTONIC).expect("monotonic");
+        let wall = clock_ns(libc::CLOCK_REALTIME).expect("realtime");
+
+        // `单调 + 偏移` 必须回到墙钟：两次读之间的抖动远小于 5ms。
+        let mapped = mono.wrapping_add(offset);
+        assert!(
+            mapped.abs_diff(wall) < 5_000_000,
+            "换回墙钟后差得太多：mapped={mapped} wall={wall}"
+        );
+
+        // 桶号与 `bucket_at(epoch 秒)` 同一坐标系。两次读若恰好跨过整分，最多差 1 个桶。
+        let from_clock = mapped / bucket_ns;
+        let from_epoch = bucket_at(wall / 1_000_000_000);
+        assert!(
+            from_clock.abs_diff(from_epoch) <= 1,
+            "桶号对不上：from_clock={from_clock} from_epoch={from_epoch}"
+        );
+    }
+
+    /// 单调秒只用于「两拍之间走了多久」，必须单调递增且与纳秒读数一致。
+    #[test]
+    fn monotonic_secs_agrees_with_the_nanosecond_reading() {
+        let ns = clock_ns(libc::CLOCK_MONOTONIC).expect("monotonic");
+        let secs = monotonic_secs();
+        assert!(
+            secs.abs_diff(ns / 1_000_000_000) <= 1,
+            "secs={secs} ns={ns}"
+        );
     }
 }

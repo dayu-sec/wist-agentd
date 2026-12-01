@@ -585,6 +585,9 @@ struct FileView {
     checkpoint_offset: u64,
     #[serde(default)]
     last_size: Option<u64>,
+    /// 首字节判定为非文本（`.gz` / `core` 等）：不算“未读字节”，否则二进制会被当成积压。
+    #[serde(default)]
+    skip_non_text: bool,
 }
 
 impl CheckpointView {
@@ -601,6 +604,8 @@ impl CheckpointView {
     fn unread_bytes(&self) -> u64 {
         self.files
             .iter()
+            // 非文本文件（`.gz` / `core`）永远不读，不能被当成“积压”。
+            .filter(|file| !file.skip_non_text)
             .map(|file| {
                 file.last_size
                     .unwrap_or(0)
