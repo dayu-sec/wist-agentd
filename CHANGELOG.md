@@ -3,6 +3,15 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [0.48.3-alpha] - 2026-12-01
+
+**硬黑名单补上历史命令文件；确认家目录下的业务日志可采。**
+
+- 新增拦：`.bash_history` / `.sh_history` / `.zsh_history` / `.mysql_history` /
+  `.psql_history` / `.lesshst` / `.viminfo`（里面有口令、连接串、环境变量）。
+- 口径说明：黑名单拦的是**凭据材料**，不是家目录本身 ——
+  `/home/app/logs`、`/root/app/logs` 这类路径正常采（`.ssh` 等目录段仍被拦）。
+
 ## [0.48.2-alpha] - 2026-12-01
 
 **发现阶段加硬黑名单（不可配）：凭据目录/文件永不采。**

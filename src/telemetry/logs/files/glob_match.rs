@@ -147,7 +147,17 @@ fn sensitive_path_reason(path: &Path) -> Option<&'static str> {
     }
     if matches!(
         name.as_str(),
-        ".netrc" | ".pgpass" | ".my.cnf" | ".git-credentials"
+        ".netrc"
+            | ".pgpass"
+            | ".my.cnf"
+            | ".git-credentials"
+            | ".bash_history"
+            | ".sh_history"
+            | ".zsh_history"
+            | ".mysql_history"
+            | ".psql_history"
+            | ".lesshst"
+            | ".viminfo"
     ) {
         return Some("凭据文件");
     }
@@ -746,6 +756,8 @@ mod tests {
             "/data/.env",
             "/data/app.env",
             "/data/.pgpass",
+            "/root/.bash_history",
+            "/home/app/.mysql_history",
             "/proc/1/environ",
             "/run/secrets/db",
         ] {
@@ -758,6 +770,8 @@ mod tests {
         for path in [
             "/var/log/app/app.log",
             "/home/app/logs/stdout.log",
+            "/home/app/logs",
+            "/root/app/logs/stdout.log",
             "/data/procfs/app.log",
             "/data/environment.log",
             "/data/pem.log",
