@@ -95,11 +95,15 @@
   （目录里“哪些算日志”），与 `exclude_globs` 的减法互补 —— 归档产物的名字列不全时，用后缀
   比列排除项可靠。大小写敏感；`app.log.1` **不**命中 `log`（必须整段结尾）；
   显式单文件目标不按后缀筛（那是“我就要这个文件”而不是“在这个目录里挑”）。
+  **只能来自网关下发的工作**（`ApplicationLog` 的单元 spec），**不能写在 agentd 配置里**：
+  采哪个目录、目录里哪些算日志是策展结论，入口只有网关
+  （`/api/v1/admin/agents/{id}/custom-log-sources`）。本机配置里写 `suffixes` 会被
+  `deny_unknown_fields` 当场拒掉。
 - **非普通文件永不采**：子目录、FIFO、socket、指向目录的 symlink、断链 symlink 一律跳过
   （跟随 symlink 到**普通文件**才算）。与后缀无关，这是目录采集的固定语义。
-- 典型用法（自定义目录）：`path = "/data/logs/myproj"` + `suffixes = ["log"]`，
-  等价于 `path = "/data/logs/myproj/*.log"`，但后缀可以给多个（`["log", "out"]`），
-  也不必把 glob 语法写进路径（目录本身就是个合法的绝对路径）。
+- 典型用法（自定义目录）：网关配置 `dir = "/data/logs/myproj"` + `suffixes = ["log"]`，
+  工作 spec 下发后等价于 `path = "/data/logs/myproj/*.log"`，但后缀可以给多个
+  （`["log", "out"]`），也不必把 glob 语法写进路径（目录本身就是个合法的绝对路径）。
 - **同一个真实文件只读一次**：目录里同时有 `link.log` 与其真实文件（或两条指向同一 inode 的
   symlink）时，按 `realpath` 去重，只保留先遇到的那条。
 - 无匹配**不是失败**（空集合）；目录不可读是失败（要能看见）；**目录不存在**按
@@ -316,7 +320,7 @@ LogFileInputSection {                  # [[telemetry.logs.file_inputs]]
   startup_position?                    # "tail"（默认）| "head"
   multiline_mode?                      # "none"（默认）| "indented" | …
   exclude_globs?                       # 绝对路径 glob，从文件族匹配集里剔掉
-  suffixes?                            # 字面文件名后缀（log / .txt）；只对目录 / glob 目标生效
+  # suffixes                          # **不在配置里**：只由网关的 ApplicationLog 工作下发
   filters?                             # 容器选源（namespace_in / pod_not_in / name_in / name_not_in）
   drop_if_contains?                    # 噪音行子串
 }

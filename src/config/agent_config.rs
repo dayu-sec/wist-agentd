@@ -614,8 +614,12 @@ pub struct LogFileInputSection {
     /// 只对**文件族**（目录 / glob）目标有意义：目录里通常混着归档、锁文件、socket。
     /// 显式单文件目标不按后缀筛 —— 那是“我就要这个文件”。后缀的形状与匹配语义取自
     /// 契约（[`wist_contracts::work::validate_suffixes`] / `file_name_matches_suffixes`）。
-    /// 空的时候**不序列化**（与 `exclude_globs` / `filters` 同一条纪律）。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ///
+    /// **不从本机配置读**：采哪个目录、目录里哪些算日志是**策展结论**，配置入口只有
+    /// 网关（`/api/v1/admin/agents/{id}/custom-log-sources`），随工作 spec 下发。
+    /// 所以这里 `skip_deserializing` —— 配置文件里写 `suffixes` 会被
+    /// `deny_unknown_fields` 当场拒掉，而不是“配了不生效”。
+    #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]
     pub suffixes: Vec<String>,
     /// 容器选源的结构化过滤器（默认空，只对容器选源有意义）。
     ///

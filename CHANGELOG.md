@@ -1,13 +1,25 @@
 # 更新日志
 
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
-版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
+版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
+
+## [0.48.1-alpha] - 2026-12-01
+
+**收回配置面的后缀入口：采哪个目录、哪些后缀只由网关下发。**
+
+### 变更（破坏性：仅限本机配置）
+
+- `[[telemetry.logs.file_inputs]].suffixes` **不再从配置文件反序列化**（`skip_deserializing`）。
+  配置里写 `suffixes` 会被 `deny_unknown_fields` 当场拒掉，而不是“配了不生效”。
+  后缀只有一个来源：网关 `ApplicationLog` 工作 spec（`/api/v1/admin/agents/{id}/custom-log-sources`）。
+  运行期字段保留（工作下发路径内部构造），行为不变。
+- 文档同步：`docs/design/log-file-input-spec.md` 写明后缀是网关侧策展结论，不是本机配置。
 
 ## [0.48.0-alpha] - 2026-11-30
 
 ### 新增（自定义采集目录：目录 + 可选后缀）
 
-- **`[[telemetry.logs.file_inputs]].suffixes`** / 工作来源 `suffixes`：只采文件名命中这些
+- **`[[telemetry.logs.file_inputs]].suffixes`**（**0.48.1 已收回，改由网关下发**）/ 工作来源 `suffixes`：只采文件名命中这些
   **字面后缀**的文件（目录 / glob 目标生效；显式单文件目标不筛）。典型用法：
   `path = "/data/logs/myproj"` + `suffixes = ["log"]`，等价于 `/data/logs/myproj/*.log`，
   但可以一次给多个后缀，不必把 glob 语法写进路径。

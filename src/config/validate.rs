@@ -564,13 +564,22 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_log_directory_accepts_optional_suffixes() {
-        // 自定义采集目录：目录 + 可选后缀（带不带前导点都可以）。
-        let mut logs = valid_logs();
-        logs.file_inputs[0].path = "/data/logs/myproj".to_string();
-        logs.file_inputs[0].suffixes = vec![".log".to_string(), "txt".to_string()];
-        let config = base_config().with_telemetry(TelemetrySection { logs });
-        validate_config(&config).expect("directory input with suffixes");
+    fn suffixes_cannot_be_configured_locally() {
+        // 采哪个目录、哪些后缀算日志是**策展结论**，入口只有网关
+        // （`/api/v1/admin/agents/{id}/custom-log-sources`），随工作 spec 下发。
+        // 本机配置里写 `suffixes` 必须当场报错，而不是“配了不生效”。
+        let err = toml::from_str::<LogFileInputSection>(
+            r#"
+input_id = "app"
+path = "/data/logs/myproj"
+suffixes = ["log"]
+"#,
+        )
+        .expect_err("suffixes must be rejected in local config");
+        assert!(
+            err.to_string().contains("unknown field `suffixes`"),
+            "got {err}"
+        );
     }
 
     #[test]
