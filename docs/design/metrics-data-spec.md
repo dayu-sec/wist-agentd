@@ -88,6 +88,7 @@ segment = 1*( %x61-7A / %x30-39 )                          // [a-z0-9]；首段�
 | 秒 | `_seconds` | `agent_admin_latency_seconds` |
 | 无量纲比例（0–1） | `_ratio` | `system_filesystem_usage_ratio` |
 | 无量纲计数/编号/版本 | 无后缀 | `agent_cpu_cores`、`container_pid` |
+| 每秒操作数（速率） | `_iops` | `system_disk_read_iops` |
 | 累计计数器 | `_total`（在单位后缀之后） | `agent_uplink_metrics_failed_total` |
 
 单位后缀集合封闭，新增单位必须同时新增后缀规则。毫秒、百分比、页、KiBy **不得**出现在名字里（见 §5）。
@@ -272,6 +273,8 @@ role    = "broker"
 
 **`counter` 存的是累计量**（内核或进程启动以来的总量，如 CPU 秒、字节数），**不是**本周期内的增量。周期增量与比例一律由查询层的 `rate` / `increase` 派生，采集侧**不得**预先求差。理由：预求差把采集周期写死进数据（周期抖动、丢批、重放都会算错），而累计量的任意窗口都可重算，丢失批次也不丢信息。
 
+**例外（与 `system_cpu_usage_ratio` 同类，见 §5.2 规则 6）**：`system_disk_{read,write}_iops` —— 采集端按固定 **60s** 窗口从 `system_disk_{reads,writes}_total` 求出的每秒操作数（只是给不写 PromQL 的调用方的便利值）。累计量仍是权威源，查询层仍可用 `rate(...[1m])` 重算，两者不得互相替代（单位见 §5.1）。
+
 ```promql
 # 累计量 → 每个核的使用率（0–1），与采集周期无关
 rate(system_cpu_seconds_total{agent="a-7f2", cpu="0", mode="user"}[5m])
@@ -313,12 +316,13 @@ process_state{state="running"} 1
 | `s` | 秒，基单位 | `_seconds` | 非负 |
 | `1` | 无量纲（计数、核数、版本号、负载） | 无 | 整数或实数 |
 | `1`（比例） | 0–1 的比例 | `_ratio` | `0 ≤ v ≤ 1` |
+| `1/s` | 每秒操作数（速率） | `_iops` | 非负；仅用于采集端已按固定窗口派生的便利值（§4.1） |
 
 **禁止**作为存储单位：`KiBy` / `MiBy` / `%` / `ms` / `pages` / `state`。
 
 ### 5.2 规则
 
-1. **只用基单位**：容量一律 `By`（采集侧完成 `KiB×1024`、页×页大小的换算），时长一律 `s`（展示层再换算 ms）。
+1. **只用基单位**：容量一律 `By`（采集侧完成 `KiB×1024`、页×页大小的换算），时长一律 `s`（展示层再换算 ms）；速率一律由查询层从累计量派生，唯一例外是已按固定窗口派生的 `_iops`（§4.1）。
 2. **比例只用 0–1**：`0.9` 表示 90%，`percent` 只属于展示层——跨指标计算不需要随机 ÷100，也不会出现 0–1 与 0–100 混用。
 3. **同名同单位**：同一指标名在所有平台、所有采集路径下只有一个单位。跨平台差异（页/字节、不同文件系统类型）必须在采集侧换算完毕。
 4. **单位不进 label**：单位由名字后缀承载；样本**不得**携带 `unit` label——单位进入序列身份会让同名不同单位裂成两条序列，单位修正也会断档。
@@ -574,6 +578,8 @@ process_state{state="running"} 1
 | `host.disk.reads` | `system_disk_reads_total` | counter_i64 | 1 | — | `device` | `system.disk.operations`（direction=read） |
 | `host.disk.writes` | `system_disk_writes_total` | counter_i64 | 1 | — | `device` | `system.disk.operations`（direction=write） |
 | `host.disk.io_time_seconds` | `system_disk_io_time_seconds_total` | counter_f64 | s | — | `device` | `system.disk.io_time` |
+| `host.disk.read_iops` | `system_disk_read_iops` | gauge_f64 | 1/s | — | `device` | `system.disk.operations` |
+| `host.disk.write_iops` | `system_disk_write_iops` | gauge_f64 | 1/s | — | `device` | `system.disk.operations` |
 | `host.filesystem.usage_ratio` | `system_filesystem_usage_ratio` | gauge_f64 | 1 | — | `mountpoint`,`fstype` | `system.filesystem.utilization` |
 | `host.filesystem.total_bytes` | `system_filesystem_total_bytes` | gauge_i64 | By | — | `mountpoint`,`fstype` | — |
 | `host.filesystem.available_bytes` | `system_filesystem_available_bytes` | gauge_i64 | By | — | `mountpoint`,`fstype` | `system.filesystem.usage`（state=free，近似） |
@@ -592,6 +598,7 @@ process_state{state="running"} 1
   业务归属（`tenant_id`）**不由 agentd 写入**：下游按业务单元附加，不改变本指标的口径。
 - **内存**：`system_memory_usage_ratio` 与 `available` 同批采集，保证互不矛盾；swap 只报总量与剩余，使用率在查询层算。
 - **磁盘**：容量（total / available / usage）按挂载点表达，供 `mountpoint` 下钻；`device` 维度只承载 I/O 计数，不重复报容量；`disk_role` 保留为角色汇总的快速视图。
+  IOPS 是上述累计计数的固定窗口便利值（§4.1）：Linux 从 `/proc/diskstats` 的读写操作数派生；macOS 拿不到操作数，**不出** IOPS。累计量始终可用 `rate()` 重算。
 - **inodes**：使用率在查询层派生 `1 - inodes_free / inodes`；inode 总数命名为 `system_filesystem_inodes`（**不带** `_total`，避免与计数器后缀混淆）。
 - **`system_host_info`**：一条 1 值序列回答「这是哪台机器」。只承载会随环境变化的可读属性，
   **不参与测量序列身份**；`agent` 与 `instance` 仍是唯一的身份位。`host_ip` 单值（多网卡取主 IP），
@@ -689,9 +696,9 @@ process_state{state="running"} 1
 |---|---|
 | 名字语法 | 匹配 §2.2 文法；无 `.` / `-` / `:` / 连续 `__` / 首尾 `_` |
 | 命名空间 | 名字第一段 ∈ 命名空间闭集；label **不得**重复表达域（由名字首段承载） |
-| 单位后缀 | §2.3 的映射双向成立：`unit=By` ⇔ 名字以 `_bytes` 结尾，`unit=s` ⇔ 以 `_seconds` 结尾，比例 ⇔ `_ratio`；计数器允许在单位后缀后再接 `_total`；窗口后缀（`_1m`/`_5m`/`_15m`）不参与判定 |
+| 单位后缀 | §2.3 的映射双向成立：`unit=By` ⇔ 名字以 `_bytes` 结尾，`unit=s` ⇔ 以 `_seconds` 结尾，比例 ⇔ `_ratio`，`unit=1/s` ⇔ `_iops`；计数器允许在单位后缀后再接 `_total`；窗口后缀（`_1m`/`_5m`/`_15m`）不参与判定 |
 | fact 契约 | `fact_key` 单位中立；fact 值的单位等于注册表 `unit`；常量 label 与注册表声明一致 |
-| 单位闭集 | `unit` ∈ {`By`,`s`,`1`}；比例指标取值恒在 `[0,1]`，唯一例外是**单核口径**（分母声明为“一个核”）的 `agent_cpu_ratio`，可 >1 |
+| 单位闭集 | `unit` ∈ {`By`,`s`,`1`,`1/s`}；比例指标取值恒在 `[0,1]`，唯一例外是**单核口径**（分母声明为“一个核”）的 `agent_cpu_ratio`，可 >1 |
 | 类型闭集 | `type` ∈ {`gauge_i64`,`gauge_f64`,`counter_i64`,`counter_f64`} |
 | 数值 | 不得出现字符串值；不得出现 `NaN` / `±Inf`；容量类非负；`available ≤ total` |
 | 注册表唯一性 | `(采集域, fact_key)` 唯一；`(name, 常量 label)` 唯一（同名可按 `disk_role` 分行） |

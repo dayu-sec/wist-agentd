@@ -64,6 +64,12 @@
 | `system_disk_reads_total` | counter_i64 | 1 | `device` |
 | `system_disk_writes_total` | counter_i64 | 1 | `device` |
 | `system_disk_io_time_seconds_total` | counter_f64 | s | `device` |
+| `system_disk_read_iops` | gauge_f64 | 1/s | `device` |
+| `system_disk_write_iops` | gauge_f64 | 1/s | `device` |
+
+IOPS 是**采集端按 60s 固定窗口**从 `system_disk_{reads,writes}_total` 求出的便利值（规范 §4.1）；
+累计量仍是权威源，查询层可用 `rate()` 重算。Linux 从 `/proc/diskstats` 取读写操作数；macOS 的
+`sysinfo` 只给累计字节、不给操作数，因此**不出** IOPS（不用字节数 / 块大小去猜）。
 
 ### 2.5 文件系统（逐挂载点）
 
@@ -90,6 +96,9 @@
 - **不补 0**：拿不到的读数直接不发（swap 未配置、inode 不可用、数据盘不存在都属此类）。
 - `system_cpu_usage_ratio` 需要窗口内至少两个采样点；以下情况**不出值**：
   首轮、idle 计数器回退（重启 / 热插拔）、核数变化、读数非法。
+- `system_disk_{read,write}_iops` 同样需要窗口内至少两个采样点：设备首轮、读写计数器回退
+  （设备重启 / 计数重置）、设备消失期间、同一 tick 内重复采集（窗口不足 1s）都不出值；
+  设备存在且窗口够长时，0 次操作是真实值，照常上报。
 - 内存总量未知时不发 `system_memory_usage_ratio`（避免伪造「很空」）。
 - 主机身份（`host_name` / `host_ip` / `os` / `arch` / `kernel`）**不得**出现在测量序列上，
   否则改名 / 换 IP / 升级内核会把历史切断。
@@ -262,6 +271,13 @@ system_cpu_usage_ratio
 
 # 逐核 user 时间（rate）
 rate(system_cpu_seconds_total{mode="user"}[5m])
+
+# 磁盘读写 IOPS（逐设备，采集端 60s 窗口便利值）
+system_disk_read_iops or system_disk_write_iops
+
+# 同一个量用累计量重算（窗口可自己选；与上面口径一致）
+rate(system_disk_reads_total[5m])
+rate(system_disk_writes_total[5m])
 
 # 内存使用率
 system_memory_usage_ratio

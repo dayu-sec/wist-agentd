@@ -1,12 +1,18 @@
-//! 主机域采集：CPU、负载、内存、磁盘容量、逐挂载点文件系统、块设备 I/O。
+//! 主机域采集：CPU、负载、内存、磁盘容量、逐挂载点文件系统、块设备 I/O（含 IOPS）。
 //!
 //! 只产出 `fact_key`（单位中立），指标名/单位/类型由 `wist-metrics` 注册表决定。
 
 use std::collections::HashSet;
+#[cfg(any(target_os = "linux", test))]
+use std::collections::{BTreeMap, VecDeque};
 #[cfg(target_os = "linux")]
 use std::fs;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::sync::{Mutex, OnceLock};
+#[cfg(any(target_os = "linux", test))]
+use std::time::Duration;
 use std::time::Instant;
 
 use sysinfo::{Disks, System};
@@ -730,16 +736,134 @@ pub(super) fn is_partition(device: &str) -> bool {
         .exists()
 }
 
-/// 块设备 I/O 累计计数（`/proc/diskstats`）。其它平台见下方 `macos` 实现。
-#[cfg(target_os = "linux")]
-pub(super) fn collect_disk_io(_disks: &Disks, labeled: &mut Vec<MetricsLabeledFact>) {
-    let Ok(text) = fs::read_to_string("/proc/diskstats") else {
-        return;
-    };
-    for stat in parse_diskstats(&text) {
-        if is_partition(&stat.device) {
-            continue;
+/// `system_disk_{read,write}_iops` 的窗口长度。
+///
+/// 与 `system_cpu_usage_ratio` 同口径（规范 §4.1 的便利值）：窗口内至少两个采样点才出值。
+/// 60s 与参考 PromQL `rate(...[60s])` 对齐；累计量仍是权威源，查询层可自行换窗口重算。
+#[cfg(any(target_os = "linux", test))]
+const IOPS_WINDOW: Duration = Duration::from_secs(60);
+
+/// 窗口内每个设备保留的最大采样点数。主机采集轮次是 3s，60s 正常只有 ~20 个点；
+/// 上限只防止调用方把间隔调得很小后无界增长。
+#[cfg(any(target_os = "linux", test))]
+const MAX_IOPS_SAMPLES: usize = 256;
+
+/// 局部差分窗口的下限。同一 tick 里可能被调多次（本地导出 + 上送），
+/// 毫秒级窗口会把一份“零增量”算成 0 IOPS（规范 §9.1 规则 5：局部窗口不得小于采集间隔）。
+#[cfg(any(target_os = "linux", test))]
+const MIN_IOPS_ELAPSED: Duration = Duration::from_secs(1);
+
+/// 一次「设备累计操作数」读数。时间用单调时钟：墙钟回拨不能把窗口算歪。
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiskIoPoint {
+    at: Instant,
+    reads: u64,
+    writes: u64,
+}
+
+/// 逐设备的操作计数窗口：把累计 `reads` / `writes` 变成每秒操作数（IOPS）。
+///
+/// 纯状态机，不读 `/proc`：首轮 / 计数器回退 / 设备消失这些边界单独可测。
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Default)]
+pub(crate) struct DiskIopsWindow {
+    devices: BTreeMap<String, VecDeque<DiskIoPoint>>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl DiskIopsWindow {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// 记录一轮读数，返回窗口内有足够基线的设备的 `(device, read_iops, write_iops)`。
+    ///
+    /// 不出值的情况，都是「宁可不报，也不伪造 0」：
+    /// - 设备首轮出现（窗口内不足两个点）；
+    /// - 计数器回退（设备重启 / 计数重置 / 设备号复用）；
+    /// - 窗口内经过时间不足一个采集轮次（同一 tick 内重复调用）。
+    pub(crate) fn observe(
+        &mut self,
+        at: Instant,
+        stats: &[DiskIoStat],
+        window: Duration,
+    ) -> Vec<(String, f64, f64)> {
+        // 上一轮还在、这一轮消失的设备：清掉，避免拔盘后还留着一份旧基线。
+        let present: HashSet<&str> = stats.iter().map(|stat| stat.device.as_str()).collect();
+        self.devices
+            .retain(|device, _| present.contains(device.as_str()));
+
+        let mut out = Vec::new();
+        for stat in stats {
+            let samples = self.devices.entry(stat.device.clone()).or_default();
+
+            // 回退 = 计数器被重置；旧点不能再参与差分。
+            if samples
+                .back()
+                .is_some_and(|last| stat.reads < last.reads || stat.writes < last.writes)
+            {
+                samples.clear();
+            }
+
+            while samples
+                .front()
+                .is_some_and(|oldest| at.saturating_duration_since(oldest.at) > window)
+            {
+                samples.pop_front();
+            }
+
+            samples.push_back(DiskIoPoint {
+                at,
+                reads: stat.reads,
+                writes: stat.writes,
+            });
+            while samples.len() > MAX_IOPS_SAMPLES {
+                samples.pop_front();
+            }
+
+            let (Some(first), Some(last)) = (samples.front(), samples.back()) else {
+                continue;
+            };
+            let elapsed = last.at.saturating_duration_since(first.at).as_secs_f64();
+            if samples.len() < 2 || elapsed < MIN_IOPS_ELAPSED.as_secs_f64() {
+                continue;
+            }
+            out.push((
+                stat.device.clone(),
+                last.reads.saturating_sub(first.reads) as f64 / elapsed,
+                last.writes.saturating_sub(first.writes) as f64 / elapsed,
+            ));
         }
+        out
+    }
+}
+
+/// 进程内共享的窗口：采集线程只有一条，窗口必须跨轮次存活。
+#[cfg(target_os = "linux")]
+static DISK_IOPS_WINDOW: OnceLock<Mutex<DiskIopsWindow>> = OnceLock::new();
+
+/// 记录一轮读数并返回各设备的 IOPS；窗口不足两个点时该设备不出值。
+#[cfg(target_os = "linux")]
+fn disk_iops(at: Instant, stats: &[DiskIoStat]) -> Vec<(String, f64, f64)> {
+    let mut window = DISK_IOPS_WINDOW
+        .get_or_init(|| Mutex::new(DiskIopsWindow::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    window.observe(at, stats, IOPS_WINDOW)
+}
+
+/// 把一轮块设备读数组装成带 `device` 标签的事实：累计计数 + IOPS。
+///
+/// 纯函数（不读 `/proc`），因此在任何平台都能验证 fact key / 值格式 / label ——
+/// Linux 采集路径本身在 macOS 上编不进来，不能只靠它测。
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn disk_io_facts(
+    stats: &[DiskIoStat],
+    iops: &[(String, f64, f64)],
+) -> Vec<MetricsLabeledFact> {
+    let mut facts = Vec::new();
+    for stat in stats {
         let labels = vec![StringKeyValue::new("device", stat.device.clone())];
         for (key, value) in [
             ("host.disk.read_bytes", stat.read_bytes.to_string()),
@@ -751,13 +875,45 @@ pub(super) fn collect_disk_io(_disks: &Disks, labeled: &mut Vec<MetricsLabeledFa
                 format!("{:.3}", stat.io_seconds),
             ),
         ] {
-            labeled.push(MetricsLabeledFact {
+            facts.push(MetricsLabeledFact {
                 key: key.to_string(),
                 value,
                 labels: labels.clone(),
             });
         }
     }
+
+    // IOPS：由上面的累计计数在固定窗口内求差。累计量仍是权威源（规范 §4.1 的便利值）。
+    for (device, read_iops, write_iops) in iops {
+        let labels = vec![StringKeyValue::new("device", device.clone())];
+        for (key, value) in [
+            ("host.disk.read_iops", format!("{read_iops:.3}")),
+            ("host.disk.write_iops", format!("{write_iops:.3}")),
+        ] {
+            facts.push(MetricsLabeledFact {
+                key: key.to_string(),
+                value,
+                labels: labels.clone(),
+            });
+        }
+    }
+    facts
+}
+
+/// 块设备 I/O 累计计数与 IOPS（`/proc/diskstats`）。其它平台见下方 `macos` 实现。
+#[cfg(target_os = "linux")]
+pub(super) fn collect_disk_io(_disks: &Disks, labeled: &mut Vec<MetricsLabeledFact>) {
+    let Ok(text) = fs::read_to_string("/proc/diskstats") else {
+        return;
+    };
+    // 分区与整盘共存于 diskstats：只保留整盘，避免按设备求和时双计。
+    let stats: Vec<DiskIoStat> = parse_diskstats(&text)
+        .into_iter()
+        .filter(|stat| !is_partition(&stat.device))
+        .collect();
+
+    let iops = disk_iops(Instant::now(), &stats);
+    labeled.extend(disk_io_facts(&stats, &iops));
 }
 
 /// macOS：IOKit 的统计挂在 `IOBlockStorageDriver`（**整盘**）上，
@@ -765,6 +921,9 @@ pub(super) fn collect_disk_io(_disks: &Disks, labeled: &mut Vec<MetricsLabeledFa
 ///
 /// 因此必须按整盘 bsd 名（`disk3s1` → `disk3`）去重后取组内最大值；
 /// 逐卷相加会把 I/O 按卷数放大，属于伪造读数。
+///
+/// ⚠ macOS 侧 `sysinfo` 只给累计**字节**，不给读/写**操作数**，所以这里不出
+/// `system_disk_{read,write}_iops`（不得用字节数 / 块大小去猜操作数）。
 #[cfg(target_os = "macos")]
 pub(super) fn collect_disk_io(disks: &Disks, labeled: &mut Vec<MetricsLabeledFact>) {
     let mut by_device: std::collections::BTreeMap<String, (u64, u64)> =
@@ -832,8 +991,12 @@ pub(super) fn memory_usage_ratio(total: u64, available: u64) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{choose_primary_host_ip, endpoint_authority, platform_source_ip};
+    use super::{
+        DiskIoStat, DiskIopsWindow, IOPS_WINDOW, choose_primary_host_ip, endpoint_authority,
+        platform_source_ip,
+    };
     use crate::discovery::network::HostAddress;
+    use std::time::{Duration, Instant};
 
     fn addr(iface: &str, ip: &str, default_route: bool) -> HostAddress {
         HostAddress {
@@ -965,5 +1128,289 @@ mod tests {
         assert_eq!(platform_source_ip("http://127.0.0.1:9"), None);
         assert_eq!(platform_source_ip("[::1]:9"), None);
         assert_eq!(platform_source_ip(""), None);
+    }
+
+    fn disk_stat(device: &str, reads: u64, writes: u64) -> DiskIoStat {
+        DiskIoStat {
+            device: device.to_string(),
+            reads,
+            read_bytes: 0,
+            writes,
+            written_bytes: 0,
+            io_seconds: 0.0,
+        }
+    }
+
+    #[test]
+    fn disk_iops_needs_two_samples_before_reporting() {
+        let mut window = DiskIopsWindow::new();
+        let base = Instant::now();
+        assert!(
+            window
+                .observe(base, &[disk_stat("sda", 100, 50)], IOPS_WINDOW)
+                .is_empty(),
+            "首轮只有基线，不出值"
+        );
+
+        let values = window.observe(
+            base + Duration::from_secs(10),
+            &[disk_stat("sda", 200, 80)],
+            IOPS_WINDOW,
+        );
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].0, "sda");
+        assert!(
+            (values[0].1 - 10.0).abs() < 1e-9,
+            "read iops {}",
+            values[0].1
+        );
+        assert!(
+            (values[0].2 - 3.0).abs() < 1e-9,
+            "write iops {}",
+            values[0].2
+        );
+    }
+
+    #[test]
+    fn disk_iops_uses_the_oldest_point_still_inside_the_window() {
+        let mut window = DiskIopsWindow::new();
+        let base = Instant::now();
+        window.observe(base, &[disk_stat("sda", 0, 0)], IOPS_WINDOW);
+        window.observe(
+            base + Duration::from_secs(30),
+            &[disk_stat("sda", 300, 0)],
+            IOPS_WINDOW,
+        );
+
+        // t=70s：t=0 已出窗口（70 > 60），基线应是 t=30 的 300。
+        let values = window.observe(
+            base + Duration::from_secs(70),
+            &[disk_stat("sda", 700, 0)],
+            IOPS_WINDOW,
+        );
+        assert_eq!(values.len(), 1);
+        assert!(
+            (values[0].1 - 10.0).abs() < 1e-9,
+            "read iops {}",
+            values[0].1
+        );
+    }
+
+    #[test]
+    fn disk_iops_counter_reset_drops_the_baseline() {
+        let mut window = DiskIopsWindow::new();
+        let base = Instant::now();
+        window.observe(base, &[disk_stat("sda", 1000, 1000)], IOPS_WINDOW);
+
+        // 计数器回退（设备重启 / 计数重置）：这一轮不出值，旧基线被清掉。
+        assert!(
+            window
+                .observe(
+                    base + Duration::from_secs(10),
+                    &[disk_stat("sda", 5, 5)],
+                    IOPS_WINDOW
+                )
+                .is_empty()
+        );
+
+        // 下一轮从重置后的基线算，不会把 1000 当成起点。
+        let values = window.observe(
+            base + Duration::from_secs(20),
+            &[disk_stat("sda", 105, 55)],
+            IOPS_WINDOW,
+        );
+        assert_eq!(values.len(), 1);
+        assert!(
+            (values[0].1 - 10.0).abs() < 1e-9,
+            "read iops {}",
+            values[0].1
+        );
+        assert!(
+            (values[0].2 - 5.0).abs() < 1e-9,
+            "write iops {}",
+            values[0].2
+        );
+    }
+
+    #[test]
+    fn disk_iops_drops_devices_that_disappear() {
+        let mut window = DiskIopsWindow::new();
+        let base = Instant::now();
+        window.observe(
+            base,
+            &[disk_stat("sda", 0, 0), disk_stat("sdb", 0, 0)],
+            IOPS_WINDOW,
+        );
+
+        // sdb 拔掉：这一轮只报 sda。
+        let values = window.observe(
+            base + Duration::from_secs(10),
+            &[disk_stat("sda", 100, 0)],
+            IOPS_WINDOW,
+        );
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].0, "sda");
+
+        // sdb 再插回来时是首轮，不出值（不会拿拔盘前的旧基线相减）。
+        let values = window.observe(
+            base + Duration::from_secs(20),
+            &[disk_stat("sda", 200, 0), disk_stat("sdb", 500, 0)],
+            IOPS_WINDOW,
+        );
+        assert!(values.iter().any(|(device, _, _)| device == "sda"));
+        assert!(
+            !values.iter().any(|(device, _, _)| device == "sdb"),
+            "重新出现的设备不应复用旧基线"
+        );
+    }
+
+    #[test]
+    fn disk_iops_ignores_samples_taken_within_the_same_tick() {
+        let mut window = DiskIopsWindow::new();
+        let base = Instant::now();
+        window.observe(base, &[disk_stat("sda", 100, 50)], IOPS_WINDOW);
+
+        // 同一 tick 内的第二次采集（本地导出 + 上送）不应该拿毫秒级窗口算出一个值。
+        assert!(
+            window
+                .observe(
+                    base + Duration::from_millis(5),
+                    &[disk_stat("sda", 100, 50)],
+                    IOPS_WINDOW
+                )
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn disk_iops_reports_zero_for_an_idle_device() {
+        let mut window = DiskIopsWindow::new();
+        let base = Instant::now();
+        window.observe(base, &[disk_stat("sda", 100, 50)], IOPS_WINDOW);
+
+        let values = window.observe(
+            base + Duration::from_secs(10),
+            &[disk_stat("sda", 100, 50)],
+            IOPS_WINDOW,
+        );
+        assert_eq!(values.len(), 1, "读数在场时 0 次操作是真实值，应当上报");
+        assert_eq!(values[0].1, 0.0);
+        assert_eq!(values[0].2, 0.0);
+    }
+
+    #[test]
+    fn disk_iops_tracks_devices_independently() {
+        let mut window = DiskIopsWindow::new();
+        let base = Instant::now();
+        window.observe(
+            base,
+            &[disk_stat("sda", 0, 0), disk_stat("sdb", 0, 0)],
+            IOPS_WINDOW,
+        );
+
+        let values = window.observe(
+            base + Duration::from_secs(10),
+            &[disk_stat("sda", 100, 20), disk_stat("sdb", 50, 200)],
+            IOPS_WINDOW,
+        );
+        let sda = values
+            .iter()
+            .find(|(device, _, _)| device == "sda")
+            .expect("sda");
+        assert!((sda.1 - 10.0).abs() < 1e-9, "sda read {}", sda.1);
+        assert!((sda.2 - 2.0).abs() < 1e-9, "sda write {}", sda.2);
+
+        let sdb = values
+            .iter()
+            .find(|(device, _, _)| device == "sdb")
+            .expect("sdb");
+        assert!((sdb.1 - 5.0).abs() < 1e-9, "sdb read {}", sdb.1);
+        assert!((sdb.2 - 20.0).abs() < 1e-9, "sdb write {}", sdb.2);
+    }
+
+    #[test]
+    fn disk_iops_keeps_a_point_exactly_on_the_window_edge() {
+        let mut window = DiskIopsWindow::new();
+        let base = Instant::now();
+        window.observe(base, &[disk_stat("sda", 0, 0)], IOPS_WINDOW);
+
+        // 恰好 60s：窗口边界用 `>` 而不是 `>=`，t=0 仍是最老的基线点。
+        let values = window.observe(base + IOPS_WINDOW, &[disk_stat("sda", 600, 0)], IOPS_WINDOW);
+        assert_eq!(values.len(), 1);
+        assert!(
+            (values[0].1 - 10.0).abs() < 1e-9,
+            "read iops {}",
+            values[0].1
+        );
+    }
+
+    #[test]
+    fn disk_iops_resets_when_only_the_write_counter_goes_back() {
+        let mut window = DiskIopsWindow::new();
+        let base = Instant::now();
+        window.observe(base, &[disk_stat("sda", 100, 100)], IOPS_WINDOW);
+
+        // 只写了回退，也视为计数器重置：保守清基线，本轮不出值。
+        assert!(
+            window
+                .observe(
+                    base + Duration::from_secs(10),
+                    &[disk_stat("sda", 200, 5)],
+                    IOPS_WINDOW
+                )
+                .is_empty()
+        );
+
+        let values = window.observe(
+            base + Duration::from_secs(20),
+            &[disk_stat("sda", 300, 105)],
+            IOPS_WINDOW,
+        );
+        assert_eq!(values.len(), 1);
+        assert!(
+            (values[0].1 - 10.0).abs() < 1e-9,
+            "read iops {}",
+            values[0].1
+        );
+        assert!(
+            (values[0].2 - 10.0).abs() < 1e-9,
+            "write iops {}",
+            values[0].2
+        );
+    }
+
+    #[test]
+    fn disk_io_facts_cover_counters_and_iops_per_device() {
+        let stats = [DiskIoStat {
+            device: "sda".to_string(),
+            reads: 100,
+            read_bytes: 2000 * 512,
+            writes: 50,
+            written_bytes: 1000 * 512,
+            io_seconds: 0.04,
+        }];
+        let facts = super::disk_io_facts(&stats, &[("sda".to_string(), 12.3456, 0.5)]);
+
+        let value = |key: &str| {
+            facts
+                .iter()
+                .find(|fact| fact.key == key)
+                .map(|fact| fact.value.as_str())
+        };
+        assert_eq!(value("host.disk.reads"), Some("100"));
+        assert_eq!(value("host.disk.writes"), Some("50"));
+        assert_eq!(value("host.disk.read_bytes"), Some("1024000"));
+        assert_eq!(value("host.disk.written_bytes"), Some("512000"));
+        assert_eq!(value("host.disk.io_time_seconds"), Some("0.040"));
+        // IOPS 保留三位小数：既能表达每秒不足一次，又不把浮点噪声带到线上。
+        assert_eq!(value("host.disk.read_iops"), Some("12.346"));
+        assert_eq!(value("host.disk.write_iops"), Some("0.500"));
+        assert_eq!(facts.len(), 7, "每设备 5 条累计 + 2 条 IOPS");
+        assert!(
+            facts.iter().all(|fact| fact.labels.len() == 1
+                && fact.labels[0].key == "device"
+                && fact.labels[0].value == "sda"),
+            "所有事实都必须按 device 拆序列"
+        );
     }
 }
