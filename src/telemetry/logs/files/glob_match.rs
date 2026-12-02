@@ -530,6 +530,19 @@ pub(super) fn has_glob(target: &str) -> bool {
     target.contains(['*', '?', '['])
 }
 
+/// 目录目标下探的**最大深度**（子目录层数）。
+///
+/// 现场常见的日志形状是 `host/YYYY/MM/DD/access.log`（4 层）。8 层足够覆盖
+/// 站点 / 应用 / 环境 / 年 / 月 / 日这类组合，同时保证遍历代价有界。
+pub(crate) const DEFAULT_MAX_DIR_DEPTH: usize = 8;
+
+/// 一次扫描最多访问的目录项数（**含被筛掉的**：子目录、非文本、后缀不命中）。
+///
+/// 递归扫描必须对“一个塞满 `.gz` / 归档的目录”设上限，否则每 15s 一轮的遍历
+/// 会变成无底洞（这些文件不占 `max_paths` 名额，光看“留下的文件数”拦不住）。
+/// 5 万项足以覆盖 14 个站点 × 一年按日切分的树（约 1.5 万项）。
+pub(crate) const DEFAULT_MAX_SCAN_ENTRIES: usize = 50_000;
+
 /// 目录或显式文件（两者都不含 glob 元字符）。
 ///
 /// 后缀筛只作用于**目录展开出来的**候选：显式单文件是“我就要这个文件”，不按后缀再筛一道。
@@ -556,27 +569,155 @@ async fn resolve_explicit_or_dir(
     }
 }
 
-/// 目录下的**直接子文件**（跟随 symlink；不递归）。
+/// 一轮目录遍历的自观测。`visited` 会计入被筛掉的目录项（子目录 / 非文本 / 后缀不命中）。
+#[derive(Default)]
+struct DirWalkStats {
+    visited: usize,
+    /// 因超过 [`DEFAULT_MAX_DIR_DEPTH`] 被整棵剪掉的子目录数。
+    depth_pruned: usize,
+    /// 被剪掉的第一个子目录（给 warn 一个可定位的例子）。
+    first_depth_pruned: Option<PathBuf>,
+    /// 条目预算耗尽：本轮有目录项没被访问。
+    budget_exhausted: bool,
+}
+
+/// 目录目标：**有界递归**收集普通文件（文件 symlink 照旧跟随）。
+///
+/// 为什么必须递归：现场日志按 `host/YYYY/MM/DD/access.log` 分层（nginx / 业务日志
+/// 常见形状）。只看直接子文件时，配了根目录却一条都发现不了（子目录里的文件永远
+/// 进不了匹配集）。
+///
+/// 边界（都是防止遍历失控）：
+/// - 深度上限 [`DEFAULT_MAX_DIR_DEPTH`]，剪掉时计数并 warn；
+/// - **不跟随目录 symlink**（防环、也不让遍历跑出目标根）；文件 symlink 仍跟随；
+/// - 命中**硬黑名单**的目录整棵剪掉（凭据目录 / 伪文件系统 / 容器运行时数据）；
+/// - 单次扫描访问的目录项上限 [`DEFAULT_MAX_SCAN_ENTRIES`]；
+/// - `max_paths` 仍只数**留下的**普通文件。
 async fn list_dir_files(
     dir: &Path,
     max_paths: usize,
     gate: &SelectionGate<'_>,
 ) -> io::Result<Vec<PathBuf>> {
     let mut out = BTreeSet::new();
-    let mut entries = tokio::fs::read_dir(dir).await?;
-    while let Some(entry) = entries.next_entry().await? {
+    let mut stats = DirWalkStats::default();
+    walk_dir(
+        dir,
+        0,
+        max_paths,
+        DEFAULT_MAX_SCAN_ENTRIES,
+        &mut stats,
+        &mut out,
+        gate,
+    )
+    .await?;
+    // 深度剪枝与条目预算都是**静默少采**的源头：必须留一行能回答
+    // “为什么 9 层那个目录的文件没进采集”的 warn。
+    if stats.depth_pruned > 0 {
+        let example = stats.first_depth_pruned.as_deref().unwrap_or(dir).display();
+        log::warn!(
+            "log source: {} subdirectories deeper than {DEFAULT_MAX_DIR_DEPTH} levels were skipped under {} (e.g. {example}); their files will not be collected",
+            stats.depth_pruned,
+            dir.display(),
+        );
+    }
+    if stats.budget_exhausted {
+        log::warn!(
+            "log source: directory scan hit the {DEFAULT_MAX_SCAN_ENTRIES}-entry budget under {}; \
+             some files were not discovered this round (narrow the directory or raise the cap)",
+            dir.display()
+        );
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// `list_dir_files` 的递归体。
+#[allow(clippy::too_many_arguments)]
+async fn walk_dir(
+    dir: &Path,
+    depth: usize,
+    max_paths: usize,
+    max_entries: usize,
+    stats: &mut DirWalkStats,
+    out: &mut BTreeSet<PathBuf>,
+    gate: &SelectionGate<'_>,
+) -> io::Result<()> {
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        // 目标根不存在 = 没匹配（与显式路径一致）；子目录被删 = 跳过。
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        // 子目录读不了（权限 / 竞态）不拖垮整个目标：跳过，下一轮再看。
+        Err(err) if depth > 0 => {
+            log::debug!(
+                "log source: skipping unreadable subdir {}: {err}",
+                dir.display()
+            );
+            return Ok(());
+        }
+        // 目标根本身读不了：这是配置 / 权限问题，必须报出来。
+        Err(err) => return Err(err),
+    };
+    loop {
+        let entry = match entries.next_entry().await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            // 子目录读到一半出错（权限 / 竞态删除）也不拖垮整个目标。
+            Err(err) if depth > 0 => {
+                log::debug!(
+                    "log source: skipping unreadable subdir {}: {err}",
+                    dir.display()
+                );
+                break;
+            }
+            // 目标根本身出错：如实上报。
+            Err(err) => return Err(err),
+        };
         if out.len() >= max_paths {
             break;
         }
-        collect_file(&entry.path(), &mut out, gate).await;
+        // 已经拿到了一条却没资格访问 = 确实被预算截断了（不是“刚好用完”）。
+        if stats.visited >= max_entries {
+            stats.budget_exhausted = true;
+            break;
+        }
+        stats.visited += 1;
+        let path = entry.path();
+        // `file_type()` 大多来自 dirent 的 `d_type`，不用额外 `stat`。
+        let Ok(file_type) = entry.file_type().await else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if depth >= DEFAULT_MAX_DIR_DEPTH {
+                stats.depth_pruned += 1;
+                stats.first_depth_pruned.get_or_insert_with(|| path.clone());
+                continue;
+            }
+            if sensitive_path_reason(&path).is_some() {
+                // 凭据目录 / 伪文件系统 / 容器运行时数据：整棵不进去。
+                continue;
+            }
+            Box::pin(walk_dir(
+                &path,
+                depth + 1,
+                max_paths,
+                max_entries,
+                stats,
+                out,
+                gate,
+            ))
+            .await?;
+            continue;
+        }
+        // 目录 symlink 不进（`file_type` 不跟随，因此会落到这里；`collect_file` 用
+        // `metadata` 判普通文件，指向目录的链接自然被挡下）。
+        collect_file(&path, out, gate).await;
     }
-    Ok(out.into_iter().collect())
+    Ok(())
 }
 
 /// 跟随 symlink 后确实是普通文件、命中后缀、且通过选择层时收进集合。
 ///
 /// 断链 / 无权限的单条目直接跳过，不拖垮整个目录。**非普通文件永远不收**
-/// （子目录 / FIFO / socket / 指向目录的 symlink）：这是目录采集的固定语义，与后缀无关。
+/// （FIFO / socket / 指向目录的 symlink）：这是目录采集的固定语义，与后缀无关。
 async fn collect_file(path: &Path, out: &mut BTreeSet<PathBuf>, gate: &SelectionGate<'_>) {
     let Ok(metadata) = tokio::fs::metadata(path).await else {
         return;
@@ -1035,16 +1176,193 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_directory_target_lists_direct_files_only() {
-        let dir = temp_dir("dir-target");
+    async fn a_directory_target_walks_nested_directories() {
+        // 现场形状：`host/YYYY/MM/DD/access.log`。配根目录就必须能下探子目录，
+        // 否则一条都发现不了（自定义采集目录的默认形状）。
+        let dir = temp_dir("dir-target-nested");
         fs::write(dir.join("a.log"), "a\n").unwrap();
-        fs::create_dir_all(dir.join("nested")).unwrap();
-        fs::write(dir.join("nested").join("b.log"), "b\n").unwrap();
+        let nested = dir
+            .join("api.example.com")
+            .join("2026")
+            .join("12")
+            .join("02");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("access.log"), "b\n").unwrap();
 
         let paths = resolve_selected(&dir, &[], &no_filters(), 512)
             .await
             .unwrap();
-        assert_eq!(names(&paths), vec!["a.log"]);
+        assert_eq!(names(&paths), vec!["a.log", "access.log"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_directory_target_stops_at_the_depth_cap() {
+        let dir = temp_dir("dir-target-depth");
+        // 在深度上限内（顶层算 0 层）：`d1/.../d8` 下的文件要能采到。
+        let mut ok_dir = dir.clone();
+        for level in 1..=DEFAULT_MAX_DIR_DEPTH {
+            ok_dir = ok_dir.join(format!("d{level}"));
+        }
+        fs::create_dir_all(&ok_dir).unwrap();
+        fs::write(ok_dir.join("deep.log"), "deep\n").unwrap();
+        // 再深一层就超出上限：不采，但也不能报错。
+        let too_deep = ok_dir.join("d9");
+        fs::create_dir_all(&too_deep).unwrap();
+        fs::write(too_deep.join("ignored.log"), "ignored\n").unwrap();
+
+        let paths = resolve_selected(&dir, &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert_eq!(names(&paths), vec!["deep.log"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nested_sensitive_directories_are_pruned() {
+        // 递归不能把凭据目录也扫进去：命中硬黑名单的目录整棵跳过。
+        let dir = temp_dir("dir-target-sensitive");
+        let ssh = dir.join(".ssh");
+        fs::create_dir_all(&ssh).unwrap();
+        fs::write(ssh.join("id_rsa.log"), "secret\n").unwrap();
+        let logs = dir.join("app").join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("app.log"), "ok\n").unwrap();
+
+        let paths = resolve_selected(&dir, &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert_eq!(names(&paths), vec!["app.log"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_subdirectory_is_not_followed() {
+        // 目录 symlink 可能是环（`loop -> .`），也可能是跑出目标根的跳板：一律不跟。
+        // 文件 symlink 仍按普通文件处理。
+        let dir = temp_dir("dir-target-symlink");
+        let real = dir.join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("a.log"), "a\n").unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("loop")).unwrap();
+        std::os::unix::fs::symlink(real.join("a.log"), dir.join("alias.log")).unwrap();
+
+        let paths = resolve_selected(&dir, &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert_eq!(names(&paths), vec!["alias.log", "a.log"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_symlink_inside_a_nested_directory_is_followed() {
+        // 递归只对**目录** symlink 说不；文件 symlink 仍是正常候选。
+        let dir = temp_dir("dir-nested-file-symlink");
+        let nested = dir.join("host").join("2026");
+        fs::create_dir_all(&nested).unwrap();
+        let real = dir.join("real-target.log");
+        fs::write(&real, "x\n").unwrap();
+        std::os::unix::fs::symlink(&real, nested.join("alias.log")).unwrap();
+
+        let paths = resolve_selected(&dir, &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert_eq!(names(&paths), vec!["alias.log", "real-target.log"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn non_text_files_in_nested_directories_are_filtered() {
+        // 递归出来的文件仍然要走发现阶段的过滤：`.gz` 不因为藏在子目录里就被收。
+        let dir = temp_dir("dir-nested-non-text");
+        let nested = dir.join("host").join("2026");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("app.log"), "x\n").unwrap();
+        fs::write(nested.join("app.log.gz"), [0x1f, 0x8b, 0x08, 0x00]).unwrap();
+
+        let paths = resolve_selected(&dir, &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert_eq!(names(&paths), vec!["app.log"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_nested_directory_does_not_fail_the_scan() {
+        use std::os::unix::fs::PermissionsExt;
+        // root 无视目录权限，这条断言在 root 下没有意义（CI 的 runner 不是 root）。
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = temp_dir("dir-unreadable");
+        let blocked = dir.join("blocked");
+        fs::create_dir_all(&blocked).unwrap();
+        fs::write(blocked.join("secret.log"), "x\n").unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        let open = dir.join("open");
+        fs::create_dir_all(&open).unwrap();
+        fs::write(open.join("app.log"), "ok\n").unwrap();
+
+        // 一个读不了的子目录不能拖垮整个目标，其他子目录照常采。
+        let paths = resolve_selected(&dir, &[], &no_filters(), 512)
+            .await
+            .expect("unreadable subdir must not fail the scan");
+        assert_eq!(names(&paths), vec!["app.log"]);
+
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_scan_stops_at_the_entry_budget_and_reports_it() {
+        let dir = temp_dir("dir-budget");
+        for index in 0..5 {
+            fs::write(dir.join(format!("{index}.log")), "x\n").unwrap();
+        }
+        let filters = no_filters();
+        let gate = SelectionGate::new(&[], &[], &filters).unwrap();
+        let mut out = BTreeSet::new();
+        let mut stats = DirWalkStats::default();
+        // 只给 2 个目录项的预算：必须停下来，并且报“确实被截断”。
+        walk_dir(&dir, 0, 512, 2, &mut stats, &mut out, &gate)
+            .await
+            .unwrap();
+
+        assert_eq!(stats.visited, 2);
+        assert!(stats.budget_exhausted, "还有条目没访问：必须标成预算耗尽");
+        assert_eq!(out.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_subdirectory_at_the_depth_cap_is_counted_as_pruned() {
+        let dir = temp_dir("dir-depth-pruned");
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("x.log"), "x\n").unwrap();
+        let filters = no_filters();
+        let gate = SelectionGate::new(&[], &[], &filters).unwrap();
+        let mut out = BTreeSet::new();
+        let mut stats = DirWalkStats::default();
+        // 从“已经处在第 8 层”的位置再下探：`sub` 必须被剪掉并计数。
+        walk_dir(
+            &dir,
+            DEFAULT_MAX_DIR_DEPTH,
+            512,
+            512,
+            &mut stats,
+            &mut out,
+            &gate,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stats.depth_pruned, 1);
+        assert_eq!(stats.first_depth_pruned.as_deref(), Some(sub.as_path()));
+        assert!(out.is_empty(), "被剪掉的子树里的文件不能进集合");
         let _ = fs::remove_dir_all(&dir);
     }
 

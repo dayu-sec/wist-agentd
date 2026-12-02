@@ -250,7 +250,8 @@ LogFileInputSection {
   采集目标：**绝对路径**。三种形态行为不同（见 [`./log-file-input-spec.md`](./log-file-input-spec.md) §2.1）：
   - 显式单文件（`/var/log/auth.log`）→ 单文件读取器，行为与 W1 前一致；
   - 单层 glob（`/var/log/containers/*.log`）→ 文件族读取器（`*` 不跨目录，`**` 被拒）；
-  - 目录（`/var/log/postgresql`）→ 文件族读取器（目录下**直接子文件**）。
+  - 目录（`/var/log/postgresql`）→ 文件族读取器（目录下**有界递归**：子目录按层下探，
+    深度上限 8；不跟随目录 symlink）。
   相对路径相对 `paths.root_dir` 解析（`src/config/config_runtime_support.rs:292-301`）
 - `startup_position?`
   首次观测该文件（尚无 checkpoint）时的起点，省略时默认 **`tail`**：

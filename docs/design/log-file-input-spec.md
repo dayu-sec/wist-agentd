@@ -78,17 +78,21 @@
 |---|---|---|
 | `/var/log/auth.log` | 显式单文件 | `FileInputProcessor`（**行为与 W1 前逐字不变**）|
 | `/var/log/containers/*.log` | 单层 glob | `FileFamilyProcessor` |
-| `/var/log/postgresql`（目录）| 目录 = 直接子文件 | `FileFamilyProcessor` |
+| `/var/log/postgresql`（目录）| 目录 = **有界递归**（子目录按层下探）| `FileFamilyProcessor` |
 
 **支持**（`src/telemetry/logs/files/glob_match.rs`）：
 
 - 只支持**绝对路径**；`~` 不展开。
 - `*` / `?` / `[` 是元字符，**`*` 不跨目录**（`literal_separator(true)`）。
-- `**` **被拒**：递归展开既没实现也给不出上限。工作参数/目录装载期由
-  `wist-contracts::work::is_file_target` 拦住；本机配置由 `unsupported_target()`
-  报成「目标形态不支持」；万一绕过两层，文件族解析也返回 `InvalidInput`。
-- 目录目标 = 该目录下**直接子文件**（不递归）；最终文件判定**跟随 symlink**
-  （`/var/log/containers/*.log` 就是 symlink）。
+- `**` **仍被拒**：目录目标已经提供有界的递归（见下条），glob 侧不需要任意深度展开；
+  工作参数/目录装载期由 `wist_contracts::work::is_file_target` 拦住；本机配置由
+  `unsupported_target()` 报成「目标形态不支持」；万一绕过两层，文件族解析也返回 `InvalidInput`。
+- 目录目标 = 该目录下**有界递归**：按 `host/YYYY/MM/DD/access.log` 这种现场形状下探子目录，
+  深度上限 8 层（`DEFAULT_MAX_DIR_DEPTH`；**超过会打 warn 并给出一个被剪目录的例子**，
+  不让“9 层那个目录为什么没采”变成只能读代码才能回答）。边界：**不跟随目录 symlink**
+  （防环 / 防跑出根），文件 symlink 照旧跟随；命中硬黑名单的目录整棵剪掉；单次扫描最多访问
+  `DEFAULT_MAX_SCAN_ENTRIES`（5 万）个目录项，超出同样打 warn（否则每 15s 的遍历会被
+  一个塞满 `.gz` 的目录拖成无底洞）。
 - `exclude_globs`（绝对路径 glob，按**展开后的完整路径**匹配）从匹配集里剔掉来源。
   排除只影响**新发现**：已经在跟踪的文件会把剩下的尾巴读完再释放（改排除项不等于丢数据）。
 - `suffixes`（字面后缀，如 `log` / `.txt`）：只收文件名命中后缀的普通文件。它是**加法**
@@ -99,8 +103,9 @@
   采哪个目录、目录里哪些算日志是策展结论，入口只有网关
   （`/api/v1/admin/agents/{id}/custom-log-sources`）。本机配置里写 `suffixes` 会被
   `deny_unknown_fields` 当场拒掉。
-- **非普通文件永不采**：子目录、FIFO、socket、指向目录的 symlink、断链 symlink 一律跳过
-  （跟随 symlink 到**普通文件**才算）。与后缀无关，这是目录采集的固定语义。
+- **非普通文件永不采**：FIFO、socket、指向目录的 symlink、断链 symlink 一律跳过；
+  文件 symlink 跟随到**普通文件**才算（glob 里的 `/var/log/containers/*.log` 就是 symlink）。
+  与后缀无关，这是目录采集的固定语义。
 - **非文本文件自动过滤**：按扩展名（`.gz` / `.tar` / `.zip` / `.pcap` / `.sqlite` / 可执行与媒体等）
   在**发现阶段**就跳过；读取前再按**首字节**兜底（NUL / gzip / ELF / zip 等魔数，
   包括不带后缀的 `core` 与被当成 `.log` 的压缩轮转）。两个轮转文件 `.log.1` / `.log.2`
@@ -178,6 +183,10 @@ macOS 时间戳更细所以容易漏掉）。水位与待判文件的 `mtime` �
 **保护与分页**：`max_files`（默认 512，跟踪上限）、`max_new_files`（默认 32/轮，
 新发现上限）、`rescan_interval_ms`（默认 15s，目录重扫与 3s tick 解耦）。
 按 30 天过滤后，`max_new_files` 只用于**纳管节奏**（真正的历史存量已被 mtime 排除在外）。
+
+> 发现阶段的上限（`max_paths` / 目录项预算）**先于** 30 天 `mtime` 过滤生效：树特别大时，
+> 可能有一批文件根本没被发现（不是被 30 天规则跳过）。看到“目录里很多文件、`historical` 却是 0”
+> 时，先看日志里有没有深度 / 预算 warn，或把采集目录收窄（按站点拆来源）。
 单轮预算（行 / 字节）**跨文件递减**；预算耗尽时后面的文件留到下一轮，
 且**不落 offset=0 的 checkpoint**（那会把内容当成“已读过”永久跳过）——
 除非轮转 / 截断已确定起点就是 0。

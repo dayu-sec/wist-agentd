@@ -806,12 +806,18 @@ fn no_match_is_not_an_error() {
 }
 
 #[test]
-fn a_directory_target_reads_direct_files() {
+fn a_directory_target_reads_nested_files() {
+    // 目录目标递归：`host/YYYY/MM/DD/*.log` 这种现场形状要能整棵采到。
     let root = temp_dir("family-dir");
     fs::create_dir_all(root.join("state")).expect("create state");
-    fs::create_dir_all(root.join("nested")).expect("create nested");
+    let nested = root
+        .join("api.example.com")
+        .join("2026")
+        .join("12")
+        .join("02");
+    fs::create_dir_all(&nested).expect("create nested");
     fs::write(root.join("a.log"), "a\n").expect("write a");
-    fs::write(root.join("nested").join("b.log"), "b\n").expect("write b");
+    fs::write(nested.join("b.log"), "b\n").expect("write b");
     let output = output_path(&root);
 
     let mut cfg = family_config(&root, &root);
@@ -819,14 +825,18 @@ fn a_directory_target_reads_direct_files() {
     let mut processor = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
     let outcome = processor.process_once().expect("process");
 
-    assert_eq!(outcome.records_processed, 1);
-    assert_eq!(read_output_records(&output)[0].body, "a\n");
+    assert_eq!(outcome.records_processed, 2);
+    let bodies: Vec<String> = read_output_records(&output)
+        .into_iter()
+        .map(|record| record.body)
+        .collect();
+    assert_eq!(bodies, vec!["a\n".to_string(), "b\n".to_string()]);
 }
 
 #[test]
 fn a_directory_target_with_suffixes_reads_only_matching_regular_files() {
     // 自定义采集目录（`/data/logs/myproj` 那种）：目录里混着非日志文件与子目录，
-    // 只采命中后缀的**普通文件**；子目录 / FIFO / 断链一律不采、也不报错。
+    // 递归后只采命中后缀的**普通文件**；FIFO / 断链一律不采、也不报错。
     let root = temp_dir("family-dir-suffixes");
     fs::create_dir_all(root.join("state")).expect("create state");
     fs::create_dir_all(root.join("archive")).expect("create archive");
@@ -852,17 +862,100 @@ fn a_directory_target_with_suffixes_reads_only_matching_regular_files() {
     let mut processor = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
     let outcome = processor.process_once().expect("process");
 
-    // 只有 `app.log`：`worker.LOG` 大小写不命中，`app.log.1` 不是完整后缀，
-    // 子目录 / FIFO / 断链都不是普通文件。
-    assert_eq!(outcome.records_processed, 1);
-    assert_eq!(read_output_records(&output)[0].body, "app\n");
-    // checkpoint 里也只该有它：后缀剔掉的不管是不是普通文件，都不进跟踪集。
+    // `app.log` 与子目录里的 `archive/old.log`；`worker.LOG` 大小写不命中，
+    // `app.log.1` 不是完整后缀，FIFO / 断链都不是普通文件。
+    assert_eq!(outcome.records_processed, 2);
+    let bodies: Vec<String> = read_output_records(&output)
+        .into_iter()
+        .map(|record| record.body)
+        .collect();
+    assert_eq!(bodies, vec!["app\n".to_string(), "old\n".to_string()]);
+    // checkpoint 里也只该有这两条：后缀剔掉的不管是不是普通文件，都不进跟踪集。
     let tracked: Vec<String> = read_state(&root)
         .files
         .iter()
         .map(|entry| entry.path.clone())
         .collect();
-    assert_eq!(tracked, vec![root.join("app.log").display().to_string()]);
+    assert_eq!(
+        tracked,
+        vec![
+            root.join("app.log").display().to_string(),
+            root.join("archive").join("old.log").display().to_string(),
+        ]
+    );
+}
+
+/// 递归出来的文件走同一条 30 天规则：旧的跳过并计入 `historical`，近的 tail。
+#[test]
+fn nested_historical_files_are_skipped_and_counted() {
+    let root = temp_dir("family-nested-historical");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let data = root.join("data");
+    let old_dir = data.join("host-a").join("2026").join("01").join("01");
+    let recent_dir = data.join("host-b").join("2026").join("12").join("02");
+    fs::create_dir_all(&old_dir).expect("create old dir");
+    fs::create_dir_all(&recent_dir).expect("create recent dir");
+    let old = old_dir.join("access.log");
+    let recent = recent_dir.join("access.log");
+    fs::write(&old, "old\n").expect("write old");
+    fs::write(&recent, "recent\n").expect("write recent");
+    set_mtime_days_ago(&old, 40);
+    set_mtime_days_ago(&recent, 1);
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &data);
+    cfg.startup_position = StartupPosition::Tail;
+    let outcome = FileFamilyProcessor::new(cfg, FileRecordSink::new(output))
+        .process_once()
+        .expect("process");
+
+    assert_eq!(outcome.records_processed, 0, "首扫 tail 不读存量");
+    assert_eq!(
+        outcome.selection_historical, 1,
+        "40 天前的嵌套文件必须计入 historical"
+    );
+    let tracked: Vec<String> = read_state(&root)
+        .files
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    assert_eq!(tracked, vec![recent.display().to_string()]);
+}
+
+/// 首扫之后在同一日期目录里新出现的文件 → 首扫后新文件 → 从 head 读。
+#[test]
+fn a_new_file_in_a_nested_directory_is_read_from_head() {
+    let root = temp_dir("family-nested-new");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let data = root.join("data");
+    let day_dir = data
+        .join("api.example.com")
+        .join("2026")
+        .join("12")
+        .join("02");
+    fs::create_dir_all(&day_dir).expect("create day dir");
+    let first = day_dir.join("access_15.log");
+    fs::write(&first, "old\n").expect("write first");
+    // 拉开 mtime：避免两个写入落在同一个粗粒度 tick（见首扫水位用例）。
+    set_mtime_days_ago(&first, 1);
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &data);
+    cfg.startup_position = StartupPosition::Tail;
+    let mut first_run = FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+    assert_eq!(
+        first_run.process_once().expect("first").records_processed,
+        0
+    );
+
+    // 回归现场的关键路径：同一天里轮转出来的新文件，必须能发现并从 head 读。
+    fs::write(day_dir.join("access_16.log"), "new\n").expect("write new");
+    let mut second_run = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    assert_eq!(
+        second_run.process_once().expect("second").records_processed,
+        1
+    );
+    assert_eq!(read_output_records(&output)[0].body, "new\n");
 }
 
 #[test]
