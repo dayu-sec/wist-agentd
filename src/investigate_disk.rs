@@ -104,6 +104,8 @@ pub(crate) struct FsUsage {
     pub mount: String,
     pub device: String,
     pub file_system: String,
+    /// 介质类型（闭集）：`ssd` / `hdd` / `unknown`（与指标 label 同一取值）。
+    pub disk_kind: &'static str,
     pub total: u64,
     pub available: u64,
     pub used: u64,
@@ -188,9 +190,14 @@ fn filesystem_finding(filesystems: &[FsUsage]) -> Finding {
             human_bytes(fs.total),
             human_bytes(fs.available)
         );
-        // 设备与类型同列：现场经常是「/data 满了」但真正要扩的是另一块盘。
-        if !fs.file_system.is_empty() || !fs.device.is_empty() {
-            note.push_str(&format!("；[{} {}]", fs.file_system, fs.device));
+        // 设备、文件系统类型与介质同列：现场经常是「/data 满了」但真正要扩的是另一块盘，
+        // 而 SSD/HDD 决定的是「能不能靠替换介质扩容/降本」。
+        let details: Vec<&str> = [fs.file_system.as_str(), fs.device.as_str(), fs.disk_kind]
+            .into_iter()
+            .filter(|part| !part.is_empty() && *part != "unknown")
+            .collect();
+        if !details.is_empty() {
+            note.push_str(&format!("；[{}]", details.join(" ")));
         }
         if let Some(inodes) = fs.inodes {
             note.push_str(&format!(
@@ -970,6 +977,7 @@ fn local_filesystems() -> Vec<FsUsage> {
                 mount: fs.mount,
                 device: fs.device,
                 file_system: fs.file_system,
+                disk_kind: fs.disk_kind,
                 total: fs.total_space,
                 available,
                 used,
@@ -1823,6 +1831,7 @@ mod tests {
             mount: mount.to_string(),
             device: "/dev/x".to_string(),
             file_system: "ext4".to_string(),
+            disk_kind: "ssd",
             total,
             available,
             used,
@@ -2105,6 +2114,17 @@ mod tests {
         assert_eq!(finding.rows[0].label, "/logs");
         assert!(finding.detail.contains("/logs"), "{}", finding.detail);
         assert!(finding.hint.is_some());
+    }
+
+    /// 每行必须说清「这块盘是什么」：设备名与介质类型，否则“/data 满了”
+    /// 仍然回答不了“该扩哪块盘 / 是不是 SSD”。
+    #[test]
+    fn the_filesystem_note_says_which_disk_it_is() {
+        let finding = filesystem_finding(&[fs_usage("/data", 100, 10)]);
+        let note = &finding.rows[0].note;
+        assert!(note.contains("/dev/x"), "{note}");
+        assert!(note.contains("ssd"), "{note}");
+        assert!(note.contains("ext4"), "{note}");
     }
 
     /// 递归累计 + 下钻：一级目录“都不大”但深层目录占大头时，要能直接指出那条路径。

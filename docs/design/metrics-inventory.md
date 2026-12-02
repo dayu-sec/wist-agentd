@@ -6,7 +6,8 @@
 > 与 `wist-metrics` 的 `METRIC_SPECS`（含 Kafka / MySQL / PG / Doris）。本文是**运行态快照**，
 > 新增或改名时请同步这三处，避免文档与注册表漂移。
 >
-> 对应版本：`wist-agentd 0.31.1-alpha` / `wist-metrics 0.18.0`。
+> 对应版本：`wist-agentd 0.49.2-alpha` + **未发布**的主机指标改动（磁盘 IOPS / 互联网出入流量 /
+> 文件系统 `device`+`disk_kind`）；`wist-metrics 0.22.1` + 未发布的同名注册项与 `disk_kind` label。
 
 ## 1. 采集与上送
 
@@ -111,9 +112,26 @@ IOPS 是**采集端按 60s 固定窗口**从 `system_disk_{reads,writes}_total` 
 | `system_filesystem_available_bytes` | gauge_i64 | By | `mountpoint`,`fstype` |
 | `system_filesystem_inodes` | gauge_i64 | 1 | `mountpoint`,`fstype` |
 | `system_filesystem_inodes_free` | gauge_i64 | 1 | `mountpoint`,`fstype` |
+| `system_filesystem_info` | gauge_i64 | 1 | `mountpoint`,`fstype`,`device`,`disk_kind` |
 
 网络 / 伪文件系统（`nfs` / `fuse*` / `proc` / `sysfs` / `cgroup*` 等）被过滤，不进序列；inode 数拿不到时
 只缺这两条，不补 0。
+
+**容器 / K8s 内部挂载也不进序列**：`/var/lib/kubelet/**`（CSI globalmount、pod 卷 bind mount）、
+`/var/lib/containerd/**`、`/var/lib/docker/**`、`/var/lib/containers/**`（podman / CRI-O）、
+`/var/lib/rancher/**`（k3s / RKE2）、`/var/snap/microk8s/**`。它们随 Pod / 卷增长（路径带 UUID，
+label 基数不可控）、容量由存储系统管理，不是宿主机文件系统；混进来会让 `host.disk.data.*`
+把网络存储算成数据盘，一个卷满载还会触发主机盘告警。恰好挂在这些目录**本身**的数据盘仍保留。
+（按默认路径前缀匹配：kubelet 自定义 `--root-dir` 或非标准运行时目录不在表内，需要时补前缀。）
+
+`system_filesystem_info` 是**每挂载点一条 1 值序列**，回答「这块盘是什么」：
+
+- `device`：挂载源（Linux 如 `/dev/sda1`、`/dev/mapper/vg-lv`；与块 I/O 的整盘 `device`
+  不是同一粒度，不要混用做 join，按 `mountpoint` 关联）；
+- `disk_kind`：介质类型 `ssd` / `hdd` / `unknown`（只看旋转介质，bus 类型看 `device` 名字；
+  判不出就是 `unknown`，不猜）；
+- 容量 / inode 测量序列**不**带这两个 label（避免断历史、避免与 I/O 维度重复）；
+- 同一个挂载点取不到 `fstype` / `device` 时省略对应 label（与容量序列同口径）。
 
 ### 2.7 身份与运行时长
 

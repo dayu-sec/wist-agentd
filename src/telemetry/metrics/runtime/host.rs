@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use std::time::Instant;
 
-use sysinfo::{Disks, System};
+use sysinfo::{DiskKind, Disks, System};
 use wist_contracts::discovery::StringKeyValue;
 
 use super::super::cpu;
@@ -342,8 +342,9 @@ pub(super) fn collect_linux_disk_usage(disks: &Disks, facts: &mut Vec<StringKeyV
 /// 是否计入 Linux「数据盘」。
 ///
 /// `sysinfo::Disks` 已经过滤掉 proc/sys/devtmpfs/tmpfs/NFS 等虚拟或网络挂载；
-/// 这里再排除根（系统盘）、引导分区、运行期目录与容器叠加层，避免把系统自身
-/// 或临时文件系统误算成数据盘。
+/// 这里再排除根（系统盘）、引导分区、运行期目录、容器叠加层，以及容器 / K8s 的
+/// 内部卷（`/var/lib/kubelet/**` 等，见 [`is_container_storage_mount_point`]），
+/// 避免把系统自身、临时文件系统或编排层卷误算成数据盘。
 pub(super) fn is_linux_data_mount(disk: &sysinfo::Disk) -> bool {
     is_linux_data_mount_point(
         &disk.mount_point().to_string_lossy(),
@@ -352,11 +353,44 @@ pub(super) fn is_linux_data_mount(disk: &sysinfo::Disk) -> bool {
     )
 }
 
+/// 容器 / Kubernetes 运行时的**内部**挂载点根目录。
+///
+/// 这些路径下挂的是编排层自己的卷（CSI globalmount、pod 卷 bind mount、运行时快照目录）：
+/// - 数量随 Pod / 卷增长，路径里带 UUID → label 基数不可控；
+/// - 容量由存储系统（Ceph / 云盘 / 宿主 PV）管理，不属于宿主机盘；
+/// - 不进 `host.disk.data.*`，否则网络存储会被算成“数据盘”，一个卷满载还会触发主机盘告警。
+///
+/// 只排除**子路径**：挂载点恰好等于根目录（真的把一块盘挂在 `/var/lib/kubelet` 或
+/// `/var/lib/docker`）仍然保留。
+///
+/// 局限：按**默认路径前缀**匹配。kubelet 自定义 `--root-dir`、或非标准运行时存储目录
+/// 不在表内，需要时补前缀（不按设备类型猜，iSCSI / local PV 与本地盘无法区分）。
+const CONTAINER_STORAGE_ROOTS: &[&str] = &[
+    "/var/lib/kubelet",
+    "/var/lib/containerd",
+    "/var/lib/docker",
+    "/var/lib/containers", // podman / CRI-O
+    "/var/lib/rancher",    // k3s / RKE2
+    "/var/snap/microk8s",  // microk8s
+];
+
+/// 宿主机文件系统 / 数据盘过滤：容器与 K8s 内部挂载点不算。
+pub(super) fn is_container_storage_mount_point(mount: &str) -> bool {
+    CONTAINER_STORAGE_ROOTS.iter().any(|root| {
+        mount
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 pub(super) fn is_linux_data_mount_point(mount: &str, file_system: &str, total_space: u64) -> bool {
     if total_space == 0 || mount == "/" {
         return false;
     }
     if mount == "/boot" || mount.starts_with("/boot/") {
+        return false;
+    }
+    if is_container_storage_mount_point(mount) {
         return false;
     }
     if mount == "/run"
@@ -417,6 +451,32 @@ pub(super) fn collect_host_filesystem_usage(disks: &Disks, facts: &mut Vec<Metri
             filesystem.total_space,
             filesystem.available_space,
         ));
+        // 挂载点的「这块盘是什么」单独一条 info，容量 / inode 序列不重复这些维度。
+        facts.push(filesystem_info_fact(&filesystem));
+    }
+}
+
+/// 文件系统身份：一条 1 值序列，回答「这个挂载点是哪块盘、什么介质」。
+///
+/// 不把这些字段加到容量 / inode 序列上：那会改已发布序列的 label 集（断历史），
+/// 而且 `device` 在磁盘 I/O 上已经是另一个口径（`/proc/diskstats` 的整盘名）。
+/// 读取侧用 `* on(mountpoint) group_left(device, disk_kind) system_filesystem_info` 关联。
+pub(super) fn filesystem_info_fact(filesystem: &LocalFilesystem) -> MetricsLabeledFact {
+    let mut labels = vec![StringKeyValue::new("mountpoint", filesystem.mount.clone())];
+    if !filesystem.file_system.is_empty() {
+        labels.push(StringKeyValue::new(
+            "fstype",
+            filesystem.file_system.clone(),
+        ));
+    }
+    if !filesystem.device.is_empty() {
+        labels.push(StringKeyValue::new("device", filesystem.device.clone()));
+    }
+    labels.push(StringKeyValue::new("disk_kind", filesystem.disk_kind));
+    MetricsLabeledFact {
+        key: "host.filesystem.info".to_string(),
+        value: "1".to_string(),
+        labels,
     }
 }
 
@@ -426,6 +486,8 @@ pub(crate) struct LocalFilesystem {
     pub mount: String,
     pub device: String,
     pub file_system: String,
+    /// 介质类型（闭集）：`ssd` / `hdd` / `unknown`。
+    pub disk_kind: &'static str,
     pub total_space: u64,
     pub available_space: u64,
 }
@@ -482,8 +544,21 @@ pub(super) fn local_filesystem(disk: &sysinfo::Disk) -> LocalFilesystem {
         mount: disk.mount_point().to_string_lossy().to_string(),
         device: disk.name().to_string_lossy().to_string(),
         file_system: disk.file_system().to_string_lossy().to_string(),
+        disk_kind: disk_kind_label(disk.kind()),
         total_space: disk.total_space(),
         available_space: disk.available_space(),
+    }
+}
+
+/// 磁盘介质类型 → 线上 label 取值（闭集）。
+///
+/// 只区分旋转介质（HDD）与非旋转介质（SSD）；`Unknown` 不猜。bus 类型（nvme/sata）
+/// 由 `device` 名字体现，不混进介质类型。
+pub(super) fn disk_kind_label(kind: DiskKind) -> &'static str {
+    match kind {
+        DiskKind::HDD => "hdd",
+        DiskKind::SSD => "ssd",
+        DiskKind::Unknown(_) => "unknown",
     }
 }
 
@@ -521,6 +596,9 @@ pub(super) fn is_linux_filesystem_mount_point(
         return false;
     }
     if mount == "/boot" || mount.starts_with("/boot/") {
+        return false;
+    }
+    if is_container_storage_mount_point(mount) {
         return false;
     }
     if mount == "/run"
@@ -1487,5 +1565,60 @@ mod tests {
         );
         // 没有任何已观测窗口时不能变成「0 字节」：空快照就应当没有事实。
         assert!(super::internet_traffic_facts(&[]).is_empty());
+    }
+
+    fn local_filesystem(kind: &'static str) -> super::LocalFilesystem {
+        super::LocalFilesystem {
+            mount: "/data".to_string(),
+            device: "/dev/nvme0n1p1".to_string(),
+            file_system: "xfs".to_string(),
+            disk_kind: kind,
+            total_space: 100,
+            available_space: 40,
+        }
+    }
+
+    #[test]
+    fn filesystem_info_carries_device_and_disk_kind() {
+        let fact = super::filesystem_info_fact(&local_filesystem("ssd"));
+        assert_eq!(fact.key, "host.filesystem.info");
+        assert_eq!(fact.value, "1");
+        let label = |key: &str| {
+            fact.labels
+                .iter()
+                .find(|label| label.key == key)
+                .map(|label| label.value.as_str())
+        };
+        assert_eq!(label("mountpoint"), Some("/data"));
+        assert_eq!(label("fstype"), Some("xfs"));
+        assert_eq!(label("device"), Some("/dev/nvme0n1p1"));
+        assert_eq!(label("disk_kind"), Some("ssd"));
+    }
+
+    #[test]
+    fn filesystem_info_skips_empty_fstype_and_device() {
+        let mut filesystem = local_filesystem("hdd");
+        filesystem.file_system.clear();
+        filesystem.device.clear();
+        let fact = super::filesystem_info_fact(&filesystem);
+        assert!(
+            fact.labels
+                .iter()
+                .all(|label| label.key != "fstype" && label.key != "device")
+        );
+        // 介质类型是必填项（`unknown` 也是合法值，不省略）。
+        assert!(
+            fact.labels
+                .iter()
+                .any(|label| label.key == "disk_kind" && label.value == "hdd")
+        );
+    }
+
+    #[test]
+    fn disk_kind_maps_to_the_closed_label_set() {
+        use sysinfo::DiskKind;
+        assert_eq!(super::disk_kind_label(DiskKind::SSD), "ssd");
+        assert_eq!(super::disk_kind_label(DiskKind::HDD), "hdd");
+        assert_eq!(super::disk_kind_label(DiskKind::Unknown(0)), "unknown");
     }
 }

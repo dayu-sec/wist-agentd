@@ -1227,6 +1227,30 @@ mod tests {
             "usage should be 0..=1, got {usage}"
         );
 
+        // 同一挂载点还要有一条身份序列：设备 + 介质类型（判不出就是 unknown）。
+        let info = collected
+            .labeled_facts
+            .iter()
+            .find(|fact| {
+                fact.key == "host.filesystem.info"
+                    && fact
+                        .labels
+                        .iter()
+                        .any(|label| label.key == "mountpoint" && label.value == mountpoint.value)
+            })
+            .expect("host.filesystem.info for the same mountpoint");
+        assert_eq!(info.value, "1");
+        let kind = info
+            .labels
+            .iter()
+            .find(|label| label.key == "disk_kind")
+            .expect("disk_kind label");
+        assert!(
+            matches!(kind.value.as_str(), "ssd" | "hdd" | "unknown"),
+            "disk_kind 必须是闭集取值，实际 {}",
+            kind.value
+        );
+
         #[cfg(target_os = "linux")]
         assert!(
             collected
@@ -1460,6 +1484,7 @@ mod tests {
 
         assert!(is_data("/data", "ext4", 100));
         assert!(is_data("/home", "xfs", 100));
+        // 恰好挂在运行时根目录上的盘是真实数据盘，保留。
         assert!(is_data("/var/lib/docker", "ext4", 100));
 
         assert!(!is_data("/", "ext4", 100));
@@ -1474,6 +1499,43 @@ mod tests {
         assert!(!is_data("/data", "ceph", 100));
         assert!(!is_data("/data", "tmpfs", 100));
         assert!(!is_data("/data", "ext4", 0));
+        // 编排层内部卷（CSI globalmount / pod 卷）不是宿主机数据盘。
+        assert!(!is_data(
+            "/var/lib/kubelet/plugins/kubernetes.io/csi/rook-ceph.rbd.csi.ceph.com/\
+             9ee13f3aa56d0a4ddd7718ebe2fb75f21a4271358f18bf6a28a2fb79bb7a4317/\
+             globalmount/0001-0009-rook-ceph-0000000000000002",
+            "ext4",
+            100
+        ));
+        assert!(!is_data(
+            "/var/lib/kubelet/pods/4f2a/volumes/kubernetes.io~csi/pvc-1/mount",
+            "xfs",
+            100
+        ));
+        assert!(!is_data(
+            "/var/lib/containerd/io.containerd.snapshotter.v1.blockfile/snapshots/1/fs",
+            "ext4",
+            100
+        ));
+    }
+
+    #[test]
+    fn container_storage_roots_only_exclude_their_subpaths() {
+        let inside = super::is_container_storage_mount_point;
+
+        assert!(inside(
+            "/var/lib/kubelet/plugins/kubernetes.io/csi/x/globalmount/vol"
+        ));
+        assert!(inside("/var/lib/docker/volumes/x/_data"));
+        assert!(inside("/var/lib/rancher/k3s/agent/containerd/x"));
+        assert!(inside("/var/snap/microk8s/common/var/lib/kubelet/x"));
+
+        // 恰好是根目录本身：真的把一块盘挂在这里，不能误杀。
+        assert!(!inside("/var/lib/kubelet"));
+        assert!(!inside("/var/lib/docker"));
+        // 前缀相近但不是一个目录，不能误杀。
+        assert!(!inside("/var/lib/kubelet-backup"));
+        assert!(!inside("/data"));
     }
 
     #[test]
@@ -1500,6 +1562,19 @@ mod tests {
         assert!(!include("/data", "lustre", 100));
         assert!(!include("/data", "virtiofs", 100));
         assert!(!include("/data", "ext4", 0));
+        // kubelet CSI globalmount / pod 卷是内部路径，不是宿主机文件系统。
+        assert!(!include(
+            "/var/lib/kubelet/plugins/kubernetes.io/csi/rook-ceph.rbd.csi.ceph.com/\
+             9ee13f3aa56d0a4ddd7718ebe2fb75f21a4271358f18bf6a28a2fb79bb7a4317/\
+             globalmount/0001-0009-rook-ceph-0000000000000002",
+            "ext4",
+            100
+        ));
+        assert!(!include(
+            "/var/lib/kubelet/pods/4f2a/volumes/kubernetes.io~csi/pvc-1/mount",
+            "xfs",
+            100
+        ));
     }
 
     #[test]

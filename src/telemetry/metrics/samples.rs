@@ -92,6 +92,9 @@ pub struct VmMetricLabels {
     pub fstype: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// 磁盘介质类型（`system_filesystem_info`）：`ssd` / `hdd` / `unknown`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -159,6 +162,7 @@ pub fn build_vm_metric_lines_with(
                     mountpoint: label_value(&sample.labels, label::MOUNTPOINT).map(str::to_string),
                     fstype: label_value(&sample.labels, label::FSTYPE).map(str::to_string),
                     device: label_value(&sample.labels, label::DEVICE).map(str::to_string),
+                    disk_kind: label_value(&sample.labels, label::DISK_KIND).map(str::to_string),
                     cpu: label_value(&sample.labels, label::CPU).map(str::to_string),
                     mode: label_value(&sample.labels, label::MODE).map(str::to_string),
                     state: label_value(&sample.labels, label::STATE).map(str::to_string),

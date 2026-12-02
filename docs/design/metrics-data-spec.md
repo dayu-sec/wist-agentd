@@ -123,7 +123,8 @@ snake_case，闭集（§3 给出值域与准入规则）。**不得**出现 `_re
 | `mode` | 按需 | `user` / `system` / `idle` / `iowait` / `nice` / `irq` / `softirq` / `steal` | CPU 时间分类 | node_exporter |
 | `target_kind` | 按需 | `host` / `process` / `container` | 计数类指标的统计对象 | 自造（主流无对应，值域闭集） |
 | `outcome` | 按需 | `succeeded` / `partial` / `failed` / `dropped` | 采集结果 | 自造（主流无对应，值域闭集） |
-| `device` | 按需 | 内核设备名（如 `sda` / `nvme0n1`） | 块设备 I/O 维度 | node_exporter |
+| `device` | 按需 | 内核设备名（块 I/O：`sda` / `nvme0n1`）；文件系统挂载源（`/dev/sda1` / `/dev/mapper/vg-lv`） | 块设备 I/O 的整盘维度；文件系统身份里的挂载源 | node_exporter |
+| `disk_kind` | 按需 | `ssd` / `hdd` / `unknown` | 磁盘介质类型（只看**旋转介质**；bus 类型由 `device` 体现） | 自造（主流无对应，值域闭集） |
 | `host_name` | 按需 | 系统主机名；空则不写 | 机器可读名（**只**出现在 `system_host_info`） | OTel `host.name` |
 | `host_ip` | 按需 | 非回环 IPv4；取不到不写 | 机器主 IP（**只**出现在 `system_host_info`） | OTel `host.ip` |
 | `os` / `arch` | 按需 | `linux` / `darwin` / `x86_64` / `aarch64` … | 操作系统与 CPU 架构 | OTel `os.type` / `host.arch` |
@@ -397,7 +398,7 @@ process_state{state="running"} 1
 |---|---|---|
 | 进程/容器内存 | `*_memory_rss_bytes`（`By`） | 页数 × 页大小；`ps -o rss` 的 KiB × 1024 |
 | 进程状态 | `*_state{state}` 一热 | 状态字符 → 闭集枚举 |
-| 主机容量 | `system_filesystem_*{mountpoint,fstype}` | 只保留本地真实文件系统；虚拟/网络/临时挂载排除 |
+| 主机容量 | `system_filesystem_*{mountpoint,fstype}` | 只保留本地真实文件系统；虚拟/网络/临时挂载排除；**容器 / K8s 内部挂载**（`/var/lib/kubelet/**`、`/var/lib/containerd/**`、`/var/lib/docker/**`、`/var/lib/containers/**`、`/var/lib/rancher/**`、`/var/snap/microk8s/**`）也排除（恰好挂在这些目录本身的数据盘仍保留） |
 | 磁盘角色 | `system_disk_*{disk_role}` | 根文件系统 = `system`；其余本地块设备汇总 = `data`，同一设备的多挂载点只计一次 |
 | 块设备 I/O | `system_disk_{read,written}_bytes_total{device}` | Linux 读 `/proc/diskstats` 并过滤分区；macOS 的 IOKit 计数挂在整盘上，APFS 多卷共享同一组计数，必须按整盘 bsd 名去重后取一次（逐卷相加会按卷数放大） |
 | 主机主 IP | `system_host_info{host_ip}` | 只取**非回环 IPv4**：排除 IPv6 / 回环 / IPv4 自分配（`169.254/16`），剥掉 `/prefix`，按接口名排序取第一条（§7.7） |
@@ -585,6 +586,7 @@ process_state{state="running"} 1
 | `host.filesystem.available_bytes` | `system_filesystem_available_bytes` | gauge_i64 | By | — | `mountpoint`,`fstype` | `system.filesystem.usage`（state=free，近似） |
 | `host.filesystem.inodes` | `system_filesystem_inodes` | gauge_i64 | 1 | — | `mountpoint`,`fstype` | — |
 | `host.filesystem.inodes_free` | `system_filesystem_inodes_free` | gauge_i64 | 1 | — | `mountpoint`,`fstype` | — |
+| `host.filesystem.info` | `system_filesystem_info` | gauge_i64 | 1 | — | `mountpoint`,`fstype`,`device`,`disk_kind` | — |
 | `host.net.internet_receive_bytes` | `system_network_internet_receive_bytes_total` | counter_i64 | By | — | `device` | `system.network.io`（direction=receive） |
 | `host.net.internet_transmit_bytes` | `system_network_internet_transmit_bytes_total` | counter_i64 | By | — | `device` | `system.network.io`（direction=transmit） |
 | `host.info` | `system_host_info` | gauge_i64 | 1 | — | `host_name`,`host_ip`,`os`,`arch`,`kernel` | `host.name` / `host.ip` |
@@ -601,7 +603,9 @@ process_state{state="running"} 1
 - **内存**：`system_memory_usage_ratio` 与 `available` 同批采集，保证互不矛盾；swap 只报总量与剩余，使用率在查询层算。
 - **磁盘**：容量（total / available / usage）按挂载点表达，供 `mountpoint` 下钻；`device` 维度只承载 I/O 计数，不重复报容量；`disk_role` 保留为角色汇总的快速视图。
   IOPS 是上述累计计数的固定窗口便利值（§4.1）：Linux 从 `/proc/diskstats` 的读写操作数派生；macOS 拿不到操作数，**不出** IOPS。累计量始终可用 `rate()` 重算。
+  `disk_role=data` 只汇总宿主盘，**不包含**容器 / K8s 内部挂载（kubelet CSI globalmount、pod 卷、运行时快照目录）—— 它们随 Pod / 卷增长、由存储系统管理，混进来会让网络存储被算成数据盘，一个卷满载还会触发主机盘告警。
 - **inodes**：使用率在查询层派生 `1 - inodes_free / inodes`；inode 总数命名为 `system_filesystem_inodes`（**不带** `_total`，避免与计数器后缀混淆）。
+- **文件系统身份**：`system_filesystem_info{mountpoint,fstype,device,disk_kind}` 是一条 1 值序列，回答「这个挂载点是哪块盘、什么介质」。容量 / inode 测量序列**不**带 `device` / `disk_kind`（加 label 会断历史，且与 I/O 的整盘 `device` 粒度不同）；读取侧用 `* on(mountpoint) group_left(device, disk_kind) system_filesystem_info` 关联。`disk_kind ∈ {ssd,hdd,unknown}`：只判旋转介质（Linux `/sys/block/*/queue/rotational`；macOS 由 IOKit 判定），判不出就是 `unknown`，不猜。容器 / K8s 内部挂载（`/var/lib/kubelet/**` 等）**不采集**（§7.4）。
 - **网络**：只统计「**一端是公网**」的流量（与流采集的 `FlowScope::Internet` 同一口径，东西向不采）；按 `device`（**被观测网卡**：默认路由出口，多默认路由/ECMP 会有多张；首版不观测 vlan 子接口，记在父接口上；bond 记 bond 本身；不是主机全部网卡）拆序列，多网卡合计用 `sum by (agent)`。方向相对被观测网卡：`receive` = 进入，`transmit` = 离开。数据源是 60s 流窗口的 `bytes`（Σ `skb->len`，**L3 字节、不含 L2**，也不是线缆字节），且窗口要等 `FLUSH_LAG_WINDOWS = 2` 个窗口 settle 后才 flush —— 指标最多滞后约 2 分钟，查询用 `rate(...[5m])`（§9.1）。流采集没运行（无授权 / 内核不支持 / 权限不足）或还没有 settled 窗口时**没有序列**（不补 0）；**采集停止后也不再重发冻结值**（否则 `rate()` 会把「没在采」读成「0 带宽」）；网卡被热插拔后旧网卡的序列同样停止；进程重启计数器归零。统计范围是流采集支持的协议（**TCP / UDP / ICMP / ICMPv6**）；GRE / ESP 等其它 IP 协议不在 BPF 聚合里，不计入；BPF 聚合表淘汰（窗口 `truncated`）与迟到包（`late_dropped`）与记录同口径，会偏低或不计。生产口径固定为 `internet`；将来若开放 `FlowScope` 下发（`all` 含东西向），指标必须随 scope 改名或新增 `scope` label，**不得**在 `internet` 名下混入东西向流量。
 
   **与流记录的对账口径**：两者同源同口径——指标直接由同一批 `FlushedFlow.agg.bytes` 旁路累加

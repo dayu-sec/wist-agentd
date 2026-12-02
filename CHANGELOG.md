@@ -3,6 +3,54 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [未发布]
+
+### 新增（主机指标：磁盘读写 IOPS）
+
+- 注册 `system_disk_read_iops` / `system_disk_write_iops`（`gauge_f64`，单位 `1/s`，label `device`）：
+  采集端按**固定 60s 窗口**从 `system_disk_{reads,writes}_total` 求每秒操作数，给不写 PromQL 的
+  调用方一个现成值；累计量仍是权威源，查询层可用 `rate()` 重算（规范 §4.1，与
+  `system_cpu_usage_ratio` 同类的例外）。
+- Linux 从 `/proc/diskstats` 取读写操作数；macOS 的 `sysinfo` 只给累计字节、不给操作数，因此
+  **不出** IOPS（不拿字节数 / 块大小去猜）。
+- 不出值的边界：设备首轮、读写计数器回退（设备重启 / 计数重置）、设备消失期间、同一 tick 内
+  重复采集（窗口不足 1s）；窗口够长时 0 次操作是真实值，照常上报。
+- 文档：`docs/design/metrics-inventory.md` §2.4 / §2.8、`docs/design/metrics-data-spec.md` §4.1 / §10.1。
+
+### 新增（主机指标：互联网出入流量）
+
+- 注册 `system_network_internet_receive_bytes_total` / `system_network_internet_transmit_bytes_total`
+  （`counter_i64`，单位 `By`，label `device`）：由流采集的 60s 窗口 `bytes` 按
+  `(被观测网卡, 方向)` 旁路累加，与 FLOW 记录**同源同口径**（`FlowScope::Internet`：任意一端
+  是公网；L3 字节，∑ `skb->len`）。
+- `device` 是**被观测网卡**（默认路由出口，ECMP 可能同时有多张；vlan 子接口记父接口，bond 记
+  bond 本身），不是主机全部网卡；多网卡合计用 `sum by (agent)`。方向相对被观测网卡：
+  `receive` = 进入，`transmit` = 离开。
+- 窗口要 settle `FLUSH_LAG_WINDOWS = 2` 个窗口才 flush，指标最多滞后约 2 分钟，查询用
+  `rate(...[5m])`。
+- **没有窗口就没有序列**（未授权 / 内核不支持 / 权限不足 / 尚未 settle 都不补 0）；
+  **采集停止后也不再重发冻结值**（否则 `rate()` 会把「没在采」读成 0 带宽）。
+- 文档：`docs/design/metrics-inventory.md` §2.5、`docs/design/metrics-data-spec.md` §9.1 / §10.1、
+  `docs/design/host-flow-data-spec.md` §8.1（与流记录的对账口径）。
+
+### 新增（文件系统身份：`device` + `disk_kind`）
+
+- 新增 `system_filesystem_info{mountpoint,fstype,device,disk_kind}`（值恒为 1）：回答「这个挂载点
+  是哪块盘、什么介质」。容量 / inode 测量序列**不**加这两个 label（避免断历史、避免与块 I/O
+  的整盘 `device` 粒度混用），读取侧按 `mountpoint` 关联。
+- `disk_kind ∈ {ssd,hdd,unknown}`：取自 `sysinfo::DiskKind`，只判旋转介质（Linux 读
+  `/sys/block/*/queue/rotational`，macOS 由 IOKit 的 medium type 判定），判不出就是 `unknown`，
+  不猜；`device` 是挂载源（`/dev/sda1` / `/dev/mapper/vg-lv`）。
+- **容器 / K8s 内部挂载不再算宿主机文件系统**：`/var/lib/kubelet/**`（CSI globalmount、pod 卷
+  bind mount）、`/var/lib/containerd/**`、`/var/lib/docker/**`、`/var/lib/containers/**`（podman /
+  CRI-O）、`/var/lib/rancher/**`（k3s / RKE2）、`/var/snap/microk8s/**` 不进
+  `system_filesystem_*`，也不参与 `disk_role=data` 汇总与扫描根选择；恰好挂在这些目录**本身**的
+  数据盘仍保留。（按默认路径前缀匹配，kubelet 自定义 `--root-dir` 不在表内。）
+- `agentd investigate` 的 `disk.filesystems` 每行也带 `[fstype device 介质]`
+  （如 `[ext4 /dev/sda1 ssd]`）。
+- 文档：`docs/design/metrics-inventory.md` §2.6、`docs/design/metrics-data-spec.md` §3.2 / §7.4 /
+  §10.1、`docs/design/agentd-investigation.md`。
+
 ## [0.49.2-alpha] - 2026-12-02
 
 **修复目录采集不下探子目录：`host/YYYY/MM/DD/access.log` 这种分层布局一条文件都发现不了。**
