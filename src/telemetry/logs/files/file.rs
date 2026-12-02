@@ -872,9 +872,6 @@ where
                 .last_scan_ms
                 .is_none_or(|last| now_ms.saturating_sub(last) >= self.config.rescan_interval_ms);
         let selection = if should_scan {
-            // 首次扫描时间（epoch ms）：区分「首扫存量」与「首扫之后的新文件」。
-            // 只写一次，重启保留；状态丢失时会重新落一次。
-            runtime.log_state.first_scan_at.get_or_insert(now_ms);
             let selection = resolve_family_paths(
                 &self.config.source_path,
                 &self.config.exclude_globs,
@@ -885,6 +882,16 @@ where
                 self.config.max_files.saturating_mul(4).max(1024),
             )
             .await?;
+            // 首扫：落一次「首扫时刻」与「首扫水位」（现存文件里最新的 `mtime`）。
+            //
+            // 水位用**文件自己的时钟**当基准，而不是墙钟毫秒：Linux 的 `mtime` 由粗粒度
+            // 时钟按 tick（常见 1–10ms）刷新，和墙钟有偏差。用墙钟比，首扫之后立刻创建的
+            // 文件会看起来比扫描时间还早，被误判成存量 tail 掉（新文件内容整段丢）。
+            if runtime.log_state.first_scan_at.is_none() {
+                runtime.log_state.first_scan_at = Some(now_ms);
+                runtime.log_state.first_scan_watermark_ms =
+                    newest_mtime_ms(&selection.selected).await;
+            }
             // 只在**扫描成功**后推进时钟：扫描失败（目录不可读）时每轮都重试，
             // 否则错误只每 15s 报一次，中间那些 tick 看着「一切正常」。
             runtime.log_state.last_scan_ms = Some(now_ms);
@@ -893,6 +900,7 @@ where
             FamilySelection::none()
         };
         let first_scan_at = runtime.log_state.first_scan_at;
+        let first_scan_watermark_ms = runtime.log_state.first_scan_watermark_ms;
         let matched = &selection.selected;
         let deselected = &selection.deselected;
         // 选择层的自观测（只在真扫了的那一轮取值）：被 filters 剔了多少、
@@ -956,6 +964,7 @@ where
                 self.config.startup_position,
                 mtime_ms,
                 first_scan_at,
+                first_scan_watermark_ms,
                 now_ms,
             ) else {
                 historical_skipped += 1;
@@ -1483,16 +1492,25 @@ async fn still_skippable(display: &Path, entry: &TrackedFileCheckpoint) -> bool 
 
 /// 一个**未跟踪**文件的纳管位置；`None` = 不采（首扫存量里超过 30 天没更新的历史文件）。
 ///
-/// - `mtime > first_scan_at` → 首扫之后才出现 → 无论 mtime 多老都 `head`（读全过程）；
+/// - `mtime` 晚于**首扫水位**（首扫时现存文件里最新的 `mtime`）→ 首扫之后才出现
+///   → 无论 mtime 多老都 `head`（读全过程）；首扫时目录为空（没有水位）→ 都算新文件；
 /// - 否则（首扫存量 / 读不到 mtime）→ 超过 30 天不采，否则 `configured`（默认 `tail`）。
+///
+/// 水位和待判文件的 `mtime` 都来自文件系统自己的时钟，所以不存在“墙钟 vs 粗粒度
+/// mtime”的偏差 —— 这是不用 `first_scan_at` 直接比 `mtime` 的原因（见 `collect_family_batch`）。
 fn new_file_admission(
     configured: StartupPosition,
     mtime_ms: Option<i64>,
     first_scan_at: Option<i64>,
+    first_scan_watermark_ms: Option<i64>,
     now_ms: i64,
 ) -> Option<StartupPosition> {
-    let appeared_after_first_scan =
-        matches!((mtime_ms, first_scan_at), (Some(mtime), Some(at)) if mtime > at);
+    let appeared_after_first_scan = match (first_scan_at, mtime_ms) {
+        // 首扫时目录为空（水位缺失）→ 之后出现的都算新文件。
+        (Some(_), Some(mtime)) => first_scan_watermark_ms.is_none_or(|watermark| mtime > watermark),
+        // 首扫还没完成，或读不到 mtime → 无法判定“新”，按存量走 30 天规则。
+        _ => false,
+    };
     if appeared_after_first_scan {
         return Some(StartupPosition::Head);
     }
@@ -1502,6 +1520,25 @@ fn new_file_admission(
         return None;
     }
     Some(configured)
+}
+
+/// 一组现存文件里最新的 `mtime`（epoch ms）；一个都读不到就是 `None`。
+///
+/// 只在首扫算一次，写成持久化水位：之后 `mtime > 水位` 的文件就是“首扫之后出现”。
+/// 用文件自己的时钟（`mtime`）做基准，避开墙钟与粗粒度 `mtime` 时钟的偏差。
+async fn newest_mtime_ms(paths: &[PathBuf]) -> Option<i64> {
+    let mut newest: Option<i64> = None;
+    for path in paths {
+        let mtime_ms = tokio::fs::metadata(path)
+            .await
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(system_time_to_epoch_ms);
+        if let Some(mtime) = mtime_ms {
+            newest = Some(newest.map_or(mtime, |current| current.max(mtime)));
+        }
+    }
+    newest
 }
 
 /// `SystemTime` → epoch 毫秒；1970 之前 / 溢出一律 `None`。

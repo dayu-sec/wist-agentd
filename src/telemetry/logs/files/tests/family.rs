@@ -140,6 +140,8 @@ fn historical_files_older_than_30_days_are_not_collected() {
     fs::write(&old, "old-history\n").expect("write old");
     fs::write(&recent, "recent-history\n").expect("write recent");
     set_mtime_days_ago(&old, 40);
+    // 首扫前 1 天就写好：明确是“首扫存量”，不落在 [首扫时刻 - 容差] 的新文件窗口里。
+    set_mtime_days_ago(&recent, 1);
     let output = output_path(&root);
 
     let mut cfg = family_config(&root, &root.join("*.log"));
@@ -215,6 +217,11 @@ fn first_scan_at_is_persisted_once() {
     first.process_once().expect("first");
     let persisted = read_state(&root).first_scan_at;
     assert!(persisted.is_some(), "首次扫描应写入 first_scan_at");
+    let watermark = read_state(&root).first_scan_watermark_ms;
+    assert!(
+        watermark.is_some(),
+        "首次扫描应写入首扫水位（现存文件最新 mtime）"
+    );
 
     let mut second = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
     second.process_once().expect("second");
@@ -222,6 +229,11 @@ fn first_scan_at_is_persisted_once() {
         read_state(&root).first_scan_at,
         persisted,
         "first_scan_at 只写一次，不随重扫变化"
+    );
+    assert_eq!(
+        read_state(&root).first_scan_watermark_ms,
+        watermark,
+        "首扫水位只写一次，后续重扫不重算"
     );
 }
 
@@ -232,6 +244,7 @@ fn a_tracked_file_is_not_dropped_when_its_mtime_ages_past_the_cutoff() {
     fs::create_dir_all(root.join("state")).expect("create state");
     let a = root.join("a.log");
     fs::write(&a, "a-old\n").expect("write");
+    set_mtime_days_ago(&a, 1);
     let output = output_path(&root);
 
     let mut cfg = family_config(&root, &root.join("*.log"));
@@ -263,6 +276,7 @@ fn old_recent_and_new_files_are_classified_together() {
     fs::write(&old, "old-line\n").expect("write old");
     fs::write(&recent, "recent-old\n").expect("write recent");
     set_mtime_days_ago(&old, 40);
+    set_mtime_days_ago(&recent, 1);
     let output = output_path(&root);
 
     let mut cfg = family_config(&root, &root.join("*.log"));
@@ -300,11 +314,13 @@ fn old_recent_and_new_files_are_classified_together() {
     assert!(tracked(&fresh), "新文件被跟踪");
 }
 
-/// 纯函数：位置判定与文档规则一致（存量/新出现/超 30 天/读不到 mtime）。
+/// 纯函数：位置判定与文档规则一致（存量 / 新出现 / 空首扫 / 超 30 天 / 读不到 mtime）。
 #[test]
 fn new_file_admission_matches_the_documented_rule() {
     let day = 24 * 60 * 60 * 1000i64;
     let first_scan_at = 1_000_000_000_000i64;
+    // 首扫时现存文件里最新 mtime = 水位；文件自己的时钟，不需要墙钟容差。
+    let watermark = first_scan_at;
     let now = first_scan_at + 60_000;
     let configured = StartupPosition::Tail;
 
@@ -312,21 +328,47 @@ fn new_file_admission_matches_the_documented_rule() {
     assert_eq!(
         new_file_admission(
             configured,
-            Some(first_scan_at - day),
+            Some(watermark - day),
             Some(first_scan_at),
+            Some(watermark),
             now
         ),
         Some(StartupPosition::Tail)
     );
-    // 首扫之后新出现（mtime 晚于 first_scan_at）→ head。
+    // 定义水位的那份文件（mtime == 水位）也是首扫存量，不是新文件。
     assert_eq!(
         new_file_admission(
             configured,
-            Some(first_scan_at + 1),
+            Some(watermark),
             Some(first_scan_at),
+            Some(watermark),
+            now
+        ),
+        Some(StartupPosition::Tail),
+        "mtime 等于水位 = 首扫时已经存在"
+    );
+    // 首扫之后新出现（mtime 晚于水位）→ head。
+    assert_eq!(
+        new_file_admission(
+            configured,
+            Some(watermark + 1),
+            Some(first_scan_at),
+            Some(watermark),
             now
         ),
         Some(StartupPosition::Head)
+    );
+    // 首扫时目录为空（没有水位）→ 之后出现的都算新文件。
+    assert_eq!(
+        new_file_admission(
+            configured,
+            Some(watermark - day),
+            Some(first_scan_at),
+            None,
+            now
+        ),
+        Some(StartupPosition::Head),
+        "空首扫：任何后来出现的文件都从 head 读"
     );
     // 首扫存量、超过 30 天 → 不采。
     assert_eq!(
@@ -334,18 +376,19 @@ fn new_file_admission_matches_the_documented_rule() {
             configured,
             Some(first_scan_at - 31 * day),
             Some(first_scan_at),
+            Some(first_scan_at),
             now
         ),
         None
     );
     // 读不到 mtime → 按存量 → 配置值。
     assert_eq!(
-        new_file_admission(configured, None, Some(first_scan_at), now),
+        new_file_admission(configured, None, Some(first_scan_at), Some(watermark), now),
         Some(StartupPosition::Tail)
     );
 }
 
-/// “首扫之后出现”优先于“超过 30 天”：输入装了很久（`first_scan_at` 在 40 天前）时，
+/// “首扫之后出现”优先于“超过 30 天”：输入装了很久（水位在 40 天前）时，
 /// 一个 35 天前出现、却一直没被纳管的文件仍是**新文件**，要 `head` 读全过程。
 ///
 /// 旧实现按“第几轮被纳入”判定，这种文件会被当成存量 tail（或直接跳过）→ 整份内容丢。
@@ -353,17 +396,19 @@ fn new_file_admission_matches_the_documented_rule() {
 fn a_file_that_appeared_after_the_first_scan_is_read_even_if_it_is_old() {
     let day = 24 * 60 * 60 * 1000i64;
     let first_scan_at = 1_000_000_000_000i64;
+    let watermark = first_scan_at;
     let now = first_scan_at + 40 * day;
 
     assert_eq!(
         new_file_admission(
             StartupPosition::Tail,
-            Some(now - 35 * day),
+            Some(watermark + 5 * day),
             Some(first_scan_at),
+            Some(watermark),
             now
         ),
         Some(StartupPosition::Head),
-        "mtime 晚于 first_scan_at = 首扫之后出现 → head，即使它已经 35 天没更新"
+        "mtime 晚于首扫水位 = 首扫之后出现 → head，即使它已经 35 天没更新"
     );
 }
 

@@ -129,17 +129,25 @@
 | 已在跟踪的文件 | — | checkpoint 续读 |
 | 轮转（inode 变了）| — | 先按 `real_path` 找到被改名的旧文件把尾巴读完，再跟新主文件 |
 
-判定依据是**文件 `mtime` 与持久化的 `first_scan_at` 比较**，而不是“第几轮被纳入”。
-三条按顺序判定（先判“是不是首扫之后出现的”，再判“旧不旧”）：
+判定基准**不是墙钟**，而是**首扫水位**：首次扫描时记录现存文件里最新的 `mtime`
+（`first_scan_watermark_ms`），之后用文件自己的 `mtime` 与它比较。三条按顺序判定：
 
-1. `mtime > first_scan_at` → 首扫之后才出现 → `head`（**优先**，不看它有多老）；
+1. `mtime > 首扫水位` → 首扫之后才出现 → `head`（**优先**，不看它有多老）；
+   首扫时目录为空（没有水位）→ 之后出现的文件都算新；
 2. 否则（首扫时就存在），`mtime < now - 30d` → **不采**；
 3. 否则 → `startup_position`（默认 `tail`）。
 
-顺序是有意的：`first_scan_at` 可能已经是很久以前（输入装了很久），此时“首扫后出现、但本身
+顺序是有意的：水位可能已经是很久以前（输入装了很久），此时“首扫后出现、但本身
 `mtime` 也超过 30 天”的文件仍属于**新文件**，按 `head` 读全过程才不丢内容。
 
-`first_scan_at` 在首次扫描时写进 checkpoint（`LogCheckpointState`），重启后保留 ——
+**为什么不用墙钟比 `mtime`**：Linux 的文件 `mtime` 由**粗粒度时钟**按 tick（常见 1–10ms）
+刷新，和 `SystemTime::now()` 有偏差。拿首扫的墙钟毫秒去比，刚创建的文件 `mtime` 会
+看起来比扫描时间**早几毫秒**，被误判成存量 `tail` 掉 —— 新文件内容整段丢（Linux 上必现，
+macOS 时间戳更细所以容易漏掉）。水位与待判文件的 `mtime` 同源（都是文件系统时钟），
+不存在这个偏差，也不会把首扫前刚写过的活跃大文件误判成新文件。
+
+`first_scan_at` 只作“首扫已经做过”的标记；判定基准是 `first_scan_watermark_ms`。
+两者都在首次扫描时写进 checkpoint（`LogCheckpointState`），重启保留 ——
 这样停机期间新出现的文件仍按 `head` 读（不丢停机期间的日志）。
 
 **边界（已定）**：
@@ -155,9 +163,10 @@
 
 **实现要点**：
 
-- `first_scan_at` 持久化在 `LogCheckpointState`（首次扫描时写入，重启保留）；
+- `first_scan_at` / `first_scan_watermark_ms` 持久化在 `LogCheckpointState`（首次扫描时写入，重启保留）；
 - 纳管循环对**未跟踪**文件 `stat` 取 `mtime`（`file.rs::new_file_admission`）：
-  - `mtime > first_scan_at`（首扫之后新出现）→ `head`，**无论 mtime 多老都读**；
+  - `mtime` 晚于首扫水位 → 首扫之后新出现 → `head`，**无论 mtime 多老都读**；
+    首扫时目录为空（无水位）→ 都算新；
   - 否则（首扫存量）→ 超过 30 天没更新则**不采**（不纳入、不 `open`），否则按 `startup_position`（默认 `tail`）。
 - 已跟踪文件从 checkpoint 续读，与此无关。
 - 被跳过的历史存量计入自观测：`SelectionFiltered` 的 `historical=N`（与 `excluded/sensitive/non_text` 并列）。

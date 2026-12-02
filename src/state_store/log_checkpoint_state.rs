@@ -23,14 +23,24 @@ pub(crate) struct LogCheckpointState {
     pub next_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_scan_ms: Option<i64>,
-    /// 首次扫描时间（epoch ms）：区分「首扫时就存在的文件」与「首扫之后新出现的文件」。
+    /// 首次扫描时间（epoch ms）：只作“首扫已经做过”的标记与排障用。
     ///
-    /// - 文件 `mtime <= first_scan_at` → 首扫存量 → 按 `startup_position`（默认 tail）定位；
-    /// - `mtime > first_scan_at` → 首扫之后新出现 → 从文件头读（head）。
+    /// 纳管位置**不直接比它**：文件 `mtime` 来自文件系统的粗粒度时钟，与墙钟毫秒
+    /// 有 1–10ms 偏差（Linux 上“首扫之后立刻创建的文件”会看起来比扫描时间更早）。
+    /// 判定基准是下面的 `first_scan_watermark_ms`。
     ///
     /// 首次扫描时写入，重启保留（停机期间新出现的文件因此仍按 head 读）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_scan_at: Option<i64>,
+    /// 首扫水位：首次扫描时**现存文件里最新的 `mtime`**（epoch ms）。
+    ///
+    /// - `mtime > 水位` → 首扫之后才出现 → 从文件头读（head）；
+    /// - `mtime <= 水位` → 首扫时就存在 → 按 `startup_position`（默认 tail）；
+    /// - `None` = 首扫时目录为空（或 mtime 全读不到）→ 之后出现的都算新文件。
+    ///
+    /// 水位与待判文件的 `mtime` 同源（都是文件系统时钟），不存在墙钟偏差。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_scan_watermark_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_multiline: Option<PendingMultilineState>,
     pub files: Vec<TrackedFileCheckpoint>,
@@ -45,6 +55,7 @@ impl LogCheckpointState {
             next_seq: 0,
             last_scan_ms: None,
             first_scan_at: None,
+            first_scan_watermark_ms: None,
             pending_multiline: None,
             files: Vec::new(),
         }
