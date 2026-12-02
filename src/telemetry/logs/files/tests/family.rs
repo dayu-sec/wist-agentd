@@ -604,6 +604,10 @@ fn a_file_discovered_after_the_first_scan_is_read_from_head() {
     let root = temp_dir("family-new-head");
     fs::create_dir_all(root.join("state")).expect("create state");
     fs::write(root.join("a.log"), "a-old\n").expect("write a");
+    // a.log 是首扫时唯一的文件 → 它是首扫水位。
+    // 把它的 mtime 拉开，否则测试里 a/b 两个写入落在同一个粗粒度 mtime tick（Linux 常见
+    // 1–10ms），水位相等会把“后来出现的 b.log”判成存量 —— 那是测试自己撞边界，不是语义。
+    set_mtime_days_ago(&root.join("a.log"), 1);
     let output = output_path(&root);
 
     let mut cfg = family_config(&root, &root.join("*.log"));
