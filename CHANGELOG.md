@@ -3,6 +3,20 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [未发布]
+
+### 修复（容器日志多行：log4j 方括号时间戳）
+
+- `multiline = container_cri` 现在把**行首被方括号包住的时间戳** `[yyyy-mm-dd hh:mm:ss,SSS]`
+  认作应用自己的记录头（log4j / logback 的 `[%d] %p` 形态）。此前 `[2026-11-25 09:08:07,962] INFO …`
+  不算头，落在 `WaitForStart` 起点上会被当成“没有头”**整块丢弃** —— Kafka LogCleaner
+  这类日志一条都发不出去（issue #49 第 2 种形态）。
+- 其余四种形态（Forest 请求、Hibernate 多行 SQL、Java 异常堆栈、带 SQL 与 `Caused by` 的
+  嵌套异常）本来就是行首时间戳头，本次用 issue 的原料逐条钉成回归用例
+  （`the_issue_49_five_container_shapes_keep_their_boundaries`）。
+- `]` 必须在时间之后的有限窗口内闭合：正文里引用时间（`at [2026-11-25 09:08:07]`）不会
+  因此被误判成新记录。
+
 ## [0.49.2-alpha] - 2026-12-02
 
 **修复目录采集不下探子目录：`host/YYYY/MM/DD/access.log` 这种分层布局一条文件都发现不了。**

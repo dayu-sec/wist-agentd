@@ -110,6 +110,8 @@ pub fn mysql_slow(line: &str) -> records::Boundary {
 /// * glog：`I` / `W` / `E` / `F` + `mmdd` + 空格（`I1105 15:12:56.967547 …`）；
 /// * 行首时间戳：`yyyy-mm-dd hh:mm` / `yyyy/mm/dd hh:mm`（issue 里的 `[INFO ]` 变体是它的子集，
 ///   也盖住了 Go 标准库与不带方括号的 log4j / Python）；
+/// * **方括号包住**的行首时间戳 `[yyyy-mm-dd hh:mm:ss,SSS]`：log4j / logback 的 `[%d] %p`
+///   形态，Kafka 的 LogCleaner 与不少 Java 服务这样写（issue #49 第 2 条）；
 /// * Doris 的 `RuntimeLogger <时间戳> LEVEL …`；
 /// * Docker 运行时节点上的 `{"log":…}`（见下）。
 ///
@@ -175,9 +177,37 @@ fn looks_like_timestamp(token: &str) -> bool {
 fn starts_container_record(payload: &str) -> bool {
     is_glog_header(payload)
         || has_timestamp_prefix(payload)
+        || has_bracketed_timestamp_prefix(payload)
         || is_runtime_logger_header(payload)
         || payload.starts_with("{\"log\":")
 }
+
+/// `[yyyy-mm-dd hh:mm:ss,SSS]` 开头的行（log4j / logback 的 `[%d] %p` 形态）。
+///
+/// 为什么单独一条：[`has_timestamp_prefix`] 只看**行首第一列**，方括号把它挡在外面，
+/// 于是 Kafka LogCleaner 这类日志的每一行都“没有头” —— 按 [`records::Start::WaitForStart`]
+/// 整块丢弃，一条也发不出去。
+///
+/// 时间之后要求 `]` 在**很短的距离内**闭合（见 [`BRACKETED_TIMESTAMP_TAIL_BYTES`]）：
+/// 正文里引用时间（`at [2026-11-25 09:08:07]`）不会因此变成新记录。
+fn has_bracketed_timestamp_prefix(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix('[') else {
+        return false;
+    };
+    if !has_timestamp_prefix(rest) {
+        return false;
+    }
+    // `has_timestamp_prefix` 已保证到 `hh:mm`；`]` 要出现在它之后的有限窗口里
+    // （`:ss,SSS` / `:ss.SSS` / `T…Z` / `T…+08:00` 都远短于这个窗口）。
+    rest.as_bytes().get(16..).is_some_and(|tail| {
+        tail.iter()
+            .take(BRACKETED_TIMESTAMP_TAIL_BYTES)
+            .any(|byte| *byte == b']')
+    })
+}
+
+/// 方括号时间戳里，`]` 允许出现在 `hh:mm` 之后的字节数。
+const BRACKETED_TIMESTAMP_TAIL_BYTES: usize = 32;
 
 /// glog：`I` / `W` / `E` / `F` + 日期 + 空格。
 ///
@@ -463,6 +493,154 @@ mod tests {
     }
 
     #[test]
+    fn the_issue_49_five_container_shapes_keep_their_boundaries() {
+        // issue #49 的原料：同一台机器上五种容器日志形态。CRI 的每一行都带 `stdout F`，
+        // 但记录边界只看**应用自己的头部**。每一种后面都补一条真头部，把上一条逼出来封口。
+
+        // 1) Forest 请求 + 多行 Header：第 1 行是头，缩进的 Header 行是续行；Response 另起。
+        let (forest, pending) = fold(&[
+            cri(
+                "2026-11-25 17:16:22.042 [] [scheduling-1] INFO  com.dtflys.forest.logging.DefaultLogHandler.[info] Line: 22 - [Forest] Keycloak交互日志, Request: ",
+            ),
+            cri(
+                "   GET http://10.168.1.145:30281/auth/admin/realms/dayu-sec/clients/x/authz/resource-server/resource?max=1000 HTTP",
+            ),
+            cri("    Header: "),
+            cri("           User-Agent: forest/1.6.3"),
+            cri("            Accept: */*"),
+            cri("            Authorization: Bearer [REDACTED]"),
+            cri(
+                "2026-11-25 17:16:22.043 [] [scheduling-1] INFO  com.dtflys.forest.logging.DefaultLogHandler.[info] Line: 25 - [Forest] Keycloak交互日志, Response: ",
+            ),
+        ]);
+        assert_eq!(forest.len(), 1, "Forest 请求 6 行是一条");
+        assert_eq!(forest[0].lines, 6);
+        assert!(forest[0].body.contains("Authorization: Bearer [REDACTED]"));
+        assert!(!forest[0].body.contains("Response:"), "Response 另起一条");
+        assert_eq!(pending.expect("Response 悬着").lines, 1);
+
+        // 2) Kafka LogCleaner：时间戳被方括号包住（log4j 的 `[%d] %p`），10 行是一条。
+        let (kafka, pending) = fold(&[
+            cri("[2026-11-25 09:08:07,962] INFO [kafka-log-cleaner-thread-0]: "),
+            cri(
+                "   Log cleaner thread 0 cleaned log __consumer_offsets-26 (dirty section = [68640, 68875])",
+            ),
+            cri("   0.0 MB of log processed in 0.0 seconds (1.9 MB/sec)."),
+            cri("   Indexed 0.0 MB in 0.0 seconds (7.5 Mb/sec, 25.0% of total time)"),
+            cri("   Buffer utilization: 0.0%"),
+            cri("   Cleaned 0.0 MB in 0.0 seconds (2.5 Mb/sec, 75.0% of total time)"),
+            cri("   Start size: 0.0 MB (236 messages)"),
+            cri("   End size: 0.0 MB (1 messages)"),
+            cri("   99.6% size reduction (99.6% fewer messages)"),
+            cri(" (kafka.log.LogCleaner)"),
+            cri("[2026-11-25 09:08:08,000] INFO [kafka-log-cleaner-thread-0]: second"),
+        ]);
+        assert_eq!(kafka.len(), 1, "Kafka 清理统计 10 行是一条");
+        assert_eq!(kafka[0].lines, 10);
+        assert!(kafka[0].body.contains("(kafka.log.LogCleaner)"));
+        assert!(!kafka[0].body.contains("thread-0]: second"));
+        assert_eq!(pending.expect("second 悬着").lines, 1);
+
+        // 3) Hibernate 多行 SQL：第 16 行是**新的** DEBUG 头，按起始行拆成两条。
+        let (hibernate, pending) = fold(&[
+            cri(
+                "2026-11-25 17:16:02.664 [477d1039dfdb4a759af4ac6d2ab4a1b1] [XNIO-1 task-11] DEBUG org.hibernate.orm.sql.exec.[resolveJdbcValuesSource] Line: 318 - Skipping reading Query result cache data: cache-enabled = false, cache-mode = NORMAL",
+            ),
+            cri("Hibernate: "),
+            cri("    select"),
+            cri("        dnt1_0.id,"),
+            cri("        dnt1_0.locale=?"),
+            cri(
+                "2026-11-25 17:16:02.664 [477d1039dfdb4a759af4ac6d2ab4a1b1] [XNIO-1 task-11] DEBUG org.hibernate.SQL.[logStatement] Line: 135 - ",
+            ),
+            cri("    select"),
+            cri("        dnt1_0.id,"),
+            cri("        dnt1_0.locale=?"),
+            cri(
+                "2026-11-25 17:16:02.665 [477d1039dfdb4a759af4ac6d2ab4a1b1] [XNIO-1 task-11] DEBUG org.hibernate.SQL.[logStatement] Line: 135 - third",
+            ),
+        ]);
+        assert_eq!(hibernate.len(), 2, "第二个 DEBUG 头处拆成两条");
+        assert_eq!(hibernate[0].lines, 5);
+        assert!(hibernate[0].body.contains("resolveJdbcValuesSource"));
+        assert_eq!(hibernate[1].lines, 4);
+        assert!(hibernate[1].body.contains("org.hibernate.SQL"));
+        assert!(!hibernate[1].body.contains("third"));
+        assert_eq!(pending.expect("third 悬着").lines, 1);
+
+        // 4) 普通 Java 异常堆栈：空行与 `at …` 都是续行，整段一条。
+        let (java_stack, pending) = fold(&[
+            cri(
+                "2026-12-02T10:58:53.813+08:00 ERROR 1 --- [bpmi2-process-console] [  XNIO-1 task-3] c.d.s.b.s.GlobalExceptionHandler         : /process-console/v3/api-docs",
+            ),
+            cri(""),
+            cri(
+                "org.springframework.web.servlet.resource.NoResourceFoundException: No static resource v3/api-docs.",
+            ),
+            cri(
+                "\tat org.springframework.web.servlet.resource.ResourceHttpRequestHandler.handleRequest(ResourceHttpRequestHandler.java:585) ~[spring-webmvc-6.2.6.jar!/:6.2.6]",
+            ),
+            cri(
+                "\tat org.springframework.web.servlet.DispatcherServlet.doDispatch(DispatcherServlet.java:1089) [spring-webmvc-6.2.6.jar!/:6.2.6]",
+            ),
+            cri("\tat java.base/java.lang.Thread.run(Thread.java:1595) [?:?]"),
+            cri(""),
+            cri(
+                "2026-12-02T10:58:53.818+08:00 ERROR 1 --- [bpmi2-process-console] [  XNIO-1 task-3] c.d.s.b.s.GlobalExceptionHandler         : next",
+            ),
+        ]);
+        assert_eq!(java_stack.len(), 1, "ERROR + 堆栈 + 尾部空行是一条");
+        assert_eq!(java_stack[0].lines, 7);
+        assert!(java_stack[0].body.contains("NoResourceFoundException"));
+        assert!(java_stack[0].body.contains("java.lang.Thread.run"));
+        assert_eq!(pending.expect("next 悬着").lines, 1);
+
+        // 5) 带 SQL 与 `Caused by` 的嵌套异常：SQL 续行 / at / Caused by / … 21 more 都跟着走。
+        let (nested, pending) = fold(&[
+            cri(
+                "2026-11-30T10:38:14.794Z ERROR 1 --- [report-service] [   scheduling-1] o.s.s.s.TaskUtils$LoggingErrorHandler    : Unexpected error occurred in scheduled task",
+            ),
+            cri(""),
+            cri(
+                "org.springframework.jdbc.UncategorizedSQLException: StatementCallback; uncategorized SQLException for SQL [select j.* from report_generation_jobs j join periodic_reports r on r.report_id=j.report_id",
+            ),
+            cri("where j.status='QUEUED' or (j.status='RUNNING' and j.lease_until<now())"),
+            cri("order by j.created_at,j.job_id for update of r skip locked limit 1"),
+            cri(
+                "]; SQL state [25006]; error code [0]; ERROR: cannot execute SELECT FOR UPDATE in a read-only transaction",
+            ),
+            cri(
+                "\tat org.springframework.jdbc.core.JdbcTemplate.translateException(JdbcTemplate.java:1557) ~[spring-jdbc-6.2.6.jar!/:6.2.6]",
+            ),
+            cri(
+                "Caused by: org.postgresql.util.PSQLException: ERROR: cannot execute SELECT FOR UPDATE in a read-only transaction",
+            ),
+            cri(
+                "\tat org.postgresql.core.v3.QueryExecutorImpl.receiveErrorResponse(QueryExecutorImpl.java:2733) ~[postgresql-42.7.5.jar!/:42.7.5]",
+            ),
+            cri("\t... 21 more"),
+            cri(""),
+            cri(
+                "2026-11-30T10:38:15.000Z ERROR 1 --- [report-service] [   scheduling-1] o.s.s.s.TaskUtils$LoggingErrorHandler    : next",
+            ),
+        ]);
+        assert_eq!(nested.len(), 1, "嵌套异常整段是一条");
+        assert_eq!(nested[0].lines, 11);
+        assert!(
+            nested[0]
+                .body
+                .contains("Caused by: org.postgresql.util.PSQLException")
+        );
+        assert!(nested[0].body.contains("... 21 more"));
+        assert!(
+            !nested[0]
+                .body
+                .contains("scheduling-1] o.s.s.s.TaskUtils$LoggingErrorHandler    : next")
+        );
+        assert_eq!(pending.expect("next 悬着").lines, 1);
+    }
+
+    #[test]
     fn the_next_header_seals_the_previous_record() {
         let lines = [
             cri("RuntimeLogger 2026-11-05 15:12:56,967 INFO first"),
@@ -510,6 +688,9 @@ mod tests {
             "2026-11-05 15:12:56,967 [ERROR] heart",
             // 同样是“行首时间戳”，但没有方括号：Go 标准库 / log4j / Python 都这样写。
             "2026/11/05 10:00:00 go default logger",
+            // 方括号包住的行首时间戳（log4j / logback 的 `[%d] %p`）：Kafka LogCleaner 的形态。
+            "[2026-11-25 09:08:07,962] INFO [kafka-log-cleaner-thread-0]: ",
+            "[2026-11-25T09:08:07.962+08:00] DEBUG bracketed iso",
             "2026-11-05 15:12:56,967 ERROR log4j without brackets",
             "2026-11-05 15:12:56.967 - root - WARNING - python",
             "2026-11-05T15:12:56.123456Z structured",
@@ -547,6 +728,12 @@ mod tests {
             "2026-11-05 not a header",
             "2026-11-05",
             "2026-11-05 1x:00 nope",
+            // 方括号里没有时间、或时间之后迟迟不闭合：都不算头。
+            "[2026-11-25] INFO no time",
+            "[2026-11-25 09:08:07,962 no closing bracket",
+            // 方括号时间戳不在行首（缩进 / 引在正文里）也是续行。
+            "  [2026-11-25 09:08:07,962] indented bracket",
+            "code: OK at [2026-11-25 09:08:07,962]",
             "20261105 15:12:56 no separators",
             // glog 形状缺 mmdd。
             "E 2026-11-05 failed",
