@@ -746,6 +746,34 @@ mod tests {
         }
     }
 
+    /// 方括号时间戳的 `]` 必须在 `hh:mm` 之后**有限窗口**内闭合（见 [`BRACKETED_TIMESTAMP_TAIL_BYTES`]）。
+    ///
+    /// 这条钉住的是窗口语义本身：窗口内闭合才算记录头，窗口外不算 ——
+    /// 「正文里引用了时间、但括号隔很远才闭合」不会被当成新记录。
+    #[test]
+    fn the_bracketed_timestamp_must_close_within_the_window() {
+        // 改窗口大小就是改现场语义：先改这里，不要静默放宽。
+        assert_eq!(BRACKETED_TIMESTAMP_TAIL_BYTES, 32);
+
+        // `hh:mm` 之后紧跟 `]`：最紧的合法形态。
+        assert_eq!(
+            container_cri("[2026-11-25 09:08] INFO no seconds"),
+            records::Boundary::Starts
+        );
+
+        // 31 个填充字节 + `]`：`]` 是 `hh:mm` 之后第 32 个字节（偏移 47），窗口内。
+        let inside = format!("[2026-11-25 09:08{}] INFO", " ".repeat(31));
+        assert_eq!(container_cri(&inside), records::Boundary::Starts);
+
+        // 32 个填充字节 + `]`：第 33 个字节（偏移 48），已经出了窗口。
+        let outside = format!("[2026-11-25 09:08{}] INFO", " ".repeat(32));
+        assert_eq!(container_cri(&outside), records::Boundary::Neither);
+
+        // 窗口内没有 `]`（更远处才有）：不算头。
+        let closes_late = format!("[2026-11-25 09:08{} INFO ]", " ".repeat(40));
+        assert_eq!(container_cri(&closes_late), records::Boundary::Neither);
+    }
+
     #[test]
     fn landing_in_the_middle_of_a_stack_does_not_emit_a_half_record() {
         // 起点等第一个带锚的行：落在一段堆栈中间时，那几行没有头，不发半条。
