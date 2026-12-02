@@ -3,6 +3,31 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [0.48.6-alpha] - 2026-12-02
+
+**修复 RHEL / CentOS 7（systemd 219）上的自升级：瞬态 unit 不再传旧版不认的属性。**
+
+- 根因：0.43.2 只按版本降级了 `--collect`（237+）与 `StandardOutput=append:`（240+），
+  但瞬态 unit 的 `EnvironmentFile=` / `SyslogIdentifier=` 到 **systemd 228** 才进属性白名单；
+  219 上会以 `Unknown assignment EnvironmentFile=...` 拒绝整条 `systemd-run`，
+  升级在「起升级器」这一步就失败。
+- 修复：`systemd-run` 的能力门槛补上 `transient_exec_props`（228+）。< 228 时由 agentd
+  按数据语义读取 `agentd.env`，逐个 `--setenv=` 交给升级器；这条路径的 argv 里**不再有任何
+  `--property=`**，旧版属性白名单不会再被触碰。
+- `--setenv` 的值按字面传、**不**转义 `%`：瞬态 unit 的 `Environment=` 在 manager 里是原样合入的
+  （v219–v228 的 `dbus-execute.c` 都是 `strv_env_merge`，没有 specifier 展开），
+  转义反而会把代理口令 / URL 里的百分号写坏。
+- 判据加固：`systemd_running` 要求 `/run/systemd/system` 在**且** PID 1 的 `comm` 是 `systemd`。
+  只看目录会被镜像 / 容器里残留的标记骗过。
+- **影响面：RHEL / CentOS 7 全系（systemd 219）。** 按代码推断，自 0.1.23 引入瞬态 unit 起，
+  这些机器上的自升级一直起不来（< 0.43.2 死在 `--collect` / `append:`，0.43.2–0.48.5 死在
+  `EnvironmentFile`）。已经在报这个错的老机器需**手工换一次三件套**（`wist-agentd` / `wist-exec` /
+  `wist-upgrader`），之后自升级恢复。
+- 测试：219 / legacy 的完整 argv 逐字锁定（禁止任何 `--property=`）；升级器 env 解析的重复键
+  last-wins、CRLF、非 UTF-8、引号与空白边界；PID 1 判据的四组合与「普通文件冒充标记目录」。
+
+现场注记：2026-12-01，CentOS 7.9 + systemd 219 + agentd 0.47.0。
+
 ## [0.48.5-alpha] - 2026-12-01
 
 **凭据黑名单补上符号链接与系统敏感路径；非文本判定只做一次；主机流窗口修正为真·UTC 整分。**

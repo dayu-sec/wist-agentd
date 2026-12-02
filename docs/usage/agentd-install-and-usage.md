@@ -180,7 +180,7 @@ wist-agentd service status                  # platform=upstart
 initctl status wist-agentd && tail -f /var/log/wist-agentd/agentd.err
 ```
 
-`service install` 在本机**自动识别**服务管理器（systemd **真的在跑**（`/run/systemd/system`）→ systemd；
+`service install` 在本机**自动识别**服务管理器（systemd **真的在管这台机器**（PID 1 是 `systemd` 且 `/run/systemd/system` 在）→ systemd；
 否则 `/etc/init` + `initctl` 在 → upstart；两者都没有则退回写 unit），
 写 `/etc/init/wist-agentd.conf` 并 `initctl reload-configuration` + `stop` + `start`。要点：
 
@@ -546,7 +546,8 @@ wist-agentd version                                  # 核对版本
 - **别用 `systemctl enable --now` 代替 restart**：它在已 active 的 unit 上是 no-op，会让旧进程继续跑旧二进制；
 - 执行中的 `ActionPlan` 会在停止时被一并收走（systemd `KillMode=control-group`），未完成的执行由下次启动的
   crash recovery 转成 reporting，不会丢结果上报；
-- 升级器**不在**被收走之列：Linux 上它以独立瞬态 unit 拉起（见架构 §11.2），能在 `systemctl restart` 的
+- 升级器**不在**被收走之列：Linux 上 systemd 真的在管这台机器时，它以独立瞬态 unit 拉起（见架构 §11.2）；
+  upstart（CentOS 6 / RHEL 6）用 `setsid` 分离进程 —— 两条路径都能在 restart 的
   窗口里活到新版起来并上报；
 - 升级出问题先看本机：`wist-agentd diagnose` 的 `upgrade.local` 项读 `state/upgrade.json` + 心跳，
   给出最近一次升级的成败/进度，以及「升级器已失联（判定已死）」这种控制面会看到的结论；

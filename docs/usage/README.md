@@ -56,7 +56,7 @@ agentd 只装**系统级**：Linux 系统 unit（`/etc/systemd/system/wist-agent
 
 > 用户级（`systemctl --user` / launchd `gui/<uid>`）已移除，不再支持。
 
-服务管理器**按运行态自动选**：systemd **真的在跑**（`/run/systemd/system` 存在）走 systemd；
+服务管理器**按运行态自动选**：systemd **真的在管这台机器**（PID 1 是 `systemd` 且 `/run/systemd/system` 在）走 systemd；
 没有但 `/etc/init` + `initctl` 在就走 upstart；两者都没有时退回写 systemd unit（供 `--no-activate` + CM 分发）。
 `service status` 第一行 `platform=` 即是实际选择。
 
@@ -105,11 +105,13 @@ upstart `respawn limit unlimited`（固定 `post-stop` 5s 间隔）。
 - 只停不 disable：macOS 的 plist 还在 → 下次图形登录重新加载；Linux 的 unit 仍 enabled → **重启机器**会再起。
 - 停止是优雅的：`ExitTimeOut=30` / `TimeoutStopSec=30`（先 SIGTERM，30s 后 SIGKILL）。Linux
   `KillMode=control-group` 会连 `wist-exec` 一起收走，未完成的执行由下次启动的 crash recovery 重排。
-- 唯一的例外是升级器：Linux 上只要 systemd 真的在跑（`/run/systemd/system`），它被拉成独立的瞬态 unit
+- 唯一的例外是升级器：Linux 上只要 systemd 真的在管这台机器（PID 1 是 `systemd` 且 `/run/systemd/system` 在），它被拉成独立的瞬态 unit
   （`systemd-run`），不会被这次回收冲掉 —— 否则「换件成功、刚重启」那一步会被连坐杀死，升级会被误判成失败。
-  upstart（CentOS 6 / RHEL 6）没有 cgroup 回收，用 `setsid` 分离进程就够。
+  upstart（CentOS 6 / RHEL 6）没有 cgroup 回收，用 `setsid` 分离进程就够。只看 `/run/systemd/system`
+  不够：镜像里可能残留这个目录而 PID 1 不是 systemd，`systemd-run` 一跑就失败。
 - 升级器日志：systemd 240+ 落 `log_dir/wist-upgrader.log`；更老的 systemd 不认 `append:`，
-  日志在 journal（`journalctl -t wist-upgrader-<work_id>`）。
+  日志在 journal（`journalctl -u wist-upgrader-<work_id>`；228+ 还带
+  `-t wist-upgrader-<work_id>` 的 tag，219 只能按 unit 名找）。
 - `uninstall` 不删配置、state、日志（保留 agent 身份，便于复装）。
 - 谁拉起来的：macOS `launchctl blame system/com.dayu-sec.wist-agentd`；
   Linux `systemctl show wist-agentd -p NRestarts`。

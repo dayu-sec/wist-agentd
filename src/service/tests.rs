@@ -354,17 +354,42 @@ fn program_in_paths_looks_only_at_the_given_path_variable() {
     assert!(!program_in_paths(None, "initctl"));
 }
 
-/// 平台判据是"systemd 在不在跑"，不是"装没装 systemctl"。
+/// 平台判据是"systemd 在不在跑"，不是"装没装 systemctl"：标记目录与 PID 1 两者都要对上。
 ///
-/// 这条直接决定升级走到哪：判成 systemd 就会用 `systemctl restart` 重启 agentd，
-/// 在 PID 1 是 upstart 的 CentOS 6 / RHEL 6 上必失败（升级回滚），而 `initctl` 一次都没试。
+/// 这条直接决定升级走到哪：判成 systemd 就会用 `systemctl restart` 重启 agentd、
+/// 并用 `systemd-run` 拉起升级器；只看目录会被镜像里残留的 `/run/systemd/system` 骗过
+/// （现场：CentOS 6 上目录在、PID 1 是 upstart，`systemd-run` 连不上总线）。
 #[test]
-fn systemd_running_only_looks_at_the_runtime_marker() {
+fn systemd_running_needs_the_marker_and_a_systemd_pid1() {
     let root = temp_dir("systemd-marker");
     let marker = root.join("systemd").join("system");
-    assert!(!systemd_running_at(&marker), "没建目录就是不在跑");
+    let pid1 = root.join("pid1-comm");
+
+    fs::write(&pid1, "init\n").expect("write pid1");
+    assert!(!systemd_running_from(&marker, &pid1), "没建目录就是不在跑");
+
     fs::create_dir_all(&marker).expect("create marker");
-    assert!(systemd_running_at(&marker));
+    assert!(
+        !systemd_running_from(&marker, &pid1),
+        "目录残留但 PID 1 是 upstart：不能当成 systemd"
+    );
+
+    fs::write(&pid1, "systemd\n").expect("write pid1");
+    assert!(systemd_running_from(&marker, &pid1));
+
+    // `comm` 带空白（不同内核/工具链可能带换行）不影响判定。
+    fs::write(&pid1, " systemd \n").expect("write pid1");
+    assert!(systemd_running_from(&marker, &pid1));
+
+    // 标记路径必须是目录（普通文件不算）。
+    let not_a_dir = root.join("marker-file");
+    fs::write(&not_a_dir, b"").expect("write marker file");
+    assert!(!systemd_running_from(&not_a_dir, &pid1));
+
+    // PID 1 读不到（/proc 没挂）时保守判否：宁可走 `setsid` + `initctl`，
+    // 也不要把一条连不上总线的 `systemd-run` 当成功路径。
+    assert!(!systemd_running_from(&marker, &root.join("missing")));
+
     let _ = fs::remove_dir_all(root);
 }
 

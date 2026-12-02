@@ -101,18 +101,37 @@ fn linux_platform_from(systemd_running: bool, upstart_available: bool) -> Servic
 
 /// systemd 的运行时标记目录（PID 1 是 systemd 时它才存在）。
 const SYSTEMD_RUNTIME_DIR: &str = "/run/systemd/system";
+/// PID 1 的进程名（内核 `comm`，最长 15 字节；`systemd` 只有 7 字节）。
+const PID1_COMM: &str = "/proc/1/comm";
 
 /// systemd 是不是**真的在管这台机器**。
 ///
-/// `/run/systemd/system` 是 systemd 自己启动时创建、也是它判断「我在不在跑」用的标记。
-/// 不能退化成「`systemctl` 在不在 PATH」：那会把一台 upstart 机器当成 systemd（见 [`linux_platform`]）。
+/// 两个条件同时成立才算：`/run/systemd/system` 在（systemd 启动时自己建的标记），
+/// **且** PID 1 的进程名是 `systemd`。
+///
+/// 只看目录不够：镜像 / 容器里可能残留这个目录（systemd 基础镜像把 `/run/systemd/system`
+/// 一起 commit 进去、或构建期 `systemd-tmpfiles` 建过），而 PID 1 是别的 init。
+/// 只看目录的话，这种 upstart 机器会被判成 systemd：`systemd-run` 被 exec 后升级卡死，
+/// 真正能走通的 `setsid` 分离进程一次都没试。
+///
+/// 报错里跟着的那条 `Failed to create bus message: No such device or address` 不是
+/// 总线/ dbus 问题：旧 systemd-run（219）碰到不认识的属性先报 `Unknown assignment ...`，
+/// 随后把那个空条目写回消息容器时签名对不上（sd-bus 返回 ENXIO），于是顺手多打这一行。
+/// 不能退化成「`systemctl` 在不在 PATH」：那会犯同一个错（见 [`linux_platform`]）。
 pub fn systemd_running() -> bool {
-    systemd_running_at(Path::new(SYSTEMD_RUNTIME_DIR))
+    systemd_running_from(Path::new(SYSTEMD_RUNTIME_DIR), Path::new(PID1_COMM))
 }
 
-/// 判据本体（不读固定路径，便于单测只覆盖「目录在不在」这一层）。
-fn systemd_running_at(runtime_dir: &Path) -> bool {
-    runtime_dir.is_dir()
+/// 判据本体（两个路径由调用方喂，便于单测覆盖四种组合）。
+fn systemd_running_from(runtime_dir: &Path, pid1_comm: &Path) -> bool {
+    runtime_dir.is_dir() && pid1_is_systemd(pid1_comm)
+}
+
+/// PID 1 的 `comm` 是不是 `systemd`（upstart / sysvinit / 容器里的应用都不算）。
+fn pid1_is_systemd(pid1_comm: &Path) -> bool {
+    fs::read_to_string(pid1_comm)
+        .map(|name| name.trim() == "systemd")
+        .unwrap_or(false)
 }
 
 /// upstart：job 目录 `/etc/init` 在，且 `initctl` 可用。

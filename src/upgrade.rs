@@ -1076,6 +1076,9 @@ pub fn upgrader_unit_name(work_id: &str) -> String {
 /// - `--collect`：Debian 9（232）的 `systemd-run` 还没有，Ubuntu 18.04（237）有。
 /// - `StandardOutput=append:`：Ubuntu 18.04（237）的 `systemd.exec` 只到 `file:`，
 ///   240 的提交才把 `append:` 接进 `systemd-run` 的属性白名单。
+/// - 瞬态 unit 的 `EnvironmentFile=` / `SyslogIdentifier=`：228 才进属性白名单；
+///   RHEL / CentOS 7 的 219 传了就是 `Unknown assignment EnvironmentFile=...`，
+///   整条 `systemd-run` 直接失败（2026-12-01 现场：CentOS 7.9 + systemd 219 + agentd 0.47.0）。
 ///
 /// 刻意**没有** `--service-type=exec`：`Type=exec` 在 232 / 237 / 239 的 man page 上都还没有
 /// （`Type=` 只到 `idle`），具体从哪版起才认说不准 —— 而传一个不认的值是整条 `systemd-run`
@@ -1090,6 +1093,9 @@ struct SystemdCapabilities {
     log_append: bool,
     /// `--collect`（`CollectMode=`，systemd 237+）：退出即清，不留下 failed unit。
     collect: bool,
+    /// 瞬态 unit 的 `EnvironmentFile=` / `SyslogIdentifier=`（systemd 228+）。
+    /// 更老的（219 就是）先把 `agentd.env` 在本地读出来，逐个用 `--setenv=` 带过去。
+    transient_exec_props: bool,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1098,15 +1104,17 @@ impl SystemdCapabilities {
         Self {
             log_append: major >= 240,
             collect: major >= 237,
+            transient_exec_props: major >= 228,
         }
     }
 
     /// 版本探测不到时的最保守一套：只留 systemd 很早就有、任何能跑 `systemd-run`
-    /// 的机器都认的参数（`--unit` / `--property` / `--`）。
+    /// 的机器都认的参数（`--unit` / `--property` / `--setenv` / `--`）。
     fn legacy() -> Self {
         Self {
             log_append: false,
             collect: false,
+            transient_exec_props: false,
         }
     }
 }
@@ -1161,6 +1169,7 @@ fn build_systemd_run_launch(
     unit_name: &str,
     log_path: &Path,
     env_file: &Path,
+    env_vars: &[(String, String)],
     caps: SystemdCapabilities,
 ) -> UpgradeLaunch {
     let mut args = Vec::new();
@@ -1178,10 +1187,29 @@ fn build_systemd_run_launch(
         args.push(format!("--property=StandardError=append:{log}"));
     }
     // 瞬态 unit 跑在 systemd 给的干净环境里，**不继承** agentd 的进程环境；长期环境变量
-    // （代理等）得显式指向 agentd 用的同一份 EnvironmentFile。
-    let env = systemd_property_path_escape(&env_file.display().to_string());
-    args.push(format!("--property=EnvironmentFile=-{env}"));
-    args.push(format!("--property=SyslogIdentifier={unit_name}"));
+    // （代理等）得显式带过去。
+    //
+    // `EnvironmentFile=` 到 systemd 228 才进瞬态 unit 的属性白名单，219（RHEL / CentOS 7）
+    // 传了就是 `Unknown assignment ...`；此时由调用方先按数据语义读好 `agentd.env`，
+    // 这里逐个用 `--setenv=` 带过去（`--setenv` 212 起就有，219 上核实过）。
+    //
+    // **值按字面传，不转义 `%`**：transient unit 的 `Environment=` 在 manager 里是原样
+    // 合进 ExecContext 的（v219 - v228 的 dbus-execute.c 都是 `strv_env_merge`，没有
+    // `unit_full_printf`），转成 `%%` 反而会把口令 / URL 里的百分号写坏。
+    // systemd 会顺手把同一个值写进 drop-in，但那份只会在 daemon-reload 时重新解析，
+    // 改不了已经在跑的升级器进程的环境。
+    if caps.transient_exec_props {
+        let env = systemd_property_path_escape(&env_file.display().to_string());
+        args.push(format!("--property=EnvironmentFile=-{env}"));
+    } else {
+        for (key, value) in env_vars {
+            args.push(format!("--setenv={key}={value}"));
+        }
+    }
+    // 同一个门槛（228）：没有 `EnvironmentFile` 的旧版也没有 `SyslogIdentifier`。
+    if caps.transient_exec_props {
+        args.push(format!("--property=SyslogIdentifier={unit_name}"));
+    }
     // `--` 把 systemd-run 的选项与要跑的命令分开，命令原样跟在后面。
     args.push("--".to_string());
     args.push(systemd_exec_escape(&inner.program.display().to_string()));
@@ -1189,6 +1217,71 @@ fn build_systemd_run_launch(
     UpgradeLaunch {
         program: PathBuf::from("systemd-run"),
         args,
+    }
+}
+
+/// 读 `agentd.env`，按 systemd `EnvironmentFile` 的**数据语义**取 `KEY=VALUE`。
+///
+/// 文件可缺失（与 `EnvironmentFile=-...` 同语义）；读不出来就当没有变量 ——
+/// 升级本身不依赖这些变量，丢的只是代理之类长期设置。
+#[cfg(any(target_os = "linux", test))]
+fn read_env_vars(path: &Path) -> Vec<(String, String)> {
+    match std::fs::read(path) {
+        // 不因为文件里有一行非 UTF-8（比如 Latin-1 注释）就把整份变量丢掉：
+        // 代理之类的键值都是 ASCII，lossy 后保留的部分仍然可用。
+        Ok(bytes) => parse_env_assignments(&String::from_utf8_lossy(&bytes)),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// 纯解析（便于单测）：空行 / `#` 注释 / 没有 `=` 的行跳过，键必须是合法环境变量名，
+/// 值外层的一对引号去掉。**不执行**文件内容（与 systemd / upstart 脚本同一契约）。
+///
+/// 重复键按 systemd 的 `strv_env_set` 语义**后值覆盖**（保留首次出现的位置）。
+#[cfg(any(target_os = "linux", test))]
+fn parse_env_assignments(text: &str) -> Vec<(String, String)> {
+    let mut vars: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if !is_env_name(key) {
+            continue;
+        }
+        let value = unquote(value.trim()).to_string();
+        if let Some(existing) = vars.iter_mut().find(|(existing, _)| existing == key) {
+            existing.1 = value;
+        } else {
+            vars.push((key.to_string(), value));
+        }
+    }
+    vars
+}
+
+/// 环境变量名：首字符字母或 `_`，其余字母 / 数字 / `_`（与 systemd 的校验一致）。
+#[cfg(any(target_os = "linux", test))]
+fn is_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(ch) if ch == '_' || ch.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+/// 去掉值外层的一对引号（`"..."` / `'...'`）；不成对就原样返回。
+#[cfg(any(target_os = "linux", test))]
+fn unquote(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
     }
 }
 
@@ -1235,8 +1328,18 @@ pub fn spawn_upgrader(
         // 而本该走通的分离进程路径一次都没试。
         if crate::service::systemd_running() {
             let unit = upgrader_unit_name(work_id);
+            let caps = systemd_capabilities();
+            // 旧版 systemd 不认瞬态 unit 的 `EnvironmentFile=`：先在本地按数据语义读出
+            // `agentd.env`，由构造器逐个用 `--setenv=` 带过去。新版仍然交给 systemd 自己读
+            // （文件缺失 / 写错时的行为与 agentd 服务定义完全一致）。
+            // 差异只在一处：旧版是**拉起时读一次**，之后改文件不会影响本次升级。
+            let env_vars = if caps.transient_exec_props {
+                Vec::new()
+            } else {
+                read_env_vars(env_file)
+            };
             let wrapped =
-                build_systemd_run_launch(launch, &unit, log_path, env_file, systemd_capabilities());
+                build_systemd_run_launch(launch, &unit, log_path, env_file, &env_vars, caps);
             match std::process::Command::new(&wrapped.program)
                 .args(&wrapped.args)
                 .output()
@@ -1890,6 +1993,7 @@ mod tests {
             "wist-upgrader-work-1",
             log,
             env_file,
+            &[],
             SystemdCapabilities::for_version(255),
         );
         assert_eq!(system.program, PathBuf::from("systemd-run"));
@@ -1966,6 +2070,7 @@ mod tests {
             "wist-upgrader-w",
             Path::new("/var/log/x.log"),
             Path::new("/etc/wist-agentd/agentd.env"),
+            &[],
             SystemdCapabilities::for_version(255),
         );
         let sep = wrapped.args.iter().position(|a| a == "--").expect("--");
@@ -1986,6 +2091,7 @@ mod tests {
             "wist-upgrader-w",
             Path::new("/var/log/%d/up.log"),
             Path::new("/etc/%n/agentd.env"),
+            &[],
             SystemdCapabilities::for_version(255),
         );
         assert!(
@@ -2002,9 +2108,10 @@ mod tests {
         );
     }
 
-    /// 老 systemd（RHEL/CentOS 7 的 219）不认 `append:` / `--collect`：
-    /// 硬塞会得到 `Unknown assignment StandardOutput=append:...`，整条 systemd-run 直接失败。
-    /// 所以旧版只留最保守的参数，日志交给 journal（仍有 `SyslogIdentifier` 可定位）。
+    /// 老 systemd（RHEL/CentOS 7 的 219）不认瞬态 unit 的 `EnvironmentFile=` / `SyslogIdentifier=`，
+    /// 也不认 `append:` / `--collect`：硬塞会得到 `Unknown assignment ...`，整条 systemd-run 直接失败
+    /// （2026-12-01 现场报错的形状）。旧版改为：环境变量本地读好后逐个 `--setenv=` 带过去，
+    /// 日志交给 journal（按 unit 名 / `_COMM` 定位）。
     #[test]
     fn systemd_run_launch_degrades_on_an_old_systemd() {
         let inner = UpgradeLaunch {
@@ -2015,11 +2122,19 @@ mod tests {
                 "w".to_string(),
             ],
         };
+        let env_vars = vec![
+            (
+                "HTTPS_PROXY".to_string(),
+                "http://user:p%40ss@proxy:8080".to_string(),
+            ),
+            ("NO_PROXY".to_string(), "localhost".to_string()),
+        ];
         let wrapped = build_systemd_run_launch(
             &inner,
             "wist-upgrader-w",
             Path::new("/var/log/wist-agentd/wist-upgrader.log"),
             Path::new("/etc/wist-agentd/agentd.env"),
+            &env_vars,
             SystemdCapabilities::for_version(219),
         );
 
@@ -2027,6 +2142,8 @@ mod tests {
             "--collect",
             "--property=StandardOutput=append:/var/log/wist-agentd/wist-upgrader.log",
             "--property=StandardError=append:/var/log/wist-agentd/wist-upgrader.log",
+            "--property=EnvironmentFile=-/etc/wist-agentd/agentd.env",
+            "--property=SyslogIdentifier=wist-upgrader-w",
         ] {
             assert!(
                 !wrapped.args.iter().any(|arg| arg == unsupported),
@@ -2041,33 +2158,181 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "--unit=wist-upgrader-w")
         );
+        // 环境变量改成逐个 `--setenv=`。值按字面传：transient 的 `Environment=` 不做
+        // specifier 展开，转义 `%` 会把口令 / URL 写坏（v219 的 dbus-execute.c 核实过）。
         assert!(
             wrapped
                 .args
                 .iter()
-                .any(|arg| arg == "--property=EnvironmentFile=-/etc/wist-agentd/agentd.env")
+                .any(|arg| arg == "--setenv=HTTPS_PROXY=http://user:p%40ss@proxy:8080"),
+            "旧版要显式把长期环境带过去：{:?}",
+            wrapped.args
         );
         assert!(
             wrapped
                 .args
                 .iter()
-                .any(|arg| arg == "--property=SyslogIdentifier=wist-upgrader-w"),
-            "没有文件日志时，journal 里的 tag 是唯一找得到它的线索"
+                .any(|arg| arg == "--setenv=NO_PROXY=localhost")
         );
         let sep = wrapped.args.iter().position(|arg| arg == "--").expect("--");
         assert_eq!(wrapped.args[sep + 1], "/usr/local/bin/wist-upgrader");
         assert_eq!(&wrapped.args[sep + 2..], &inner.args[..]);
     }
 
-    /// 两项能力的门槛都是**核实过的下界**，不是凭印象：
+    /// `agentd.env` 是**数据**语义：不执行文件内容，只取 `KEY=VALUE`；文件可缺失。
+    #[test]
+    fn env_file_is_read_as_data_not_code() {
+        let vars = parse_env_assignments(
+            "# 注释\n\nHTTPS_PROXY=\"http://user:p%40ss@proxy:8080\"\nNO_PROXY='localhost,127.0.0.1'\nEVIL=$(touch /tmp/pwned)\nno_equals_line\n=novalue\n1BAD=x\nEMPTY=\n",
+        );
+        assert_eq!(
+            vars,
+            vec![
+                (
+                    "HTTPS_PROXY".to_string(),
+                    "http://user:p%40ss@proxy:8080".to_string()
+                ),
+                ("NO_PROXY".to_string(), "localhost,127.0.0.1".to_string()),
+                ("EVIL".to_string(), "$(touch /tmp/pwned)".to_string()),
+                ("EMPTY".to_string(), String::new()),
+            ]
+        );
+
+        let dir = temp_dir("env-file");
+        assert!(
+            read_env_vars(&dir.join("missing.env")).is_empty(),
+            "文件缺失与 `EnvironmentFile=-...` 同语义：不报错、没有变量"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 解析边界：重复键后值覆盖（与 systemd `strv_env_set` 一致）、CRLF、
+    /// 值里可以有 `=`、合法键检验、未闭合引号不吞字符、引号内空白保留。
+    #[test]
+    fn env_file_parsing_matches_systemd_data_semantics() {
+        let vars = parse_env_assignments(
+            "HTTPS_PROXY=first\r\nHTTPS_PROXY=second\r\nTOKEN=a=b\r\nexport FOO=bar\r\nBAD NAME=x\r\nQ=\"unbalanced\r\nSPACED=   \" a b \"\r\nEMPTY=\r\n",
+        );
+        assert_eq!(
+            vars,
+            vec![
+                ("HTTPS_PROXY".to_string(), "second".to_string()),
+                ("TOKEN".to_string(), "a=b".to_string()),
+                ("Q".to_string(), "\"unbalanced".to_string()),
+                ("SPACED".to_string(), " a b ".to_string()),
+                ("EMPTY".to_string(), String::new()),
+            ],
+            "重复键必须后值覆盖；非法键（export 前缀 / 带空格）跳过"
+        );
+    }
+
+    /// 文件里混入非 UTF-8 字节时，不能因为一行注释解不出 UTF-8 就把整份变量丢掉。
+    #[test]
+    fn env_file_with_invalid_utf8_keeps_ascii_assignments() {
+        let dir = temp_dir("env-file-lossy");
+        let path = dir.join("agentd.env");
+        // `\xe9`（Latin-1 的 é）在注释里：整行会被跳过，但不能连累下一行。
+        fs::write(&path, b"# caf\xe9\nHTTPS_PROXY=http://proxy:8080\n").expect("write env file");
+        assert_eq!(
+            read_env_vars(&path),
+            vec![("HTTPS_PROXY".to_string(), "http://proxy:8080".to_string())]
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// <228（含版本探测失败）时，argv 里**一个 `--property=` 都不能有**：
+    /// 属性白名单正是两次现场故障的根因，能不用就一个都不用；
+    /// 环境变量走 `--setenv`，值逐字保留（不拆词、不转义 `%` / `$`）。
+    #[test]
+    fn old_systemd_argv_carries_no_unit_properties() {
+        let inner = UpgradeLaunch {
+            program: PathBuf::from("/usr/local/bin/wist-upgrader"),
+            args: vec!["apply".to_string()],
+        };
+        let env_vars = vec![
+            (
+                "HTTPS_PROXY".to_string(),
+                "http://user:p%40ss@proxy:8080".to_string(),
+            ),
+            ("NO_PROXY".to_string(), "localhost, 127.0.0.1".to_string()),
+            ("TOKEN".to_string(), "a=b$c".to_string()),
+        ];
+        for caps in [
+            SystemdCapabilities::for_version(219),
+            SystemdCapabilities::legacy(),
+        ] {
+            let launch = build_systemd_run_launch(
+                &inner,
+                "wist-upgrader-w",
+                Path::new("/var/log/wist-agentd/wist-upgrader.log"),
+                Path::new("/etc/wist-agentd/agentd.env"),
+                &env_vars,
+                caps,
+            );
+            assert!(
+                !launch.args.iter().any(|arg| arg.starts_with("--property=")),
+                "旧版一个属性都不能传：{:?}",
+                launch.args
+            );
+            assert_eq!(
+                launch.args,
+                vec![
+                    "--unit=wist-upgrader-w",
+                    "--setenv=HTTPS_PROXY=http://user:p%40ss@proxy:8080",
+                    "--setenv=NO_PROXY=localhost, 127.0.0.1",
+                    "--setenv=TOKEN=a=b$c",
+                    "--",
+                    "/usr/local/bin/wist-upgrader",
+                    "apply",
+                ],
+                "`--setenv` 必须是单个 argv 元素，值不做任何转义"
+            );
+        }
+    }
+
+    /// 没有可带的环境变量时，旧版 argv 只有 `--unit` + 命令，不凭空多出参数。
+    #[test]
+    fn old_systemd_argv_without_env_has_only_unit_and_command() {
+        let inner = UpgradeLaunch {
+            program: PathBuf::from("/usr/local/bin/wist-upgrader"),
+            args: vec!["apply".to_string()],
+        };
+        let launch = build_systemd_run_launch(
+            &inner,
+            "wist-upgrader-w",
+            Path::new("/var/log/wist-agentd/wist-upgrader.log"),
+            Path::new("/etc/wist-agentd/agentd.env"),
+            &[],
+            SystemdCapabilities::for_version(219),
+        );
+        assert_eq!(
+            launch.args,
+            vec![
+                "--unit=wist-upgrader-w",
+                "--",
+                "/usr/local/bin/wist-upgrader",
+                "apply",
+            ]
+        );
+    }
+
+    /// 三项能力的门槛都是**核实过的下界**，不是凭印象：
     /// `--collect` 在 Debian 9（232）还没有、Ubuntu 18.04（237）有；
-    /// `append:` 在 237 的 `systemd.exec` 里还只有 `file:`，到 240 才接进属性白名单。
-    /// 取“核实过的下界”意味着只会**少用**，不会把一个旧版不认的参数塞进去。
+    /// `append:` 在 237 的 `systemd.exec` 里还只有 `file:`，到 240 才接进属性白名单；
+    /// 瞬态 unit 的 `EnvironmentFile=` / `SyslogIdentifier=` 在 219（RHEL / CentOS 7）
+    /// 的属性白名单里都没有，228 才有。取“核实过的下界”意味着只会**少用**，
+    /// 不会把一个旧版不认的参数塞进去。
     #[test]
     fn systemd_capabilities_follow_verified_lower_bounds() {
         let at = |major| SystemdCapabilities::for_version(major);
 
         assert!(!at(219).collect && !at(219).log_append);
+        assert!(
+            !at(219).transient_exec_props,
+            "219 的 systemd-run 属性白名单里没有 EnvironmentFile / SyslogIdentifier"
+        );
+        assert!(!at(227).transient_exec_props);
+        assert!(at(228).transient_exec_props);
         assert!(!at(232).collect, "232 的 systemd-run 还没有 --collect");
         assert!(at(237).collect);
         assert!(!at(237).log_append, "237 只有 file:，没有 append:");
@@ -2094,9 +2359,9 @@ mod tests {
 
     /// 回归：现场报错就是「把新版才认的参数塞给旧 systemd-run」。
     ///
-    /// 按发行版逐个锁死「该版本能收到什么」：232 = Debian 9、237 = Ubuntu 18.04、
-    /// 239 = RHEL / CentOS 8、240 = 第一个认 `append:` 的版本。任何一格对不上，
-    /// 那一版机器上的升级就会在 `systemd-run` 这一行直接失败（而不是降级）。
+    /// 按发行版逐个锁死「该版本能收到什么」：219 = RHEL / CentOS 7、232 = Debian 9、
+    /// 237 = Ubuntu 18.04、239 = RHEL / CentOS 8、240 = 第一个认 `append:` 的版本。
+    /// 任何一格对不上，那一版机器上的升级就会在 `systemd-run` 这一行直接失败（而不是降级）。
     #[test]
     fn systemd_run_argv_never_carries_flags_the_host_version_rejects() {
         let inner = UpgradeLaunch {
@@ -2106,21 +2371,25 @@ mod tests {
         const LOG: &str = "/var/log/wist-agentd/wist-upgrader.log";
         let stdout = format!("--property=StandardOutput=append:{LOG}");
         let stderr = format!("--property=StandardError=append:{LOG}");
+        let env_vars = vec![("HTTPS_PROXY".to_string(), "http://proxy:8080".to_string())];
 
-        // (主版本, 认不认 --collect, 认不认 append:)
-        for (major, collect, appends) in [
-            (219, false, false),
-            (232, false, false),
-            (237, true, false),
-            (239, true, false),
-            (240, true, true),
-            (255, true, true),
+        // (主版本, 认不认 --collect, 认不认 append:, 认不认瞬态 exec 属性)
+        for (major, collect, appends, exec_props) in [
+            (219, false, false, false),
+            (227, false, false, false),
+            (228, false, false, true),
+            (232, false, false, true),
+            (237, true, false, true),
+            (239, true, false, true),
+            (240, true, true, true),
+            (255, true, true, true),
         ] {
             let args = build_systemd_run_launch(
                 &inner,
                 "wist-upgrader-w",
                 Path::new(LOG),
                 Path::new("/etc/wist-agentd/agentd.env"),
+                &env_vars,
                 SystemdCapabilities::for_version(major),
             )
             .args;
@@ -2141,18 +2410,29 @@ mod tests {
                 appends,
                 "systemd {major} 的 StandardError：{args:?}"
             );
+            assert_eq!(
+                has("--property=EnvironmentFile=-/etc/wist-agentd/agentd.env"),
+                exec_props,
+                "systemd {major} 的 EnvironmentFile：{args:?}"
+            );
+            assert_eq!(
+                has("--property=SyslogIdentifier=wist-upgrader-w"),
+                exec_props,
+                "systemd {major} 的 SyslogIdentifier：{args:?}"
+            );
+            assert_eq!(
+                has("--setenv=HTTPS_PROXY=http://proxy:8080"),
+                !exec_props,
+                "旧版 systemd 用 --setenv 带环境变量：{args:?}"
+            );
             // `Type=exec` 在 239 及以前都没有 —— 任何版本都不传。
             assert!(
                 !args.iter().any(|arg| arg.starts_with("--service-type")),
                 "systemd {major} 不该带 --service-type：{args:?}"
             );
-            // 与版本无关、任何能跑 systemd-run 的机器都认的部分必须一直在：
-            // 没有 unit 名分不清是哪件升级；没有 EnvironmentFile 拿不到代理等长期变量；
-            // 没有 SyslogIdentifier，则在没文件日志的旧版上连 journal 都定位不到。
+            // 与版本无关、任何能跑 systemd-run 的机器都认的部分必须一直在。
             for required in [
                 "--unit=wist-upgrader-w",
-                "--property=EnvironmentFile=-/etc/wist-agentd/agentd.env",
-                "--property=SyslogIdentifier=wist-upgrader-w",
                 "--",
                 "/usr/local/bin/wist-upgrader",
             ] {
