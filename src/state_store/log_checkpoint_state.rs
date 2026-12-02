@@ -23,6 +23,14 @@ pub(crate) struct LogCheckpointState {
     pub next_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_scan_ms: Option<i64>,
+    /// 首次扫描时间（epoch ms）：区分「首扫时就存在的文件」与「首扫之后新出现的文件」。
+    ///
+    /// - 文件 `mtime <= first_scan_at` → 首扫存量 → 按 `startup_position`（默认 tail）定位；
+    /// - `mtime > first_scan_at` → 首扫之后新出现 → 从文件头读（head）。
+    ///
+    /// 首次扫描时写入，重启保留（停机期间新出现的文件因此仍按 head 读）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_scan_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_multiline: Option<PendingMultilineState>,
     pub files: Vec<TrackedFileCheckpoint>,
@@ -36,6 +44,7 @@ impl LogCheckpointState {
             updated_at,
             next_seq: 0,
             last_scan_ms: None,
+            first_scan_at: None,
             pending_multiline: None,
             files: Vec::new(),
         }

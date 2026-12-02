@@ -803,6 +803,7 @@ struct InputTickReports {
     selection_filtered: usize,
     selection_sensitive: usize,
     selection_non_text: usize,
+    selection_historical: usize,
     identity_unknown: usize,
     spooled: usize,
     sink_error: Option<String>,
@@ -822,6 +823,7 @@ impl InputTickReports {
         self.selection_filtered += outcome.selection_filtered;
         self.selection_sensitive += outcome.selection_sensitive;
         self.selection_non_text += outcome.selection_non_text;
+        self.selection_historical += outcome.selection_historical;
         self.identity_unknown += outcome.identity_unknown;
         self.spooled += outcome.spooled;
         if outcome.capacity.is_some() {
@@ -998,6 +1000,7 @@ async fn process_telemetry_input<S: RecordSink>(
     if reports.selection_filtered > 0
         || reports.selection_sensitive > 0
         || reports.selection_non_text > 0
+        || reports.selection_historical > 0
         || reports.identity_unknown > 0
     {
         tick.failures.push(selection_filtered_failure(
@@ -1005,6 +1008,7 @@ async fn process_telemetry_input<S: RecordSink>(
             reports.selection_filtered,
             reports.selection_sensitive,
             reports.selection_non_text,
+            reports.selection_historical,
             reports.identity_unknown,
         ));
     }
@@ -1079,6 +1083,7 @@ mod tests {
             selection_filtered: 0,
             selection_sensitive: 0,
             selection_non_text: 0,
+            selection_historical: 0,
             identity_unknown: 0,
             rotated: false,
             paused: false,
@@ -1462,6 +1467,7 @@ mod tests {
         first.selection_filtered = 2;
         first.selection_sensitive = 1;
         first.selection_non_text = 5;
+        first.selection_historical = 3;
         first.identity_unknown = 1;
         first.paused = true;
         first.spool_bytes = 1234;
@@ -1484,6 +1490,7 @@ mod tests {
         second.selection_filtered = 1;
         second.selection_sensitive = 2;
         second.selection_non_text = 4;
+        second.selection_historical = 2;
         second.identity_unknown = 2;
         // 第二批又报了一次暂停：只记第一次（暂停后本来就会跳出，这里只是钉住汇总口径）。
         second.paused = true;
@@ -1506,6 +1513,7 @@ mod tests {
         assert_eq!(reports.selection_filtered, 3);
         assert_eq!(reports.selection_sensitive, 3);
         assert_eq!(reports.selection_non_text, 9);
+        assert_eq!(reports.selection_historical, 5);
         assert_eq!(reports.identity_unknown, 3);
         assert_eq!(reports.paused_spool_bytes, Some(1234), "暂停只记第一次");
         assert_eq!(

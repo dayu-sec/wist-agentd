@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use super::super::prune_family_state;
+use super::super::{new_file_admission, prune_family_state};
 use super::{config, log_checkpoints, read_json, read_output_records, temp_dir};
 use crate::state_store::log_checkpoint_state::{
     LogCheckpointState, PendingMultilineState, TrackedFileCheckpoint,
@@ -117,6 +117,357 @@ fn a_binary_file_is_skipped_once_and_not_reopened() {
         opened,
         "被判定为非文本的文件第二批不能再 open"
     );
+}
+
+/// 把文件 mtime 改成「`days` 天前」，用于验证 30 天历史过滤。
+fn set_mtime_days_ago(path: &Path, days: u64) {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open for mtime");
+    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60);
+    file.set_times(fs::FileTimes::new().set_modified(when))
+        .expect("set mtime");
+}
+
+/// 首扫时就存在、且 `mtime` 超过 30 天的文件：不纳管、不读（不产生任何记录）。
+#[test]
+fn historical_files_older_than_30_days_are_not_collected() {
+    let root = temp_dir("family-historical-cutoff");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let old = root.join("old.log");
+    let recent = root.join("recent.log");
+    fs::write(&old, "old-history\n").expect("write old");
+    fs::write(&recent, "recent-history\n").expect("write recent");
+    set_mtime_days_ago(&old, 40);
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root.join("*.log"));
+    cfg.startup_position = StartupPosition::Tail;
+    let mut processor = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    let outcome = processor.process_once().expect("process");
+
+    assert_eq!(
+        outcome.records_processed, 0,
+        "40 天前的文件不采；近期文件首扫 tail 也不采历史"
+    );
+    assert_eq!(
+        outcome.selection_historical, 1,
+        "被 30 天过滤掉的文件应计入 historical"
+    );
+    let state = read_state(&root);
+    assert!(
+        state
+            .files
+            .iter()
+            .any(|entry| entry.path == recent.display().to_string()),
+        "近期文件应被跟踪"
+    );
+    assert!(
+        !state
+            .files
+            .iter()
+            .any(|entry| entry.path == old.display().to_string()),
+        "超过 30 天的历史文件不应被跟踪"
+    );
+}
+
+/// 首扫时因 >30 天被跳过的老文件，之后被写入（mtime 变新）→ 按首扫后新文件 `head` 读整份。
+#[test]
+fn a_resurrected_old_file_is_read_from_head() {
+    let root = temp_dir("family-resurrected");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let old = root.join("old.log");
+    fs::write(&old, "old-history\n").expect("write old");
+    set_mtime_days_ago(&old, 40);
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root.join("*.log"));
+    cfg.startup_position = StartupPosition::Tail;
+    let mut first = FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+    let first_outcome = first.process_once().expect("first");
+    assert_eq!(first_outcome.records_processed, 0, "40 天前的文件首次不采");
+
+    // 老文件被写入（复活）：mtime 变新 → 首扫之后才出现 → head 从 0 读整份。
+    fs::write(&old, "old-history\nnew-line\n").expect("rewrite old");
+    let mut second = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    second.process_once().expect("second");
+    let records = read_output_records(&output);
+    let bodies: Vec<&str> = records.iter().map(|record| record.body.as_str()).collect();
+    assert_eq!(
+        bodies,
+        vec!["old-history\n", "new-line\n"],
+        "复活的老文件按 head 从 0 读整份"
+    );
+}
+
+/// `first_scan_at` 首次扫描写入、之后重扫不重写（它是“首扫存量”与“新文件”的分界基准）。
+#[test]
+fn first_scan_at_is_persisted_once() {
+    let root = temp_dir("family-first-scan-at");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    fs::write(root.join("a.log"), "a\n").expect("write a");
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root.join("*.log"));
+    cfg.startup_position = StartupPosition::Tail;
+    let mut first = FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+    first.process_once().expect("first");
+    let persisted = read_state(&root).first_scan_at;
+    assert!(persisted.is_some(), "首次扫描应写入 first_scan_at");
+
+    let mut second = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    second.process_once().expect("second");
+    assert_eq!(
+        read_state(&root).first_scan_at,
+        persisted,
+        "first_scan_at 只写一次，不随重扫变化"
+    );
+}
+
+/// 30 天过滤只作用于**未跟踪**文件：已跟踪文件即使 mtime 变老也不会被踢。
+#[test]
+fn a_tracked_file_is_not_dropped_when_its_mtime_ages_past_the_cutoff() {
+    let root = temp_dir("family-tracked-aged");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let a = root.join("a.log");
+    fs::write(&a, "a-old\n").expect("write");
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root.join("*.log"));
+    cfg.startup_position = StartupPosition::Tail;
+    let mut first = FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+    let first_outcome = first.process_once().expect("first");
+    assert_eq!(first_outcome.records_processed, 0, "首扫 tail 不读历史");
+
+    set_mtime_days_ago(&a, 40);
+    let mut second = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    let second_outcome = second.process_once().expect("second");
+    assert_eq!(second_outcome.records_processed, 0, "没有新数据");
+    assert!(
+        read_state(&root)
+            .files
+            .iter()
+            .any(|entry| entry.path == a.display().to_string()),
+        "已跟踪文件不因 mtime 变老被丢（30 天过滤只作用于未跟踪文件）"
+    );
+}
+
+/// 老 / 近期存量 / 首扫后新文件混在一个目录：只有「近期存量 tail」与「新文件 head」会被采。
+#[test]
+fn old_recent_and_new_files_are_classified_together() {
+    let root = temp_dir("family-mixed-admission");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let old = root.join("old.log");
+    let recent = root.join("recent.log");
+    fs::write(&old, "old-line\n").expect("write old");
+    fs::write(&recent, "recent-old\n").expect("write recent");
+    set_mtime_days_ago(&old, 40);
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root.join("*.log"));
+    cfg.startup_position = StartupPosition::Tail;
+    let mut first = FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+    let first_outcome = first.process_once().expect("first");
+    assert_eq!(
+        first_outcome.records_processed, 0,
+        "首扫：old 跳过、recent tail 不读历史"
+    );
+
+    let fresh = root.join("fresh.log");
+    fs::write(&fresh, "fresh-line\n").expect("write fresh");
+    let mut second = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    second.process_once().expect("second");
+    let bodies: Vec<String> = read_output_records(&output)
+        .into_iter()
+        .map(|record| record.body)
+        .collect();
+    assert_eq!(
+        bodies,
+        vec!["fresh-line\n".to_string()],
+        "只有首扫之后的新文件按 head 读"
+    );
+
+    let state = read_state(&root);
+    let tracked = |path: &Path| {
+        state
+            .files
+            .iter()
+            .any(|entry| entry.path == path.display().to_string())
+    };
+    assert!(!tracked(&old), "40 天历史文件不跟踪");
+    assert!(tracked(&recent), "近期存量文件被跟踪");
+    assert!(tracked(&fresh), "新文件被跟踪");
+}
+
+/// 纯函数：位置判定与文档规则一致（存量/新出现/超 30 天/读不到 mtime）。
+#[test]
+fn new_file_admission_matches_the_documented_rule() {
+    let day = 24 * 60 * 60 * 1000i64;
+    let first_scan_at = 1_000_000_000_000i64;
+    let now = first_scan_at + 60_000;
+    let configured = StartupPosition::Tail;
+
+    // 首扫存量、近期 → 配置值（tail）。
+    assert_eq!(
+        new_file_admission(
+            configured,
+            Some(first_scan_at - day),
+            Some(first_scan_at),
+            now
+        ),
+        Some(StartupPosition::Tail)
+    );
+    // 首扫之后新出现（mtime 晚于 first_scan_at）→ head。
+    assert_eq!(
+        new_file_admission(
+            configured,
+            Some(first_scan_at + 1),
+            Some(first_scan_at),
+            now
+        ),
+        Some(StartupPosition::Head)
+    );
+    // 首扫存量、超过 30 天 → 不采。
+    assert_eq!(
+        new_file_admission(
+            configured,
+            Some(first_scan_at - 31 * day),
+            Some(first_scan_at),
+            now
+        ),
+        None
+    );
+    // 读不到 mtime → 按存量 → 配置值。
+    assert_eq!(
+        new_file_admission(configured, None, Some(first_scan_at), now),
+        Some(StartupPosition::Tail)
+    );
+}
+
+/// “首扫之后出现”优先于“超过 30 天”：输入装了很久（`first_scan_at` 在 40 天前）时，
+/// 一个 35 天前出现、却一直没被纳管的文件仍是**新文件**，要 `head` 读全过程。
+///
+/// 旧实现按“第几轮被纳入”判定，这种文件会被当成存量 tail（或直接跳过）→ 整份内容丢。
+#[test]
+fn a_file_that_appeared_after_the_first_scan_is_read_even_if_it_is_old() {
+    let day = 24 * 60 * 60 * 1000i64;
+    let first_scan_at = 1_000_000_000_000i64;
+    let now = first_scan_at + 40 * day;
+
+    assert_eq!(
+        new_file_admission(
+            StartupPosition::Tail,
+            Some(now - 35 * day),
+            Some(first_scan_at),
+            now
+        ),
+        Some(StartupPosition::Head),
+        "mtime 晚于 first_scan_at = 首扫之后出现 → head，即使它已经 35 天没更新"
+    );
+}
+
+/// 历史文件不占用 `max_new_files` 的每轮纳管节奏：老文件再多样，也不会把新文件挤出本轮。
+#[test]
+fn historical_files_do_not_consume_the_new_file_rhythm() {
+    let root = temp_dir("family-historical-not-rhythm");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    // 字典序：老文件在前，只有走完它们才轮到新文件 —— 历史被误算成“新发现”时一测就露。
+    for index in 1..=3 {
+        let path = root.join(format!("a-old-{index}.log"));
+        fs::write(&path, "old\n").expect("write old");
+        set_mtime_days_ago(&path, 40);
+    }
+    for index in 1..=5 {
+        fs::write(root.join(format!("b-new-{index}.log")), "new\n").expect("write new");
+    }
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root.join("*.log"));
+    cfg.startup_position = StartupPosition::Tail;
+    cfg.max_files = 32;
+    cfg.max_new_files = 3;
+
+    let mut first = FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+    let first_outcome = first.process_once().expect("first");
+    assert_eq!(
+        first_outcome.selection_historical, 3,
+        "三个老文件都计入 historical"
+    );
+    assert_eq!(
+        read_state(&root).files.len(),
+        3,
+        "每轮 3 个的节奏全给了新文件，没有被历史文件占掉"
+    );
+
+    let mut second = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    second.process_once().expect("second");
+    assert_eq!(
+        read_state(&root).files.len(),
+        5,
+        "下一轮把剩下的 2 个新文件纳管（历史仍不占名额）"
+    );
+}
+
+/// 历史文件（>30 天）不采，但也不能被算成 `max_files` 触顶的 `refused`。
+#[test]
+fn historical_files_do_not_count_as_capacity_refused() {
+    let root = temp_dir("family-refused-excludes-historical");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    for name in ["a.log", "b.log", "c.log"] {
+        fs::write(root.join(name), "x\n").expect("write recent");
+    }
+    let old = root.join("z-old.log");
+    fs::write(&old, "old\n").expect("write old");
+    set_mtime_days_ago(&old, 40);
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root.join("*.log"));
+    cfg.startup_position = StartupPosition::Tail;
+    cfg.max_files = 3;
+    cfg.max_new_files = 10;
+    let mut processor = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    let outcome = processor.process_once().expect("process");
+
+    assert_eq!(outcome.selection_historical, 1);
+    assert!(
+        outcome.capacity.is_none(),
+        "历史文件不该被算成 max_files 触顶（refused 应排除它们）"
+    );
+    assert!(
+        !read_state(&root)
+            .files
+            .iter()
+            .any(|entry| entry.path == old.display().to_string()),
+        "历史文件不跟踪"
+    );
+}
+
+/// 真正因 `max_files` 被挡的近期文件才算 `refused`。
+#[test]
+fn capacity_refused_counts_only_admissible_files() {
+    let root = temp_dir("family-refused-exact");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    for name in ["a.log", "b.log", "c.log", "d.log"] {
+        fs::write(root.join(name), "x\n").expect("write");
+    }
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root.join("*.log"));
+    cfg.startup_position = StartupPosition::Tail;
+    cfg.max_files = 3;
+    cfg.max_new_files = 10;
+    let mut processor = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    let outcome = processor.process_once().expect("process");
+
+    let capacity = outcome.capacity.expect("应触发 max_files 触顶");
+    assert_eq!(capacity.tracked, 3);
+    assert_eq!(capacity.max_files, 3);
+    assert_eq!(
+        capacity.refused, 1,
+        "4 个近期文件、上限 3：只有 1 个真的因上限被拒"
+    );
+    assert_eq!(outcome.selection_historical, 0);
 }
 
 fn read_state(root: &Path) -> LogCheckpointState {

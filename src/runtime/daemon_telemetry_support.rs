@@ -318,17 +318,18 @@ pub(super) fn truncated_failure(input: &LogFileInputSection, lines: usize) -> Te
     }
 }
 
-/// 选择层剔掉文件的记录 —— 配置真的生效了 / 自动跳过了非文本 / 命中凭据黑名单。
+/// 选择层剔掉文件的记录 —— 配置真的生效了 / 自动跳过了非文本 / 命中凭据黑名单 / 跳过历史存量。
 ///
 /// `detail` 稳定（去重按 `kind|input_id|path|detail`）；量放 `magnitude`，且把
-/// 配置剔除 / 敏感命中 / 非文本跳过 / 身份读不到 分开列 —— 四者现场含义不同：
+/// 配置剔除 / 敏感命中 / 非文本跳过 / 历史存量跳过 / 身份读不到 分开列 —— 五者现场含义不同：
 /// `excluded` 是配置主动剔，`sensitive` 是安全兜底，`non_text` 是 `.gz` 这类正常跳过，
-/// `identity_unknown` 是读 `config.v2.json` 失败（排除式静默 no-op 的唯一线索）。
+/// `historical` 是首扫存量且 >30 天没更新（不采），`identity_unknown` 是读 `config.v2.json` 失败。
 pub(super) fn selection_filtered_failure(
     input: &LogFileInputSection,
     filtered: usize,
     sensitive: usize,
     non_text: usize,
+    historical: usize,
     identity_unknown: usize,
 ) -> TelemetryFailure {
     TelemetryFailure {
@@ -337,7 +338,7 @@ pub(super) fn selection_filtered_failure(
         path: input.path.clone(),
         detail: "selection excluded files".to_string(),
         magnitude: Some(format!(
-            "excluded={filtered} sensitive={sensitive} non_text={non_text} identity_unknown={identity_unknown}"
+            "excluded={filtered} sensitive={sensitive} non_text={non_text} historical={historical} identity_unknown={identity_unknown}"
         )),
     }
 }
@@ -628,18 +629,18 @@ mod tests {
         // `non_text` 是 `.gz` 正常跳过，`identity_unknown` 是读 `config.v2.json` 失败 ——
         // 混在一起就无法判断“排除式是不是静默 no-op”或“为什么少采了”。
         let input = input();
-        let failure = selection_filtered_failure(&input, 2, 1, 3, 4);
+        let failure = selection_filtered_failure(&input, 2, 1, 3, 5, 4);
         assert_eq!(failure.kind, TelemetryFailureKind::SelectionFiltered);
         assert_eq!(failure.detail, "selection excluded files");
         assert_eq!(
             failure.magnitude.as_deref(),
-            Some("excluded=2 sensitive=1 non_text=3 identity_unknown=4")
+            Some("excluded=2 sensitive=1 non_text=3 historical=5 identity_unknown=4")
         );
         // 身份读不到、但没剔任何文件（排除式保留）也要报。
-        let kept = selection_filtered_failure(&input, 0, 0, 0, 1);
+        let kept = selection_filtered_failure(&input, 0, 0, 0, 0, 1);
         assert_eq!(
             kept.magnitude.as_deref(),
-            Some("excluded=0 sensitive=0 non_text=0 identity_unknown=1")
+            Some("excluded=0 sensitive=0 non_text=0 historical=0 identity_unknown=1")
         );
     }
 

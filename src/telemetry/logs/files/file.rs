@@ -58,6 +58,9 @@ pub const DEFAULT_MAX_NEW_FILES_PER_TICK: usize = 32;
 /// 目录/glob 重扫间隔：3s tick 下不必每轮都扫（与 `daemon.rs::TICK_INTERVAL` 解耦）。
 pub const DEFAULT_RESCAN_INTERVAL_MS: i64 = 15_000;
 
+/// 首扫存量的 `mtime` 截止：超过 30 天没更新的文件视为历史存量，**不采**（不纳入跟踪、不 open）。
+pub const HISTORICAL_CUTOFF_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
 #[derive(Debug, Clone, PartialEq, Eq, ::jumo_derive::Jumo)]
 #[jumo(kind = "struct", domain = "Discovery", module = "Discovery.Collect")]
 pub struct FileInputConfig {
@@ -141,6 +144,9 @@ pub struct ProcessOutcome {
     /// 本轮因**非文本**（`.gz` / 二进制）自动跳过的现存路径数。
     /// 分开计数，“正常跳过”与“配置剔错”才分得清。
     pub selection_non_text: usize,
+    /// 本轮因**首扫存量且 >30 天没更新**（`mtime` 过期）而不采的现存路径数。
+    /// 单独的计数 / 日志，用于回答“目录里明明有文件，为什么一条没采”。
+    pub selection_historical: usize,
     /// 其中因为**取不到容器身份**而作判定的条数（包含式不命中 / 排除式保留）。
     /// 非 0 说明 `config.v2.json` 读不到（权限 / 非 json-file 驱动 / 容器创建中）。
     pub identity_unknown: usize,
@@ -199,6 +205,7 @@ impl ProcessOutcome {
             selection_filtered: 0,
             selection_sensitive: 0,
             selection_non_text: 0,
+            selection_historical: 0,
             identity_unknown: 0,
         }
     }
@@ -233,6 +240,7 @@ impl ProcessOutcome {
             selection_filtered: 0,
             selection_sensitive: 0,
             selection_non_text: 0,
+            selection_historical: 0,
             identity_unknown: 0,
             rotated: false,
             paused: false,
@@ -263,6 +271,7 @@ impl ProcessOutcome {
             selection_filtered: 0,
             selection_sensitive: 0,
             selection_non_text: 0,
+            selection_historical: 0,
             identity_unknown: 0,
             rotated: false,
             paused: true,
@@ -775,6 +784,7 @@ where
             selection_filtered,
             selection_sensitive,
             selection_non_text,
+            historical_skipped,
             identity_unknown,
             rotated,
             truncated,
@@ -820,6 +830,7 @@ where
         outcome.selection_filtered = selection_filtered;
         outcome.selection_sensitive = selection_sensitive;
         outcome.selection_non_text = selection_non_text;
+        outcome.selection_historical = historical_skipped;
         outcome.identity_unknown = identity_unknown;
         Ok(outcome)
     }
@@ -850,12 +861,8 @@ where
         );
         batch.records.extend(orphan.records);
         batch.dropped_noise += orphan.dropped_noise;
-        // 「首次扫描」= 这个 input **从未扫描过**（既没有跟踪任何文件，也没落过扫描时间）。
-        //
-        // 不能只看 `files.is_empty()`：跟踪过的文件全被删/轮转走之后也会是空，而那台机器上
-        // 新出现的文件属于 D10 的「运行中/重启后新文件」—— 要从 head 读，不能当首装 tail。
-        let first_scan =
-            runtime.log_state.files.is_empty() && runtime.log_state.last_scan_ms.is_none();
+        // 「首次扫描」由 `first_scan_at`（持久化）表达：首扫存量的位置（tail/head）按
+        // `mtime × first_scan_at` 逐个判定，不再依赖「第几轮被纳入」。
         let target_text = self.config.source_path.display().to_string();
         let is_family = has_glob(&target_text) || self.config.source_path.is_dir();
         let now_ms = now_ts_ms();
@@ -865,6 +872,9 @@ where
                 .last_scan_ms
                 .is_none_or(|last| now_ms.saturating_sub(last) >= self.config.rescan_interval_ms);
         let selection = if should_scan {
+            // 首次扫描时间（epoch ms）：区分「首扫存量」与「首扫之后的新文件」。
+            // 只写一次，重启保留；状态丢失时会重新落一次。
+            runtime.log_state.first_scan_at.get_or_insert(now_ms);
             let selection = resolve_family_paths(
                 &self.config.source_path,
                 &self.config.exclude_globs,
@@ -882,6 +892,7 @@ where
         } else {
             FamilySelection::none()
         };
+        let first_scan_at = runtime.log_state.first_scan_at;
         let matched = &selection.selected;
         let deselected = &selection.deselected;
         // 选择层的自观测（只在真扫了的那一轮取值）：被 filters 剔了多少、
@@ -913,25 +924,43 @@ where
             .iter()
             .map(|entry| checkpoint_real_path(entry).to_string())
             .collect();
+        // 本轮新纳入文件的位置（tail/head）。已跟踪的文件不需要（从 checkpoint 续读）。
+        let mut startup_for: BTreeMap<String, StartupPosition> = BTreeMap::new();
+        let mut historical_skipped = 0usize;
         let mut new_count = 0usize;
         let mut refused = 0usize;
-        for (index, path) in matched.iter().enumerate() {
+        // 到了 `max_files` 上限后不再纳管；但仍继续走完匹配集，只为统计**真实**的 refused
+        // （本会纳管、仅因上限未纳管 —— 排除历史存量与真实路径别名）。
+        let mut at_capacity = false;
+        for path in matched.iter() {
             let key = path.display().to_string();
             if working.contains_key(&key) {
                 continue;
             }
-            // 触顶：`max_files` 是**保护**不是节奏，必须如实报出来（有多少没被采）。
-            // `max_new_files` 只是每轮节奏，被它挡住的下一轮自然会进来，不算触顶。
-            if working.len() >= self.config.max_files {
-                refused = matched[index..]
-                    .iter()
-                    .filter(|candidate| !working.contains_key(&candidate.display().to_string()))
-                    .count();
+            if !at_capacity && working.len() >= self.config.max_files {
+                at_capacity = true;
+            }
+            // `max_new_files` 只是每轮节奏：被它挡住的下一轮自然会进来，不算触顶。
+            // 只在**未到上限**时按节奏停；到上限后继续走完以统计 refused。
+            if !at_capacity && new_count >= self.config.max_new_files {
                 break;
             }
-            if new_count >= self.config.max_new_files {
-                break;
-            }
+            // 首扫存量按 mtime 过滤（放在 canonicalize 之前：历史文件不必再做 realpath）。
+            // 首扫之后新出现的文件无论 mtime 多老都要读（见 `new_file_admission`）。
+            let mtime_ms = tokio::fs::metadata(path)
+                .await
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(system_time_to_epoch_ms);
+            let Some(startup) = new_file_admission(
+                self.config.startup_position,
+                mtime_ms,
+                first_scan_at,
+                now_ms,
+            ) else {
+                historical_skipped += 1;
+                continue;
+            };
             let real = tokio::fs::canonicalize(path)
                 .await
                 .map(|resolved| resolved.display().to_string())
@@ -940,9 +969,16 @@ where
                 // 已经有一条在盯这个真实文件（symlink 别名 / 真实文件本身）。
                 continue;
             }
+            if at_capacity {
+                // 本会纳管，但 `max_files` 已满：计入 refused，不纳入。
+                refused += 1;
+                continue;
+            }
+            startup_for.insert(key.clone(), startup);
             working.insert(key, path.clone());
             new_count += 1;
         }
+        batch.historical_skipped = historical_skipped;
 
         if refused > 0 {
             batch.capacity = Some(FamilyCapacity {
@@ -953,7 +989,7 @@ where
         }
 
         let mut budget = self.config.read_limits;
-        for display in working.values() {
+        for (key, display) in &working {
             if budget.max_lines == 0 || budget.max_bytes == 0 {
                 break;
             }
@@ -961,7 +997,7 @@ where
                 .read_one_file(
                     runtime,
                     display,
-                    first_scan,
+                    startup_for.get(key).copied(),
                     &mut gate,
                     &mut budget,
                     next_seq,
@@ -993,7 +1029,7 @@ where
         &self,
         runtime: &mut RuntimeState,
         display: &Path,
-        first_scan: bool,
+        startup_override: Option<StartupPosition>,
         gate: &mut UplinkGate<'_>,
         budget: &mut ReadLimits,
         next_seq: &mut u64,
@@ -1070,12 +1106,10 @@ where
             .await
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| display.display().to_string());
-        let startup = if tracked.is_none() && !first_scan {
-            // 运行中 / 重启后新出现的文件：从 head 读（停机期间的日志不能整段丢）。
-            StartupPosition::Head
-        } else {
-            self.config.startup_position
-        };
+        // 位置在**纳入时**按 `mtime × first_scan_at` 判定（见 `new_file_admission`）：
+        // 首扫存量 → 配置值（默认 tail）；首扫之后新出现 → head。
+        // 已跟踪的文件用 checkpoint 续读，这个值不参与。
+        let startup = startup_override.unwrap_or(self.config.startup_position);
         // `decide_resume` 用 `path` 字符串判定“同一个文件”。symlink 输入下显示路径
         // （`/var/log/containers/...`）与真实路径（`/var/log/pods/...`）不同，必须把比较基准
         // 换成真实路径，否则每一轮都会被误判成“轮转了”。
@@ -1379,6 +1413,8 @@ struct FamilyBatch {
     selection_sensitive: usize,
     /// 本轮因非文本自动跳过的现存路径数。
     selection_non_text: usize,
+    /// 本轮因首扫存量且 >30 天没更新而不采的现存路径数。
+    historical_skipped: usize,
     /// 其中因为“取不到容器身份”而作判定的条数（进自观测）。
     identity_unknown: usize,
     rotated: bool,
@@ -1403,6 +1439,7 @@ impl FamilyBatch {
             selection_filtered: 0,
             selection_sensitive: 0,
             selection_non_text: 0,
+            historical_skipped: 0,
             identity_unknown: 0,
             rotated: false,
             truncated: false,
@@ -1442,6 +1479,36 @@ async fn still_skippable(display: &Path, entry: &TrackedFileCheckpoint) -> bool 
         }
         Err(_) => false,
     }
+}
+
+/// 一个**未跟踪**文件的纳管位置；`None` = 不采（首扫存量里超过 30 天没更新的历史文件）。
+///
+/// - `mtime > first_scan_at` → 首扫之后才出现 → 无论 mtime 多老都 `head`（读全过程）；
+/// - 否则（首扫存量 / 读不到 mtime）→ 超过 30 天不采，否则 `configured`（默认 `tail`）。
+fn new_file_admission(
+    configured: StartupPosition,
+    mtime_ms: Option<i64>,
+    first_scan_at: Option<i64>,
+    now_ms: i64,
+) -> Option<StartupPosition> {
+    let appeared_after_first_scan =
+        matches!((mtime_ms, first_scan_at), (Some(mtime), Some(at)) if mtime > at);
+    if appeared_after_first_scan {
+        return Some(StartupPosition::Head);
+    }
+    if let Some(mtime) = mtime_ms
+        && now_ms.saturating_sub(mtime) > HISTORICAL_CUTOFF_MS
+    {
+        return None;
+    }
+    Some(configured)
+}
+
+/// `SystemTime` → epoch 毫秒；1970 之前 / 溢出一律 `None`。
+fn system_time_to_epoch_ms(time: std::time::SystemTime) -> Option<i64> {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
 }
 
 /// 清理不再匹配、且已经读完的 checkpoint；未读完的保留 7 天（可能还在等轮转排空）。
