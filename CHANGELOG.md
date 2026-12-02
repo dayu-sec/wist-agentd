@@ -5,6 +5,16 @@
 
 ## [未发布]
 
+### 修复（容器日志多行：纯时刻头部）
+
+- `multiline = container_cri` 现在认**不带日期的纯时刻**头部。logback 的默认 pattern 是
+  `%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n`，行首只有 `09:08:07.962`；
+  此前这类行不算头，落在 `WaitForStart` 起点上会被当成“没有头”**整块丢弃**。
+  两种写法都认：裸时刻 `09:08:07.962 [main] INFO …` 与方括号包住的时刻
+  `[09:08:07.962] INFO …`。带 CRI 封装头 / 不带封装头都适用。
+- 收窄条件：时刻之后必须紧跟日志级别（`TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL`）或 `[`（线程名），
+  否则 `09:08:07 count=3` 这类正文会把一条日志劈成两半。小数秒认 1..=9 位（毫秒 / 微秒 / 纳秒）。
+
 ### 修复（容器日志多行：log4j 方括号时间戳）
 
 - `multiline = container_cri` 现在把**行首被方括号包住的时间戳** `[yyyy-mm-dd hh:mm:ss,SSS]`
