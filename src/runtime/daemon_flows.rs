@@ -194,6 +194,8 @@ impl FlowRuntime {
         let report = self
             .run_tick(work, host, sink, next_seq, &global_seq_path)
             .await;
+        // 指标只在采集真的在跑时导出：否则冻结的计数器会被 `rate()` 读成 0 带宽。
+        flows::traffic::set_collecting(report.collecting);
         self.absorb(&report);
         self.persist_status(state_dir, &report).await;
         report
@@ -486,12 +488,16 @@ impl FlowRuntime {
                 self.last_start_attempt = Some(Instant::now());
                 self.last_iface_check = Some(Instant::now());
                 let names: Vec<&str> = self.watched.iter().map(|(_, name)| name.as_str()).collect();
+                // 网卡集合变了：旧网卡的累计不再导出（否则会被 `rate()` 读成 0 带宽）。
+                flows::traffic::retain(&names);
                 log::info!(
                     "event=HostFlowCollecting ifaces={} kernel={}",
                     names.join(","),
                     self.kernel
                 );
                 self.collector = Some(collector);
+                // 指标层从这里开始可以读累计量（teardown 会关掉）。
+                flows::traffic::set_collecting(true);
             }
             Err(reason) => {
                 // 只在原因**变化**时打一行：冷却期内每 3s 重复同一句只会把日志刷满。
@@ -533,6 +539,8 @@ impl FlowRuntime {
         self.collector = None;
         self.watched.clear();
         self.cut = None;
+        // 停采后不再导出流量指标：冻结的计数器被 `rate()` 读成 0 带宽会误导现场。
+        flows::traffic::set_collecting(false);
     }
 
     /// 收到停机信号（SIGTERM/SIGINT）：把在途窗口按 `partial_reason=shutdown` 发出去
@@ -670,6 +678,15 @@ impl FlowRuntime {
         if flushed.is_empty() {
             return;
         }
+
+        // 同一批窗口的字节数顺手进主机指标（与 FLOW 记录同一份数据、同一口径）。
+        // 这是**观测到的**流量：上送失败只丢记录，不撤回计量。拿不到网卡的窗口
+        // 已经会被记录侧计 `lost_records`，这里同样不计入序列。
+        let windows: Vec<flows::traffic::WindowTraffic> = flushed
+            .iter()
+            .map(|flow| (flow.ifindex, flow.key.direction, flow.agg.bytes))
+            .collect();
+        flows::traffic::record(&flows::traffic::sum_windows(&windows, &watched));
 
         let mut records = Vec::with_capacity(flushed.len());
         let mut lost = 0usize;

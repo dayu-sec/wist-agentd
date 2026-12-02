@@ -18,6 +18,8 @@ pub mod iface;
 pub mod record;
 pub mod scope;
 pub mod support;
+/// 互联网出入流量的进程内累计（主机指标的读侧与流采集共享）。
+pub mod traffic;
 
 #[cfg(all(target_os = "linux", have_flow_bpf))]
 mod linux;

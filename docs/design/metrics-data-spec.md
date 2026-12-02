@@ -585,6 +585,8 @@ process_state{state="running"} 1
 | `host.filesystem.available_bytes` | `system_filesystem_available_bytes` | gauge_i64 | By | — | `mountpoint`,`fstype` | `system.filesystem.usage`（state=free，近似） |
 | `host.filesystem.inodes` | `system_filesystem_inodes` | gauge_i64 | 1 | — | `mountpoint`,`fstype` | — |
 | `host.filesystem.inodes_free` | `system_filesystem_inodes_free` | gauge_i64 | 1 | — | `mountpoint`,`fstype` | — |
+| `host.net.internet_receive_bytes` | `system_network_internet_receive_bytes_total` | counter_i64 | By | — | `device` | `system.network.io`（direction=receive） |
+| `host.net.internet_transmit_bytes` | `system_network_internet_transmit_bytes_total` | counter_i64 | By | — | `device` | `system.network.io`（direction=transmit） |
 | `host.info` | `system_host_info` | gauge_i64 | 1 | — | `host_name`,`host_ip`,`os`,`arch`,`kernel` | `host.name` / `host.ip` |
 
 - `system_cpu_usage_ratio` 不带 `cpu` / `mode`：核维度已在窗口内取平均，留下任一维度都会让「整机一个值」裂成多条序列。
@@ -600,6 +602,19 @@ process_state{state="running"} 1
 - **磁盘**：容量（total / available / usage）按挂载点表达，供 `mountpoint` 下钻；`device` 维度只承载 I/O 计数，不重复报容量；`disk_role` 保留为角色汇总的快速视图。
   IOPS 是上述累计计数的固定窗口便利值（§4.1）：Linux 从 `/proc/diskstats` 的读写操作数派生；macOS 拿不到操作数，**不出** IOPS。累计量始终可用 `rate()` 重算。
 - **inodes**：使用率在查询层派生 `1 - inodes_free / inodes`；inode 总数命名为 `system_filesystem_inodes`（**不带** `_total`，避免与计数器后缀混淆）。
+- **网络**：只统计「**一端是公网**」的流量（与流采集的 `FlowScope::Internet` 同一口径，东西向不采）；按 `device`（**被观测网卡**：默认路由出口，多默认路由/ECMP 会有多张；首版不观测 vlan 子接口，记在父接口上；bond 记 bond 本身；不是主机全部网卡）拆序列，多网卡合计用 `sum by (agent)`。方向相对被观测网卡：`receive` = 进入，`transmit` = 离开。数据源是 60s 流窗口的 `bytes`（Σ `skb->len`，**L3 字节、不含 L2**，也不是线缆字节），且窗口要等 `FLUSH_LAG_WINDOWS = 2` 个窗口 settle 后才 flush —— 指标最多滞后约 2 分钟，查询用 `rate(...[5m])`（§9.1）。流采集没运行（无授权 / 内核不支持 / 权限不足）或还没有 settled 窗口时**没有序列**（不补 0）；**采集停止后也不再重发冻结值**（否则 `rate()` 会把「没在采」读成「0 带宽」）；网卡被热插拔后旧网卡的序列同样停止；进程重启计数器归零。统计范围是流采集支持的协议（**TCP / UDP / ICMP / ICMPv6**）；GRE / ESP 等其它 IP 协议不在 BPF 聚合里，不计入；BPF 聚合表淘汰（窗口 `truncated`）与迟到包（`late_dropped`）与记录同口径，会偏低或不计。生产口径固定为 `internet`；将来若开放 `FlowScope` 下发（`all` 含东西向），指标必须随 scope 改名或新增 `scope` label，**不得**在 `internet` 名下混入东西向流量。
+
+  **与流记录的对账口径**：两者同源同口径——指标直接由同一批 `FlushedFlow.agg.bytes` 旁路累加
+  （在 FLOW 上送**之前**），不依赖记录投递成功。因此：
+  - 同一窗口内，某 `(device, direction)` 的指标增量 = 该窗口 FLOW 记录按 `device`/`direction`
+    求和（前提：记录没在上送中丢、网卡可解析）；
+  - 指标是**累计量**且样本时间在窗口之后，不能用单点值与某一窗口的记录逐条对齐；
+    对账要按区间 `increase()` / 求和来比；
+  - 指标帧上送失败只丢**一个采样点**（下一次快照仍带累计值，`rate()` 自动补上）；
+    FLOW 记录是至多一次，上送失败即永久丢；
+  - **暂停 / 停机边界**：`stop()` 会把在途窗口强制 flush 并计入累计，但 `collecting = false`
+    之后**不再导出**；恢复后计数器接续累加，跨空窗会出现一次跳变。那一窗的 FLOW 记录
+    照常发出（`partial = paused | shutdown`），所以暂停点上的「记录有、指标没导出」是预期行为。
 - **`system_host_info`**：一条 1 值序列回答「这是哪台机器」。只承载会随环境变化的可读属性，
   **不参与测量序列身份**；`agent` 与 `instance` 仍是唯一的身份位。`host_ip` 单值（多网卡取主 IP），
   全量地址列表由控制面注册表承载。取值规则、周期与样例帧见 §7.7。

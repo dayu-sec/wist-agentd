@@ -71,7 +71,38 @@ IOPS 是**采集端按 60s 固定窗口**从 `system_disk_{reads,writes}_total` 
 累计量仍是权威源，查询层可用 `rate()` 重算。Linux 从 `/proc/diskstats` 取读写操作数；macOS 的
 `sysinfo` 只给累计字节、不给操作数，因此**不出** IOPS（不用字节数 / 块大小去猜）。
 
-### 2.5 文件系统（逐挂载点）
+### 2.5 互联网出入流量
+
+| 指标 | 类型 | 单位 | label | 说明 |
+|---|---|---|---|---|
+| `system_network_internet_receive_bytes_total` | counter_i64 | By | `device` | 公网 → 本机的 L3 字节累计（相对被观测网卡：**in**） |
+| `system_network_internet_transmit_bytes_total` | counter_i64 | By | `device` | 本机 → 公网的 L3 字节累计（相对被观测网卡：**out**） |
+
+- **`device` 是流采集观测的网卡**：默认路由出口（多默认路由 / ECMP 会同时有多张）；
+  首版不观测 vlan 子接口（`eth0.100` 的流量记在父接口 `eth0`），bond 记 `bond` 本身。
+  它**不是**主机全部网卡；多网卡合计用 `sum by (agent)`。
+- 口径来自流采集（`FlowScope::Internet`：`src` / `dst` **任意一端是公网**，含入站；东西向不采，
+  见 [`host-ebpf-flow-collection.md`](./host-ebpf-flow-collection.md) §10.2）。
+- 数据是 60s 窗口的 `bytes`（Σ `skb->len`，**L3、不含 L2**，也不是线缆字节）；窗口要 settle
+  `FLUSH_LAG_WINDOWS = 2` 个窗口后才 flush，所以指标最多滞后约 2 分钟——查询用 `rate(...[5m])`。
+- **只在流采集运行时累计**：无授权 / 内核不支持 / 权限不足 / 还没有 settled 窗口都**没有序列**
+  （不补 0）；**采集停止后也不再重发冻结值**（否则 `rate()` 会把「没在采」读成 0 带宽），
+  网卡热插拔后旧网卡的序列也停止，进程重启计数器归零。上送 FLOW 记录失败不影响计量
+  （记的是观测到的流量）。
+- **暂停 / 停机边界**：`stop()` 会把在途窗口强制 flush 并计入累计，但 `collecting = false` 后
+  不再导出；恢复后计数器接续累加（跨空窗会有一次跳变）。那一窗的 FLOW 记录照常发出
+  （`partial = paused | shutdown`），所以暂停点上「记录有、指标没导出」是预期行为。
+- 统计范围是流采集支持的协议（**TCP / UDP / ICMP / ICMPv6**）；GRE / ESP 等其它 IP 协议不在
+  BPF 聚合里，不计入。BPF 聚合表淘汰（窗口 `truncated`）与迟到包（`late_dropped`）与记录同口径，
+  会偏低或不计。
+- 生产口径固定为 `internet`；将来若开放 `FlowScope` 下发（`all` 含东西向），指标必须随 scope
+  改名或新增 `scope` label，**不得**在 `internet` 名下混入东西向流量。
+- **与流记录对账**：同一窗口内，某 `(device, direction)` 的指标增量 = 该窗口 FLOW 记录按
+  `device`/`direction` 求和（前提：记录未上送丢失、网卡可解析）。指标是累计量且样本时间在窗口
+  之后，只能按区间 `increase()` / 求和比，不能拿单点逐窗对齐。指标帧失败只丢一个采样点
+  （下次快照自动补上），FLOW 记录失败则永久丢。
+
+### 2.6 文件系统（逐挂载点）
 
 | 指标 | 类型 | 单位 | label |
 |---|---|---|---|
@@ -84,14 +115,14 @@ IOPS 是**采集端按 60s 固定窗口**从 `system_disk_{reads,writes}_total` 
 网络 / 伪文件系统（`nfs` / `fuse*` / `proc` / `sysfs` / `cgroup*` 等）被过滤，不进序列；inode 数拿不到时
 只缺这两条，不补 0。
 
-### 2.6 身份与运行时长
+### 2.7 身份与运行时长
 
 | 指标 | 类型 | 单位 | label | 说明 |
 |---|---|---|---|---|
 | `system_uptime_seconds` | gauge_f64 | s | — | 开机时长 |
 | `system_host_info` | gauge_i64 | 1 | `host_name`,`host_ip`,`os`,`arch`,`kernel` | 值恒为 1；主机可读身份**只**在这条序列上 |
 
-### 2.7 条件与边界
+### 2.8 条件与边界
 
 - **不补 0**：拿不到的读数直接不发（swap 未配置、inode 不可用、数据盘不存在都属此类）。
 - `system_cpu_usage_ratio` 需要窗口内至少两个采样点；以下情况**不出值**：
@@ -99,6 +130,8 @@ IOPS 是**采集端按 60s 固定窗口**从 `system_disk_{reads,writes}_total` 
 - `system_disk_{read,write}_iops` 同样需要窗口内至少两个采样点：设备首轮、读写计数器回退
   （设备重启 / 计数重置）、设备消失期间、同一 tick 内重复采集（窗口不足 1s）都不出值；
   设备存在且窗口够长时，0 次操作是真实值，照常上报。
+- 网络流量指标来自流采集的 60s 窗口：**没有窗口就没有序列**（未授权 / 内核不支持 / 权限不足 /
+  窗口尚未 settle 都不补 0）；某一方向真为 0 时（设备在场）照常上报 0。
 - 内存总量未知时不发 `system_memory_usage_ratio`（避免伪造「很空」）。
 - 主机身份（`host_name` / `host_ip` / `os` / `arch` / `kernel`）**不得**出现在测量序列上，
   否则改名 / 换 IP / 升级内核会把历史切断。
@@ -282,6 +315,14 @@ rate(system_disk_writes_total[5m])
 # 内存使用率
 system_memory_usage_ratio
 
+# 互联网出入带宽（字节/秒，逐网卡；窗口更新粒度 60s，用 5m 拉平）
+rate(system_network_internet_receive_bytes_total[5m])
+rate(system_network_internet_transmit_bytes_total[5m])
+
+# 整机出入口带宽合计（多网卡）
+sum by (agent) (rate(system_network_internet_receive_bytes_total[5m]))
+sum by (agent) (rate(system_network_internet_transmit_bytes_total[5m]))
+
 # 最紧张的挂载点
 topk(1, system_filesystem_usage_ratio)
 
@@ -306,4 +347,4 @@ doris_be_available_bytes
 1. 新增 / 改名 / 改单位：先改 `wist-metrics::METRIC_SPECS`，再改 [`metrics-data-spec.md`](./metrics-data-spec.md) §10，
    最后同步本文；按 §0.1 的破坏性变更流程走。
 2. 本文不引入新的口径描述；有冲突时以 `metrics-data-spec.md` 与注册表为准。
-3. 条件上报（不补 0、窗口不足不出值、副本才有 replication_*）属于实现语义，改动时同步 §2.7、§6、§7、§8。
+3. 条件上报（不补 0、窗口不足不出值、副本才有 replication_*）属于实现语义，改动时同步 §2.8、§6、§7、§8。

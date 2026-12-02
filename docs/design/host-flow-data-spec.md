@@ -253,7 +253,10 @@ rule agent_uplink_flow {
 - 一台只跑东西向的机器会**持续零记录**，这是 `success`，不是故障；
 - 与云侧 VPC 流日志对账时，**先按对端是否为公网过滤云侧记录**再比；
 - 本机被口径丢弃的包数只进本机诊断（`state/flows/status.json` 的 `filtered`，
-  以及 `agentd diagnose` 的 `flows.status`），**不上行**。
+  以及 `agentd diagnose` 的 `flows.status`），**不上行**；
+- 同一批窗口的 `bytes` 还会按 `(网卡, 方向)` 累加成主机指标
+  `system_network_internet_{receive,transmit}_bytes_total`。两者的对账口径（同窗口求和、
+  暂停/停机边界、指标帧失败可自愈）见 [`metrics-data-spec.md`](./metrics-data-spec.md) §10.1。
 
 ### 8.2 `coverage = host_partial` 覆盖的两类缺口
 
