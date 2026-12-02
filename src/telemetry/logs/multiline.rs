@@ -178,6 +178,7 @@ fn starts_container_record(payload: &str) -> bool {
     is_glog_header(payload)
         || has_timestamp_prefix(payload)
         || has_bracketed_timestamp_prefix(payload)
+        || has_clock_time_header(payload)
         || is_runtime_logger_header(payload)
         || payload.starts_with("{\"log\":")
 }
@@ -208,6 +209,100 @@ fn has_bracketed_timestamp_prefix(value: &str) -> bool {
 
 /// 方括号时间戳里，`]` 允许出现在 `hh:mm` 之后的字节数。
 const BRACKETED_TIMESTAMP_TAIL_BYTES: usize = 32;
+
+/// 纯时刻开头的行：`hh:mm:ss[.SSS|,SSS]`，**不带日期**。
+///
+/// 为什么需要：logback 的默认 pattern 是 `%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n`，
+/// 头部只有时刻。认不出来时每一行都“没有头”，按 [`records::Start::WaitForStart`] 整块丢弃 ——
+/// 和方括号日期那次的现场事故同一种失效（静默、一条也发不出去）。
+///
+/// 两种写法：裸时刻 `09:08:07.962 …`，以及方括号包住的时刻 `[09:08:07.962] …`。
+/// 光有“行首像时间”还不够，后面必须紧跟日志级别或 `[`（线程名），见 [`level_or_thread_follows`]：
+/// 否则正文里的时长 / 计数（`09:08:07 count=3`）会变成新记录头。
+fn has_clock_time_header(payload: &str) -> bool {
+    if let Some(rest) = clock_time_tail(payload) {
+        return level_or_thread_follows(rest);
+    }
+    // `[hh:mm:ss.SSS] LEVEL …`：括号必须紧贴时刻闭合。这里不放宽成窗口 ——
+    // 时刻本身就定长到秒，多给字节只会让 `[09:08:07.962]` 这类正文引用混进来。
+    let Some(rest) = payload.strip_prefix('[') else {
+        return false;
+    };
+    let Some(rest) = clock_time_tail(rest) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(']') else {
+        return false;
+    };
+    level_or_thread_follows(rest)
+}
+
+/// 小数秒最多认到 9 位（纳秒）。再长就不是小数秒了，不猜。
+const MAX_FRACTION_DIGITS: usize = 9;
+
+/// `value` 以 `hh:mm:ss[.SSS|,SSS]` 开头时，返回时刻之后的那段；否则 `None`。
+fn clock_time_tail(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    let digits = |range: std::ops::Range<usize>| {
+        bytes
+            .get(range)
+            .is_some_and(|slice| slice.iter().all(u8::is_ascii_digit))
+    };
+    if !digits(0..2)
+        || bytes.get(2) != Some(&b':')
+        || !digits(3..5)
+        || bytes.get(5) != Some(&b':')
+        || !digits(6..8)
+    {
+        return None;
+    }
+    let mut end = 8;
+    if matches!(bytes.get(end).copied(), Some(b'.') | Some(b',')) {
+        let fraction_start = end + 1;
+        let mut fraction_end = fraction_start;
+        while bytes.get(fraction_end).is_some_and(u8::is_ascii_digit) {
+            fraction_end += 1;
+            if fraction_end - fraction_start > MAX_FRACTION_DIGITS {
+                return None;
+            }
+        }
+        // `09:08:07.` 后面没数字：是正文里的标点，不是时刻。
+        if fraction_end == fraction_start {
+            return None;
+        }
+        end = fraction_end;
+    }
+    value.get(end..)
+}
+
+/// 时刻之后：空白 + （日志级别 | `[` 开头的线程名）。
+///
+/// 这是收窄误判的关键 —— 只看“行首像时间”会把 `09:08:07 count=3`、`09:08:07 elapsed=12ms`
+/// 这类正文切成新记录，把一条日志劈成两半。
+fn level_or_thread_follows(value: &str) -> bool {
+    // 时刻与后面的内容之间必须有分隔，`09:08:07ERROR` 是正文不是头。
+    let Some(rest) = value.strip_prefix([' ', '\t']) else {
+        return false;
+    };
+    let rest = rest.trim_start_matches([' ', '\t']);
+    // logback 默认 pattern 把线程名放在级别前面：`[main] INFO …`。
+    if rest.starts_with('[') {
+        return true;
+    }
+    // 级别词表按实际写日志的库收：`WARN` 是 logback / log4j 的写法，`WARNING` 是 Python
+    // `logging` 的写法（`datefmt="%H:%M:%S"` 时头部也只有时刻）。
+    const LEVELS: &[&str] = &[
+        "TRACE", "DEBUG", "INFO", "WARN", "WARNING", "ERROR", "FATAL",
+    ];
+    LEVELS.iter().any(|level| {
+        rest.strip_prefix(level).is_some_and(|tail| {
+            tail.is_empty()
+                || tail.starts_with([' ', '\t'])
+                // `INFO[main]` 不是常见写法，但级别后紧跟方括号也不该被否掉。
+                || tail.starts_with('[')
+        })
+    })
+}
 
 /// glog：`I` / `W` / `E` / `F` + 日期 + 空格。
 ///
@@ -741,6 +836,114 @@ mod tests {
             "RuntimeLogger 2026-11-05 15:12:56,967 (scheduler|40) status {",
             // Docker JSON 的续行不是一条新记录（只有行首的 `{\"log\":` 才是）。
             "  \"stream\": \"stdout\"}",
+        ] {
+            assert_eq!(container_cri(line), records::Boundary::Neither, "{line}");
+        }
+    }
+
+    /// 方括号时间戳的 `]` 必须在 `hh:mm` 之后**有限窗口**内闭合（见 [`BRACKETED_TIMESTAMP_TAIL_BYTES`]）。
+    ///
+    /// 这条钉住的是窗口语义本身：窗口内闭合才算记录头，窗口外不算 ——
+    /// 「正文里引用了时间、但括号隔很远才闭合」不会被当成新记录。
+    #[test]
+    fn the_bracketed_timestamp_must_close_within_the_window() {
+        // 改窗口大小就是改现场语义：先改这里，不要静默放宽。
+        assert_eq!(BRACKETED_TIMESTAMP_TAIL_BYTES, 32);
+
+        // `hh:mm` 之后紧跟 `]`：最紧的合法形态。
+        assert_eq!(
+            container_cri("[2026-11-25 09:08] INFO no seconds"),
+            records::Boundary::Starts
+        );
+
+        // 31 个填充字节 + `]`：`]` 是 `hh:mm` 之后第 32 个字节（偏移 47），窗口内。
+        let inside = format!("[2026-11-25 09:08{}] INFO", " ".repeat(31));
+        assert_eq!(container_cri(&inside), records::Boundary::Starts);
+
+        // 32 个填充字节 + `]`：第 33 个字节（偏移 48），已经出了窗口。
+        let outside = format!("[2026-11-25 09:08{}] INFO", " ".repeat(32));
+        assert_eq!(container_cri(&outside), records::Boundary::Neither);
+
+        // 窗口内没有 `]`（更远处才有）：不算头。
+        let closes_late = format!("[2026-11-25 09:08{} INFO ]", " ".repeat(40));
+        assert_eq!(container_cri(&closes_late), records::Boundary::Neither);
+    }
+
+    /// logback 默认 pattern 的头部只有时刻（`%d{HH:mm:ss.SSS}`），没有日期。
+    ///
+    /// 认不出来时整块丢弃（`WaitForStart`），所以两种写法 + CRI 封装头都要钉住。
+    #[test]
+    fn clock_time_headers_open_records_with_or_without_the_cri_header() {
+        for line in [
+            // 默认 pattern：时刻 + `[线程]` + 级别。
+            "09:08:07.962 [main] INFO c.e.App - started",
+            // 没有线程名：时刻 + 级别。
+            "09:08:07,962 ERROR boom",
+            "09:08:07.962 WARN slow",
+            // Python `logging` 用 `datefmt="%H:%M:%S"` 时也只写时刻，级别是 `WARNING`。
+            "09:08:07,962 WARNING app - disk full",
+            // 时刻与级别之间用制表符分隔。
+            "09:08:07.962\tINFO tabbed",
+            // 微秒 / 纳秒精度。
+            "09:08:07.123456 DEBUG us",
+            "09:08:07.123456789 TRACE ns",
+            // 方括号包住时刻（log4j / 手写 pattern 的变体）。
+            "[09:08:07.962] INFO started",
+            "[09:08:07,962] [worker-1] DEBUG tick",
+        ] {
+            assert_eq!(container_cri(line), records::Boundary::Starts, "{line}");
+            let wrapped = cri(line);
+            assert_eq!(
+                container_cri(&wrapped),
+                records::Boundary::Starts,
+                "{wrapped}"
+            );
+        }
+    }
+
+    /// 端到端：logback 默认头部开记录，堆栈跟着它走，下一条头部才封口。
+    #[test]
+    fn clock_time_headers_fold_a_logback_record_with_its_stack() {
+        let lines = [
+            cri("09:08:07.962 [main] ERROR c.e.App - request failed"),
+            cri("\tat com.acme.Foo.bar(Foo.java:10)"),
+            cri("Caused by: java.io.IOException: disk"),
+            cri("09:08:08.101 [main] INFO c.e.App - recovered"),
+        ];
+        let (sealed, pending) = fold(&lines);
+        assert_eq!(sealed.len(), 1);
+        assert_eq!(sealed[0].lines, 3, "ERROR + 两行堆栈");
+        assert!(sealed[0].body.contains("Caused by: java.io.IOException"));
+        assert_eq!(pending.expect("下一条已开头").lines, 1);
+    }
+
+    /// 光有“行首像时刻”不够：后面必须紧跟级别或 `[`（线程名）。
+    ///
+    /// 否则正文里的时长 / 计数（`09:08:07 count=3`）会把一条日志劈成两半。
+    #[test]
+    fn a_clock_time_alone_does_not_open_a_record() {
+        // 改精度上限就是改现场语义：先改这里，不要静默放宽。
+        assert_eq!(MAX_FRACTION_DIGITS, 9);
+
+        for line in [
+            // 缺秒。
+            "09:08 data",
+            "09:08:07",
+            // 时刻后面的第一段既不是级别也不是线程名。
+            "09:08:07 count=3",
+            "09:08:07 elapsed=12ms",
+            "09:08:07 ERROR_CODE=5",
+            // 不在行首。
+            "at 09:08:07.962 INFO x",
+            " 09:08:07.962 INFO x",
+            "1x:08:07.962 INFO x",
+            // 时刻与级别之间没有分隔。
+            "09:08:07.962INFO x",
+            // 小数秒超过 9 位：不猜。
+            "09:08:07.1234567890 INFO x",
+            // 方括号没紧贴时刻闭合 / 闭合后没内容。
+            "[09:08:07.962 INFO x]",
+            "[09:08:07.962]",
         ] {
             assert_eq!(container_cri(line), records::Boundary::Neither, "{line}");
         }

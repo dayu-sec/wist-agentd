@@ -617,7 +617,10 @@ inode 复用是 `file reader` / `tail reader` 的高风险边界。
   `indented` 的续行判定是行首为空格或制表符；`container_cri` 先剥掉 CRI 封装头
   `<RFC3339> <stdout|stderr> <F|P> `，再按**应用自己的头部**开记录：glog（`I1105 …`）、
   行首时间戳（`yyyy-mm-dd hh:mm` / `yyyy/mm/dd hh:mm` / ISO `T…`）、方括号包住的
-  行首时间戳（`[yyyy-mm-dd hh:mm:ss,SSS]`，log4j / logback）、Doris `RuntimeLogger`、
+  行首时间戳（`[yyyy-mm-dd hh:mm:ss,SSS]`，log4j / logback）、**纯时刻**
+  （`hh:mm:ss[.SSS|,SSS]`，logback 默认的 `%d{HH:mm:ss.SSS}`，含方括号写法
+  `[hh:mm:ss.SSS]`；要求时刻之后紧跟日志级别或 `[` 线程名，否则 `09:08:07 count=3`
+  这类正文会被当成头）、Doris `RuntimeLogger`、
   以及 k8s + Docker 的 `{"log":…}`（一行一条）。`at …` / `Caused by:` / SQL 续行跟随
   当前记录；CRI 的 `F` 只是行封装，不参与边界。正文仍原样保留 CRI 头（拆分归数据面）。
   挂起状态存于 checkpoint 的 `pending_multiline`
