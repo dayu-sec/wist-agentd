@@ -3,6 +3,26 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [0.49.0-alpha] - 2026-12-02
+
+**目录采集不再回放历史日志：首扫存量按 `mtime` 过滤（30 天），首扫后出现的新文件照常从头发。**
+
+- 目录 / glob 目标**首次扫描**时，`mtime` 超过 **30 天**的文件视为历史存量：不纳入跟踪、
+  不 `open`、不占 fd。一个塞满旧日志的目录不会再在首装时把一个月前的存量整段送上去。
+- 首扫时就存在、`mtime` 在 30 天内的文件仍按 `startup_position`（默认 `tail`）只采追加；
+  首扫之后**新出现**的文件从文件头读（`head`），停机期间新建的文件不丢。
+- 判定基准是持久化的 `first_scan_at`（首次扫描写入，重启保留），不是“第几轮被纳入”。
+  老文件被写入“复活”（`mtime` 变新）也按新文件从 0 读整份。
+- 修复：首扫时因 `max_new_files`（默认 32/轮）没轮到纳管的历史文件，原会在后续轮次被
+  当成“首扫后新文件”从头发一遍 —— 现在按 `mtime` 一次判定，不再回放。
+- 被跳过的历史存量计入自观测：`SelectionFiltered` 的 `magnitude` 增加 `historical=N`
+  （与 `excluded` / `sensitive` / `non_text` / `identity_unknown` 并列），
+  “目录里明明有文件、为什么一条没采”不再只能靠猜。`CapacityExceeded` 的 `refused`
+  也排除了历史文件，只有真正因 `max_files` 被拒的才计数。
+- 已跟踪的文件**不受** 30 天过滤，静默的老文件不会被踢出工作集。
+- 已知限制：首扫之后**拷入**且保留了旧 `mtime` 的文件（`cp -p` / 解包保留时间戳）会被判为
+  历史存量而不采；识别“刚出现”需要 ctime/birthtime，暂无计划。
+
 ## [0.48.6-alpha] - 2026-12-02
 
 **修复 RHEL / CentOS 7（systemd 219）上的自升级：瞬态 unit 不再传旧版不认的属性。**
