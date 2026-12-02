@@ -51,6 +51,28 @@
 - 文档：`docs/design/metrics-inventory.md` §2.6、`docs/design/metrics-data-spec.md` §3.2 / §7.4 /
   §10.1、`docs/design/agentd-investigation.md`。
 
+### 修复（容器日志多行：纯时刻头部）
+
+- `multiline = container_cri` 现在认**不带日期的纯时刻**头部。logback 的默认 pattern 是
+  `%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n`，行首只有 `09:08:07.962`；
+  此前这类行不算头，落在 `WaitForStart` 起点上会被当成“没有头”**整块丢弃**。
+  两种写法都认：裸时刻 `09:08:07.962 [main] INFO …` 与方括号包住的时刻
+  `[09:08:07.962] INFO …`。带 CRI 封装头 / 不带封装头都适用。
+- 收窄条件：时刻之后必须紧跟日志级别（`TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL`）或 `[`（线程名），
+  否则 `09:08:07 count=3` 这类正文会把一条日志劈成两半。小数秒认 1..=9 位（毫秒 / 微秒 / 纳秒）。
+
+### 修复（容器日志多行：log4j 方括号时间戳）
+
+- `multiline = container_cri` 现在把**行首被方括号包住的时间戳** `[yyyy-mm-dd hh:mm:ss,SSS]`
+  认作应用自己的记录头（log4j / logback 的 `[%d] %p` 形态）。此前 `[2026-11-25 09:08:07,962] INFO …`
+  不算头，落在 `WaitForStart` 起点上会被当成“没有头”**整块丢弃** —— Kafka LogCleaner
+  这类日志一条都发不出去（issue #49 第 2 种形态）。
+- 其余四种形态（Forest 请求、Hibernate 多行 SQL、Java 异常堆栈、带 SQL 与 `Caused by` 的
+  嵌套异常）本来就是行首时间戳头，本次用 issue 的原料逐条钉成回归用例
+  （`the_issue_49_five_container_shapes_keep_their_boundaries`）。
+- `]` 必须在时间之后的有限窗口内闭合：正文里引用时间（`at [2026-11-25 09:08:07]`）不会
+  因此被误判成新记录。
+
 ## [0.49.2-alpha] - 2026-12-02
 
 **修复目录采集不下探子目录：`host/YYYY/MM/DD/access.log` 这种分层布局一条文件都发现不了。**

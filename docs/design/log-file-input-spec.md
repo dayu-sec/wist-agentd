@@ -428,12 +428,14 @@ LogFileInputSection {                  # [[telemetry.logs.file_inputs]]
 
 ### 6.2 `multiline`
 
-配置项是 `LogFileInputSection.multiline_mode`（**不是** `multiline` 子结构），取值固定为：
+配置项是 `LogFileInputSection.multiline_mode`（**不是** `multiline` 子结构），取值与
+`wist_contracts::work::MULTILINE_MODES` 同源（校验层直接取词表，不另写一份）：
 
 - `none`（默认）
 - `indented`
-
-两个值由校验层限制（`wist-validate`：非 `none` / `indented` 返回 `invalid_log_multiline_mode`）。
+- `mysql_slow`
+- `postgres_csv`
+- `container_cri`
 
 ### 6.3 长行保护（`max_line_bytes`）
 
@@ -605,17 +607,23 @@ inode 复用是 `file reader` / `tail reader` 的高风险边界。
 
 ### 9.1 第一版最小模式
 
-当前实现只支持 `multiline_mode` 的两个取值（见 §6.2）：
-
-- `none`（默认，不拼装）
-- `indented`
+当前实现支持的取值见 §6.2：`none` / `indented` / `mysql_slow` / `postgres_csv` / `container_cri`。
 
 ### 9.2 flush 规则
 
 组装/收尾规则按当前实现固定（没有 `flush_timeout_ms` / `max_lines` / `max_bytes` 这三个配置项）：
 
-- 组装形状：只有 `multiline_mode = indented` 会挂起状态；续行判定是行首为空格或制表符
-  （`src/telemetry/logs/multiline.rs:101-103`），挂起状态存于 checkpoint 的 `pending_multiline`
+- 组装形状：只有会折叠的读法（`indented` / `mysql_slow` / `container_cri`）挂起状态；
+  `indented` 的续行判定是行首为空格或制表符；`container_cri` 先剥掉 CRI 封装头
+  `<RFC3339> <stdout|stderr> <F|P> `，再按**应用自己的头部**开记录：glog（`I1105 …`）、
+  行首时间戳（`yyyy-mm-dd hh:mm` / `yyyy/mm/dd hh:mm` / ISO `T…`）、方括号包住的
+  行首时间戳（`[yyyy-mm-dd hh:mm:ss,SSS]`，log4j / logback）、**纯时刻**
+  （`hh:mm:ss[.SSS|,SSS]`，logback 默认的 `%d{HH:mm:ss.SSS}`，含方括号写法
+  `[hh:mm:ss.SSS]`；要求时刻之后紧跟日志级别或 `[` 线程名，否则 `09:08:07 count=3`
+  这类正文会被当成头）、Doris `RuntimeLogger`、
+  以及 k8s + Docker 的 `{"log":…}`（一行一条）。`at …` / `Caused by:` / SQL 续行跟随
+  当前记录；CRI 的 `F` 只是行封装，不参与边界。正文仍原样保留 CRI 头（拆分归数据面）。
+  挂起状态存于 checkpoint 的 `pending_multiline`
   （`source_path / body / start_offset / end_offset / last_updated_at`）。
 - 收尾触发条件（四类）：
   1. 读到一条**非续行开头**的行：立刻收尾上一条（`multiline.rs:57-91`，不依赖超时）；

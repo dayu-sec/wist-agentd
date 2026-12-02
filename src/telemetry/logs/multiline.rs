@@ -110,6 +110,8 @@ pub fn mysql_slow(line: &str) -> records::Boundary {
 /// * glog：`I` / `W` / `E` / `F` + `mmdd` + 空格（`I1105 15:12:56.967547 …`）；
 /// * 行首时间戳：`yyyy-mm-dd hh:mm` / `yyyy/mm/dd hh:mm`（issue 里的 `[INFO ]` 变体是它的子集，
 ///   也盖住了 Go 标准库与不带方括号的 log4j / Python）；
+/// * **方括号包住**的行首时间戳 `[yyyy-mm-dd hh:mm:ss,SSS]`：log4j / logback 的 `[%d] %p`
+///   形态，Kafka 的 LogCleaner 与不少 Java 服务这样写（issue #49 第 2 条）；
 /// * Doris 的 `RuntimeLogger <时间戳> LEVEL …`；
 /// * Docker 运行时节点上的 `{"log":…}`（见下）。
 ///
@@ -175,8 +177,131 @@ fn looks_like_timestamp(token: &str) -> bool {
 fn starts_container_record(payload: &str) -> bool {
     is_glog_header(payload)
         || has_timestamp_prefix(payload)
+        || has_bracketed_timestamp_prefix(payload)
+        || has_clock_time_header(payload)
         || is_runtime_logger_header(payload)
         || payload.starts_with("{\"log\":")
+}
+
+/// `[yyyy-mm-dd hh:mm:ss,SSS]` 开头的行（log4j / logback 的 `[%d] %p` 形态）。
+///
+/// 为什么单独一条：[`has_timestamp_prefix`] 只看**行首第一列**，方括号把它挡在外面，
+/// 于是 Kafka LogCleaner 这类日志的每一行都“没有头” —— 按 [`records::Start::WaitForStart`]
+/// 整块丢弃，一条也发不出去。
+///
+/// 时间之后要求 `]` 在**很短的距离内**闭合（见 [`BRACKETED_TIMESTAMP_TAIL_BYTES`]）：
+/// 正文里引用时间（`at [2026-11-25 09:08:07]`）不会因此变成新记录。
+fn has_bracketed_timestamp_prefix(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix('[') else {
+        return false;
+    };
+    if !has_timestamp_prefix(rest) {
+        return false;
+    }
+    // `has_timestamp_prefix` 已保证到 `hh:mm`；`]` 要出现在它之后的有限窗口里
+    // （`:ss,SSS` / `:ss.SSS` / `T…Z` / `T…+08:00` 都远短于这个窗口）。
+    rest.as_bytes().get(16..).is_some_and(|tail| {
+        tail.iter()
+            .take(BRACKETED_TIMESTAMP_TAIL_BYTES)
+            .any(|byte| *byte == b']')
+    })
+}
+
+/// 方括号时间戳里，`]` 允许出现在 `hh:mm` 之后的字节数。
+const BRACKETED_TIMESTAMP_TAIL_BYTES: usize = 32;
+
+/// 纯时刻开头的行：`hh:mm:ss[.SSS|,SSS]`，**不带日期**。
+///
+/// 为什么需要：logback 的默认 pattern 是 `%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n`，
+/// 头部只有时刻。认不出来时每一行都“没有头”，按 [`records::Start::WaitForStart`] 整块丢弃 ——
+/// 和方括号日期那次的现场事故同一种失效（静默、一条也发不出去）。
+///
+/// 两种写法：裸时刻 `09:08:07.962 …`，以及方括号包住的时刻 `[09:08:07.962] …`。
+/// 光有“行首像时间”还不够，后面必须紧跟日志级别或 `[`（线程名），见 [`level_or_thread_follows`]：
+/// 否则正文里的时长 / 计数（`09:08:07 count=3`）会变成新记录头。
+fn has_clock_time_header(payload: &str) -> bool {
+    if let Some(rest) = clock_time_tail(payload) {
+        return level_or_thread_follows(rest);
+    }
+    // `[hh:mm:ss.SSS] LEVEL …`：括号必须紧贴时刻闭合。这里不放宽成窗口 ——
+    // 时刻本身就定长到秒，多给字节只会让 `[09:08:07.962]` 这类正文引用混进来。
+    let Some(rest) = payload.strip_prefix('[') else {
+        return false;
+    };
+    let Some(rest) = clock_time_tail(rest) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(']') else {
+        return false;
+    };
+    level_or_thread_follows(rest)
+}
+
+/// 小数秒最多认到 9 位（纳秒）。再长就不是小数秒了，不猜。
+const MAX_FRACTION_DIGITS: usize = 9;
+
+/// `value` 以 `hh:mm:ss[.SSS|,SSS]` 开头时，返回时刻之后的那段；否则 `None`。
+fn clock_time_tail(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    let digits = |range: std::ops::Range<usize>| {
+        bytes
+            .get(range)
+            .is_some_and(|slice| slice.iter().all(u8::is_ascii_digit))
+    };
+    if !digits(0..2)
+        || bytes.get(2) != Some(&b':')
+        || !digits(3..5)
+        || bytes.get(5) != Some(&b':')
+        || !digits(6..8)
+    {
+        return None;
+    }
+    let mut end = 8;
+    if matches!(bytes.get(end).copied(), Some(b'.') | Some(b',')) {
+        let fraction_start = end + 1;
+        let mut fraction_end = fraction_start;
+        while bytes.get(fraction_end).is_some_and(u8::is_ascii_digit) {
+            fraction_end += 1;
+            if fraction_end - fraction_start > MAX_FRACTION_DIGITS {
+                return None;
+            }
+        }
+        // `09:08:07.` 后面没数字：是正文里的标点，不是时刻。
+        if fraction_end == fraction_start {
+            return None;
+        }
+        end = fraction_end;
+    }
+    value.get(end..)
+}
+
+/// 时刻之后：空白 + （日志级别 | `[` 开头的线程名）。
+///
+/// 这是收窄误判的关键 —— 只看“行首像时间”会把 `09:08:07 count=3`、`09:08:07 elapsed=12ms`
+/// 这类正文切成新记录，把一条日志劈成两半。
+fn level_or_thread_follows(value: &str) -> bool {
+    // 时刻与后面的内容之间必须有分隔，`09:08:07ERROR` 是正文不是头。
+    let Some(rest) = value.strip_prefix([' ', '\t']) else {
+        return false;
+    };
+    let rest = rest.trim_start_matches([' ', '\t']);
+    // logback 默认 pattern 把线程名放在级别前面：`[main] INFO …`。
+    if rest.starts_with('[') {
+        return true;
+    }
+    // 级别词表按实际写日志的库收：`WARN` 是 logback / log4j 的写法，`WARNING` 是 Python
+    // `logging` 的写法（`datefmt="%H:%M:%S"` 时头部也只有时刻）。
+    const LEVELS: &[&str] = &[
+        "TRACE", "DEBUG", "INFO", "WARN", "WARNING", "ERROR", "FATAL",
+    ];
+    LEVELS.iter().any(|level| {
+        rest.strip_prefix(level).is_some_and(|tail| {
+            tail.is_empty()
+                || tail.starts_with([' ', '\t'])
+                // `INFO[main]` 不是常见写法，但级别后紧跟方括号也不该被否掉。
+                || tail.starts_with('[')
+        })
+    })
 }
 
 /// glog：`I` / `W` / `E` / `F` + 日期 + 空格。
@@ -463,6 +588,154 @@ mod tests {
     }
 
     #[test]
+    fn the_issue_49_five_container_shapes_keep_their_boundaries() {
+        // issue #49 的原料：同一台机器上五种容器日志形态。CRI 的每一行都带 `stdout F`，
+        // 但记录边界只看**应用自己的头部**。每一种后面都补一条真头部，把上一条逼出来封口。
+
+        // 1) Forest 请求 + 多行 Header：第 1 行是头，缩进的 Header 行是续行；Response 另起。
+        let (forest, pending) = fold(&[
+            cri(
+                "2026-11-25 17:16:22.042 [] [scheduling-1] INFO  com.dtflys.forest.logging.DefaultLogHandler.[info] Line: 22 - [Forest] Keycloak交互日志, Request: ",
+            ),
+            cri(
+                "   GET http://10.168.1.145:30281/auth/admin/realms/dayu-sec/clients/x/authz/resource-server/resource?max=1000 HTTP",
+            ),
+            cri("    Header: "),
+            cri("           User-Agent: forest/1.6.3"),
+            cri("            Accept: */*"),
+            cri("            Authorization: Bearer [REDACTED]"),
+            cri(
+                "2026-11-25 17:16:22.043 [] [scheduling-1] INFO  com.dtflys.forest.logging.DefaultLogHandler.[info] Line: 25 - [Forest] Keycloak交互日志, Response: ",
+            ),
+        ]);
+        assert_eq!(forest.len(), 1, "Forest 请求 6 行是一条");
+        assert_eq!(forest[0].lines, 6);
+        assert!(forest[0].body.contains("Authorization: Bearer [REDACTED]"));
+        assert!(!forest[0].body.contains("Response:"), "Response 另起一条");
+        assert_eq!(pending.expect("Response 悬着").lines, 1);
+
+        // 2) Kafka LogCleaner：时间戳被方括号包住（log4j 的 `[%d] %p`），10 行是一条。
+        let (kafka, pending) = fold(&[
+            cri("[2026-11-25 09:08:07,962] INFO [kafka-log-cleaner-thread-0]: "),
+            cri(
+                "   Log cleaner thread 0 cleaned log __consumer_offsets-26 (dirty section = [68640, 68875])",
+            ),
+            cri("   0.0 MB of log processed in 0.0 seconds (1.9 MB/sec)."),
+            cri("   Indexed 0.0 MB in 0.0 seconds (7.5 Mb/sec, 25.0% of total time)"),
+            cri("   Buffer utilization: 0.0%"),
+            cri("   Cleaned 0.0 MB in 0.0 seconds (2.5 Mb/sec, 75.0% of total time)"),
+            cri("   Start size: 0.0 MB (236 messages)"),
+            cri("   End size: 0.0 MB (1 messages)"),
+            cri("   99.6% size reduction (99.6% fewer messages)"),
+            cri(" (kafka.log.LogCleaner)"),
+            cri("[2026-11-25 09:08:08,000] INFO [kafka-log-cleaner-thread-0]: second"),
+        ]);
+        assert_eq!(kafka.len(), 1, "Kafka 清理统计 10 行是一条");
+        assert_eq!(kafka[0].lines, 10);
+        assert!(kafka[0].body.contains("(kafka.log.LogCleaner)"));
+        assert!(!kafka[0].body.contains("thread-0]: second"));
+        assert_eq!(pending.expect("second 悬着").lines, 1);
+
+        // 3) Hibernate 多行 SQL：第 16 行是**新的** DEBUG 头，按起始行拆成两条。
+        let (hibernate, pending) = fold(&[
+            cri(
+                "2026-11-25 17:16:02.664 [477d1039dfdb4a759af4ac6d2ab4a1b1] [XNIO-1 task-11] DEBUG org.hibernate.orm.sql.exec.[resolveJdbcValuesSource] Line: 318 - Skipping reading Query result cache data: cache-enabled = false, cache-mode = NORMAL",
+            ),
+            cri("Hibernate: "),
+            cri("    select"),
+            cri("        dnt1_0.id,"),
+            cri("        dnt1_0.locale=?"),
+            cri(
+                "2026-11-25 17:16:02.664 [477d1039dfdb4a759af4ac6d2ab4a1b1] [XNIO-1 task-11] DEBUG org.hibernate.SQL.[logStatement] Line: 135 - ",
+            ),
+            cri("    select"),
+            cri("        dnt1_0.id,"),
+            cri("        dnt1_0.locale=?"),
+            cri(
+                "2026-11-25 17:16:02.665 [477d1039dfdb4a759af4ac6d2ab4a1b1] [XNIO-1 task-11] DEBUG org.hibernate.SQL.[logStatement] Line: 135 - third",
+            ),
+        ]);
+        assert_eq!(hibernate.len(), 2, "第二个 DEBUG 头处拆成两条");
+        assert_eq!(hibernate[0].lines, 5);
+        assert!(hibernate[0].body.contains("resolveJdbcValuesSource"));
+        assert_eq!(hibernate[1].lines, 4);
+        assert!(hibernate[1].body.contains("org.hibernate.SQL"));
+        assert!(!hibernate[1].body.contains("third"));
+        assert_eq!(pending.expect("third 悬着").lines, 1);
+
+        // 4) 普通 Java 异常堆栈：空行与 `at …` 都是续行，整段一条。
+        let (java_stack, pending) = fold(&[
+            cri(
+                "2026-12-02T10:58:53.813+08:00 ERROR 1 --- [bpmi2-process-console] [  XNIO-1 task-3] c.d.s.b.s.GlobalExceptionHandler         : /process-console/v3/api-docs",
+            ),
+            cri(""),
+            cri(
+                "org.springframework.web.servlet.resource.NoResourceFoundException: No static resource v3/api-docs.",
+            ),
+            cri(
+                "\tat org.springframework.web.servlet.resource.ResourceHttpRequestHandler.handleRequest(ResourceHttpRequestHandler.java:585) ~[spring-webmvc-6.2.6.jar!/:6.2.6]",
+            ),
+            cri(
+                "\tat org.springframework.web.servlet.DispatcherServlet.doDispatch(DispatcherServlet.java:1089) [spring-webmvc-6.2.6.jar!/:6.2.6]",
+            ),
+            cri("\tat java.base/java.lang.Thread.run(Thread.java:1595) [?:?]"),
+            cri(""),
+            cri(
+                "2026-12-02T10:58:53.818+08:00 ERROR 1 --- [bpmi2-process-console] [  XNIO-1 task-3] c.d.s.b.s.GlobalExceptionHandler         : next",
+            ),
+        ]);
+        assert_eq!(java_stack.len(), 1, "ERROR + 堆栈 + 尾部空行是一条");
+        assert_eq!(java_stack[0].lines, 7);
+        assert!(java_stack[0].body.contains("NoResourceFoundException"));
+        assert!(java_stack[0].body.contains("java.lang.Thread.run"));
+        assert_eq!(pending.expect("next 悬着").lines, 1);
+
+        // 5) 带 SQL 与 `Caused by` 的嵌套异常：SQL 续行 / at / Caused by / … 21 more 都跟着走。
+        let (nested, pending) = fold(&[
+            cri(
+                "2026-11-30T10:38:14.794Z ERROR 1 --- [report-service] [   scheduling-1] o.s.s.s.TaskUtils$LoggingErrorHandler    : Unexpected error occurred in scheduled task",
+            ),
+            cri(""),
+            cri(
+                "org.springframework.jdbc.UncategorizedSQLException: StatementCallback; uncategorized SQLException for SQL [select j.* from report_generation_jobs j join periodic_reports r on r.report_id=j.report_id",
+            ),
+            cri("where j.status='QUEUED' or (j.status='RUNNING' and j.lease_until<now())"),
+            cri("order by j.created_at,j.job_id for update of r skip locked limit 1"),
+            cri(
+                "]; SQL state [25006]; error code [0]; ERROR: cannot execute SELECT FOR UPDATE in a read-only transaction",
+            ),
+            cri(
+                "\tat org.springframework.jdbc.core.JdbcTemplate.translateException(JdbcTemplate.java:1557) ~[spring-jdbc-6.2.6.jar!/:6.2.6]",
+            ),
+            cri(
+                "Caused by: org.postgresql.util.PSQLException: ERROR: cannot execute SELECT FOR UPDATE in a read-only transaction",
+            ),
+            cri(
+                "\tat org.postgresql.core.v3.QueryExecutorImpl.receiveErrorResponse(QueryExecutorImpl.java:2733) ~[postgresql-42.7.5.jar!/:42.7.5]",
+            ),
+            cri("\t... 21 more"),
+            cri(""),
+            cri(
+                "2026-11-30T10:38:15.000Z ERROR 1 --- [report-service] [   scheduling-1] o.s.s.s.TaskUtils$LoggingErrorHandler    : next",
+            ),
+        ]);
+        assert_eq!(nested.len(), 1, "嵌套异常整段是一条");
+        assert_eq!(nested[0].lines, 11);
+        assert!(
+            nested[0]
+                .body
+                .contains("Caused by: org.postgresql.util.PSQLException")
+        );
+        assert!(nested[0].body.contains("... 21 more"));
+        assert!(
+            !nested[0]
+                .body
+                .contains("scheduling-1] o.s.s.s.TaskUtils$LoggingErrorHandler    : next")
+        );
+        assert_eq!(pending.expect("next 悬着").lines, 1);
+    }
+
+    #[test]
     fn the_next_header_seals_the_previous_record() {
         let lines = [
             cri("RuntimeLogger 2026-11-05 15:12:56,967 INFO first"),
@@ -510,6 +783,9 @@ mod tests {
             "2026-11-05 15:12:56,967 [ERROR] heart",
             // 同样是“行首时间戳”，但没有方括号：Go 标准库 / log4j / Python 都这样写。
             "2026/11/05 10:00:00 go default logger",
+            // 方括号包住的行首时间戳（log4j / logback 的 `[%d] %p`）：Kafka LogCleaner 的形态。
+            "[2026-11-25 09:08:07,962] INFO [kafka-log-cleaner-thread-0]: ",
+            "[2026-11-25T09:08:07.962+08:00] DEBUG bracketed iso",
             "2026-11-05 15:12:56,967 ERROR log4j without brackets",
             "2026-11-05 15:12:56.967 - root - WARNING - python",
             "2026-11-05T15:12:56.123456Z structured",
@@ -547,6 +823,12 @@ mod tests {
             "2026-11-05 not a header",
             "2026-11-05",
             "2026-11-05 1x:00 nope",
+            // 方括号里没有时间、或时间之后迟迟不闭合：都不算头。
+            "[2026-11-25] INFO no time",
+            "[2026-11-25 09:08:07,962 no closing bracket",
+            // 方括号时间戳不在行首（缩进 / 引在正文里）也是续行。
+            "  [2026-11-25 09:08:07,962] indented bracket",
+            "code: OK at [2026-11-25 09:08:07,962]",
             "20261105 15:12:56 no separators",
             // glog 形状缺 mmdd。
             "E 2026-11-05 failed",
@@ -554,6 +836,114 @@ mod tests {
             "RuntimeLogger 2026-11-05 15:12:56,967 (scheduler|40) status {",
             // Docker JSON 的续行不是一条新记录（只有行首的 `{\"log\":` 才是）。
             "  \"stream\": \"stdout\"}",
+        ] {
+            assert_eq!(container_cri(line), records::Boundary::Neither, "{line}");
+        }
+    }
+
+    /// 方括号时间戳的 `]` 必须在 `hh:mm` 之后**有限窗口**内闭合（见 [`BRACKETED_TIMESTAMP_TAIL_BYTES`]）。
+    ///
+    /// 这条钉住的是窗口语义本身：窗口内闭合才算记录头，窗口外不算 ——
+    /// 「正文里引用了时间、但括号隔很远才闭合」不会被当成新记录。
+    #[test]
+    fn the_bracketed_timestamp_must_close_within_the_window() {
+        // 改窗口大小就是改现场语义：先改这里，不要静默放宽。
+        assert_eq!(BRACKETED_TIMESTAMP_TAIL_BYTES, 32);
+
+        // `hh:mm` 之后紧跟 `]`：最紧的合法形态。
+        assert_eq!(
+            container_cri("[2026-11-25 09:08] INFO no seconds"),
+            records::Boundary::Starts
+        );
+
+        // 31 个填充字节 + `]`：`]` 是 `hh:mm` 之后第 32 个字节（偏移 47），窗口内。
+        let inside = format!("[2026-11-25 09:08{}] INFO", " ".repeat(31));
+        assert_eq!(container_cri(&inside), records::Boundary::Starts);
+
+        // 32 个填充字节 + `]`：第 33 个字节（偏移 48），已经出了窗口。
+        let outside = format!("[2026-11-25 09:08{}] INFO", " ".repeat(32));
+        assert_eq!(container_cri(&outside), records::Boundary::Neither);
+
+        // 窗口内没有 `]`（更远处才有）：不算头。
+        let closes_late = format!("[2026-11-25 09:08{} INFO ]", " ".repeat(40));
+        assert_eq!(container_cri(&closes_late), records::Boundary::Neither);
+    }
+
+    /// logback 默认 pattern 的头部只有时刻（`%d{HH:mm:ss.SSS}`），没有日期。
+    ///
+    /// 认不出来时整块丢弃（`WaitForStart`），所以两种写法 + CRI 封装头都要钉住。
+    #[test]
+    fn clock_time_headers_open_records_with_or_without_the_cri_header() {
+        for line in [
+            // 默认 pattern：时刻 + `[线程]` + 级别。
+            "09:08:07.962 [main] INFO c.e.App - started",
+            // 没有线程名：时刻 + 级别。
+            "09:08:07,962 ERROR boom",
+            "09:08:07.962 WARN slow",
+            // Python `logging` 用 `datefmt="%H:%M:%S"` 时也只写时刻，级别是 `WARNING`。
+            "09:08:07,962 WARNING app - disk full",
+            // 时刻与级别之间用制表符分隔。
+            "09:08:07.962\tINFO tabbed",
+            // 微秒 / 纳秒精度。
+            "09:08:07.123456 DEBUG us",
+            "09:08:07.123456789 TRACE ns",
+            // 方括号包住时刻（log4j / 手写 pattern 的变体）。
+            "[09:08:07.962] INFO started",
+            "[09:08:07,962] [worker-1] DEBUG tick",
+        ] {
+            assert_eq!(container_cri(line), records::Boundary::Starts, "{line}");
+            let wrapped = cri(line);
+            assert_eq!(
+                container_cri(&wrapped),
+                records::Boundary::Starts,
+                "{wrapped}"
+            );
+        }
+    }
+
+    /// 端到端：logback 默认头部开记录，堆栈跟着它走，下一条头部才封口。
+    #[test]
+    fn clock_time_headers_fold_a_logback_record_with_its_stack() {
+        let lines = [
+            cri("09:08:07.962 [main] ERROR c.e.App - request failed"),
+            cri("\tat com.acme.Foo.bar(Foo.java:10)"),
+            cri("Caused by: java.io.IOException: disk"),
+            cri("09:08:08.101 [main] INFO c.e.App - recovered"),
+        ];
+        let (sealed, pending) = fold(&lines);
+        assert_eq!(sealed.len(), 1);
+        assert_eq!(sealed[0].lines, 3, "ERROR + 两行堆栈");
+        assert!(sealed[0].body.contains("Caused by: java.io.IOException"));
+        assert_eq!(pending.expect("下一条已开头").lines, 1);
+    }
+
+    /// 光有“行首像时刻”不够：后面必须紧跟级别或 `[`（线程名）。
+    ///
+    /// 否则正文里的时长 / 计数（`09:08:07 count=3`）会把一条日志劈成两半。
+    #[test]
+    fn a_clock_time_alone_does_not_open_a_record() {
+        // 改精度上限就是改现场语义：先改这里，不要静默放宽。
+        assert_eq!(MAX_FRACTION_DIGITS, 9);
+
+        for line in [
+            // 缺秒。
+            "09:08 data",
+            "09:08:07",
+            // 时刻后面的第一段既不是级别也不是线程名。
+            "09:08:07 count=3",
+            "09:08:07 elapsed=12ms",
+            "09:08:07 ERROR_CODE=5",
+            // 不在行首。
+            "at 09:08:07.962 INFO x",
+            " 09:08:07.962 INFO x",
+            "1x:08:07.962 INFO x",
+            // 时刻与级别之间没有分隔。
+            "09:08:07.962INFO x",
+            // 小数秒超过 9 位：不猜。
+            "09:08:07.1234567890 INFO x",
+            // 方括号没紧贴时刻闭合 / 闭合后没内容。
+            "[09:08:07.962 INFO x]",
+            "[09:08:07.962]",
         ] {
             assert_eq!(container_cri(line), records::Boundary::Neither, "{line}");
         }
