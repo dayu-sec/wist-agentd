@@ -298,9 +298,17 @@ discovery_metrics rounds=… readdir_calls=… readdir_entries=… avg_entries_p
 ```
 
 - `avg_round_ms` 持续接近 `scan_tick_budget_ms`（默认 50）：目录太多，一轮扫不完；
-- `slo_breach` 非 0：树大到轮询满足不了 `discovery_slo_ms`（默认 10s）。
-  对策：**收窄采集目录**（按站点/业务拆 input）或调大 `discovery_slo_ms`；
+- `slo_breach` 非 0：**活跃目录**（下面有文件在长）已经超过 `discovery_slo_ms`（默认 10s）
+  没被重列。对策：调大 `scan_tick_budget_ms`（一次多扫几个）或**收窄采集目录**
+  （按站点/业务拆 input）；
 - `deferred`：本轮因分级被跳过的冷文件数（正常，说明节流在起作用，不是漏采）。
+
+发现为什么能“既快又便宜”：分三层看目录 ——
+**活跃**（下面有文件在写）按 `discovery_slo_ms`（默认 10s），
+**温**（有已跟踪文件、但近期没写）与祖先链按 60s，
+其余**静默**目录退避到 `discovery_max_interval_ms`（默认 30 分钟）。
+如果你的新文件会出现在“从未采集过”的目录里，把 `discovery_max_interval_ms` 调小。
+（写到 SLO 以下不报错，运行期会夹到 SLO —— 回到旧行为，慢但正确。）
 
 查看现场规模与状态：
 

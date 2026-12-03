@@ -115,6 +115,7 @@ pub(super) fn build_file_input_config(
         rescan_interval_ms: DEFAULT_RESCAN_INTERVAL_MS,
         discovery_mode: config.telemetry.logs.discovery_mode.clone(),
         discovery_slo_ms: config.telemetry.logs.discovery_slo_ms,
+        discovery_max_interval_ms: config.telemetry.logs.discovery_max_interval_ms,
         scan_tick_budget_ms: config.telemetry.logs.scan_tick_budget_ms,
         stat_rate_ceiling: config.telemetry.logs.stat_rate_ceiling,
         state_dir: PathBuf::from(&config.paths.state_dir),
@@ -609,6 +610,7 @@ mod tests {
         let mut config = config_with_agent(Some("a"));
         config.telemetry.logs.discovery_mode = "legacy".to_string();
         config.telemetry.logs.discovery_slo_ms = 7_000;
+        config.telemetry.logs.discovery_max_interval_ms = 900_000;
         config.telemetry.logs.scan_tick_budget_ms = 33;
         config.telemetry.logs.stat_rate_ceiling = 12_345;
         config.telemetry.logs.max_working_set = 7;
@@ -623,6 +625,7 @@ mod tests {
 
         assert_eq!(built.discovery_mode, "legacy");
         assert_eq!(built.discovery_slo_ms, 7_000);
+        assert_eq!(built.discovery_max_interval_ms, 900_000);
         assert_eq!(built.scan_tick_budget_ms, 33);
         assert_eq!(built.stat_rate_ceiling, 12_345);
         assert_eq!(built.max_files, 7, "max_working_set → 工作集上限");

@@ -200,11 +200,21 @@ struct ScanCursor {
 
 ## 6. 调度
 
-### 6.1 目录级：SLO 约束的退避（stat 速率上限兜底）
+### 6.1 目录级：按活跃度分层的退避
+
+> **2026-12-03 现场修正。** 早先把退避上限写成了 `discovery_slo_ms` 本身（`max = SLO`），
+> 等价于退避永不生效：67,370 个目录**全部**每 10 秒到期。引擎的实际吞吐远低于
+> 6,740 stat/s（冷 dentry 上每次 stat 是毫秒级），于是永远扫不完，新文件反而几小时
+> 发现不了（`slo_breach` 还是 0——见 §6.3）。现在的规则是：
+>
+> **只有「有文件还在长」的目录按 SLO 轮，其余退到 30 分钟。**
 
 ```text
-每 tick（RESCAN tick，默认 1s）：
-  取 dir_index 中 next_scan_at <= now 的目录（上限由 scan_tick_budget_ms 截断）
+每 tick：
+  hot  = 活跃目录 = 正在增长（或还有积压 / 未封口块）的文件的父目录
+  warm = 温目录 = 所有已跟踪文件的父目录（含 hot）
+  取 dir_index 中 next_scan_at <= now 的目录，按 (hot 优先, mtime 降序) 排序，
+  上限由 scan_tick_budget_ms 截断
   对每个目录：
     st = stat(dir)
     if st 失败(ENOENT)          -> 标记 MISSING，从索引移除（父目录下次变化会重新发现）
@@ -213,36 +223,35 @@ struct ScanCursor {
     else:
          changed：readdir(dir)，diff 出新增/删除的条目（§6.2）
                   dir.dir_mtime_ns = st.mtime；backoff_level = 0
-    dir.next_scan_at = now + interval(backoff_level)
+    dir.next_scan_at = now + interval(backoff_level, cap(dir))
 ```
-
-`interval()` 由**发现时延 SLO** 约束，再由**全局 stat 速率**兜底：
 
 ```text
-base = base_interval_ms                 # 默认 1000ms
-max  = discovery_slo_ms                 # 默认 10,000ms（SLO）
-interval = clamp(base << backoff_level, base, max) * jitter(0.8..1.2)
+cap(hot)    = discovery_slo_ms          # 默认 10,000ms
+cap(warm)   = 60,000ms                  # 有已跟踪文件、但近期没长
+cap(祖先链)  = 60,000ms                  # 新的一天/月/主机目录最多晚一分钟
+cap(other)  = max(discovery_max_interval_ms, D * 1000 / stat_rate_ceiling, slo)
+                                        # 默认 1,800,000ms（30 分钟）
+
+interval(b, cap) = min(1,000 << b, cap)
 ```
 
-其中 `D` = 索引里的目录数。稳态所需 stat 速率由 SLO 反推，而不是拍一个数：
+三个性质：
 
-```text
-required_stat_per_sec = D / (discovery_slo_ms / 1000)
-```
+1. **活跃目录的时延仍是 `discovery_slo_ms`**：真正需要 10 秒精度的就那几十个目录，
+   它们在到期集合里**永远排第一**，不会因为树大而被挤掉。
+2. **静默目录的负载与树大小无关**：67,370 个目录 / 1,800s ≈ **37 stat/s**；
+   远低于 `stat_rate_ceiling`，也把 CPU 从「扫不完」变成「几乎不扫」。
+3. **`mtime` 降序**：首次建索引时整棵树同时到期，按目录 `mtime` 从新到旧扫，
+   最新的目录（今天 / 这个小时）先被扫到。**不依赖目录命名**（TimeEncoded / Hash
+   布局一视同仁）。
 
-现场带入：`D = 67,370`、SLO = 10s → **≈6,740 次 stat/s**。
-注意这只 stat **目录**（不是 169 万个文件）；目录元数据极易常驻缓存，
-单次约 1–3µs → **≈7–20 ms/s，约 0.7%–2% 单核**。
-
-保护性上限 `stat_rate_ceiling`（默认 50,000/s）：若反推值超过它，说明树已大到
-「靠轮询无法满足 SLO」。此时**不静默放弃 SLO**，而是：
-
-1. 按 `ceiling` 压低扫描速率；
-2. 计 `discovery_slo_breach_total` 并打一次 WARN，明确提示
-   「按站点收窄来源或调大 `discovery_slo_ms`」。
-
-**效果**：不论树多大，每秒 stat 次数由「SLO」和「硬上限」共同界定，是**可预测**的；
-发现时延上限 = `discovery_slo_ms`。
+「活跃」的界：checkpoint 里 `last_growth_at` 在 **1 小时**内、或 `last_size > checkpoint_offset`
+（还有积压）、或 `pending_multiline` 非空。窗口取 1 小时是为了跨过整点：
+按小时切分的日志里，本小时目录一直写到下一小时开头，新小时文件才能在 10 秒内被发现。
+真的闲下来超过一小时后，目录变成 60s 的**温**周期（它还在 checkpoint 里）——
+所以「低流量站点整点换文件」最坏晚一分钟，而不是 30 分钟；
+30 分钟的静默周期只留给**连跟踪都没有**的目录。
 
 ### 6.2 变化的目录：readdir 后如何 diff
 
@@ -510,9 +519,10 @@ tracked {
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `scan_tick_budget_ms` | 50 | 每 tick 扫描时间预算（需支持 `D×tick/slo` 次 stat） |
-| `discovery_slo_ms` | 10000 | **新文件被发现的最大时延（SLO）**，决定目录退避上限 |
-| `stat_rate_ceiling` | 50000 | stat 速率硬上限；超出时按 `ceiling` 限速并计 SLO 破线 |
+| `scan_tick_budget_ms` | 50 | 每 tick 扫描时间预算（只影响「一轮能扫几个」，不影响谁先扫） |
+| `discovery_slo_ms` | 10000 | **活跃目录**的重列上限（即新文件被发现的最大时延） |
+| `discovery_max_interval_ms` | 1800000 | **静默目录**的退避上限；写到 SLO 以下会被运行期夹到 SLO |
+| `stat_rate_ceiling` | 50000 | stat 速率硬上限（静默目录的退避不得比它反推出的间隔更密） |
 | `dir_index_max_entries` | 500000 | 目录索引条目上限（LRU） |
 | `dir_index_compact_interval_ms` | 60000 | 索引 compact 周期 |
 | `max_tracked_files` | 8192 | checkpointed set 上限（与休眠集同量级；太大=状态盘暴涨） |
@@ -536,7 +546,7 @@ tracked {
 | `working_set_admit_total` / `working_set_evict_total` | 让位/重纳管次数 |
 | `dormant_evict_total` | 休眠集名额耗尽导致的降级次数（应长期为 0，非 0 则需调大 `max_dormant_files`） |
 | `discovery_lag_ms` | 文件创建 → 开始读取的时延（按文件计时） |
-| `discovery_slo_breach_total` | 超 `discovery_slo_ms` 的发现次数（应恒为 0） |
+| `discovery_slo_breach_total` | 活跃目录超过 `discovery_slo_ms` 没被重列的次数（应恒为 0） |
 
 现有 `SelectionFiltered`（`historical` / `excluded` / `sensitive` / `non_text`）
 与 `CapacityExceeded` 保持字段不变，只把触发条件收窄到「真的异常」。

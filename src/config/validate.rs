@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use wist_contracts::SCHEMA_VERSION_V1;
 
 use crate::config::agent_config::{AgentConfig, KafkaSection, LogsSection};
+use crate::telemetry::logs::files::discovery::MAX_QUIET_INTERVAL_MS;
 use wist_validate::{ValidationError, require_non_empty};
 
 pub fn validate_config(contract: &AgentConfig) -> Result<(), ValidationError> {
@@ -117,6 +118,18 @@ fn validate_logs_section(logs: &LogsSection) -> Result<(), ValidationError> {
     // （`max_working_set = 0` 是“回退默认”的显式含义，不在这里拦。）
     if logs.max_tracked_files == 0 {
         return Err(ValidationError::new("invalid_logs_max_tracked_files"));
+    }
+    // 发现 SLO 与静默退避上限：静默上限不能为 0，也不能超过一天（配置写错时至少要能收敛）。
+    // 「小于 SLO」**不报错**：那是旧配置可能踩到的情况，宁可运行时把它夹到 SLO
+    // （回到旧行为，慢但正确），也不要让现场升完级起不来。
+    if logs.discovery_slo_ms == 0 {
+        return Err(ValidationError::new("invalid_logs_discovery_slo_ms"));
+    }
+    if logs.discovery_max_interval_ms == 0 || logs.discovery_max_interval_ms > MAX_QUIET_INTERVAL_MS
+    {
+        return Err(ValidationError::new(
+            "invalid_logs_discovery_max_interval_ms",
+        ));
     }
     let mut input_ids = HashSet::new();
     for input in &logs.file_inputs {
@@ -630,6 +643,44 @@ suffixes = ["log"]
         logs.file_inputs.push(duplicate);
         let config = base_config().with_telemetry(TelemetrySection { logs });
         assert_code(validate_config(&config), "duplicate_log_input_id");
+    }
+
+    /// 静默上限写到 SLO 以下**不报错**（不能让现场升级后起不来），运行时夹到 SLO。
+    #[test]
+    fn a_quiet_interval_below_the_slo_is_accepted() {
+        let mut logs = valid_logs();
+        logs.discovery_slo_ms = 10_000;
+        logs.discovery_max_interval_ms = 5_000;
+        let config = base_config().with_telemetry(TelemetrySection { logs });
+        validate_config(&config).expect("低于 SLO 只能是运行期夹紧，不能拒绝启动");
+    }
+
+    /// 退避上限为 0 / 超过一天都拒。
+    #[test]
+    fn a_quiet_interval_of_zero_or_beyond_a_day_is_rejected() {
+        let mut zero = valid_logs();
+        zero.discovery_max_interval_ms = 0;
+        let config = base_config().with_telemetry(TelemetrySection { logs: zero });
+        assert_code(
+            validate_config(&config),
+            "invalid_logs_discovery_max_interval_ms",
+        );
+
+        let mut beyond = valid_logs();
+        beyond.discovery_max_interval_ms = MAX_QUIET_INTERVAL_MS + 1;
+        let config = base_config().with_telemetry(TelemetrySection { logs: beyond });
+        assert_code(
+            validate_config(&config),
+            "invalid_logs_discovery_max_interval_ms",
+        );
+    }
+
+    /// 默认值：静默目录退避 30 分钟，而不是跟 SLO 一样 10 秒。
+    #[test]
+    fn the_default_quiet_interval_is_thirty_minutes() {
+        let logs = LogsSection::default();
+        assert_eq!(logs.discovery_max_interval_ms, 1_800_000);
+        assert_eq!(logs.discovery_slo_ms, 10_000);
     }
 }
 

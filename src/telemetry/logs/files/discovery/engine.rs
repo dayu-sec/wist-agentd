@@ -6,7 +6,7 @@
 //! 只处理**目录目标**（`path` 是目录）。glob 目标仍走 `resolve_family_paths`：
 //! 它没有「一棵可枚举的树」，索引在这里帮不上忙。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +18,7 @@ use super::dir_index::{
 use super::persist::{self, DirIndexPaths, LoadOutcome};
 use super::{
     DEFAULT_BASE_INTERVAL_MS, DEFAULT_DIR_INDEX_MAX_ENTRIES, DEFAULT_WAL_COMPACT_BYTES,
-    DIR_FLAG_DIRTY, DIR_FLAG_ROOT, DIR_MTIME_GRANULARITY_MS,
+    DEFAULT_WARM_INTERVAL_MS, DIR_FLAG_DIRTY, DIR_FLAG_ROOT, DIR_MTIME_GRANULARITY_MS,
 };
 use crate::telemetry::logs::files::glob_match::{
     self, DEFAULT_MAX_DIR_DEPTH, DEFAULT_MAX_SCAN_ENTRIES, FamilySelection, SelectionGate,
@@ -35,8 +35,10 @@ pub struct DiscoveryConfig {
     pub suffixes: Vec<String>,
     pub filters: wist_contracts::work::ContainerFilters,
     pub state_dir: PathBuf,
-    /// 发现时延 SLO（毫秒）：目录退避的上限。
+    /// 发现时延 SLO（毫秒）：**活跃目录**的重列上限。
     pub slo_ms: u64,
+    /// 静默目录的退避上限（毫秒）。默认 30 分钟；见 [`DEFAULT_QUIET_INTERVAL_MS`]。
+    pub quiet_interval_ms: u64,
     /// 每轮扫描的时间预算（毫秒）。
     pub tick_budget_ms: u64,
     /// `stat` 速率硬上限（次/秒）。
@@ -68,7 +70,21 @@ pub struct DiscoveryEngine<'a> {
     scanned_dirs: BTreeSet<String>,
     dirty: Vec<PathBuf>,
     removed: Vec<PathBuf>,
-    max_interval_ms: i64,
+    /// 本轮生效的静默目录上限（由 `stat` 速率反推，不低于配置值）。
+    quiet_cap_ms: i64,
+    /// 活跃目录：下面有正在增长的文件（或还有积压 / 未封口块）。
+    ///
+    /// 它们按 SLO 重列，并在到期集合里排在最前面 —— 这是「静默目录退避 30 分钟」
+    /// 能成立的前提：真正需要 10 秒精度的那几十个目录永远排在前面。
+    hot: BTreeSet<PathBuf>,
+    /// 温目录：里面有已跟踪文件、但近期没在长的目录。
+    ///
+    /// 按 60s 重列。为什么不能直接退到静默上限：低流量站点可能几分钟才写一行，
+    /// 上一小时的目录在整点时已经不热了；靠 60s 的温周期，**新一个整点文件**
+    /// 最坏晚一分钟被发现，而不是 30 分钟。
+    warm: BTreeSet<PathBuf>,
+    /// 本轮的每目录重列上限：活跃 = SLO，温/祖先链 = 60s，其余 = 静默上限。
+    caps: BTreeMap<PathBuf, i64>,
 }
 
 /// 同一台机器上只提示一次「树太大、轮询满足不了 SLO」。
@@ -120,32 +136,54 @@ impl<'a> DiscoveryEngine<'a> {
             scanned_dirs: BTreeSet::new(),
             dirty: Vec::new(),
             removed: Vec::new(),
-            max_interval_ms: config.slo_ms.max(DEFAULT_BASE_INTERVAL_MS) as i64,
+            quiet_cap_ms: config.quiet_interval_ms.max(DEFAULT_BASE_INTERVAL_MS) as i64,
+            hot: BTreeSet::new(),
+            warm: BTreeSet::new(),
+            caps: BTreeMap::new(),
         };
         engine.ensure_root();
         Ok(engine)
+    }
+
+    /// 告诉引擎哪些目录是活跃的（下面有正在增长的文件）。
+    ///
+    /// 不传 = 全都按静默目录退避：仍能发现新文件，但今天这种「几十个活文件 +
+    /// 六万多个死目录」的树会退化成前者也慢。
+    pub fn with_hot_dirs(mut self, hot: &BTreeSet<PathBuf>) -> Self {
+        self.hot = hot.clone();
+        self
+    }
+
+    /// 告诉引擎哪些目录是「温」的（里面有已跟踪文件）。按 60s 重列。
+    pub fn with_warm_dirs(mut self, warm: &BTreeSet<PathBuf>) -> Self {
+        self.warm = warm.clone();
+        self
     }
 
     /// 扫描「到期的目录」，受 `tick_budget_ms` 约束。返回本轮的选择结果。
     pub async fn scan_round(mut self, now_ms: i64) -> io::Result<ScanRound> {
         let started = Instant::now();
         let deadline = started + Duration::from_millis(self.config.tick_budget_ms.max(1));
-        self.max_interval_ms = self.max_interval();
+        self.quiet_cap_ms = self.quiet_cap();
+        self.rebuild_caps();
+        let overdue = self.overdue_hot(now_ms);
+        if overdue > 0 {
+            super::metrics::global().record_slo_breach();
+            if !SLO_BREACH_LOGGED.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "log source: {overdue} active directories are older than the {}ms discovery SLO; \
+                     raise scan_tick_budget_ms or narrow the source",
+                    self.slo_ms()
+                );
+            }
+        }
 
-        // 先取到期集合（O(D)）：处理过程中新发现的子目录留到下一轮。
-        // 时钟回拨时 `next_scan_at` 落在“未来”，必须当作到期处理，否则要等时钟追回来。
-        let due: Vec<PathBuf> = self
-            .index
-            .dirs
-            .iter()
-            .filter(|dir| {
-                dir.next_scan_at_ms <= now_ms
-                    || dir.last_scan_at_ms > now_ms.saturating_add(CLOCK_ROLLBACK_MARGIN_MS)
-            })
-            .map(|dir| dir.path.clone())
-            .collect();
-
-        for (processed, path) in due.into_iter().enumerate() {
+        // 到期集合（O(D)）：活跃目录排最前，其次按目录 `mtime` **从新到旧**。
+        //
+        // 为什么要按 mtime 排：首次建索引时整棵树都是「刚发现」、同时到期。
+        // 按路径字典序扫会在几万个历史目录里平均爬半天，才轮到今天那个目录；
+        // 按 mtime 降序则最新的目录（今天 / 这个小时）先被扫 —— 不依赖目录命名。
+        for (processed, path) in self.due_paths(now_ms).into_iter().enumerate() {
             if processed > 0 && Instant::now() >= deadline {
                 break;
             }
@@ -248,7 +286,7 @@ impl<'a> DiscoveryEngine<'a> {
             return Ok(());
         }
 
-        let mtime_ns = mtime_ns(&metadata);
+        let observed_mtime_ns = mtime_ns(&metadata);
         let previous = self.index.get(path).cloned();
         // 时钟回拨：上次扫描时间在“未来”时，不能相信“mtime 没变”的结论。
         let rolled_back = previous.as_ref().is_some_and(|prev| {
@@ -256,9 +294,9 @@ impl<'a> DiscoveryEngine<'a> {
         });
         let unchanged = !rolled_back
             && previous.as_ref().is_some_and(|prev| {
-                prev.dir_mtime_ns == mtime_ns
+                prev.dir_mtime_ns == observed_mtime_ns
                     && prev.flags & DIR_FLAG_DIRTY == 0
-                    && !is_racy(mtime_ns, prev.last_scan_at_ms)
+                    && !is_racy(observed_mtime_ns, prev.last_scan_at_ms)
             });
         let mut entry =
             previous.unwrap_or_else(|| DirEntry::new(path.to_path_buf(), -1, now_ms, now_ms));
@@ -270,7 +308,8 @@ impl<'a> DiscoveryEngine<'a> {
             let previous_level = entry.backoff_level;
             entry.backoff_level = entry.backoff_level.saturating_add(1).min(16);
             entry.last_scan_at_ms = now_ms;
-            entry.next_scan_at_ms = now_ms.saturating_add(self.interval_ms(entry.backoff_level));
+            let interval = self.interval_for(entry.backoff_level, self.cap_for(path));
+            entry.next_scan_at_ms = now_ms.saturating_add(interval);
             if entry.backoff_level != previous_level {
                 self.upsert_dirty(entry);
             } else {
@@ -345,7 +384,12 @@ impl<'a> DiscoveryEngine<'a> {
                     // 凭据目录 / 伪文件系统 / 容器运行时数据：整棵不进去。
                     continue;
                 }
-                self.upsert_child_dir(&child_path, now_ms);
+                let child_mtime_ns = match child.metadata().await {
+                    Ok(metadata) => mtime_ns(&metadata),
+                    // 拿不到 mtime 不影响发现，只是它不参与「按新旧排序」。
+                    Err(_) => -1,
+                };
+                self.upsert_child_dir(&child_path, child_mtime_ns, now_ms);
                 continue;
             }
             // 文件与文件 symlink 都交给选择层（目录 symlink 在 `metadata` 里自然被挡下）。
@@ -356,17 +400,19 @@ impl<'a> DiscoveryEngine<'a> {
 
         if capped {
             // 没读完：不更新 mtime（下一轮要重新 readdir），也不进剪枝作用域。
+            let cap = self.cap_for(path);
             entry.last_scan_at_ms = now_ms;
-            entry.next_scan_at_ms = now_ms.saturating_add(self.interval_ms(0));
+            entry.next_scan_at_ms = now_ms.saturating_add(self.interval_for(0, cap));
             self.index.upsert(entry);
             return Ok(());
         }
 
         // 只有**完整** readdir 过的目录才进作用域：剪枝据此决定「哪些文件可以消失」。
         self.scanned_dirs.insert(path.display().to_string());
-        entry.dir_mtime_ns = mtime_ns;
+        let cap = self.cap_for(path);
+        entry.dir_mtime_ns = observed_mtime_ns;
         entry.last_scan_at_ms = now_ms;
-        entry.next_scan_at_ms = now_ms.saturating_add(self.interval_ms(0));
+        entry.next_scan_at_ms = now_ms.saturating_add(self.interval_for(0, cap));
         entry.backoff_level = 0;
         entry.flags &= !DIR_FLAG_DIRTY;
         self.upsert_dirty(entry);
@@ -384,7 +430,8 @@ impl<'a> DiscoveryEngine<'a> {
         if let Some(mut entry) = self.index.get(path).cloned() {
             entry.backoff_level = entry.backoff_level.saturating_add(1);
             entry.last_scan_at_ms = now_ms;
-            entry.next_scan_at_ms = now_ms.saturating_add(self.interval_ms(entry.backoff_level));
+            let interval = self.interval_for(entry.backoff_level, self.cap_for(path));
+            entry.next_scan_at_ms = now_ms.saturating_add(interval);
             self.upsert_dirty(entry);
         }
     }
@@ -394,12 +441,13 @@ impl<'a> DiscoveryEngine<'a> {
         if let Some(mut entry) = self.index.get(path).cloned() {
             entry.backoff_level = entry.backoff_level.saturating_add(1).min(16);
             entry.last_scan_at_ms = now_ms;
-            entry.next_scan_at_ms = now_ms.saturating_add(self.interval_ms(entry.backoff_level));
+            let interval = self.interval_for(entry.backoff_level, self.cap_for(path));
+            entry.next_scan_at_ms = now_ms.saturating_add(interval);
             self.index.upsert(entry);
         }
     }
 
-    fn upsert_child_dir(&mut self, path: &Path, now_ms: i64) {
+    fn upsert_child_dir(&mut self, path: &Path, child_mtime_ns: i64, now_ms: i64) {
         if self.is_internal_state(path) {
             return;
         }
@@ -408,11 +456,14 @@ impl<'a> DiscoveryEngine<'a> {
         }
         self.upsert_dirty(DirEntry {
             path: path.to_path_buf(),
-            dir_mtime_ns: -1,
+            // 预先存下子目录自己的 mtime：到期集合按它从新到旧排，
+            // 首次建索引时最新的目录（今天/这个小时）先被扫。
+            dir_mtime_ns: child_mtime_ns,
             last_scan_at_ms: 0,
             // 下一轮立即扫：目录刚出现，它的文件需要按 SLO 被看到。
             next_scan_at_ms: now_ms,
             backoff_level: 0,
+            // `DIRTY` 保证预填的 mtime 不会被当成“没变”而跳过首次 readdir。
             flags: DIR_FLAG_DIRTY,
         });
     }
@@ -422,29 +473,106 @@ impl<'a> DiscoveryEngine<'a> {
         self.index.upsert(entry);
     }
 
-    /// 退避上限：SLO 与 `stat` 速率上限共同决定。
-    fn max_interval(&self) -> i64 {
-        let slo = self.config.slo_ms.max(DEFAULT_BASE_INTERVAL_MS) as i64;
+    /// 活跃目录的重列上限：SLO（不低于基础间隔）。
+    fn slo_ms(&self) -> i64 {
+        self.config.slo_ms.max(DEFAULT_BASE_INTERVAL_MS) as i64
+    }
+
+    /// 静默目录的退避上限：配置值，但不得低于 SLO，也不得低于 `stat` 速率反推值。
+    ///
+    /// 反推值 = 「把全部目录按 `stat_rate_ceiling` 轮一遍」所需毫秒数。树再大，
+    /// 也不能让静默目录比这个更密 —— 否则仍然是全场扫不完。
+    ///
+    /// 下限取 SLO：配置写成 `discovery_max_interval_ms < discovery_slo_ms` 时，
+    /// 宁可**静默夹到 SLO**（回到旧行为，慢但正确），也不要启动不起来。
+    fn quiet_cap(&self) -> i64 {
+        let quiet = self.config.quiet_interval_ms.max(DEFAULT_BASE_INTERVAL_MS) as i64;
         let dirs = self.index.len().max(1) as i64;
         let ceiling = self.config.stat_rate_ceiling.max(1) as i64;
         let by_rate = dirs.saturating_mul(1_000) / ceiling;
-        if by_rate > slo {
-            super::metrics::global().record_slo_breach();
-            if !SLO_BREACH_LOGGED.swap(true, Ordering::Relaxed) {
-                log::warn!(
-                    "log source: {dirs} directories exceed the stat budget for a {slo}ms discovery SLO; \
-                     scans will be slower (enable inotify or narrow the source)"
-                );
-            }
-        }
-        slo.max(by_rate)
+        quiet.max(by_rate).max(self.slo_ms())
     }
 
-    fn interval_ms(&self, backoff: u8) -> i64 {
+    /// 活跃目录 = SLO，温目录与祖先链 = 60s，其余 = 静默上限。
+    fn rebuild_caps(&mut self) {
+        self.caps.clear();
+        if self.hot.is_empty() && self.warm.is_empty() {
+            return;
+        }
+        let slo = self.slo_ms();
+        let warm = DEFAULT_WARM_INTERVAL_MS.max(slo);
+        for dir in &self.hot {
+            self.caps.insert(dir.clone(), slo);
+        }
+        for dir in &self.warm {
+            self.caps.entry(dir.clone()).or_insert(warm);
+        }
+        // 祖先链：新一天/月/主机目录出现时，父目录的 mtime 会变；不给它们一个短周期，
+        // 「新目录」就要等到静默上限（30 分钟）才被发现。
+        for dir in self.hot.iter().chain(self.warm.iter()) {
+            let mut current = dir.parent();
+            while let Some(ancestor) = current {
+                if !ancestor.starts_with(&self.config.root) {
+                    break;
+                }
+                self.caps.entry(ancestor.to_path_buf()).or_insert(warm);
+                if ancestor == self.config.root.as_path() {
+                    break;
+                }
+                current = ancestor.parent();
+            }
+        }
+    }
+
+    fn cap_for(&self, path: &Path) -> i64 {
+        self.caps.get(path).copied().unwrap_or(self.quiet_cap_ms)
+    }
+
+    /// 自观测：活跃目录已经超过 SLO 没被重列的数量。
+    ///
+    /// 旧实现只比 “目录总数与 `stat` 上限”，那个口径永远是 0（假绿）；真正的病症
+    /// 是“某个活跃目录迟迟没被扫到”，必须按目录的 `last_scan_at` 算。
+    fn overdue_hot(&self, now_ms: i64) -> usize {
+        if self.hot.is_empty() {
+            return 0;
+        }
+        let slo = self.slo_ms();
+        self.hot
+            .iter()
+            .filter(|path| {
+                self.index.get(path).is_some_and(|entry| {
+                    // `last_scan_at_ms == 0` = 从未扫过（刚发现）。它本轮就会被扫，
+                    // 不算“该看没看”，否则新目录一出现就白记一次破线。
+                    entry.last_scan_at_ms != 0 && now_ms.saturating_sub(entry.last_scan_at_ms) > slo
+                })
+            })
+            .count()
+    }
+
+    /// 本轮要扫的目录顺序：活跃目录优先，其次 `mtime` 从新到旧。
+    fn due_paths(&self, now_ms: i64) -> Vec<PathBuf> {
+        let mut due: Vec<(u8, i64, PathBuf)> = self
+            .index
+            .dirs
+            .iter()
+            .filter(|dir| {
+                dir.next_scan_at_ms <= now_ms
+                    || dir.last_scan_at_ms > now_ms.saturating_add(CLOCK_ROLLBACK_MARGIN_MS)
+            })
+            .map(|dir| {
+                let rank = u8::from(!self.hot.contains(&dir.path));
+                (rank, -dir.dir_mtime_ns, dir.path.clone())
+            })
+            .collect();
+        due.sort_unstable();
+        due.into_iter().map(|(_, _, path)| path).collect()
+    }
+
+    /// 目录的重列间隔：指数退避，但不超过该目录的 `cap`。
+    fn interval_for(&self, backoff: u8, cap: i64) -> i64 {
         let base = DEFAULT_BASE_INTERVAL_MS as i64;
         let shift = u32::from(backoff.min(16));
-        base.saturating_mul(1i64 << shift)
-            .min(self.max_interval_ms.max(1))
+        base.saturating_mul(1i64 << shift).min(cap.max(1))
     }
 
     async fn persist(&self) -> io::Result<()> {
@@ -519,6 +647,7 @@ mod tests {
             filters: Default::default(),
             state_dir: root.join("state"),
             slo_ms: 10_000,
+            quiet_interval_ms: 1_800_000,
             tick_budget_ms: 100,
             stat_rate_ceiling: 50_000,
             max_selected: 1024,
@@ -995,21 +1124,360 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stat_ceiling_widens_the_scan_interval() {
+    async fn stat_ceiling_widens_the_quiet_interval() {
         let root = temp_dir("stat-ceiling");
         fs::create_dir_all(&root).expect("mkdir");
         fs::write(root.join("x.log"), "x\n").expect("write");
         let mut cfg = config(&root);
-        cfg.slo_ms = 500;
+        // 让「速率反推值」明显超过配置值与 SLO：D=1，ceiling=1/s -> by_rate=1000ms；
+        // 再把 SLO 降到最小（1s），这样能确定是速率项在起作用。
+        cfg.slo_ms = 1;
+        cfg.quiet_interval_ms = 500;
         cfg.stat_rate_ceiling = 1;
 
         let now = start_now();
         let engine = DiscoveryEngine::open(&cfg, now).await.expect("open");
-        // D=1：by_rate = 1000ms/s ÷ 1 次/s = 1000ms > 500ms SLO。
-        assert!(
-            engine.max_interval() > cfg.slo_ms as i64,
-            "速率上限必须能拉宽实际扫描间隔，而不是静默破 SLO"
+        assert_eq!(
+            engine.quiet_cap(),
+            1_000,
+            "速率上限必须能拉宽静默目录的实际扫描间隔（by_rate=1000ms）"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 静默目录退避到 30 分钟，而不是「每 SLO 轮一遍」。
+    ///
+    /// 这是 2026-12-03 事故的回归测试：退避上限曾经被写成 SLO 本身，6.7 万个目录
+    /// 每 10 秒都到期，引擎永远扫不完，新文件反而几小时发现不了。
+    #[tokio::test]
+    async fn quiet_directories_back_off_past_the_slo() {
+        let root = temp_dir("quiet-backoff");
+        let dir = root.join("a");
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("x.log"), "x\n").expect("write");
+        let cfg = config(&root);
+        let base = start_now();
+
+        let _ = run_rounds(&cfg, base, 40).await;
+
+        let now = base + 40_000;
+        let engine = DiscoveryEngine::open(&cfg, now).await.expect("open");
+        let entry = engine.index.get(&dir).expect("indexed");
+        let interval = engine.interval_for(entry.backoff_level, engine.cap_for(&dir));
+        assert!(
+            interval > cfg.slo_ms as i64,
+            "静默目录的重列间隔必须能超过 SLO（backoff={}, interval={interval}ms）",
+            entry.backoff_level
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 活跃目录按 SLO，它们的祖先链 60s，其余静默上限。
+    #[tokio::test]
+    async fn hot_directories_and_their_ancestors_get_tighter_caps() {
+        let root = temp_dir("caps");
+        let hot = root.join("a").join("2026").join("12").join("03");
+        let quiet = root.join("b");
+        fs::create_dir_all(&hot).expect("mkdir hot");
+        fs::create_dir_all(&quiet).expect("mkdir quiet");
+        let cfg = config(&root);
+
+        let mut hot_dirs = BTreeSet::new();
+        hot_dirs.insert(hot.clone());
+        let mut warm_dirs = BTreeSet::new();
+        warm_dirs.insert(root.join("w"));
+
+        let now = start_now();
+        let mut engine = DiscoveryEngine::open(&cfg, now)
+            .await
+            .expect("open")
+            .with_hot_dirs(&hot_dirs)
+            .with_warm_dirs(&warm_dirs);
+        engine.rebuild_caps();
+
+        assert_eq!(engine.cap_for(&hot), cfg.slo_ms as i64, "活跃目录按 SLO");
+        assert_eq!(
+            engine.cap_for(&root.join("w")),
+            DEFAULT_WARM_INTERVAL_MS,
+            "温目录（有已跟踪文件、近期没长）按 60s"
+        );
+        for ancestor in [
+            root.join("a"),
+            root.join("a").join("2026"),
+            root.join("a").join("2026").join("12"),
+            root.clone(),
+        ] {
+            assert_eq!(
+                engine.cap_for(&ancestor),
+                DEFAULT_WARM_INTERVAL_MS,
+                "祖先链应按 60s 重列：{}",
+                ancestor.display()
+            );
+        }
+        assert_eq!(
+            engine.cap_for(&quiet),
+            cfg.quiet_interval_ms as i64,
+            "无关目录走静默上限"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 温目录退避到 60s 就封顶（新一个整点文件最坏晚一分钟），其余目录继续退到静默上限。
+    #[tokio::test]
+    async fn warm_directories_are_capped_at_a_minute() {
+        let root = temp_dir("warm-cap");
+        let warm = root.join("a");
+        fs::create_dir_all(&warm).expect("mkdir");
+        let cfg = config(&root);
+
+        let mut warm_dirs = BTreeSet::new();
+        warm_dirs.insert(warm.clone());
+        let now = start_now();
+        let mut engine = DiscoveryEngine::open(&cfg, now)
+            .await
+            .expect("open")
+            .with_warm_dirs(&warm_dirs);
+        engine.rebuild_caps();
+
+        // 退避到很高一级时，温目录被夹到 60s，无关目录一路退到静默上限。
+        assert_eq!(
+            engine.interval_for(16, engine.cap_for(&warm)),
+            DEFAULT_WARM_INTERVAL_MS,
+            "温目录的重列间隔封顶 60s"
+        );
+        assert!(
+            engine.interval_for(16, engine.cap_for(&root.join("b"))) > DEFAULT_WARM_INTERVAL_MS,
+            "无关目录该继续退到静默上限"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 刚发现的活跃目录（`last_scan_at_ms == 0`）不算破线：它本轮就会被扫。
+    #[tokio::test]
+    async fn a_brand_new_hot_directory_is_not_a_breach() {
+        let root = temp_dir("new-hot-dir");
+        let hot = root.join("a");
+        fs::create_dir_all(&hot).expect("mkdir");
+        let cfg = config(&root);
+        let base = start_now();
+
+        // 第一轮只扫根，`a` 作为子目录入索引（`last_scan_at_ms = 0`）。
+        let _ = DiscoveryEngine::open(&cfg, base)
+            .await
+            .expect("open")
+            .scan_round(base)
+            .await
+            .expect("scan");
+
+        let mut hot_dirs = BTreeSet::new();
+        hot_dirs.insert(hot.clone());
+        let now = base + 100_000;
+        let engine = DiscoveryEngine::open(&cfg, now)
+            .await
+            .expect("open")
+            .with_hot_dirs(&hot_dirs);
+        assert_eq!(
+            engine.overdue_hot(now),
+            0,
+            "刚从目录树里发现的活跃目录不应被当成“该看没看”"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 几十个静默目录不会把活跃目录挤掉：每一拍看它都是「不超 SLO」。
+    ///
+    /// 事故回归：旧实现下 6.7 万个目录同时到期，活跃目录只能靠运气被扫到。
+    #[tokio::test]
+    async fn a_hot_directory_is_not_starved_by_many_quiet_ones() {
+        let root = temp_dir("hot-not-starved");
+        for index in 0..40 {
+            let dir = root.join(format!("d{index:02}"));
+            fs::create_dir_all(&dir).expect("mkdir");
+            fs::write(dir.join("x.log"), "x\n").expect("write");
+        }
+        let hot = root.join("d00");
+        let mut cfg = config(&root);
+        cfg.tick_budget_ms = 1;
+        let base = start_now();
+
+        // 先把整棵树收进索引（不区分冷热）。
+        let _ = run_rounds(&cfg, base, 3).await;
+
+        let mut hot_dirs = BTreeSet::new();
+        hot_dirs.insert(hot.clone());
+        for step in 0..6 {
+            let now = base + 10_000 + step * 1_000;
+            let _ = DiscoveryEngine::open(&cfg, now)
+                .await
+                .expect("open")
+                .with_hot_dirs(&hot_dirs)
+                .scan_round(now)
+                .await
+                .expect("scan");
+            let engine = DiscoveryEngine::open(&cfg, now + 1).await.expect("open");
+            let entry = engine.index.get(&hot).expect("hot dir indexed");
+            assert!(
+                now.saturating_sub(entry.last_scan_at_ms) <= cfg.slo_ms as i64,
+                "活跃目录被静默目录饿死了：last_scan_at={} now={now}",
+                entry.last_scan_at_ms
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 配置把静默上限写到 SLO 以下时，运行期夹到 SLO，而不是让退避变得比 SLO 还密。
+    #[tokio::test]
+    async fn a_quiet_interval_below_the_slo_is_clamped_up() {
+        let root = temp_dir("clamp");
+        fs::create_dir_all(&root).expect("mkdir");
+        let mut cfg = config(&root);
+        cfg.slo_ms = 10_000;
+        cfg.quiet_interval_ms = 2_000;
+
+        let now = start_now();
+        let engine = DiscoveryEngine::open(&cfg, now).await.expect("open");
+        assert!(
+            engine.quiet_cap() >= cfg.slo_ms as i64,
+            "静默上限不能比 SLO 更密（否则又回到全场每 SLO 轮一遍）：{}",
+            engine.quiet_cap()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 首次建索引时，最新的目录必须排在前面（不依赖目录命名）。
+    #[tokio::test]
+    async fn due_order_prefers_newer_directories() {
+        let root = temp_dir("mtime-order");
+        let older = root.join("aaa");
+        let newer = root.join("zzz");
+        fs::create_dir_all(&older).expect("mkdir old");
+        std::thread::sleep(Duration::from_millis(30));
+        fs::create_dir_all(&newer).expect("mkdir new");
+        std::thread::sleep(Duration::from_millis(30));
+        // 让 newer 的 mtime 明确地比 older 新（也模拟“刚有文件写进来”）。
+        fs::write(newer.join("x.log"), "x\n").expect("write");
+
+        let cfg = config(&root);
+        let base = start_now();
+        // 第一轮只枚举根，把两个子目录带进索引。
+        let _ = DiscoveryEngine::open(&cfg, base)
+            .await
+            .expect("open")
+            .scan_round(base)
+            .await
+            .expect("scan");
+
+        let now = base + 1_000;
+        let engine = DiscoveryEngine::open(&cfg, now).await.expect("open");
+        let due = engine.due_paths(now);
+        let pos = |path: &Path| due.iter().position(|item| item == path);
+        let newer_at = pos(&newer).expect("newer 应在到期集合里");
+        let older_at = pos(&older).expect("older 应在到期集合里");
+        assert!(
+            newer_at < older_at,
+            "最新的目录应排在前面（newer@{newer_at} older@{older_at}）：{due:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 活跃目录排在到期集合最前面，哪怕预算只够扫几个。
+    #[tokio::test]
+    async fn due_order_puts_hot_directories_first() {
+        let root = temp_dir("hot-first");
+        let hot = root.join("aaa");
+        let cold = root.join("zzz");
+        fs::create_dir_all(&hot).expect("mkdir hot");
+        std::thread::sleep(Duration::from_millis(30));
+        fs::create_dir_all(&cold).expect("mkdir cold");
+        fs::write(cold.join("x.log"), "x\n").expect("write");
+
+        let cfg = config(&root);
+        let base = start_now();
+        let _ = DiscoveryEngine::open(&cfg, base)
+            .await
+            .expect("open")
+            .scan_round(base)
+            .await
+            .expect("scan");
+
+        let mut hot_dirs = BTreeSet::new();
+        hot_dirs.insert(hot.clone());
+        let now = base + 1_000;
+        let engine = DiscoveryEngine::open(&cfg, now)
+            .await
+            .expect("open")
+            .with_hot_dirs(&hot_dirs);
+        let due = engine.due_paths(now);
+        assert_eq!(
+            due.first(),
+            Some(&hot),
+            "活跃目录必须排在到期集合最前面（即便它的 mtime 更老）：{due:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// SLO 自观测按「活跃目录多久没被重列」算，而不是「目录数 vs stat 上限」。
+    #[tokio::test]
+    async fn overdue_hot_directories_are_counted() {
+        let root = temp_dir("overdue-hot");
+        let hot = root.join("a");
+        fs::create_dir_all(&hot).expect("mkdir");
+        let cfg = config(&root);
+        let base = start_now();
+
+        // 勘误：没进索引的活跃目录**不算**超期（它本轮会被发现），由
+        // `a_brand_new_hot_directory_is_not_a_breach` 钉住。
+        let mut hot_dirs = BTreeSet::new();
+        hot_dirs.insert(hot.clone());
+        let now = base + 60_000;
+        let engine = DiscoveryEngine::open(&cfg, now)
+            .await
+            .expect("open")
+            .with_hot_dirs(&hot_dirs);
+        assert_eq!(engine.overdue_hot(now), 0, "还没进索引的目录不算“该看没看”");
+
+        // 扫两轮：第一轮发现 `a`，第二轮才真正扫 `a`。
+        let _ = DiscoveryEngine::open(&cfg, base + 60_500)
+            .await
+            .expect("open")
+            .scan_round(base + 60_500)
+            .await
+            .expect("scan root");
+        let _ = DiscoveryEngine::open(&cfg, base + 61_500)
+            .await
+            .expect("open")
+            .scan_round(base + 61_500)
+            .await
+            .expect("scan hot");
+
+        // 再往前跳 60s：活跃目录已经超过 SLO（实参 10s）没被重列 → 计一次破线。
+        let stale = base + 121_500;
+        let engine = DiscoveryEngine::open(&cfg, stale)
+            .await
+            .expect("open")
+            .with_hot_dirs(&hot_dirs);
+        assert_eq!(
+            engine.overdue_hot(stale),
+            1,
+            "超过 SLO 没重列的活跃目录必须计破线"
+        );
+
+        // 刚扫过就不计。
+        let now = base + 62_000;
+        let engine = DiscoveryEngine::open(&cfg, now)
+            .await
+            .expect("open")
+            .with_hot_dirs(&hot_dirs);
+        assert_eq!(engine.overdue_hot(now), 0, "刚扫过的活跃目录不应计超期");
 
         let _ = fs::remove_dir_all(&root);
     }

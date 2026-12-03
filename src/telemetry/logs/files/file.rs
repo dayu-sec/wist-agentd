@@ -63,8 +63,15 @@ pub const DEFAULT_MAX_NEW_FILES_PER_TICK: usize = 32;
 /// 目录/glob 重扫间隔：3s tick 下不必每轮都扫（与 `daemon.rs::TICK_INTERVAL` 解耦）。
 pub const DEFAULT_RESCAN_INTERVAL_MS: i64 = 15_000;
 
-/// 首扫存量的 `mtime` 截止：超过 30 天没更新的文件视为历史存量，**不采**（不纳入跟踪、不 open）。
+/** 首扫存量的 `mtime` 截止：超过 30 天没更新的文件视为历史存量，**不采**（不纳入跟踪、不 open）。 */
 pub const HISTORICAL_CUTOFF_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// 「活跃目录」的窗口：文件在这么多毫秒内长过，它的父目录就按 SLO 重列。
+///
+/// 取 1 小时：按小时切分的日志里，本小时目录会一直写到下一小时的开头；
+/// 窗口跨过一个整点，新小时文件才能在 10 秒内被发现。真的闲下来超过一小时后，
+/// 目录改成 60s 的「温」周期（见 [`hot_and_warm_dirs_from_state`]）。
+pub const HOT_DIR_WINDOW_MS: i64 = 3_600_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, ::jumo_derive::Jumo)]
 #[jumo(kind = "struct", domain = "Discovery", module = "Discovery.Collect")]
@@ -109,6 +116,8 @@ pub struct FileInputConfig {
     pub discovery_mode: String,
     /// 发现时延 SLO（毫秒）。
     pub discovery_slo_ms: u64,
+    /// 静默目录（近期没有文件增长）的退避上限（毫秒）。
+    pub discovery_max_interval_ms: u64,
     /// 每 tick 扫描时间预算（毫秒）。
     pub scan_tick_budget_ms: u64,
     /// `stat` 速率硬上限（次/秒）。
@@ -921,12 +930,17 @@ where
                     filters: self.config.filters.clone(),
                     state_dir: self.config.state_dir.clone(),
                     slo_ms: self.config.discovery_slo_ms,
+                    quiet_interval_ms: self.config.discovery_max_interval_ms,
                     tick_budget_ms: self.config.scan_tick_budget_ms,
                     stat_rate_ceiling: self.config.stat_rate_ceiling,
                     max_selected: self.config.max_files.saturating_mul(4).max(1024),
                 };
+                let (hot_dirs, warm_dirs) =
+                    hot_and_warm_dirs_from_state(&runtime.log_state, now_ms, HOT_DIR_WINDOW_MS);
                 let round = DiscoveryEngine::open(&discovery_config, now_ms)
                     .await?
+                    .with_hot_dirs(&hot_dirs)
+                    .with_warm_dirs(&warm_dirs)
                     .scan_round(now_ms)
                     .await?;
                 if round.scanned_any {
@@ -1701,6 +1715,40 @@ fn new_file_admission(
         return None;
     }
     Some(configured)
+}
+
+/// 活跃目录 / 温目录：把「哪些文件还活着」翻译成「哪些目录要多久看一次」。
+///
+/// 发现层只认目录，所以这里分两层：
+/// - **hot**（按 SLO）：下面有正在增长的文件、或有积压、或有未封口块；
+/// - **warm**（按 60s）：里面有已跟踪文件，但近期没在长 —— 上一小时的目录就落在
+///   这一层，所以**下一个整点文件**最坏晚一分钟被发现，而不是等 30 分钟的静默退避。
+fn hot_and_warm_dirs_from_state(
+    state: &LogCheckpointState,
+    now_ms: i64,
+    window_ms: i64,
+) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
+    let mut hot = BTreeSet::new();
+    let mut warm = BTreeSet::new();
+    for entry in &state.files {
+        let Some(parent) = Path::new(&entry.path).parent() else {
+            continue;
+        };
+        warm.insert(parent.to_path_buf());
+        let backlog = entry
+            .last_size
+            .is_some_and(|size| size > entry.checkpoint_offset);
+        let pending = entry.pending_multiline.is_some();
+        let recent = entry
+            .last_growth_at
+            .as_deref()
+            .and_then(fileset::parse_rfc3339_ms)
+            .is_some_and(|growth| now_ms.saturating_sub(growth) <= window_ms);
+        if backlog || pending || recent {
+            hot.insert(parent.to_path_buf());
+        }
+    }
+    (hot, warm)
 }
 
 /// 一组现存文件里最新的 `mtime`（epoch ms）；一个都读不到就是 `None`。

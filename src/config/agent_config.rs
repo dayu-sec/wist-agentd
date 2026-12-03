@@ -491,9 +491,15 @@ pub struct LogsSection {
     /// 实施：`docs/design/log-file-discovery-implementation-plan.md`。
     #[serde(default = "default_discovery_mode")]
     pub discovery_mode: String,
-    /// 新文件被发现的最大时延（SLO，毫秒）。决定目录退避的上限。
+    /// 新文件被发现的最大时延（SLO，毫秒）。决定**活跃目录**的重列上限。
     #[serde(default = "default_discovery_slo_ms")]
     pub discovery_slo_ms: u64,
+    /// 静默目录（近期没有文件增长）的退避上限（毫秒）。默认 30 分钟。
+    ///
+    /// 不能设成接近 `discovery_slo_ms`：那样所有目录又变回每 10 秒轮一遍，
+    /// 6.7 万目录的树永远扫不完，新文件反而几小时发现不了。
+    #[serde(default = "default_discovery_max_interval_ms")]
+    pub discovery_max_interval_ms: u64,
     /// 每 tick 留给扫描的时间预算（毫秒）。
     #[serde(default = "default_scan_tick_budget_ms")]
     pub scan_tick_budget_ms: u64,
@@ -535,6 +541,7 @@ impl Default for LogsSection {
             catchup_budget_ms: default_catchup_budget_ms(),
             discovery_mode: default_discovery_mode(),
             discovery_slo_ms: default_discovery_slo_ms(),
+            discovery_max_interval_ms: default_discovery_max_interval_ms(),
             scan_tick_budget_ms: default_scan_tick_budget_ms(),
             stat_rate_ceiling: default_stat_rate_ceiling(),
             max_tracked_files: default_max_tracked_files(),
@@ -727,6 +734,11 @@ fn default_discovery_mode() -> String {
 /// 发现 SLO：10s（已评审）。
 fn default_discovery_slo_ms() -> u64 {
     crate::telemetry::logs::files::discovery::DEFAULT_DISCOVERY_SLO_MS
+}
+
+/// 静默目录的退避上限：30 分钟（见 `DEFAULT_QUIET_INTERVAL_MS`）。
+fn default_discovery_max_interval_ms() -> u64 {
+    crate::telemetry::logs::files::discovery::DEFAULT_QUIET_INTERVAL_MS
 }
 
 /// 每 tick 的扫描时间预算：50ms（见 `DEFAULT_SCAN_TICK_BUDGET_MS`）。

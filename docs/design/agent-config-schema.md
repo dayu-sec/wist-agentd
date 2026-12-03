@@ -174,6 +174,7 @@ LogsSection {
   catchup_budget_ms
   discovery_mode
   discovery_slo_ms
+  discovery_max_interval_ms
   scan_tick_budget_ms
   stat_rate_ceiling
   max_tracked_files
@@ -224,9 +225,14 @@ LogsSection {
   未知 `discovery_mode` 一律按 `legacy` 处理（拼写错误不应该切到未验证路径）。
   - `discovery_mode`：`indexed`（默认，目录索引 + 增量扫描）/ `legacy`（整树重扫）
     （`indexed` **只对目录目标生效**；glob 目标仍走 legacy。未知取值回退 legacy）
-  - `discovery_slo_ms`：新文件被发现的最大时延（毫秒），默认 `10000`
+  - `discovery_slo_ms`：**活跃目录**（下面有文件还在长）的重列上限（毫秒），默认 `10000`
+  - `discovery_max_interval_ms`：**静默目录**（没有已跟踪文件、或 1 小时内没有文件增长）
+    的退避上限（毫秒），默认 `1800000`（30 分钟）。`0` 或超过 1 天会被拒绝；
+    写到 `discovery_slo_ms` 以下不报错，运行期夹到 SLO（不能让现场升级后起不来）。
+    把它设成接近 `discovery_slo_ms` 会让所有目录又变回每 10 秒轮一遍 ——
+    6.7 万目录的树永远扫不完，新文件反而几小时发现不了（2026-12-03 事故）
   - `scan_tick_budget_ms`：每 tick 留给扫描的时间预算，默认 `50`
-    （需满足 `D × tick_ms / slo_ms` 次 `stat`；67k 目录 @ 10s SLO、3s tick 约需 40–100ms）
+    （只决定「一轮能扫几个目录」；**谁先扫**由活跃度与目录 `mtime` 决定）
   - `stat_rate_ceiling`：`stat` 速率硬上限（次/秒），默认 `50000`
   - `max_tracked_files`：checkpointed set 上限，默认 `8192`（已生效：超出丢弃最老的冷条目；
     未到期的条目也计入这个上限。取 8192 是为了避免单个 `checkpoints.json` 过大）
