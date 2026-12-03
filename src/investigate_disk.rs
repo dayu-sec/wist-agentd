@@ -619,11 +619,11 @@ fn deleted_open_bytes() -> (u64, u64) {
                 continue;
             }
             // `fd` 路径可直接 stat（跟随到 inode）：拿到它现在占的字节。
-            if let Ok(meta) = fs::metadata(fd.path()) {
-                if meta.is_file() {
-                    bytes = bytes.saturating_add(meta.len());
-                    files += 1;
-                }
+            if let Ok(meta) = fs::metadata(fd.path())
+                && meta.is_file()
+            {
+                bytes = bytes.saturating_add(meta.len());
+                files += 1;
             }
         }
     }

@@ -74,7 +74,7 @@ LogCheckpointState {
 字段说明（结构体定义见 `src/state_store/log_checkpoint_state.rs:6-34`）：
 
 - `schema_version`
-  第一版固定为 `v1`
+  当前写 `v2`（P5 起）；读取兼容 `v1`（见 §11）
 - `input_id`
   对应 `logs.file_inputs[].input_id`（入口字段名，契约见 `wist-contracts-0.1.2/src/agent_config.rs:277`）
 - `updated_at`
@@ -264,3 +264,28 @@ TrackedFileCheckpoint {
 - `checkpoint_offset` 是持久化真值，`read offset` 是运行时内存态
 - `commit point` 是 checkpoint 推进的前置条件
 - `file_id` 用于持久化 `file identity`
+
+---
+
+## 11. v2 扩展（P3 只读兼容 → P5 起写入）
+
+`TrackedFileCheckpoint` 增加三个**可选**字段（缺失即 `None`，因此 v1 文件照常读）：
+
+```text
+ tier?           # "hot" | "warm" | "cool" | "cold"（仅用于持续观测时的分级；不表示采集状态）
+ last_growth_at? # RFC3339：最近一次观测到文件增长的时间（只有 offset 前进才刷新）
+ next_stat_at?   # RFC3339：下次 stat 时间（没到期本轮就跳过）
+```
+
+语义与写入责任：
+
+- **P3 阶段**：能读 v2、但**只写 v1**（落盘前归一化并摘掉这三个字段）。
+- **P5 起（当前）**：`WRITE_SCHEMA_VERSION = v2`，直接写 v2；读到 v1 时只把头部升级成 v2，
+  缺失字段就缺着（不伪造）。**从此不能回滚到 P3 之前的二进制**（旧版
+  `deny_unknown_fields` 会整份读不动 → 丢 offset）。回滚到 P3/P4 安全。
+- **未知版本**（如 `v9`）在读取时返回 `InvalidData`；调用方把它当“读不动”，
+  按 `startup_position` 重新定位（`tail` 安全）。
+- 这三个字段是**调度用**，不参与 `commit point`，也不影响 at-least-once 语义。
+- 调度口径：`hot` 每 tick 看（`next_stat_at = observed_at`），`warm` 3s，`cool`/`cold`
+  按 `discovery_slo_ms`；`next_stat_at` 未到期时本轮不读、不占工作集，但**仍计入**
+  `max_tracked_files`。冷文件到期但无变化时会续期，避免“永远到期 = 每 tick 读”。

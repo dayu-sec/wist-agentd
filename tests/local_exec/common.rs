@@ -195,6 +195,7 @@ fn standalone_config_with_logs(
                 .display()
                 .to_string(),
             output,
+            ..LogsSection::default()
         },
     })
 }

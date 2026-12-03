@@ -113,6 +113,11 @@ fn validate_logs_section(logs: &LogsSection) -> Result<(), ValidationError> {
             return Err(ValidationError::new(code));
         }
     }
+    // `max_tracked_files = 0` 会被运行时兜底成 1（只盯 1 个文件），那是灾难而不是配置。
+    // （`max_working_set = 0` 是“回退默认”的显式含义，不在这里拦。）
+    if logs.max_tracked_files == 0 {
+        return Err(ValidationError::new("invalid_logs_max_tracked_files"));
+    }
     let mut input_ids = HashSet::new();
     for input in &logs.file_inputs {
         require_non_empty(&input.input_id, "missing_log_input_id")?;
@@ -246,6 +251,7 @@ mod tests {
                 },
                 tcp: LogsTcpOutputSection::default(),
             },
+            ..LogsSection::default()
         }
     }
 

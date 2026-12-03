@@ -59,7 +59,10 @@ impl DiscoveryProbe for ContainerDiscoveryProbe {
                     format!("container discovery failed: {err}"),
                 )
             })?;
-        let mut unobserved = scan.unobserved;
+        let unobserved = scan.unobserved;
+        // 只有 macOS 分支会往里 push（宿主问 Docker）；Linux 上它就是只读的。
+        #[cfg(target_os = "macos")]
+        let mut unobserved = unobserved;
 
         let mut resources = Vec::with_capacity(scan.containers.len());
         let mut targets = Vec::with_capacity(scan.containers.len());

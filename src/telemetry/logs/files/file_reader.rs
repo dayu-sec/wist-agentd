@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use tokio::fs::File;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 
+use super::fs_ident::{device_id, inode};
+
 pub const CHECKPOINT_PROBE_BYTES: usize = 16;
 
 /// 单次读取限制：长行保护 + 大文件回放分块（见 log-file-input-spec §7.3/§12）。
@@ -424,28 +426,6 @@ pub fn prefix_looks_binary(prefix: &[u8]) -> bool {
         b"%PDF",                // PDF
     ];
     MAGICS.iter().any(|magic| prefix.starts_with(magic))
-}
-
-#[cfg(unix)]
-fn device_id(metadata: &fs::Metadata) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    Some(metadata.dev())
-}
-
-#[cfg(not(unix))]
-fn device_id(_metadata: &fs::Metadata) -> Option<u64> {
-    None
-}
-
-#[cfg(unix)]
-fn inode(metadata: &fs::Metadata) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    Some(metadata.ino())
-}
-
-#[cfg(not(unix))]
-fn inode(_metadata: &fs::Metadata) -> Option<u64> {
-    None
 }
 
 fn fingerprint(bytes: &[u8]) -> String {

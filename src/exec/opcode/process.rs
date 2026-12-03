@@ -347,7 +347,7 @@ mod tests {
         assert_eq!(output.value["pid"], pid);
         assert!(output.value["fd_seen"].as_u64().unwrap_or(0) >= 1);
         // 进程至少有 0/1/2 三个标准 fd（测试运行时一定在）。
-        assert!(output.value["counts"]["files"].as_u64().unwrap_or(0) >= 0);
+        assert!(output.value["counts"]["files"].is_u64());
     }
 
     #[cfg(target_os = "linux")]

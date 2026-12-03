@@ -105,9 +105,18 @@ pub(super) fn build_file_input_config(
         suffixes: input.suffixes.clone(),
         filters: input.filters.clone(),
         drop_if_contains: input.drop_if_contains.clone(),
-        max_files: DEFAULT_MAX_FILES_PER_INPUT,
+        max_files: if config.telemetry.logs.max_working_set == 0 {
+            DEFAULT_MAX_FILES_PER_INPUT
+        } else {
+            config.telemetry.logs.max_working_set
+        },
         max_new_files: DEFAULT_MAX_NEW_FILES_PER_TICK,
+        max_tracked_files: config.telemetry.logs.max_tracked_files.max(1),
         rescan_interval_ms: DEFAULT_RESCAN_INTERVAL_MS,
+        discovery_mode: config.telemetry.logs.discovery_mode.clone(),
+        discovery_slo_ms: config.telemetry.logs.discovery_slo_ms,
+        scan_tick_budget_ms: config.telemetry.logs.scan_tick_budget_ms,
+        stat_rate_ceiling: config.telemetry.logs.stat_rate_ceiling,
         state_dir: PathBuf::from(&config.paths.state_dir),
         spool_path: spool_path_for(config, input),
         startup_position: startup_position_for(input),
@@ -228,7 +237,7 @@ pub(super) fn withheld_failure(
     })
 }
 
-/// 文件族触顶（`max_files`）：**没采全**，不是"没匹配"。
+/// 文件族工作集触顶：**本轮新文件挤不下**（不是“没匹配”，也不是“历史文件占位”）。
 ///
 /// `detail` 必须稳定（去重按 `kind|input_id|path|detail`）：同一次触顶反复出现应当是同一行字；
 /// 会变的量（拒绝了多少、当前跟踪多少）放 `magnitude`。
@@ -241,7 +250,8 @@ pub(super) fn capacity_failure(
         input_id: input.input_id.clone(),
         path: input.path.clone(),
         detail: format!(
-            "file family reached max_files={} ; new files are not tracked              (raise the limit or narrow the pattern)",
+            "file family working set reached max_files={} ; new files are deferred \
+             (raise max_working_set or narrow the pattern)",
             capacity.max_files
         ),
         magnitude: Some(format!(
@@ -592,6 +602,65 @@ mod tests {
             &InputOrigin::default(),
         );
         assert_eq!(config.agent_id, "unknown");
+    }
+
+    #[test]
+    fn discovery_settings_flow_into_the_file_input_config() {
+        let mut config = config_with_agent(Some("a"));
+        config.telemetry.logs.discovery_mode = "legacy".to_string();
+        config.telemetry.logs.discovery_slo_ms = 7_000;
+        config.telemetry.logs.scan_tick_budget_ms = 33;
+        config.telemetry.logs.stat_rate_ceiling = 12_345;
+        config.telemetry.logs.max_working_set = 7;
+        config.telemetry.logs.max_tracked_files = 99;
+
+        let built = build_file_input_config(
+            &config,
+            &input(),
+            PathBuf::from("/var/log/app.log"),
+            &InputOrigin::default(),
+        );
+
+        assert_eq!(built.discovery_mode, "legacy");
+        assert_eq!(built.discovery_slo_ms, 7_000);
+        assert_eq!(built.scan_tick_budget_ms, 33);
+        assert_eq!(built.stat_rate_ceiling, 12_345);
+        assert_eq!(built.max_files, 7, "max_working_set → 工作集上限");
+        assert_eq!(built.max_tracked_files, 99);
+    }
+
+    #[test]
+    fn zero_working_set_falls_back_to_the_legacy_cap() {
+        let mut config = config_with_agent(Some("a"));
+        config.telemetry.logs.max_working_set = 0;
+
+        let built = build_file_input_config(
+            &config,
+            &input(),
+            PathBuf::from("/var/log/app.log"),
+            &InputOrigin::default(),
+        );
+
+        assert_eq!(
+            built.max_files,
+            crate::telemetry::logs::files::DEFAULT_MAX_FILES_PER_INPUT
+        );
+    }
+
+    #[test]
+    fn the_default_config_uses_indexed_discovery() {
+        // P7 默认值：目录目标走增量扫描；inotify 默认关；容量与 P7 复核值一致。
+        let config = config_with_agent(Some("a"));
+        let built = build_file_input_config(
+            &config,
+            &input(),
+            PathBuf::from("/var/log/app.log"),
+            &InputOrigin::default(),
+        );
+
+        assert_eq!(built.discovery_mode, "indexed");
+        assert_eq!(built.max_tracked_files, 8_192);
+        assert_eq!(built.max_files, 2_048);
     }
 
     #[test]

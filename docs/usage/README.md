@@ -287,6 +287,31 @@ tail -1 /var/log/wist-agentd/agentd.err      # macOS 启动行；Linux：journal
 # 启动行形如 wist-agentd 0.1.3 starting: config=… mode=managed run_dir=… state_dir=… log_dir=…
 ```
 
+### 2.8.1 日志树很大（几十万文件）/ 发现慢 / CPU 高
+
+默认 `discovery_mode = "indexed"`：每 tick 只 `stat` 到期目录，变化的目录才 `readdir`，
+文件读取按活跃度分级（hot/warm/cool/cold）。日志里每分钟一行 `discovery_metrics`：
+
+```
+discovery_metrics rounds=… readdir_calls=… readdir_entries=… avg_entries_per_readdir=… \
+  avg_round_ms=… slo_breach=… deferred=…
+```
+
+- `avg_round_ms` 持续接近 `scan_tick_budget_ms`（默认 50）：目录太多，一轮扫不完；
+- `slo_breach` 非 0：树大到轮询满足不了 `discovery_slo_ms`（默认 10s）。
+  对策：**收窄采集目录**（按站点/业务拆 input）或调大 `discovery_slo_ms`；
+- `deferred`：本轮因分级被跳过的冷文件数（正常，说明节流在起作用，不是漏采）。
+
+查看现场规模与状态：
+
+```bash
+find /home/logs -type f | wc -l                 # 文件数
+find /home/logs -type d | wc -l                 # 目录数
+du -sh /var/lib/wist-agentd/state/logs         # 索引 + checkpoint 体积
+```
+
+临时排障可回退一个版本：`discovery_mode = "legacy"`（整树重扫，旧行为）。
+
 ### 2.9 升级被拒：`artifact_invalid`（制品与这台机器不匹配）
 
 升级**拒绝把机器变成混合版本**，所以在换件之前就会失败，页面上写的是 `artifact_invalid`。两种情形：

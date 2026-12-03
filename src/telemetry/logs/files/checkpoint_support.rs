@@ -1,10 +1,12 @@
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::state_store::log_checkpoint_state::{
     LogCheckpointState, PendingMultilineState, TrackedFileCheckpoint,
 };
+
+use super::super::discovery::fileset;
+use super::super::fs_ident::{device_id, inode};
 #[cfg(test)]
 use crate::telemetry::logs::files::file_reader::checkpoint_probe_async;
 use crate::telemetry::logs::files::file_reader::{
@@ -69,8 +71,8 @@ async fn rotated_entry_matches(
     if inode_pair_matches(
         previous.device_id,
         previous.inode,
-        metadata_device_id(&metadata),
-        metadata_inode(&metadata),
+        device_id(&metadata),
+        inode(&metadata),
     ) {
         return Ok(true);
     }
@@ -121,6 +123,8 @@ pub(super) struct CheckpointUpdate<'a> {
     /// 自己造出来的审计记录（见 `files::file_handles` 模块注释）。
     /// `None` = 这个位置没有可比的探针（`checkpoint_offset == 0` / 读失败）。
     pub(super) checkpoint_probe: Option<String>,
+    /// 发现时延 SLO：用于算 `next_stat_at`（cool/cold 的再见间隔）。
+    pub(super) discovery_slo_ms: u64,
 }
 
 pub(super) async fn upsert_checkpoint_async(
@@ -141,7 +145,16 @@ pub(super) async fn upsert_checkpoint_async(
         .map(|index| state.files[index].path.clone())
         .unwrap_or_else(|| source_path.clone());
     let dedupe_path = path.clone();
-    let checkpoint = checkpoint_from_observation(file_id, path, identity, checkpoint_probe, update);
+    // v2：活跃度分级要拿“上一版 checkpoint”算（增长时间 / 上次 offset）。
+    let previous = existing_index.map(|index| state.files[index].clone());
+    let checkpoint = checkpoint_from_observation(
+        file_id,
+        path,
+        identity,
+        checkpoint_probe,
+        update,
+        previous.as_ref(),
+    );
     let keep_index = match existing_index {
         Some(index) => {
             state.files[index] = checkpoint;
@@ -183,7 +196,35 @@ fn checkpoint_from_observation(
     identity: &ObservedFileIdentity,
     checkpoint_probe: Option<String>,
     update: CheckpointUpdate<'_>,
+    previous: Option<&TrackedFileCheckpoint>,
 ) -> TrackedFileCheckpoint {
+    // 增长判定：offset 前进才算“文件在长”。新文件（没有上一版）视为刚有活动。
+    let grew = previous.is_none_or(|before| update.checkpoint_offset > before.checkpoint_offset);
+    // 没有增长时沿用「上次增长时间」；v1 checkpoint 没这个字段，退回上次读数时间
+    // （否则一个长期不动的 v1 冷文件会每轮被算成 age=0 / hot）。
+    let last_growth_at = if grew {
+        Some(update.observed_at.to_string())
+    } else {
+        previous.and_then(|before| {
+            before
+                .last_growth_at
+                .clone()
+                .or_else(|| before.last_read_at.clone())
+        })
+    };
+    let age_ms = last_growth_at
+        .as_deref()
+        .and_then(fileset::parse_rfc3339_ms)
+        .and_then(|growth| {
+            fileset::parse_rfc3339_ms(update.observed_at).map(|now| now.saturating_sub(growth))
+        })
+        .unwrap_or(0);
+    let tier = fileset::tier_for_age_ms(Some(age_ms));
+    let next_stat_at = fileset::rfc3339_after_ms(
+        update.observed_at,
+        fileset::tier_interval_ms(tier, update.discovery_slo_ms),
+    );
+
     TrackedFileCheckpoint {
         file_id,
         path,
@@ -199,6 +240,9 @@ fn checkpoint_from_observation(
         real_path: update.real_path.to_string(),
         pending_multiline: update.pending_multiline.cloned(),
         skip_non_text: false,
+        tier: Some(tier.as_str().to_string()),
+        last_growth_at,
+        next_stat_at,
     }
 }
 
@@ -229,6 +273,9 @@ pub(super) async fn mark_non_text_async(
         real_path: String::new(),
         pending_multiline: None,
         skip_non_text: true,
+        tier: None,
+        last_growth_at: None,
+        next_stat_at: None,
     };
     // 同一路径上已有条目（之前当文本读过 / 探测过）：就地替换，避免同一路径两份。
     if let Some(existing) = state
@@ -268,6 +315,7 @@ pub(super) fn upsert_checkpoint(
                 pending_multiline: None,
                 rotated_from_path,
                 checkpoint_probe,
+                discovery_slo_ms: 10_000,
             },
         )
         .await
@@ -301,33 +349,12 @@ fn stored_identity_matches(
         && checkpoint.fingerprint == identity.fingerprint
 }
 
-#[cfg(unix)]
-fn metadata_device_id(metadata: &fs::Metadata) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    Some(metadata.dev())
-}
-
-#[cfg(not(unix))]
-fn metadata_device_id(_metadata: &fs::Metadata) -> Option<u64> {
-    None
-}
-
-#[cfg(unix)]
-fn metadata_inode(metadata: &fs::Metadata) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    Some(metadata.ino())
-}
-
-#[cfg(not(unix))]
-fn metadata_inode(_metadata: &fs::Metadata) -> Option<u64> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        checkpoint_for_path, find_rotated_path_async, relocate_checkpoint_path,
-        stored_identity_matches, upsert_checkpoint,
+        CheckpointUpdate, checkpoint_for_path, checkpoint_from_observation,
+        find_rotated_path_async, relocate_checkpoint_path, stored_identity_matches,
+        upsert_checkpoint,
     };
     use crate::state_store::log_checkpoint_state::{LogCheckpointState, TrackedFileCheckpoint};
     use crate::telemetry::logs::files::file_reader::{ObservedFileIdentity, inspect_path_async};
@@ -361,6 +388,9 @@ mod tests {
             real_path: String::new(),
             pending_multiline: None,
             skip_non_text: false,
+            tier: None,
+            last_growth_at: None,
+            next_stat_at: None,
         }
     }
 
@@ -375,6 +405,149 @@ mod tests {
             fingerprint: fingerprint.map(str::to_string),
             file_len: 0,
         }
+    }
+
+    fn update<'a>(offset: u64, observed_at: &'a str) -> CheckpointUpdate<'a> {
+        CheckpointUpdate {
+            checkpoint_offset: offset,
+            observed_at,
+            real_path: "/a.log",
+            pending_multiline: None,
+            rotated_from_path: None,
+            checkpoint_probe: None,
+            discovery_slo_ms: 10_000,
+        }
+    }
+
+    fn observe(
+        offset: u64,
+        observed_at: &str,
+        previous: Option<&TrackedFileCheckpoint>,
+    ) -> TrackedFileCheckpoint {
+        checkpoint_from_observation(
+            "dev:1:ino:2".to_string(),
+            "/a.log".to_string(),
+            &identity(Some(1), Some(2), Some("aa")),
+            None,
+            update(offset, observed_at),
+            previous,
+        )
+    }
+
+    #[test]
+    fn growth_marks_the_file_hot_and_checks_it_every_tick() {
+        let previous = TrackedFileCheckpoint {
+            checkpoint_offset: 4,
+            last_growth_at: Some("2026-12-03T00:00:00Z".to_string()),
+            ..checkpoint()
+        };
+
+        let entry = observe(12, "2026-12-03T00:00:10Z", Some(&previous));
+
+        assert_eq!(
+            entry.last_growth_at.as_deref(),
+            Some("2026-12-03T00:00:10Z"),
+            "增长时要刷新 last_growth_at"
+        );
+        assert_eq!(entry.tier.as_deref(), Some("hot"));
+        assert_eq!(
+            entry.next_stat_at.as_deref(),
+            Some("2026-12-03T00:00:10Z"),
+            "hot 的 next_stat_at = 本次观测时刻（每 tick 都看）"
+        );
+    }
+
+    #[test]
+    fn no_growth_keeps_the_growth_time_and_cools_down() {
+        let previous = TrackedFileCheckpoint {
+            checkpoint_offset: 12,
+            last_growth_at: Some("2026-12-03T00:00:00Z".to_string()),
+            ..checkpoint()
+        };
+
+        // 20 分钟没长：> WARM_WINDOW(10min)、< COOL_WINDOW(60min) → cool。
+        let entry = observe(12, "2026-12-03T00:20:00Z", Some(&previous));
+
+        assert_eq!(
+            entry.last_growth_at.as_deref(),
+            Some("2026-12-03T00:00:00Z"),
+            "没增长不得把 last_growth_at 往前推"
+        );
+        assert_eq!(entry.tier.as_deref(), Some("cool"));
+        assert_eq!(
+            entry.next_stat_at.as_deref(),
+            Some("2026-12-03T00:20:10Z"),
+            "cool 按 discovery_slo_ms 再来看"
+        );
+    }
+
+    #[test]
+    fn a_v1_entry_without_growth_time_falls_back_to_last_read() {
+        // v1 checkpoint 没有 last_growth_at：不能因为缺字段就把长期不动的文件算成 hot，
+        // 否则它会被每 tick 读一遍。
+        let previous = TrackedFileCheckpoint {
+            checkpoint_offset: 12,
+            last_read_at: Some("2026-12-03T00:00:00Z".to_string()),
+            last_growth_at: None,
+            ..checkpoint()
+        };
+
+        let entry = observe(12, "2026-12-03T02:00:00Z", Some(&previous));
+
+        assert_eq!(
+            entry.last_growth_at.as_deref(),
+            Some("2026-12-03T00:00:00Z"),
+            "回退到 last_read_at 作为增长基准"
+        );
+        assert_eq!(entry.tier.as_deref(), Some("cold"));
+        assert_eq!(entry.next_stat_at.as_deref(), Some("2026-12-03T02:00:10Z"));
+    }
+
+    #[test]
+    fn a_brand_new_file_starts_hot() {
+        let entry = observe(0, "2026-12-03T00:00:00Z", None);
+
+        assert_eq!(
+            entry.last_growth_at.as_deref(),
+            Some("2026-12-03T00:00:00Z")
+        );
+        assert_eq!(entry.tier.as_deref(), Some("hot"));
+        assert_eq!(entry.next_stat_at.as_deref(), Some("2026-12-03T00:00:00Z"));
+    }
+
+    #[test]
+    fn growth_overrides_a_previously_cold_file() {
+        // 两天没长 = cold，但本轮 offset 前进了：必须马上回到 hot（不能被旧 age 卡住）。
+        let previous = TrackedFileCheckpoint {
+            checkpoint_offset: 4,
+            last_growth_at: Some("2026-12-01T00:00:00Z".to_string()),
+            ..checkpoint()
+        };
+
+        let entry = observe(10, "2026-12-03T00:00:00Z", Some(&previous));
+
+        assert_eq!(
+            entry.last_growth_at.as_deref(),
+            Some("2026-12-03T00:00:00Z"),
+            "增长要刷新 last_growth_at"
+        );
+        assert_eq!(entry.tier.as_deref(), Some("hot"));
+        assert_eq!(entry.next_stat_at.as_deref(), Some("2026-12-03T00:00:00Z"));
+    }
+
+    #[test]
+    fn a_warm_file_schedules_the_next_stat_three_seconds_out() {
+        let previous = TrackedFileCheckpoint {
+            checkpoint_offset: 4,
+            last_growth_at: Some("2026-12-02T23:55:00Z".to_string()),
+            ..checkpoint()
+        };
+
+        // 没增长；5 分钟前长过 → warm，间隔 3s。
+        let entry = observe(4, "2026-12-03T00:00:00Z", Some(&previous));
+
+        assert_eq!(entry.tier.as_deref(), Some("warm"));
+        assert_eq!(entry.next_stat_at.as_deref(), Some("2026-12-03T00:00:03Z"));
     }
 
     #[test]

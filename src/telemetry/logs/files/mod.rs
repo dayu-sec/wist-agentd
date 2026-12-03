@@ -1,9 +1,11 @@
 //! 文件型日志采集运行时（file input ingestion）。
 
+pub mod discovery;
 pub mod file;
 pub mod file_handles;
 pub mod file_reader;
 pub mod file_watcher;
+mod fs_ident;
 pub mod glob_match;
 
 pub use file::{

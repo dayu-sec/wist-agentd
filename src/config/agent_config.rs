@@ -480,6 +480,35 @@ pub struct LogsSection {
     /// （默认 1800ms = 3s 拍的 60%）。
     #[serde(default = "default_catchup_budget_ms")]
     pub catchup_budget_ms: u64,
+    /// 文件发现模式：`indexed`（默认，目录索引 + 增量扫描）| `legacy`（整树重扫）。
+    ///
+    /// 未知取值按 `legacy` 处理（见 `files::discovery::DiscoveryMode::parse`）：
+    /// 一个拼写错误不应该把采集切到未验证的路径上。
+    ///
+    /// `indexed` 只对**目录目标**生效；glob 目标仍走 `legacy`。
+    ///
+    /// 设计：`docs/design/log-file-discovery-incremental-scan.md`；
+    /// 实施：`docs/design/log-file-discovery-implementation-plan.md`。
+    #[serde(default = "default_discovery_mode")]
+    pub discovery_mode: String,
+    /// 新文件被发现的最大时延（SLO，毫秒）。决定目录退避的上限。
+    #[serde(default = "default_discovery_slo_ms")]
+    pub discovery_slo_ms: u64,
+    /// 每 tick 留给扫描的时间预算（毫秒）。
+    #[serde(default = "default_scan_tick_budget_ms")]
+    pub scan_tick_budget_ms: u64,
+    /// `stat` 速率硬上限（次/秒）：树大到反推值超过它时按它限速并计破线。
+    #[serde(default = "default_stat_rate_ceiling")]
+    pub stat_rate_ceiling: u64,
+    /// checkpointed set 上限（含已让位但保留 offset 的文件）。
+    #[serde(default = "default_max_tracked_files")]
+    pub max_tracked_files: usize,
+    /// 并发读文件上限（fd 预算）。
+    #[serde(default = "default_max_working_set")]
+    pub max_working_set: usize,
+    /// 休眠集名额（决定“恢复追加”的 SLO 覆盖范围）。
+    #[serde(default = "default_max_dormant_files")]
+    pub max_dormant_files: usize,
     /// 落盘待发队列（spool）上限（字节）。
     #[serde(default = "default_spool_max_bytes")]
     pub spool_max_bytes: u64,
@@ -504,6 +533,13 @@ impl Default for LogsSection {
             max_lines_per_tick: default_max_lines_per_tick(),
             catchup_slice_ms: default_catchup_slice_ms(),
             catchup_budget_ms: default_catchup_budget_ms(),
+            discovery_mode: default_discovery_mode(),
+            discovery_slo_ms: default_discovery_slo_ms(),
+            scan_tick_budget_ms: default_scan_tick_budget_ms(),
+            stat_rate_ceiling: default_stat_rate_ceiling(),
+            max_tracked_files: default_max_tracked_files(),
+            max_working_set: default_max_working_set(),
+            max_dormant_files: default_max_dormant_files(),
             spool_max_bytes: default_spool_max_bytes(),
             spool_over_limit: default_spool_over_limit(),
             spool_dir: default_logs_spool_dir(),
@@ -678,6 +714,44 @@ fn default_catchup_slice_ms() -> u64 {
 /// 留 40% 给发现 / 指标 / 控制面：采集排在它们之后的路径不能把一拍吃干净。
 fn default_catchup_budget_ms() -> u64 {
     1800
+}
+
+/// 默认发现模式：`indexed`（目录索引 + 增量扫描）。
+///
+/// `legacy`（整树重扫）保留至少一个版本，可通过配置显式回退；
+/// `indexed` 只对**目录目标**生效，glob 目标仍走 legacy。
+fn default_discovery_mode() -> String {
+    crate::telemetry::logs::files::discovery::DISCOVERY_MODE_INDEXED.to_string()
+}
+
+/// 发现 SLO：10s（已评审）。
+fn default_discovery_slo_ms() -> u64 {
+    crate::telemetry::logs::files::discovery::DEFAULT_DISCOVERY_SLO_MS
+}
+
+/// 每 tick 的扫描时间预算：50ms（见 `DEFAULT_SCAN_TICK_BUDGET_MS`）。
+fn default_scan_tick_budget_ms() -> u64 {
+    crate::telemetry::logs::files::discovery::DEFAULT_SCAN_TICK_BUDGET_MS
+}
+
+/// `stat` 速率硬上限：5 万次/秒。
+fn default_stat_rate_ceiling() -> u64 {
+    crate::telemetry::logs::files::discovery::DEFAULT_STAT_RATE_CEILING
+}
+
+/// checkpointed set 上限：8192（与休眠集同量级，避免状态盘过大）。
+fn default_max_tracked_files() -> usize {
+    crate::telemetry::logs::files::discovery::DEFAULT_MAX_TRACKED_FILES
+}
+
+/// 并发读文件上限：2048（已评审）。
+fn default_max_working_set() -> usize {
+    crate::telemetry::logs::files::discovery::DEFAULT_MAX_WORKING_SET
+}
+
+/// 休眠集名额：8192。
+fn default_max_dormant_files() -> usize {
+    crate::telemetry::logs::files::discovery::DEFAULT_MAX_DORMANT_FILES
 }
 
 /// 256 MiB：落盘待发队列上限（见 log-file-input-spec §7.5）。

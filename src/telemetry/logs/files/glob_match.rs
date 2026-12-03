@@ -19,6 +19,8 @@ use std::sync::Mutex;
 use globset::{GlobBuilder, GlobMatcher};
 use wist_contracts::work::ContainerFilters;
 
+use super::discovery;
+
 /// 一次解析的结果。
 ///
 /// `deselected` 里放的是「**目标匹配上了、但被选择层剔掉**」的现存路径。它存在的理由：
@@ -26,7 +28,7 @@ use wist_contracts::work::ContainerFilters;
 /// 这类文件持续增长，靠“排空到 EOF”永远排不完，现场表现就是「取消了选择却还在采」。
 /// 而轮转/删除后的旧名字不会出现在枚举结果里，所以不会误伤原有的排空逻辑。
 #[derive(Debug)]
-pub(super) struct FamilySelection {
+pub(crate) struct FamilySelection {
     pub selected: Vec<PathBuf>,
     pub deselected: BTreeSet<String>,
     /// 本轮被**配置**剔除的现存路径数（后缀筛 + 容器过滤器；`exclude_globs` 不计）。
@@ -116,7 +118,7 @@ fn reject_recursive_glob(target: &str) -> io::Result<()> {
 /// 与网关的目录级黑名单是**同一张表的两层**（网关判“目录在哪”，这里判“具体哪个文件”）：
 /// 一个目录里同时有 `app.log` 与 `id_rsa` 时，网关那一层管不到后者。
 /// 为什么不可配：读到私钥/口令就出事，不该随现场的目录配置变化。
-fn sensitive_path_reason(path: &Path) -> Option<&'static str> {
+pub(super) fn sensitive_path_reason(path: &Path) -> Option<&'static str> {
     const DENIED_SEGMENTS: &[&str] = &[
         ".ssh",
         ".gnupg",
@@ -238,7 +240,7 @@ fn non_text_extension(path: &Path) -> Option<&'static str> {
 /// 为什么是结构体而不是内联闭包：判定要用到「排除项 + 后缀 + 过滤器 + 计数器」四份状态，
 /// 而遍历把它当引用传入（同一轮里会被反复调用），所以计数用互斥量做内部可变性 ——
 /// 与旧实现的 `Mutex` + 闭包逐字等价，只是把「判定」和「记账」收进同一处。
-struct SelectionGate<'a> {
+pub(super) struct SelectionGate<'a> {
     filters: &'a ContainerFilters,
     suffixes: &'a [String],
     excludes: Vec<GlobMatcher>,
@@ -256,7 +258,7 @@ struct SelectionStats {
 }
 
 impl<'a> SelectionGate<'a> {
-    fn new(
+    pub(super) fn new(
         exclude_globs: &[String],
         suffixes: &'a [String],
         filters: &'a ContainerFilters,
@@ -274,7 +276,7 @@ impl<'a> SelectionGate<'a> {
     ///
     /// 后缀未命中也记 `deselected` + `filtered`：已跟踪的文件会因此**当轮停读**，
     /// 否则“收紧后缀”对一个一直在长的文件永远不生效（排空永远追不上写入）。
-    fn keep_discovered(&self, path: &Path, real: Option<&Path>) -> bool {
+    pub(super) fn keep_discovered(&self, path: &Path, real: Option<&Path>) -> bool {
         if !suffix_matches(path, self.suffixes) {
             self.bump(|stats| stats.filtered += 1);
             self.reject(path);
@@ -343,17 +345,22 @@ impl<'a> SelectionGate<'a> {
         update(&mut self.stats.lock().expect("selection stats"));
     }
 
-    /// 收尾：把本轮留下的路径与自观测计数拼成结果。
-    fn finish(self, selected: Vec<PathBuf>) -> FamilySelection {
-        let stats = self.stats.into_inner().expect("selection stats");
+    /// 收尾（不消耗 gate）：供增量引擎在**一轮内多次**枚举目录时使用。
+    pub(super) fn finish_ref(&self, selected: Vec<PathBuf>) -> FamilySelection {
+        let stats = *self.stats.lock().expect("selection stats");
         FamilySelection {
             selected,
-            deselected: self.deselected.into_inner().expect("deselected set"),
+            deselected: self.deselected.lock().expect("deselected set").clone(),
             filtered: stats.filtered,
             sensitive: stats.sensitive,
             non_text: stats.non_text,
             identity_unknown: stats.identity_unknown,
         }
+    }
+
+    /// 收尾：把本轮留下的路径与自观测计数拼成结果。
+    fn finish(self, selected: Vec<PathBuf>) -> FamilySelection {
+        self.finish_ref(selected)
     }
 }
 
@@ -573,6 +580,8 @@ async fn resolve_explicit_or_dir(
 #[derive(Default)]
 struct DirWalkStats {
     visited: usize,
+    /// 成功 `read_dir` 的目录数（自观测用）。
+    dirs_read: usize,
     /// 因超过 [`DEFAULT_MAX_DIR_DEPTH`] 被整棵剪掉的子目录数。
     depth_pruned: usize,
     /// 被剪掉的第一个子目录（给 warn 一个可定位的例子）。
@@ -600,6 +609,7 @@ async fn list_dir_files(
 ) -> io::Result<Vec<PathBuf>> {
     let mut out = BTreeSet::new();
     let mut stats = DirWalkStats::default();
+    let started = std::time::Instant::now();
     walk_dir(
         dir,
         0,
@@ -610,6 +620,12 @@ async fn list_dir_files(
         gate,
     )
     .await?;
+    // 自观测：改造前后都用这一组数对比（见 discovery/metrics.rs）。
+    discovery::metrics::global().record_scan(
+        stats.dirs_read as u64,
+        stats.visited as u64,
+        started.elapsed().as_millis() as u64,
+    );
     // 深度剪枝与条目预算都是**静默少采**的源头：必须留一行能回答
     // “为什么 9 层那个目录的文件没进采集”的 warn。
     if stats.depth_pruned > 0 {
@@ -656,6 +672,7 @@ async fn walk_dir(
         // 目标根本身读不了：这是配置 / 权限问题，必须报出来。
         Err(err) => return Err(err),
     };
+    stats.dirs_read += 1;
     loop {
         let entry = match entries.next_entry().await {
             Ok(Some(entry)) => entry,
@@ -718,7 +735,11 @@ async fn walk_dir(
 ///
 /// 断链 / 无权限的单条目直接跳过，不拖垮整个目录。**非普通文件永远不收**
 /// （FIFO / socket / 指向目录的 symlink）：这是目录采集的固定语义，与后缀无关。
-async fn collect_file(path: &Path, out: &mut BTreeSet<PathBuf>, gate: &SelectionGate<'_>) {
+pub(super) async fn collect_file(
+    path: &Path,
+    out: &mut BTreeSet<PathBuf>,
+    gate: &SelectionGate<'_>,
+) {
     let Ok(metadata) = tokio::fs::metadata(path).await else {
         return;
     };
@@ -843,7 +864,11 @@ async fn matched_child(
 /// 打开目录：固定前缀不存在当「没匹配」（`Ok(None)`），其它 IO 错误如实上报。
 async fn open_dir(dir: &Path) -> io::Result<Option<tokio::fs::ReadDir>> {
     match tokio::fs::read_dir(dir).await {
-        Ok(entries) => Ok(Some(entries)),
+        Ok(entries) => {
+            // glob 路径只记目录打开次数（逐条目打点太贵，见 discovery/metrics.rs）。
+            discovery::metrics::global().record_dir_opened();
+            Ok(Some(entries))
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }

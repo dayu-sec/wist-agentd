@@ -1,8 +1,22 @@
 //! Private file-input checkpoint state persisted by `wist-agentd`.
 
+use std::io;
+
 use serde::{Deserialize, Serialize};
-use wist_contracts::SCHEMA_VERSION_V1;
 use wist_shared::records::Record;
+
+/// 读盘接受的 checkpoint schema 版本。
+///
+/// 演进顺序（见 `docs/design/log-file-discovery-implementation-plan.md`）：
+/// P3 只**读** v2（仍写 v1），P5 起读写都用 v2。
+pub(crate) const CHECKPOINT_SCHEMA_V1: &str = "v1";
+pub(crate) const CHECKPOINT_SCHEMA_V2: &str = "v2";
+
+/// 当前版本**写盘**用的 schema。
+///
+/// P5 起写 v2（带 `tier` / `last_growth_at` / `next_stat_at`）。
+/// 升级前必须确认机队所有二进制都能读 v2（P3 起已支持）。
+pub(crate) const WRITE_SCHEMA_VERSION: &str = CHECKPOINT_SCHEMA_V2;
 
 /// serde 用：`false` 时不序列化这个字段（旧状态里没有它是常态）。
 fn is_false(value: &bool) -> bool {
@@ -49,7 +63,7 @@ pub(crate) struct LogCheckpointState {
 impl LogCheckpointState {
     pub(crate) fn new(input_id: String, updated_at: String) -> Self {
         Self {
-            schema_version: SCHEMA_VERSION_V1.to_string(),
+            schema_version: WRITE_SCHEMA_VERSION.to_string(),
             input_id,
             updated_at,
             next_seq: 0,
@@ -58,6 +72,22 @@ impl LogCheckpointState {
             first_scan_watermark_ms: None,
             pending_multiline: None,
             files: Vec::new(),
+        }
+    }
+
+    /// 只接受本版本认识的 schema。
+    ///
+    /// 调用方（`log_checkpoints::load_or_default_from_path_async`）把错误当成
+    /// “读不动”处理 → 按 `startup_position` 重新定位（`tail` 安全，`head` 可能重放）。
+    /// 拒绝未知版本的目的是**不静默丢字段**：未来版本加的非空字段会被
+    /// `deny_unknown_fields` 拒绝，这里给一个可读的错误。
+    pub(crate) fn ensure_supported_schema(&self) -> io::Result<()> {
+        match self.schema_version.as_str() {
+            CHECKPOINT_SCHEMA_V1 | CHECKPOINT_SCHEMA_V2 => Ok(()),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported checkpoint schema `{other}`"),
+            )),
         }
     }
 }
@@ -108,4 +138,101 @@ pub(crate) struct TrackedFileCheckpoint {
     /// 发现期已按扩展名挡过一层（`.gz` 等），这里是**无扩展名二进制**的兜底。
     #[serde(default, skip_serializing_if = "is_false")]
     pub skip_non_text: bool,
+    /// v2 起：活跃度分级（`hot` / `warm` / `cool` / `cold`）。
+    ///
+    /// 纯粹是落盘的可读标签（排障 / 自观测）；调度**不**消费它，而是按
+    /// `last_growth_at` 重新算（避免同一份数据两处口径）。v1 状态里没有它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    /// v2 起：最近一次观测到文件增长的时间（RFC3339）。P5 起由采集端写入。
+    ///
+    /// 含义是“多久没长了”，不是“上次读过”。文件只有 offset 前进才更新它，
+    /// 所以冷文件即使被轮询也不会重新变热。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_growth_at: Option<String>,
+    /// v2 起：下次 `stat` 时间（RFC3339）。P5 起由采集端写入。
+    ///
+    /// 采集端只在 `now >= next_stat_at`（或文件有积压 / 待封口块）时才去读这个文件；
+    /// 早到的轮次直接跳过，不 acquire fd。粒度随分级：hot 1s / warm 3s / cool·cold = SLO。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_stat_at: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const V1: &str = r#"{
+        "schema_version": "v1",
+        "input_id": "app",
+        "updated_at": "2026-12-03T00:00:00Z",
+        "files": [{"file_id": "dev:1:ino:2", "path": "/a.log", "checkpoint_offset": 4}]
+    }"#;
+
+    const V2: &str = r#"{
+        "schema_version": "v2",
+        "input_id": "app",
+        "updated_at": "2026-12-03T00:00:00Z",
+        "files": [{
+            "file_id": "dev:1:ino:2",
+            "path": "/a.log",
+            "checkpoint_offset": 4,
+            "tier": "warm",
+            "last_growth_at": "2026-12-03T00:00:01Z",
+            "next_stat_at": "2026-12-03T00:00:11Z"
+        }]
+    }"#;
+
+    #[test]
+    fn reads_a_v1_checkpoint_without_v2_fields() {
+        let state: LogCheckpointState = serde_json::from_str(V1).expect("decode v1");
+        state.ensure_supported_schema().expect("v1 accepted");
+        assert_eq!(state.files[0].tier, None);
+        assert_eq!(state.files[0].last_growth_at, None);
+        assert_eq!(state.files[0].next_stat_at, None);
+    }
+
+    #[test]
+    fn reads_a_v2_checkpoint_with_discovery_fields() {
+        let state: LogCheckpointState = serde_json::from_str(V2).expect("decode v2");
+        state.ensure_supported_schema().expect("v2 accepted");
+        assert_eq!(state.files[0].tier.as_deref(), Some("warm"));
+        assert_eq!(
+            state.files[0].last_growth_at.as_deref(),
+            Some("2026-12-03T00:00:01Z")
+        );
+        assert_eq!(
+            state.files[0].next_stat_at.as_deref(),
+            Some("2026-12-03T00:00:11Z")
+        );
+    }
+
+    #[test]
+    fn new_state_writes_v2() {
+        let state = LogCheckpointState::new("app".to_string(), "2026-12-03T00:00:00Z".to_string());
+        assert_eq!(state.schema_version, CHECKPOINT_SCHEMA_V2);
+    }
+
+    #[test]
+    fn rejects_an_unknown_schema_version() {
+        let mut state =
+            LogCheckpointState::new("app".to_string(), "2026-12-03T00:00:00Z".to_string());
+        state.schema_version = "v9".to_string();
+        let err = state
+            .ensure_supported_schema()
+            .expect_err("v9 must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn unknown_fields_are_still_rejected() {
+        let json = r#"{
+            "schema_version": "v1",
+            "input_id": "app",
+            "updated_at": "x",
+            "files": [],
+            "nope": 1
+        }"#;
+        assert!(serde_json::from_str::<LogCheckpointState>(json).is_err());
+    }
 }

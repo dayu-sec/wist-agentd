@@ -187,7 +187,14 @@ macOS 时间戳更细所以容易漏掉）。水位与待判文件的 `mtime` �
 > 发现阶段的上限（`max_paths` / 目录项预算）**先于** 30 天 `mtime` 过滤生效：树特别大时，
 > 可能有一批文件根本没被发现（不是被 30 天规则跳过）。看到“目录里很多文件、`historical` 却是 0”
 > 时，先看日志里有没有深度 / 预算 warn，或把采集目录收窄（按站点拆来源）。
-单轮预算（行 / 字节）**跨文件递减**；预算耗尽时后面的文件留到下一轮，
+>
+> **2026-12-03 更新（已落地）**：发现环节已改为**目录索引 + 增量扫描**（默认 `discovery_mode = indexed`）：
+> 不再每 tick 遍历整棵树，而是按目录 `mtime` 判断「是否有新增/删除」，只对变化的目录 `readdir`；
+> 文件读取再用活跃度分级（hot/warm/cool/cold）控制 `stat` 频率。设计见
+> [`log-file-discovery-incremental-scan.md`](./log-file-discovery-incremental-scan.md)。
+> 目录目标默认走 indexed；glob 目标与显式 `discovery_mode = "legacy"` 仍是旧的全量重扫。
+
+单轮预算（行 / 字节）**跳文件递减**；预算耗尽时后面的文件留到下一轮，
 且**不落 offset=0 的 checkpoint**（那会把内容当成“已读过”永久跳过）——
 除非轮转 / 截断已确定起点就是 0。
 
@@ -195,10 +202,10 @@ macOS 时间戳更细所以容易漏掉）。水位与待判文件的 `mtime` �
 checkpoint，错误在本轮末尾报给上层（下一轮重试那个文件）。扫描（打开目录）失败则是
 整个 input 失败，并且**不推进扫描时钟**（每轮都会重试、都会报，而不是 15s 才报一次）。
 
-**触顶上报**：匹配数超过 `max_files` 时，**真正因上限被拒的可纳管文件数**会作为
-`CapacityExceeded` 失败上报（`detail` 稳定、`refused/tracked` 进 `magnitude`）。
-`refused` **不含**历史存量（被 30 天规则跳过的只计入 `historical`）。行为仍是
-「不再接纳新文件、已跟踪的继续」—— 不淘汰，免得把正在采的文件踢掉又从头读。
+**触顶上报**：工作集（每 tick 同时读的文件数，`max_working_set`）满了会让最冷的文件让位
+（保留 checkpoint），**不会因为历史文件占着名额而拒绝新文件**；只有**新文件自己**挤不下时
+才报 `CapacityExceeded`（`detail` 稳定、`refused/tracked` 进 `magnitude`）。
+checkpointed set 另有上限 `max_tracked_files`，超出时丢弃最久没增长的冷条目（目录扫描会重新发现）。
 
 **状态写盘**：只有**真的变了**（位置推进 / 集合变化 / 扫描）才重写 checkpoint。
 空闲 tick 不重写：512 个文件的全量状态每 3s 写一次是数 GB/天的写放大。

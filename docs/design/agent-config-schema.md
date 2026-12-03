@@ -172,6 +172,13 @@ LogsSection {
   max_lines_per_tick
   catchup_slice_ms
   catchup_budget_ms
+  discovery_mode
+  discovery_slo_ms
+  scan_tick_budget_ms
+  stat_rate_ceiling
+  max_tracked_files
+  max_working_set
+  max_dormant_files
   spool_max_bytes
   spool_over_limit
   spool_dir
@@ -211,6 +218,21 @@ LogsSection {
   采集段不能把一拍吃干净。
   判据是「本批**读到了行**」（`read_lines`），不是「产出记录」：多行折叠、
   `drop_if_contains`、未封口块都会让记录数为 0，但文件确实在前进。
+- **文件发现参数（P0 起，agentd 本地字段）**：这一组不在 `wist-contracts` 里，
+  只由 `src/config/agent_config.rs::LogsSection` 定义；语义与取值见
+  [`log-file-discovery-incremental-scan.md`](./log-file-discovery-incremental-scan.md)。
+  未知 `discovery_mode` 一律按 `legacy` 处理（拼写错误不应该切到未验证路径）。
+  - `discovery_mode`：`indexed`（默认，目录索引 + 增量扫描）/ `legacy`（整树重扫）
+    （`indexed` **只对目录目标生效**；glob 目标仍走 legacy。未知取值回退 legacy）
+  - `discovery_slo_ms`：新文件被发现的最大时延（毫秒），默认 `10000`
+  - `scan_tick_budget_ms`：每 tick 留给扫描的时间预算，默认 `50`
+    （需满足 `D × tick_ms / slo_ms` 次 `stat`；67k 目录 @ 10s SLO、3s tick 约需 40–100ms）
+  - `stat_rate_ceiling`：`stat` 速率硬上限（次/秒），默认 `50000`
+  - `max_tracked_files`：checkpointed set 上限，默认 `8192`（已生效：超出丢弃最老的冷条目；
+    未到期的条目也计入这个上限。取 8192 是为了避免单个 `checkpoints.json` 过大）
+  - `max_working_set`：工作集上限（每 tick 同时读多少个文件，fd 预算），默认 `2048`（已生效；`0` = 回退到 512）
+  - `max_dormant_files`：休眠集名额，默认 `8192`（**尚未接入**：当前用
+    `max_tracked_files` + `next_stat_at` 分级调度达到同等效果，后续按需接入）
 - `spool_max_bytes`
   落盘待发队列（spool）上限（字节），默认 `268435456`（256 MiB）
 - `spool_over_limit`

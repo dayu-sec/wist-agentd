@@ -242,6 +242,7 @@ fn config_with_duplicate_log_input_ids_is_rejected() {
                 },
                 ..LogsOutputSection::default()
             },
+            ..LogsSection::default()
         },
     });
 
@@ -310,6 +311,7 @@ fn config_with_invalid_log_startup_position_is_rejected() {
                 },
                 ..LogsOutputSection::default()
             },
+            ..LogsSection::default()
         },
     });
 
@@ -378,6 +380,7 @@ fn config_with_invalid_log_spool_over_limit_is_rejected() {
                 },
                 ..LogsOutputSection::default()
             },
+            ..LogsSection::default()
         },
     });
 
@@ -429,6 +432,27 @@ fn config_with_zero_max_lines_per_tick_is_rejected() {
 
     let err = validate_config(&fixture).expect_err("zero max_lines_per_tick should be rejected");
     assert_eq!(err.code, "invalid_logs_max_lines_per_tick");
+}
+
+#[test]
+fn config_with_zero_max_tracked_files_is_rejected() {
+    // 0 会被运行时兜底成 1（只盯 1 个文件）—— 那是灾难，必须在装载期拒掉。
+    let mut fixture = config_fixture("contracts/config/valid/standalone.toml");
+    fixture.telemetry.logs.max_tracked_files = 0;
+
+    let err = validate_config(&fixture).expect_err("zero max_tracked_files should be rejected");
+    assert_eq!(err.code, "invalid_logs_max_tracked_files");
+}
+
+#[test]
+fn the_default_discovery_settings_are_indexed_and_bounded() {
+    // P7 默认值：目录目标走增量扫描；容量上限收敛到 8192（避免状态盘膨胀）。
+    let fixture = config_fixture("contracts/config/valid/standalone.toml");
+
+    assert_eq!(fixture.telemetry.logs.discovery_mode, "indexed");
+    assert_eq!(fixture.telemetry.logs.max_tracked_files, 8_192);
+    assert_eq!(fixture.telemetry.logs.max_working_set, 2_048);
+    assert_eq!(fixture.telemetry.logs.discovery_slo_ms, 10_000);
 }
 
 #[test]
@@ -494,6 +518,7 @@ fn config_with_invalid_tcp_output_framing_is_rejected() {
                 },
                 ..LogsOutputSection::default()
             },
+            ..LogsSection::default()
         },
     });
 

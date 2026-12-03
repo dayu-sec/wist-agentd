@@ -5,6 +5,9 @@ pub mod gate;
 pub mod multiline;
 pub mod parser;
 
+#[cfg(test)]
+mod platform_guard;
+
 /// 一条日志输入的**来源身份**：属于哪个采集面、哪条目录单元。
 ///
 /// 为什么要有它：正文规则还没写时，记录的 `category` 恒为泛化的 `agent.log`，

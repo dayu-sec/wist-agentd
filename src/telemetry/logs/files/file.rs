@@ -47,11 +47,16 @@ use multiline_support::{
 };
 use state_support::{CollectedReadBatch, DeliveryOutcome, PendingCheckpoint, RuntimeState};
 
+use super::discovery::DiscoveryMode;
+use super::discovery::engine::{DiscoveryConfig, DiscoveryEngine};
+use super::discovery::fileset::{self, Candidate};
 use super::glob_match::{FamilySelection, has_glob, resolve_family_paths};
 
 const SPOOL_REPLAY_BATCH_SIZE: usize = 128;
 
-/// 每个 input 最多跟踪多少个文件（超出后拒绝新文件，不淘汰已跟踪的）。
+/// 默认工作集上限（每 tick 同时读多少个文件）。
+///
+/// 生产配置用 `telemetry.logs.max_working_set`；这个常量是单测与本机默认值的基准。
 pub const DEFAULT_MAX_FILES_PER_INPUT: usize = 512;
 /// 每 tick 最多接入多少个**新**文件（避免一个大目录把一轮 tick 拖死）。
 pub const DEFAULT_MAX_NEW_FILES_PER_TICK: usize = 32;
@@ -79,10 +84,14 @@ pub struct FileInputConfig {
     pub filters: wist_contracts::work::ContainerFilters,
     /// 含这些**子串**的记录整条丢弃（默认空 = 不丢）；在**进闸门之前**求值。
     pub drop_if_contains: Vec<String>,
-    /// 每个 input 最多跟踪多少个文件。
+    /// 工作集上限：这一轮最多同时读多少个文件（fd / 读预算）。
+    ///
+    /// checkpoint 仍可保留更多（见 `max_tracked_files`）；工作集满了让最冷的让位。
     pub max_files: usize,
     /// 每 tick 最多接入多少个新文件。
     pub max_new_files: usize,
+    /// checkpointed set 上限（含已让位但保留 offset 的文件）。
+    pub max_tracked_files: usize,
     /// 目录/glob 重扫间隔（毫秒）。
     pub rescan_interval_ms: i64,
     pub state_dir: PathBuf,
@@ -94,6 +103,16 @@ pub struct FileInputConfig {
     pub read_limits: ReadLimits,
     /// spool 上限（字节），用于超限保护。
     pub spool_max_bytes: u64,
+    /// 文件发现模式：`legacy`（默认）| `indexed`（目录索引 + 增量扫描）。
+    ///
+    /// 用字符串而不是枚举：`FileInputConfig` 带 `Jumo` 派生，字段类型保持简单。
+    pub discovery_mode: String,
+    /// 发现时延 SLO（毫秒）。
+    pub discovery_slo_ms: u64,
+    /// 每 tick 扫描时间预算（毫秒）。
+    pub scan_tick_budget_ms: u64,
+    /// `stat` 速率硬上限（次/秒）。
+    pub stat_rate_ceiling: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -610,6 +629,7 @@ where
                     pending_multiline: None,
                     rotated_from_path: checkpoint.rotated_from_path,
                     checkpoint_probe: checkpoint.checkpoint_probe,
+                    discovery_slo_ms: self.config.discovery_slo_ms,
                 },
             )
             .await;
@@ -866,39 +886,95 @@ where
         let target_text = self.config.source_path.display().to_string();
         let is_family = has_glob(&target_text) || self.config.source_path.is_dir();
         let now_ms = now_ts_ms();
-        let should_scan = !is_family
-            || runtime
-                .log_state
-                .last_scan_ms
-                .is_none_or(|last| now_ms.saturating_sub(last) >= self.config.rescan_interval_ms);
-        let selection = if should_scan {
-            let selection = resolve_family_paths(
-                &self.config.source_path,
-                &self.config.exclude_globs,
-                &self.config.suffixes,
-                &self.config.filters,
-                // 扫描上限 ≠ 跟踪上限：匹配集要足够全，否则「超过 max_files 的已跟踪文件」
-                // 会被当作“不再匹配”错误清理。
-                self.config.max_files.saturating_mul(4).max(1024),
-            )
-            .await?;
-            // 首扫：落一次「首扫时刻」与「首扫水位」（现存文件里最新的 `mtime`）。
-            //
-            // 水位用**文件自己的时钟**当基准，而不是墙钟毫秒：Linux 的 `mtime` 由粗粒度
-            // 时钟按 tick（常见 1–10ms）刷新，和墙钟有偏差。用墙钟比，首扫之后立刻创建的
-            // 文件会看起来比扫描时间还早，被误判成存量 tail 掉（新文件内容整段丢）。
+        // 剪枝作用域：legacy 的匹配集是全量；indexed 一轮只覆盖部分目录，
+        // **不能**把没扫到的目录下的 checkpoint 当成“不再匹配”。
+        let mut prune = FamilyPrune::Skip;
+        let selection = if is_family
+            && self.config.source_path.is_dir()
+            && DiscoveryMode::parse(&self.config.discovery_mode) == DiscoveryMode::Indexed
+        {
             if runtime.log_state.first_scan_at.is_none() {
+                // 首扫必须用**全量枚举**定水位：第一轮引擎只看得见根目录，
+                // 用它算水位会得到 `None`，之后发现的全部历史文件都会被当成“首扫后新出现”
+                // 从 0 读（几十 GB 历史被整段回放）。一次 legacy 扫的代价只在首轮付。
+                let selection = resolve_family_paths(
+                    &self.config.source_path,
+                    &self.config.exclude_globs,
+                    &self.config.suffixes,
+                    &self.config.filters,
+                    self.config.max_files.saturating_mul(4).max(1024),
+                )
+                .await?;
                 runtime.log_state.first_scan_at = Some(now_ms);
                 runtime.log_state.first_scan_watermark_ms =
                     newest_mtime_ms(&selection.selected).await;
+                runtime.log_state.last_scan_ms = Some(now_ms);
+                prune = FamilyPrune::All;
+                selection
+            } else {
+                // 增量发现：一轮只 `stat` 到期目录，目录变了才 `readdir`。
+                let discovery_config = DiscoveryConfig {
+                    root: self.config.source_path.clone(),
+                    input_id: self.config.input_id.clone(),
+                    exclude_globs: self.config.exclude_globs.clone(),
+                    suffixes: self.config.suffixes.clone(),
+                    filters: self.config.filters.clone(),
+                    state_dir: self.config.state_dir.clone(),
+                    slo_ms: self.config.discovery_slo_ms,
+                    tick_budget_ms: self.config.scan_tick_budget_ms,
+                    stat_rate_ceiling: self.config.stat_rate_ceiling,
+                    max_selected: self.config.max_files.saturating_mul(4).max(1024),
+                };
+                let round = DiscoveryEngine::open(&discovery_config, now_ms)
+                    .await?
+                    .scan_round(now_ms)
+                    .await?;
+                if round.scanned_any {
+                    runtime.log_state.last_scan_ms = Some(now_ms);
+                    prune = FamilyPrune::OnlyScanned(round.scanned_dirs);
+                }
+                round.selection
             }
-            // 只在**扫描成功**后推进时钟：扫描失败（目录不可读）时每轮都重试，
-            // 否则错误只每 15s 报一次，中间那些 tick 看着「一切正常」。
-            runtime.log_state.last_scan_ms = Some(now_ms);
-            selection
         } else {
-            FamilySelection::none()
+            let should_scan = !is_family
+                || runtime.log_state.last_scan_ms.is_none_or(|last| {
+                    now_ms.saturating_sub(last) >= self.config.rescan_interval_ms
+                });
+            if should_scan {
+                let selection = resolve_family_paths(
+                    &self.config.source_path,
+                    &self.config.exclude_globs,
+                    &self.config.suffixes,
+                    &self.config.filters,
+                    // 扫描上限 ≠ 跟踪上限：匹配集要足够全，否则「超过 max_files 的已跟踪文件」
+                    // 会被当作“不再匹配”错误清理。
+                    self.config.max_files.saturating_mul(4).max(1024),
+                )
+                .await?;
+                // 首扫：落一次「首扫时刻」与「首扫水位」（现存文件里最新的 `mtime`）。
+                //
+                // 水位用**文件自己的时钟**当基准，而不是墙钟毫秒：Linux 的 `mtime` 由粗粒度
+                // 时钟按 tick（常见 1–10ms）刷新，和墙钟有偏差。用墙钟比，首扫之后立刻创建的
+                // 文件会看起来比扫描时间还早，被误判成存量 tail 掉（新文件内容整段丢）。
+                if runtime.log_state.first_scan_at.is_none() {
+                    runtime.log_state.first_scan_at = Some(now_ms);
+                    runtime.log_state.first_scan_watermark_ms =
+                        newest_mtime_ms(&selection.selected).await;
+                }
+                // 只在**扫描成功**后推进时钟：扫描失败（目录不可读）时每轮都重试，
+                // 否则错误只每 15s 报一次，中间那些 tick 看着「一切正常」。
+                runtime.log_state.last_scan_ms = Some(now_ms);
+                prune = FamilyPrune::All;
+                selection
+            } else {
+                FamilySelection::none()
+            }
         };
+        // 自观测：至多每分钟一行，作为改造前后的对比基线。
+        //
+        // **无条件调用**：indexed 模式下稳定目录只 `stat` 不 `readdir`，`prune` 会是
+        // `Skip`；如果跟着它走，一棵“稳定但在动”的树反而再也看不到这条指标。
+        super::discovery::metrics::maybe_log(now_ms);
         let first_scan_at = runtime.log_state.first_scan_at;
         let first_scan_watermark_ms = runtime.log_state.first_scan_watermark_ms;
         let matched = &selection.selected;
@@ -914,15 +990,73 @@ where
             .map(|path| path.display().to_string())
             .collect();
 
-        // 工作集 = 已跟踪（含轮转后待排空的文件）+ 本次新匹配（受 max_files / max_new_files 约束）。
-        let mut working: BTreeMap<String, PathBuf> = runtime
-            .log_state
-            .files
-            .iter()
+        // ---- P4：文件分级 + 工作集容量 -------------------------------------
+        //
+        // checkpoint 可以留很多（冷文件保留 offset 以便续读），但**这一轮同时读**的
+        // 只有工作集那么大。工作集满了就让最冷的让位 —— 绝不因为“历史文件占着名额”
+        // 拒绝新文件。
+        //
+        // P5：分级还决定“这一轮去不去看”。每个已跟踪文件有 `next_stat_at`，没到期就
+        // 直接跳过（不占工作集、不 acquire fd）。这是 1.69M 文件下把 CPU 降下来的关键：
+        // 真正活跃的只有几百个，其余的是每 10s 才看一眼的冷文件。
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let mut paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+        // 所有已跟踪的 key（含本轮跳过不读的）：防止它们掉进下面“新文件”循环
+        // 被当成新文件重新按 startup_position 定位（会丢 checkpoint / 重放）。
+        let mut tracked_keys: BTreeSet<String> = BTreeSet::new();
+        let mut skipped_not_due = 0usize;
+        for entry in &runtime.log_state.files {
             // 策展人本轮刚取消选择的：**这一轮就停**，不再多读一 tick。
-            .filter(|entry| !deselected.contains(&entry.path))
-            .map(|entry| (entry.path.clone(), PathBuf::from(&entry.path)))
-            .collect();
+            if deselected.contains(&entry.path) {
+                continue;
+            }
+            tracked_keys.insert(entry.path.clone());
+            // 年龄口径是“多久没长”，不是“多久没读”：冷文件即使被轮询也不会因此变热。
+            // v1 checkpoint 没有 `last_growth_at`，退回 `last_read_at`。
+            let age_ms = entry
+                .last_growth_at
+                .as_deref()
+                .or(entry.last_read_at.as_deref())
+                .and_then(fileset::parse_rfc3339_ms)
+                .map(|last| now_ms.saturating_sub(last));
+            let tier = fileset::tier_for_age_ms(age_ms);
+            // 有积压（offset 落后 size）或未封口块：必须读，不能当冷数据让位，也不受 `next_stat_at` 约束。
+            // 非文本占位不算积压（offset 永远是 0，`last_size` 只是身份签名），否则它会永远
+            // 抢工作集名额。
+            let backlog = !entry.skip_non_text
+                && entry
+                    .last_size
+                    .is_some_and(|size| entry.checkpoint_offset < size);
+            let protected = backlog || entry.pending_multiline.is_some();
+            // 没到期：跳过。`None`（v1 checkpoint / 非文本占位）视为立即到期 ——
+            // 读一次就会写成带 `next_stat_at` 的 v2 条目。
+            let due = protected
+                || entry
+                    .next_stat_at
+                    .as_deref()
+                    .and_then(fileset::parse_rfc3339_ms)
+                    .is_none_or(|at| at <= now_ms);
+            if !due {
+                skipped_not_due += 1;
+            }
+            // 未到期的条目也放进候选：它不占工作集名额，但必须计入
+            // checkpointed set 上限（否则 `max_tracked_files` 名存实亡）。
+            candidates.push(Candidate {
+                key: entry.path.clone(),
+                tier,
+                protected,
+                new_file: false,
+                age_ms,
+                due,
+            });
+            if due {
+                paths.insert(entry.path.clone(), PathBuf::from(&entry.path));
+            }
+        }
+        if skipped_not_due > 0 {
+            // 自观测：冷文件本轮被跳过多少个（分级调度真的在减负）。
+            super::discovery::metrics::global().record_deferred(skipped_not_due as u64);
+        }
         // 同一个真实文件只能读一次：目录里可能同时有 `link.log` 和它的真实文件
         // （或两条指向同一 inode 的 symlink），它们是同一批字节 ——
         // 各读一遍就是重复上送（不变量 2）。按真实路径去重，已跟踪的那条优先保留。
@@ -936,21 +1070,14 @@ where
         let mut startup_for: BTreeMap<String, StartupPosition> = BTreeMap::new();
         let mut historical_skipped = 0usize;
         let mut new_count = 0usize;
-        let mut refused = 0usize;
-        // 到了 `max_files` 上限后不再纳管；但仍继续走完匹配集，只为统计**真实**的 refused
-        // （本会纳管、仅因上限未纳管 —— 排除历史存量与真实路径别名）。
-        let mut at_capacity = false;
         for path in matched.iter() {
             let key = path.display().to_string();
-            if working.contains_key(&key) {
+            // 已跟踪（含本轮没到期而跳过的）：绝不能当新文件重定位。
+            if tracked_keys.contains(&key) {
                 continue;
             }
-            if !at_capacity && working.len() >= self.config.max_files {
-                at_capacity = true;
-            }
-            // `max_new_files` 只是每轮节奏：被它挡住的下一轮自然会进来，不算触顶。
-            // 只在**未到上限**时按节奏停；到上限后继续走完以统计 refused。
-            if !at_capacity && new_count >= self.config.max_new_files {
+            // `max_new_files` 只是每轮节奏：被它挡住的下一轮自然会进来。
+            if new_count >= self.config.max_new_files {
                 break;
             }
             // 首扫存量按 mtime 过滤（放在 canonicalize 之前：历史文件不必再做 realpath）。
@@ -978,16 +1105,45 @@ where
                 // 已经有一条在盯这个真实文件（symlink 别名 / 真实文件本身）。
                 continue;
             }
-            if at_capacity {
-                // 本会纳管，但 `max_files` 已满：计入 refused，不纳入。
-                refused += 1;
-                continue;
-            }
-            startup_for.insert(key.clone(), startup);
-            working.insert(key, path.clone());
+            // 新文件一律受保护：工作集满时让冷文件让位，而不是把它挡在门外。
+            candidates.push(Candidate {
+                key: key.clone(),
+                tier: fileset::Tier::Hot,
+                protected: true,
+                new_file: true,
+                age_ms: Some(0),
+                due: true,
+            });
+            paths.insert(key.clone(), path.clone());
+            startup_for.insert(key, startup);
             new_count += 1;
         }
         batch.historical_skipped = historical_skipped;
+
+        let admission = fileset::admit(
+            candidates,
+            self.config.max_files,
+            self.config.max_tracked_files,
+        );
+        // checkpointed set 超上限：丢掉最老的冷条目（目录扫描会重新发现它们）。
+        if !admission.drop_tracked.is_empty() {
+            let dropped: BTreeSet<&str> =
+                admission.drop_tracked.iter().map(String::as_str).collect();
+            runtime
+                .log_state
+                .files
+                .retain(|entry| !dropped.contains(entry.path.as_str()));
+            for key in &admission.drop_tracked {
+                paths.remove(key);
+                startup_for.remove(key);
+            }
+        }
+        let refused = admission.refused;
+        let working: BTreeMap<String, PathBuf> = admission
+            .keep
+            .iter()
+            .filter_map(|key| paths.get(key).map(|path| (key.clone(), path.clone())))
+            .collect();
 
         if refused > 0 {
             batch.capacity = Some(FamilyCapacity {
@@ -1021,12 +1177,13 @@ where
                 batch.failure.get_or_insert(err);
             }
         }
-        if should_scan {
+        if !matches!(&prune, FamilyPrune::Skip) {
             prune_family_state(
                 &mut runtime.log_state,
                 &matched_keys,
                 deselected,
                 &observed_at,
+                &prune,
             );
         }
         batch.withheld = gate.withheld();
@@ -1261,7 +1418,14 @@ where
                 && previous.pending_multiline == pending
                 && checkpoint_real_path(previous) == real_path
         });
-        if !unchanged {
+        // 冷文件到点看了一眼、发现没增长：必须把 `next_stat_at` 往后推，否则它永远
+        // “已到期” → 每 tick 都被读一遍，分级调度等于没生效。hot/warm 不推（它们本来就
+        // 每 tick 看），也避免了空闲热文件每 tick 重写状态盘。
+        let reschedule_cold = unchanged
+            && tracked
+                .as_ref()
+                .is_some_and(|previous| idle_reschedule_due(previous, &runtime.observed_at));
+        if !unchanged || reschedule_cold {
             batch.checkpoints.push(FamilyCheckpoint {
                 display_path: display.to_path_buf(),
                 real_path,
@@ -1379,6 +1543,7 @@ where
                     pending_multiline: checkpoint.pending_multiline.as_ref(),
                     rotated_from_path: None,
                     checkpoint_probe: checkpoint.checkpoint_probe,
+                    discovery_slo_ms: self.config.discovery_slo_ms,
                 },
             )
             .await;
@@ -1490,6 +1655,22 @@ async fn still_skippable(display: &Path, entry: &TrackedFileCheckpoint) -> bool 
     }
 }
 
+/// 冷文件「没变化也要续期」：只有 cool/cold 需要推 `next_stat_at`。
+///
+/// hot/warm 本来就是每 tick 都看；给它们也推只会把「空闲热文件」变成每 tick 重写状态盘。
+fn idle_reschedule_due(previous: &TrackedFileCheckpoint, observed_at: &str) -> bool {
+    let Some(now_ms) = fileset::parse_rfc3339_ms(observed_at) else {
+        return false;
+    };
+    let age_ms = previous
+        .last_growth_at
+        .as_deref()
+        .or(previous.last_read_at.as_deref())
+        .and_then(fileset::parse_rfc3339_ms)
+        .map(|last| now_ms.saturating_sub(last));
+    fileset::is_evictable(fileset::tier_for_age_ms(age_ms))
+}
+
 /// 一个**未跟踪**文件的纳管位置；`None` = 不采（首扫存量里超过 30 天没更新的历史文件）。
 ///
 /// - `mtime` 晚于**首扫水位**（首扫时现存文件里最新的 `mtime`）→ 首扫之后才出现
@@ -1548,12 +1729,26 @@ fn system_time_to_epoch_ms(time: std::time::SystemTime) -> Option<i64> {
         .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
 }
 
+/// 剪枝作用域。
+///
+/// legacy 一轮列出**全部**匹配文件，所以“没出现在匹配集里”就等于“不采了”；
+/// indexed 一轮只覆盖部分目录，必须把「没扫到」与「真的没了」区分开。
+enum FamilyPrune {
+    /// legacy：本轮匹配集是全量。
+    All,
+    /// indexed：只清理「本轮真正 `readdir` 过的目录」下的条目。
+    OnlyScanned(BTreeSet<String>),
+    /// 本轮没扫描：不动任何 checkpoint。
+    Skip,
+}
+
 /// 清理不再匹配、且已经读完的 checkpoint；未读完的保留 7 天（可能还在等轮转排空）。
 fn prune_family_state(
     state: &mut LogCheckpointState,
     matched: &BTreeSet<String>,
     deselected: &BTreeSet<String>,
     observed_at: &str,
+    prune: &FamilyPrune,
 ) {
     state.files.retain(|entry| {
         if matched.contains(&entry.path) {
@@ -1567,6 +1762,20 @@ fn prune_family_state(
         // 所以它们仍走下面的排空逻辑，W1 的行为不变。
         if deselected.contains(&entry.path) {
             return false;
+        }
+        match prune {
+            FamilyPrune::Skip => return true,
+            FamilyPrune::All => {}
+            FamilyPrune::OnlyScanned(scanned) => {
+                // 只处理“所在目录本轮确实被我扫过”的条目；
+                // 没扫到的目录里留着 95% 的历史文件，绝不能当成“不再匹配”。
+                let parent = Path::new(&entry.path)
+                    .parent()
+                    .map(|parent| parent.display().to_string());
+                if !parent.is_some_and(|parent| scanned.contains(&parent)) {
+                    return true;
+                }
+            }
         }
         // 还有未封口块：它在等空闲封口，不能现在丢。
         if entry.pending_multiline.is_some() {

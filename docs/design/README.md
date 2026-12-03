@@ -40,6 +40,8 @@ wist-agentd（edge daemon）实现时最重要的设计文档。
 ## 日志 / telemetry 采集（配合 `src/telemetry/logs/files/`）
 
 - [log-file-input-spec.md](./log-file-input-spec.md) — 文件日志输入规格（checkpoint/tail/rotate）
+- [log-file-discovery-incremental-scan.md](./log-file-discovery-incremental-scan.md) — **文件发现：增量扫描与索引持久化**（目录 mtime 发现 + 文件分级追量 + 游标续扫；取代「5 万条目预算漏发现」与「`max_files` 触顶拒新文件」，不依赖目录命名）
+- [log-file-discovery-implementation-plan.md](./log-file-discovery-implementation-plan.md) — 上述设计的**实施计划**（P0–P7 批次 / PR 边界 / 差分测试 / 回滚开关）
 - [log-source-exporters.md](./log-source-exporters.md) — 定时导出器（`Exporter` 采集来源）设计（journald/smartctl/nft/dmesg…）
 - [log-file-state-schema.md](./log-file-state-schema.md) — 文件日志 checkpoint 状态 schema
 - [suricata-eve-collection.md](./suricata-eve-collection.md) — 流量镜像与 Suricata `eve.json` 采集（形态/吞吐/容量/控制面落点）
@@ -58,4 +60,4 @@ wist-agentd（edge daemon）实现时最重要的设计文档。
 | `src/investigate*` | agentd-investigation |
 | `src/runtime` | agentd-architecture、self-observability |
 | `src/service` | agentd-service-deployment（设计）＋ `../usage/agentd-install-and-usage`（安装/运维） |
-| `src/telemetry` | metrics-data-spec、log-file-input-spec、log-file-state-schema、macos-*、linux-* |
+| `src/telemetry` | metrics-data-spec、log-file-input-spec、log-file-discovery-incremental-scan、log-file-discovery-implementation-plan、log-file-state-schema、macos-*、linux-* |

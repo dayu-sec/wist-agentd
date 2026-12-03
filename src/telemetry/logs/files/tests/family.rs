@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use super::super::{new_file_admission, prune_family_state};
+use super::super::{FamilyPrune, new_file_admission, prune_family_state};
 use super::{config, log_checkpoints, read_json, read_output_records, temp_dir};
 use crate::state_store::log_checkpoint_state::{
     LogCheckpointState, PendingMultilineState, TrackedFileCheckpoint,
@@ -1542,6 +1542,9 @@ fn tracked(
             },
         }),
         skip_non_text: false,
+        tier: None,
+        last_growth_at: None,
+        next_stat_at: None,
     }
 }
 
@@ -1564,7 +1567,13 @@ fn prune_keeps_unmatched_entries_only_when_they_still_matter() {
     ];
     let matched: BTreeSet<String> = ["/var/log/matched.log".to_string()].into_iter().collect();
 
-    prune_family_state(&mut state, &matched, &BTreeSet::new(), now);
+    prune_family_state(
+        &mut state,
+        &matched,
+        &BTreeSet::new(),
+        now,
+        &FamilyPrune::All,
+    );
 
     let mut kept: Vec<&str> = state
         .files
@@ -1615,7 +1624,7 @@ fn prune_drops_a_deselected_entry_immediately() {
     .into_iter()
     .collect();
 
-    prune_family_state(&mut state, &matched, &deselected, now);
+    prune_family_state(&mut state, &matched, &deselected, now, &FamilyPrune::All);
 
     let kept: Vec<&str> = state
         .files
@@ -1623,6 +1632,54 @@ fn prune_drops_a_deselected_entry_immediately() {
         .map(|entry| entry.path.as_str())
         .collect();
     assert_eq!(kept, vec!["/var/log/rotated-away.log"]);
+}
+
+#[test]
+fn indexed_prune_only_touches_directories_scanned_this_round() {
+    // 增量扫描一轮只覆盖部分目录：没扫到的目录里的 checkpoint **必须原样保留**，
+    // 否则“本轮没出现”会被当成“不再匹配”，把 95% 的历史文件整批剔除。
+    let now = "2026-04-13T00:00:00Z";
+    let mut state = LogCheckpointState::new("input-app".to_string(), now.to_string());
+    state.files = vec![
+        // 所在目录本轮扫过、文件已读完、且不再出现 → 清理。
+        tracked("/root/scanned/gone.log", 10, Some(10), false, Some(now)),
+        // 所在目录本轮**没扫过** → 绝不动（哪怕已经读完）。
+        tracked("/root/unscanned/keep.log", 10, Some(10), false, Some(now)),
+    ];
+    let matched: BTreeSet<String> = BTreeSet::new();
+    let scanned: BTreeSet<String> = ["/root/scanned".to_string()].into_iter().collect();
+
+    prune_family_state(
+        &mut state,
+        &matched,
+        &BTreeSet::new(),
+        now,
+        &FamilyPrune::OnlyScanned(scanned),
+    );
+
+    let kept: Vec<&str> = state
+        .files
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(kept, vec!["/root/unscanned/keep.log"]);
+}
+
+#[test]
+fn skip_prune_changes_nothing() {
+    let now = "2026-04-13T00:00:00Z";
+    let mut state = LogCheckpointState::new("input-app".to_string(), now.to_string());
+    state.files = vec![tracked("/root/gone.log", 10, Some(10), false, Some(now))];
+
+    prune_family_state(
+        &mut state,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        now,
+        &FamilyPrune::Skip,
+    );
+
+    assert_eq!(state.files.len(), 1);
 }
 
 #[test]
@@ -1838,4 +1895,351 @@ fn pending_records_never_mix_across_container_files() {
             record.body
         );
     }
+}
+
+#[test]
+fn indexed_discovery_collects_nested_files_without_scanning_state() {
+    // P2 接线：`discovery_mode = "indexed"` 时，嵌套目录里的文件必须被采到；
+    // 采集状态目录（`state/`）绝不能被当成日志源。
+    let root = temp_dir("family-indexed");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let day = root.join("a").join("2026").join("12").join("03");
+    fs::create_dir_all(&day).expect("create day");
+    fs::write(day.join("access_09.log"), "line-1\n").expect("write log");
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root);
+    cfg.startup_position = StartupPosition::Head;
+    cfg.discovery_mode = "indexed".to_string();
+    cfg.scan_tick_budget_ms = 100;
+    cfg.discovery_slo_ms = 10_000;
+
+    let mut handles = LogFileHandles::new();
+    let mut next_seq = 0;
+    let mut records = Vec::new();
+    for _ in 0..32 {
+        let mut processor =
+            FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+        super::block_on(processor.process_once_with_handles_async(&mut next_seq, &mut handles))
+            .expect("batch");
+        records = if output.exists() {
+            read_output_records(&output)
+        } else {
+            Vec::new()
+        };
+        if !records.is_empty() {
+            break;
+        }
+    }
+
+    let bodies: Vec<&str> = records.iter().map(|record| record.body.as_str()).collect();
+    assert_eq!(bodies, vec!["line-1\n"]);
+    assert!(
+        read_state(&root)
+            .files
+            .iter()
+            .all(|entry| !entry.path.contains("/state/")),
+        "采集状态目录不能被当成日志源"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn indexed_mode_does_not_replay_existing_history_on_first_run() {
+    // 回归：第一轮引擎只看得见根目录，若用它算首扫水位，水位会是 None，
+    // 之后发现的存量文件会被当成“首扫后新出现”，从 0 读整份历史。
+    let root = temp_dir("family-indexed-watermark");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let day = root.join("a").join("2026").join("12").join("03");
+    fs::create_dir_all(&day).expect("create day");
+    let log = day.join("access_09.log");
+    fs::write(&log, "old-1\nold-2\n").expect("write history");
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root);
+    cfg.startup_position = StartupPosition::Tail;
+    cfg.discovery_mode = "indexed".to_string();
+    cfg.scan_tick_budget_ms = 100;
+
+    let mut handles = LogFileHandles::new();
+    let mut next_seq = 0;
+    let mut records = Vec::new();
+
+    // 前几轮：只建立首扫水位，存量内容一律不读。
+    for _ in 0..6 {
+        let mut processor =
+            FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+        super::block_on(processor.process_once_with_handles_async(&mut next_seq, &mut handles))
+            .expect("batch");
+        if output.exists() {
+            records = read_output_records(&output);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        records.is_empty(),
+        "首轮不得回放存量历史: {:?}",
+        records
+            .iter()
+            .map(|record| record.body.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    // 追加：只读新增部分（目录 mtime 变化后，引擎最多在 base interval 内重新 readdir）。
+    fs::write(&log, "old-1\nold-2\nnew-3\n").expect("append");
+    for _ in 0..60 {
+        let mut processor =
+            FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+        super::block_on(processor.process_once_with_handles_async(&mut next_seq, &mut handles))
+            .expect("batch");
+        records = if output.exists() {
+            read_output_records(&output)
+        } else {
+            Vec::new()
+        };
+        if !records.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let bodies: Vec<&str> = records.iter().map(|record| record.body.as_str()).collect();
+    assert_eq!(bodies, vec!["new-3\n"]);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn switching_from_legacy_to_indexed_keeps_checkpoints() {
+    // 灰度切换路径：同一 input 先跑 legacy、再切 indexed。
+    // 必须复用已有 checkpoint：不回放历史，只读切换后新增的内容。
+    let root = temp_dir("family-mode-switch");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let log = root.join("a").join("app.log");
+    fs::create_dir_all(log.parent().unwrap()).expect("mkdir");
+    fs::write(&log, "old\n").expect("write history");
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root);
+    cfg.startup_position = StartupPosition::Tail;
+
+    let mut handles = LogFileHandles::new();
+    let mut next_seq = 0;
+    {
+        let mut processor =
+            FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+        super::block_on(processor.process_once_with_handles_async(&mut next_seq, &mut handles))
+            .expect("legacy batch");
+    }
+    assert!(
+        !output.exists() || read_output_records(&output).is_empty(),
+        "legacy 首扫 tail 不得读历史"
+    );
+
+    fs::write(&log, "old\nnew\n").expect("append");
+    cfg.discovery_mode = "indexed".to_string();
+    cfg.scan_tick_budget_ms = 100;
+
+    let mut records = Vec::new();
+    for _ in 0..60 {
+        let mut processor =
+            FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+        super::block_on(processor.process_once_with_handles_async(&mut next_seq, &mut handles))
+            .expect("indexed batch");
+        records = if output.exists() {
+            read_output_records(&output)
+        } else {
+            Vec::new()
+        };
+        if !records.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let bodies: Vec<&str> = records.iter().map(|record| record.body.as_str()).collect();
+    assert_eq!(bodies, vec!["new\n"], "切换模式不得回放历史");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cold_tracked_files_yield_their_working_set_slot_to_a_new_file() {
+    // 回归现场事故：工作集被「历史/冷文件」占满时，新文件必须能让最冷的让位，
+    // 而不是像旧的 max_files 那样直接把新文件拒之门外。
+    let root = temp_dir("family-cold-yield");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let names = ["a.log", "b.log", "c.log"];
+    for name in names {
+        fs::write(root.join(name), "old\n").expect("write old");
+    }
+    fs::write(root.join("d.log"), "new\n").expect("write new");
+
+    let now = 1_700_000_000_000i64;
+    let mut state =
+        LogCheckpointState::new("input-app".to_string(), "2026-12-03T00:00:00Z".to_string());
+    state.first_scan_at = Some(now);
+    state.first_scan_watermark_ms = Some(now - 60_000);
+    for name in names {
+        // `last_read_at = None` → 冷文件（从没读到过）。
+        state.files.push(tracked(
+            &root.join(name).display().to_string(),
+            4,
+            Some(4),
+            false,
+            None,
+        ));
+    }
+    write_json_atomic(&checkpoint_path(&root), &state).expect("write checkpoint");
+
+    let output = output_path(&root);
+    let mut cfg = family_config(&root, &root.join("*.log"));
+    cfg.startup_position = StartupPosition::Tail;
+    cfg.max_files = 3;
+    cfg.max_new_files = 10;
+    let mut processor = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    let outcome = processor.process_once().expect("process");
+
+    assert_eq!(
+        outcome.records_processed, 1,
+        "新文件必须被读，不能被冷文件挡住"
+    );
+    assert!(
+        outcome.capacity.is_none(),
+        "冷文件让位不算容量触顶（refused 应为 0）"
+    );
+    assert_eq!(
+        read_state(&root).files.len(),
+        4,
+        "让位的冷文件仍保留 checkpoint（只是这一轮不读）"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// `next_stat_at` 没到期：这一轮直接跳过，不占工作集、不读。
+///
+/// 最关键的回归点：跳过的文件**仍算已跟踪**，绝不能掉进「新文件」循环被按
+/// `startup_position` 重新定位（offset 被重置成 0 = 重放或漏采）。
+#[test]
+fn a_tracked_file_that_is_not_due_is_skipped_without_losing_its_offset() {
+    let root = temp_dir("family-not-due");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let file = root.join("a.log");
+    fs::write(&file, "a1\n").expect("write");
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root.join("*.log"));
+    cfg.startup_position = StartupPosition::Head;
+    let mut first = FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+    assert_eq!(first.process_once().expect("first").records_processed, 1);
+
+    // 把 next_stat_at 推到很远的未来：这一轮不该去读，也不该被当成新文件重置 offset。
+    let mut state = read_state(&root);
+    assert_eq!(state.files.len(), 1);
+    state.files[0].next_stat_at = Some("2999-01-01T00:00:00Z".to_string());
+    write_json_atomic(&checkpoint_path(&root), &state).expect("seed");
+    fs::write(&file, "a1\na2\n").expect("append");
+
+    let mut second = FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+    let outcome = second.process_once().expect("second");
+    assert_eq!(outcome.records_processed, 0, "未到期不得读取");
+
+    let after = read_state(&root);
+    assert_eq!(after.files.len(), 1, "不得因为跳过而复制出一条新条目");
+    assert_eq!(
+        after.files[0].checkpoint_offset,
+        "a1\n".len() as u64,
+        "offset 不得被当成新文件重置为 0"
+    );
+
+    // 到期（拉回过去）后能续读追加内容。
+    let mut state = read_state(&root);
+    state.files[0].next_stat_at = Some("2000-01-01T00:00:00Z".to_string());
+    write_json_atomic(&checkpoint_path(&root), &state).expect("seed due");
+    let mut third = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    assert_eq!(third.process_once().expect("third").records_processed, 1);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 冷文件到期看了一眼、发现没增长：必须把 `next_stat_at` 推到 ~SLO 之后，
+/// 否则它永远“已到期” → 每 tick 都读一遍，分级调度等于没生效。
+#[test]
+fn a_due_idle_cold_file_is_rescheduled_at_the_slo_then_skipped() {
+    let root = temp_dir("family-cold-reschedule");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let file = root.join("a.log");
+    fs::write(&file, "a1\n").expect("write");
+    let output = output_path(&root);
+
+    let mut cfg = family_config(&root, &root.join("*.log"));
+    cfg.startup_position = StartupPosition::Head;
+    // 第一轮：纳管 + 读完，拿到一份身份 / real_path 都正确的 checkpoint。
+    let mut first = FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+    assert_eq!(first.process_once().expect("first").records_processed, 1);
+
+    // 改成“冷且已到期”（很久没长、offset 已到文件尾）：这一轮应当只看不读，并续期。
+    let mut state = read_state(&root);
+    assert_eq!(state.files.len(), 1);
+    state.files[0].last_growth_at = Some("2000-01-01T00:00:00Z".to_string());
+    state.files[0].last_read_at = Some("2000-01-01T00:00:00Z".to_string());
+    state.files[0].tier = Some("cold".to_string());
+    state.files[0].next_stat_at = None; // 已到期
+    assert_eq!(state.files[0].checkpoint_offset, "a1\n".len() as u64);
+    write_json_atomic(&checkpoint_path(&root), &state).expect("seed cold");
+
+    let before = wist_shared::time::now_ts_ms();
+    let mut second = FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+    assert_eq!(second.process_once().expect("second").records_processed, 0);
+
+    let state = read_state(&root);
+    let entry = &state.files[0];
+    assert_eq!(entry.tier.as_deref(), Some("cold"));
+    let next = crate::telemetry::logs::files::discovery::fileset::parse_rfc3339_ms(
+        entry.next_stat_at.as_deref().expect("next_stat_at"),
+    )
+    .expect("parse next_stat_at");
+    assert!(
+        next >= before && next <= before + 11_000,
+        "冷文件空闲后应把下次 stat 推到 ~SLO 之后（next={next} before={before}）"
+    );
+
+    // 紧接着的下一轮：还没到期，不该再读，也不该改动调度时间。
+    let mut third = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    assert_eq!(third.process_once().expect("third").records_processed, 0);
+    let after = read_state(&root);
+    assert_eq!(
+        after.files[0].next_stat_at, entry.next_stat_at,
+        "未到期不得改动调度时间"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 冷文件「没变化也续期」只对 cool/cold 生效；hot/warm 不该被推后（它们本来就每 tick 看）。
+#[test]
+fn idle_reschedule_only_applies_to_cold_tiers() {
+    let now = "2026-12-03T00:00:00Z";
+
+    let mut hot = tracked("/hot.log", 1, Some(1), false, None);
+    hot.last_growth_at = Some("2026-12-03T00:00:00Z".to_string());
+    assert!(!super::super::idle_reschedule_due(&hot, now), "hot 不续期");
+
+    let mut warm = tracked("/warm.log", 1, Some(1), false, None);
+    warm.last_growth_at = Some("2026-12-02T23:55:00Z".to_string()); // 5 分钟 → warm
+    assert!(
+        !super::super::idle_reschedule_due(&warm, now),
+        "warm 不续期"
+    );
+
+    let mut cool = tracked("/cool.log", 1, Some(1), false, None);
+    cool.last_growth_at = Some("2026-12-02T23:30:00Z".to_string()); // 30 分钟 → cool
+    assert!(super::super::idle_reschedule_due(&cool, now), "cool 要续期");
+
+    // 没有 `last_growth_at`（v1）：用 `last_read_at` 当基准；两天前 → cold。
+    let mut v1 = tracked("/v1.log", 1, Some(1), false, None);
+    v1.last_read_at = Some("2026-12-01T00:00:00Z".to_string());
+    assert!(super::super::idle_reschedule_due(&v1, now));
 }
