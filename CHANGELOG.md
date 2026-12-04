@@ -3,6 +3,37 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [0.51.2-alpha] - 2026-12-04
+
+### 新增（容器镜像身份 + JVM 中间件识别）
+
+- **Linux 容器发现补镜像名**：containerd / CRI 从运行时 annotation 取，docker 回落到
+  `/var/lib/docker/containers/<id>/config.v2.json` 的 `Config.Image`，上报为 `container.image`。
+  没有它，容器里的软件只有 64 位容器 ID，无法成为资产。
+- **容器软件用镜像 tag 作身份**：`docker.io/bitnami/kafka:3.7` → 软件名 `kafka`、版本 `3.7`、
+  source `image_tag`。以前容器锚点一律不解析身份，容器里的 PG / Kafka 在软件清单里不可见。
+- **JVM 中间件识别**：`java` 进程读 `/proc/<pid>/cmdline`，提取主类（`kafka.Kafka`）与
+  `-jar` 的文件名，上报 `process.jvm.main` / `process.jvm.jar`；治理类别匹配同时看这两个值。
+  以前 Kafka / ZooKeeper / Nacos 这类「可执行名是 java」的中间件只能靠端口暴露被发现。
+
+### 修复（文件日志：fd 耗尽导致采集中断）
+
+- **不再在 `nofile` 偏小的机器上撞 `EMFILE`（`No file descriptors available (os error 24)`）**：
+  每拍的工作集上限按进程实际的 `RLIMIT_NOFILE` 收敛（`max_working_set` 与
+  `(nofile - 句柄表/余量) / 输入数 / 2` 取小），并在值变化时打一条 `event=NofileBudget`。
+  CentOS 6 / 容器常见的 `nofile=1024` 下，一拍内同时打开上千个文件会让落 spool 的
+  `open()` 失败；现在峰值被压在预算内，报错会自动消失（吞吐受限，等 nofile 抬高后恢复）。
+- **UpStart job 补 `limit nofile 65536 65536`**：与 systemd 的 `LimitNOFILE` 对齐。
+  RHEL / CentOS 6 的 upstart 0.6.5 默认只给 1024，大目录采集会在峰值时失败。
+- **升级自动迁移存量服务定义**：`wist-upgrader --apply` 在换件后、重启前把已安装定义的
+  nofile 抬到 65536（只升不降、幂等、失败不影响升级成败）。
+  - UpStart 0.6.5 必须在 job **停止**时 `reload-configuration`，再 `start` 才生效
+    （运行中 `reload` + `restart` 仍是旧值，已按 `stop → reload → start` 实现并带失败回滚）；
+  - systemd 写 `wist-agentd.service.d/nofile.conf` drop-in，不改 unit 本体。
+  - 迁移只改 `service install` 生成的 job（带生成标记），手改 / 配置管理接管的文件不动；
+    结果写进升级记录（`definition=updated|already|not_ours|failed`）。
+  - 迁移由**升级器**执行：本次升级负责装上新升级器，存量定义要到**下一次升级**才会被改写。
+
 ## [0.51.1-alpha] - 2026-12-03
 
 ### 修复（日志发现：新文件几小时上不来）

@@ -82,6 +82,9 @@ struct ProcessFacts {
     executable: Option<String>,
     unit: Option<String>,
     container: Option<String>,
+    /// JVM 主类 / jar 名：中间件用 java 跑时，可执行名本身没有语义。
+    jvm_main: Option<String>,
+    jvm_jar: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -89,6 +92,10 @@ struct Unit {
     anchor_kind: &'static str,
     anchor_value: String,
     executables: BTreeSet<String>,
+    /// JVM 应用身份（主类 / jar 名，已小写）：用于治理类别匹配。
+    jvm_candidates: BTreeSet<String>,
+    /// 容器镜像引用（只在 `anchor_kind == container` 时有值）。
+    image: Option<String>,
     listeners: Vec<SoftwareListener>,
 }
 
@@ -131,6 +138,27 @@ fn anchor_of(facts: &ProcessFacts) -> Option<(&'static str, String)> {
 }
 
 fn collect_units(snapshot: &DiscoverySnapshot) -> Vec<Unit> {
+    // 容器镜像只在容器资源上：先把 `container.id → image` 收起来，
+    // 后面给同一个锚点的 unit 补上（进程只带 container.id，不带 image）。
+    let mut container_images: BTreeMap<String, String> = BTreeMap::new();
+    for resource in &snapshot.resources {
+        if resource.kind != "container" {
+            continue;
+        }
+        let Some(id) = attr(resource, "container.id")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        if let Some(image) = attr(resource, "container.image")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            container_images.insert(id.to_string(), image.to_string());
+        }
+    }
+
     let mut processes: BTreeMap<u32, ProcessFacts> = BTreeMap::new();
     for resource in &snapshot.resources {
         if resource.kind != "process" {
@@ -146,6 +174,8 @@ fn collect_units(snapshot: &DiscoverySnapshot) -> Vec<Unit> {
                 executable: attr(resource, "process.executable.name").map(str::to_string),
                 unit: attr(resource, "service.unit").map(str::to_string),
                 container: attr(resource, "container.id").map(str::to_string),
+                jvm_main: attr(resource, "process.jvm.main").map(str::to_string),
+                jvm_jar: attr(resource, "process.jvm.jar").map(str::to_string),
             },
         );
     }
@@ -167,6 +197,14 @@ fn collect_units(snapshot: &DiscoverySnapshot) -> Vec<Unit> {
             .filter(|v| !v.is_empty())
         {
             entry.executables.insert(exe.to_string());
+        }
+        for value in [facts.jvm_main.as_deref(), facts.jvm_jar.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            entry.jvm_candidates.insert(value.to_lowercase());
         }
     }
 
@@ -223,7 +261,13 @@ fn collect_units(snapshot: &DiscoverySnapshot) -> Vec<Unit> {
         }
     }
 
-    units.into_values().collect()
+    let mut units: Vec<Unit> = units.into_values().collect();
+    for unit in &mut units {
+        if unit.anchor_kind == ANCHOR_CONTAINER {
+            unit.image = container_images.get(&unit.anchor_value).cloned();
+        }
+    }
+    units
 }
 
 fn render(
@@ -258,6 +302,8 @@ fn render(
         }
 
         let source = match (&package, unit.anchor_kind) {
+            // 容器里没有宿主包记录：镜像 tag 是它的声称值。
+            (Some(_), ANCHOR_CONTAINER) => "image_tag",
             // `.app` 的版本是 bundle 自己声明的（Info.plist），不是包管理器反查的。
             (Some(_), ANCHOR_APP_BUNDLE) => "probe",
             (Some(_), _) => "path_package",
@@ -294,14 +340,40 @@ fn render(
     rows
 }
 
+/// 从镜像引用取 (包名, 版本)：`docker.io/bitnami/kafka:3.7` → (`kafka`, `3.7`)。
+///
+/// 容器里没有宿主包记录，镜像 tag 就是它的声称值。只取最后一段仓库名：
+/// `bitnami/` 这类命名空间不带进软件名，否则同一个 postgres 换个来源就变成两个软件。
+fn image_identity(image: Option<&str>) -> Option<(String, String)> {
+    let image = image?.trim();
+    if image.is_empty() {
+        return None;
+    }
+    // 去掉 digest：`repo@sha256:...`。
+    let without_digest = image.split('@').next().unwrap_or(image);
+    let last_slash = without_digest.rfind('/');
+    let (repo, tag) = match without_digest.rfind(':') {
+        // 冒号在最后一个 `/` 之前是 registry 端口（`registry:5000/repo`），不是 tag。
+        Some(index) if last_slash.is_none_or(|slash| index > slash) => {
+            (&without_digest[..index], &without_digest[index + 1..])
+        }
+        _ => (without_digest, ""),
+    };
+    let name = repo.rsplit('/').next().unwrap_or(repo).trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), tag.to_string()))
+}
+
 fn primary_package(
     unit: &Unit,
     resolve: &dyn Fn(&str) -> Option<(String, String)>,
     memo: &mut HashMap<String, Option<(String, String)>>,
 ) -> Option<(String, String)> {
-    // 容器里的文件与宿主包库不是一回事：本期不猜，交给后续的镜像身份。
+    // 容器里的文件与宿主包库不是一回事：用镜像 tag 作为它的声称值。
     if unit.anchor_kind == ANCHOR_CONTAINER {
-        return None;
+        return image_identity(unit.image.as_deref());
     }
     // `.app` 的包名/版本在 bundle 自己身上（Info.plist），不在宿主包库里。
     if unit.anchor_kind == ANCHOR_APP_BUNDLE {
@@ -394,6 +466,8 @@ fn classify(unit: &Unit, package: Option<&str>) -> Option<&'static str> {
     if let Some(package) = package {
         candidates.push(package.to_lowercase());
     }
+    // JVM 应用的真正身份在主类 / jar 名里（`kafka.Kafka`、`kafka_2.13.jar`）。
+    candidates.extend(unit.jvm_candidates.iter().cloned());
     RULES.iter().find_map(|rule| {
         rule.patterns
             .iter()
@@ -765,6 +839,94 @@ mod tests {
         assert!(row.roles.contains(&"middleware".to_string()));
         assert!(row.reasons.contains(&"listener".to_string()));
         assert!(row.reasons.contains(&"governance_class".to_string()));
+    }
+
+    #[test]
+    fn a_jvm_kafka_process_is_recognized_by_its_main_class() {
+        // 可执行名是 java，唯一有语义的身份是主类；没有这条规则，Kafka 永远不会被归类。
+        let snapshot = make_snapshot(vec![
+            resource(
+                "process",
+                &[
+                    ("process.pid", "200"),
+                    ("process.executable.name", "/usr/bin/java"),
+                    ("process.jvm.main", "kafka.Kafka"),
+                ],
+            ),
+            resource(
+                "service_endpoint",
+                &[
+                    ("process.pid", "200"),
+                    ("endpoint.protocol", "tcp"),
+                    ("endpoint.bind.ip", "0.0.0.0"),
+                    ("endpoint.bind.port", "9092"),
+                ],
+            ),
+        ]);
+        let rows = build_with(&snapshot, &|_| None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].anchor_kind, ANCHOR_ARGV0);
+        assert_eq!(rows[0].anchor_value, "/usr/bin/java");
+        assert!(
+            rows[0].roles.contains(&"middleware".to_string()),
+            "roles={:?}",
+            rows[0].roles
+        );
+        assert!(rows[0].roles.contains(&"exposed_service".to_string()));
+    }
+
+    #[test]
+    fn container_software_takes_its_identity_from_the_image() {
+        // 容器里的 Kafka：宿主包库没有它，镜像 tag 是唯一身份。
+        let snapshot = make_snapshot(vec![
+            resource(
+                "container",
+                &[
+                    ("container.id", "c1"),
+                    ("container.name", "kafka"),
+                    ("container.image", "docker.io/bitnami/kafka:3.7"),
+                ],
+            ),
+            resource(
+                "process",
+                &[
+                    ("process.pid", "300"),
+                    ("process.executable.name", "/opt/bitnami/java/bin/java"),
+                    ("container.id", "c1"),
+                    ("process.jvm.main", "kafka.Kafka"),
+                ],
+            ),
+        ]);
+        let rows = build_with(&snapshot, &|_| None);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.anchor_kind, ANCHOR_CONTAINER);
+        assert_eq!(row.package_name, "kafka");
+        assert_eq!(row.version, "3.7");
+        assert_eq!(row.source, "image_tag");
+        assert!(row.roles.contains(&"middleware".to_string()));
+    }
+
+    #[test]
+    fn image_identity_strips_registry_tag_and_namespace() {
+        assert_eq!(
+            super::image_identity(Some("postgres:16.16")),
+            Some(("postgres".to_string(), "16.16".to_string()))
+        );
+        assert_eq!(
+            super::image_identity(Some("docker.io/bitnami/kafka:3.7")),
+            Some(("kafka".to_string(), "3.7".to_string()))
+        );
+        // registry 端口不是 tag；没有 tag 就留空。
+        assert_eq!(
+            super::image_identity(Some("registry.local:5000/team/app")),
+            Some(("app".to_string(), String::new()))
+        );
+        assert_eq!(
+            super::image_identity(Some("repo@sha256:abc")),
+            Some(("repo".to_string(), String::new()))
+        );
+        assert_eq!(super::image_identity(None), None);
     }
 
     #[test]

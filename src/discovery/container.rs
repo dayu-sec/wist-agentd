@@ -71,6 +71,9 @@ impl DiscoveryProbe for ContainerDiscoveryProbe {
             let mut attributes = BTreeMap::new();
             attributes.insert("container.id".to_string(), container.container_id.clone());
             attributes.insert("container.name".to_string(), container.name.clone());
+            if let Some(image) = &container.image {
+                attributes.insert("container.image".to_string(), image.clone());
+            }
             attributes.insert(
                 "container.runtime".to_string(),
                 container.runtime.to_string(),
@@ -237,6 +240,11 @@ struct ContainerRuntimeRoot {
 struct ObservedContainer {
     container_id: String,
     name: String,
+    /// 镜像引用（`postgres:16.16` / `bitnami/kafka:3.7`）。
+    ///
+    /// 容器里的软件没有宿主包记录，镜像名是它唯一的稳定身份来源；
+    /// 拿不到就留空（不拿容器名猜）。
+    image: Option<String>,
     runtime: &'static str,
     runtime_namespace: Option<String>,
     pid: Option<u32>,
@@ -378,6 +386,7 @@ fn read_runtime_root(root: &ContainerRuntimeRoot) -> io::Result<Vec<ObservedCont
         containers.push(ObservedContainer {
             name: discover_container_name(runtime_spec.as_ref(), &container_id)
                 .unwrap_or_else(|| container_id.to_string()),
+            image: discover_container_image(runtime_spec.as_ref(), root.runtime, &container_id),
             container_id,
             runtime: root.runtime,
             runtime_namespace: root.runtime_namespace.map(str::to_string),
@@ -429,6 +438,61 @@ fn discover_annotation(runtime_spec: Option<&OciRuntimeSpec>, key: &str) -> Opti
         .filter(|value| !value.trim().is_empty())
 }
 
+/// 容器镜像引用：containerd / CRI 写在 annotations，docker 写在宿主的容器配置里。
+///
+/// 优先 annotations：那是运行时自己写的，不依赖 `/var/lib/docker` 的布局；
+/// docker 的 runc 目录里没有镜像名，只能回落到 `config.v2.json` 的 `Config.Image`。
+fn discover_container_image(
+    runtime_spec: Option<&OciRuntimeSpec>,
+    runtime: &str,
+    container_id: &str,
+) -> Option<String> {
+    let from_annotations = runtime_spec
+        .and_then(|spec| {
+            [
+                "io.kubernetes.cri.image-name",
+                "io.containerd.image.name",
+                "org.opencontainers.image.ref.name",
+            ]
+            .into_iter()
+            .find_map(|key| spec.annotations.get(key).cloned())
+        })
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if from_annotations.is_some() {
+        return from_annotations;
+    }
+    if runtime == "docker" {
+        return docker_container_image(container_id);
+    }
+    None
+}
+
+fn docker_container_image(container_id: &str) -> Option<String> {
+    let path = PathBuf::from("/var/lib/docker/containers")
+        .join(container_id)
+        .join("config.v2.json");
+    let text = fs::read_to_string(path).ok()?;
+    let parsed: DockerContainerConfig = serde_json::from_str(&text).ok()?;
+    parsed
+        .config
+        .and_then(|config| config.image)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+#[derive(Debug, Deserialize)]
+struct DockerContainerConfig {
+    #[serde(default, rename = "Config")]
+    config: Option<DockerContainerConfigInner>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DockerContainerConfigInner {
+    #[serde(default, rename = "Image")]
+    image: Option<String>,
+}
+
 fn discover_container_pid(task_dir: &std::path::Path) -> Option<u32> {
     let init_pid_path = task_dir.join("init.pid");
     let pid_text = fs::read_to_string(init_pid_path).ok()?;
@@ -457,7 +521,38 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{ContainerRuntimeRoot, discover_containers_in_roots};
+    use super::{
+        ContainerRuntimeRoot, OciRuntimeSpec, discover_container_image,
+        discover_containers_in_roots,
+    };
+
+    #[test]
+    fn container_image_comes_from_the_runtime_annotations() {
+        let spec = OciRuntimeSpec {
+            linux: None,
+            annotations: std::collections::BTreeMap::from([(
+                "io.containerd.image.name".to_string(),
+                "docker.io/library/postgres:16.16".to_string(),
+            )]),
+        };
+        assert_eq!(
+            discover_container_image(Some(&spec), "containerd", "abc"),
+            Some("docker.io/library/postgres:16.16".to_string())
+        );
+    }
+
+    #[test]
+    fn container_without_an_image_annotation_reports_none() {
+        let spec = OciRuntimeSpec {
+            linux: None,
+            annotations: std::collections::BTreeMap::new(),
+        };
+        // 非 docker 运行时没有回退路径：拿不到就留空，不猜。
+        assert_eq!(
+            discover_container_image(Some(&spec), "containerd", "abc"),
+            None
+        );
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let suffix = SystemTime::now()

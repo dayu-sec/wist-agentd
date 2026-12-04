@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config_runtime::SYSTEM_LOG_DIR;
 use crate::error::AgentdResult;
-use crate::service::{SERVICE_NAME, ServiceSpec, shell_quote};
+use crate::service::{SERVICE_NAME, SERVICE_NOFILE_LIMIT, ServiceSpec, shell_quote};
 
 const SYSTEM_INIT_DIR: &str = "/etc/init";
 
@@ -83,6 +83,12 @@ pub fn job_text(spec: &ServiceSpec, log_dir_override: Option<&Path>) -> String {
          respawn limit unlimited\n\
          post-stop exec sleep 5\n",
     );
+    text.push('\n');
+    // 与 systemd 的 `LimitNOFILE` 对齐：采集器要同时持有工作集里的文件句柄，
+    // 默认 1024 会让一拍内的峰值直接撞上 `EMFILE`。
+    text.push_str(&format!(
+        "limit nofile {SERVICE_NOFILE_LIMIT} {SERVICE_NOFILE_LIMIT}\n"
+    ));
     text.push('\n');
     text.push_str("# stdout/stderr 在下面显式重定向，不再往 /dev/console 刷。\n");
     text.push_str("console none\n");

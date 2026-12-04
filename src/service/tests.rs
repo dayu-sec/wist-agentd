@@ -190,6 +190,10 @@ fn upstart_job_respawns_without_giving_up_and_logs_to_files() {
     assert!(text.contains("post-stop exec sleep 5"));
     // `exec` 让 job 主进程就是 agentd，stdout/stderr 显式落盘（不再刷 /dev/console）。
     assert!(text.contains("console none"));
+    // 文件句柄预算：与 systemd 的 `LimitNOFILE` 同一个值。
+    assert!(text.contains(&format!(
+        "limit nofile {SERVICE_NOFILE_LIMIT} {SERVICE_NOFILE_LIMIT}"
+    )));
     assert!(text.contains(&format!(
         "exec {} --config-dir {} >> {} 2>> {}",
         spec.bin.display(),
@@ -207,6 +211,62 @@ fn upstart_job_respawns_without_giving_up_and_logs_to_files() {
     // RHEL 6 的 upstart 0.6.5 不认这两个 stanza（会丢掉整份 job）：不能渲染。
     assert!(!text.contains("kill signal"));
     assert!(!text.contains("kill timeout"));
+}
+
+/// 升级时的 nofile 迁移：只升不降、幂等，重复执行不应反复改文件。
+#[test]
+fn with_nofile_limit_adds_the_stanza_after_respawn() {
+    let job = "start on runlevel [2345]\nrespawn limit unlimited\npost-stop exec sleep 5\n\nscript\n  exec a\nend script\n";
+    let out = with_nofile_limit(job, SERVICE_NOFILE_LIMIT).expect("needs migration");
+    assert!(out.contains(&format!(
+        "respawn limit unlimited\nlimit nofile {SERVICE_NOFILE_LIMIT} {SERVICE_NOFILE_LIMIT}\n"
+    )));
+    assert!(out.ends_with("end script\n"), "尾换行要保持");
+}
+
+#[test]
+fn with_nofile_limit_is_idempotent_once_applied() {
+    let job = format!(
+        "respawn limit unlimited\nlimit nofile {SERVICE_NOFILE_LIMIT} {SERVICE_NOFILE_LIMIT}\nscript\n  exec a\nend script\n"
+    );
+    assert_eq!(
+        with_nofile_limit(&job, SERVICE_NOFILE_LIMIT),
+        None,
+        "已经是目标值就不该再写盘"
+    );
+}
+
+#[test]
+fn with_nofile_limit_raises_but_never_lowers() {
+    let low = "respawn limit unlimited\nlimit nofile 1024 1024\n";
+    let out = with_nofile_limit(low, SERVICE_NOFILE_LIMIT).expect("raise");
+    assert!(out.contains(&format!(
+        "limit nofile {SERVICE_NOFILE_LIMIT} {SERVICE_NOFILE_LIMIT}"
+    )));
+    assert!(!out.contains("limit nofile 1024"));
+
+    let high = "respawn limit unlimited\nlimit nofile 131072 131072\n";
+    assert_eq!(
+        with_nofile_limit(high, SERVICE_NOFILE_LIMIT),
+        None,
+        "运营方主动调高的值不能被降回来"
+    );
+}
+
+#[test]
+fn with_nofile_limit_falls_back_to_before_the_script_block() {
+    let job = "start on runlevel [2345]\nscript\n  exec a\nend script\n";
+    let out = with_nofile_limit(job, SERVICE_NOFILE_LIMIT).expect("insert");
+    assert!(out.contains(&format!(
+        "start on runlevel [2345]\nlimit nofile {SERVICE_NOFILE_LIMIT} {SERVICE_NOFILE_LIMIT}\nscript\n"
+    )));
+}
+
+#[test]
+fn with_nofile_limit_collapses_duplicate_stanzas() {
+    let job = "limit nofile 1024 1024\nlimit nofile 2048 2048\n";
+    let out = with_nofile_limit(job, SERVICE_NOFILE_LIMIT).expect("update");
+    assert_eq!(out.matches("limit nofile").count(), 1, "{out}");
 }
 
 #[test]

@@ -31,6 +31,13 @@ pub mod upstart;
 
 /// 服务实例名（systemd unit 名 / upstart job 名 / 进程显示名）。
 pub const SERVICE_NAME: &str = "wist-agentd";
+/// 服务定义里固化的 nofile 上限（systemd `LimitNOFILE` / upstart `limit nofile`）。
+///
+/// 采集器一拍内的工作集上限是 `max_working_set`（默认 2048），跨 tick 还要保留最多
+/// 512 个句柄（[`crate::telemetry::logs::files::file_handles::DEFAULT_MAX_OPEN_HANDLES`]），
+/// 再算上 socket / spool / WAL，峰值在 3k 量级。65536 给到约 20x 余量，同时远低于
+/// Linux 默认的 `fs.nr_open`（1048576），不会因为 `ulimit` 设不上去而启动失败。
+pub const SERVICE_NOFILE_LIMIT: u64 = 65536;
 /// macOS launchd label（反向域名，全机唯一）。
 pub const LAUNCHD_LABEL: &str = "com.dayu-sec.wist-agentd";
 /// 可选的环境变量文件（systemd `EnvironmentFile`），只放长期环境变量；
@@ -325,6 +332,254 @@ pub fn install(
         exec_bin_present: spec.exec_bin().is_file(),
         log_dir: layout.log_dir.clone(),
     })
+}
+
+/// 升级时对已安装服务定义做 nofile 迁移的结果。
+///
+/// 只用于**记录**（升级记录里的 `definition=...`），失败不影响升级成败：定义写不进去
+/// 时二进制照样换、服务照样重启，只是这台机器的 nofile 仍是旧值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NofileOutcome {
+    /// 这台机器没有我们安装的服务定义（未托管 / 已卸载 / 平台不支持）。
+    NotManaged,
+    /// 定义存在，但不是 `service install` 生成的（手改 / 配置管理接管）：不动它。
+    NotOurs,
+    /// 已经不低于目标值。
+    Already,
+    /// 本次写入成功。
+    Updated { path: PathBuf },
+    /// 尝试了但失败（已尽力恢复原状）。
+    Failed { detail: String },
+}
+
+impl std::fmt::Display for NofileOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotManaged => f.write_str("not_managed"),
+            Self::NotOurs => f.write_str("not_ours"),
+            Self::Already => f.write_str("already"),
+            Self::Updated { path } => write!(f, "updated:{}", path.display()),
+            Self::Failed { detail } => write!(f, "failed:{detail}"),
+        }
+    }
+}
+
+/// 把已安装服务定义的 nofile 抬到 `target`：**只升不降、幂等、失败不致命**。
+///
+/// 为什么在升级里做而不是只改模板：升级只换二进制、不重写服务定义，存量机器的
+/// `/etc/init/wist-agentd.conf` 会一直缺 `limit nofile`。这里按平台分别处理：
+///   * systemd：写一个 drop-in（不改 unit 本体，blast radius 最小），随后由调用方的
+///     `systemctl restart` 生效；
+///   * upstart：在**我们自己生成的** job 里补/改那一行，并且**自己完成**
+///     `stop → reload → start`（原因见 [`ensure_upstart_nofile`]）；
+///   * launchd：没有等价项，跳过。
+pub fn ensure_nofile_limit(target: u64) -> NofileOutcome {
+    let Some(platform) = ServicePlatform::current() else {
+        return NofileOutcome::NotManaged;
+    };
+    let Ok(layout) = ServiceLayout::resolve(platform) else {
+        return NofileOutcome::NotManaged;
+    };
+    if !layout.definition_path.is_file() {
+        return NofileOutcome::NotManaged;
+    }
+    match platform {
+        ServicePlatform::Systemd => ensure_systemd_nofile(&layout.definition_path, target),
+        ServicePlatform::Upstart => ensure_upstart_nofile(&layout.definition_path, target),
+        // launchd 没有 rlimit 等价项；macOS 的默认 nofile 已经远高于采集所需。
+        ServicePlatform::Launchd => NofileOutcome::NotManaged,
+    }
+}
+
+/// `service install` 生成的定义带这一行；没有它就不是我们的文件（手改 / CM 接管）。
+pub(crate) const UPSTART_GENERATED_MARKER: &str = "由 `wist-agentd service install` 生成";
+
+fn ensure_systemd_nofile(definition_path: &Path, target: u64) -> NofileOutcome {
+    let Some(file_name) = definition_path.file_name().and_then(|name| name.to_str()) else {
+        return NofileOutcome::Failed {
+            detail: format!("{} has no file name", definition_path.display()),
+        };
+    };
+    let dropin_dir = definition_path.with_file_name(format!("{file_name}.d"));
+    let dropin = dropin_dir.join("nofile.conf");
+    let content = format!("[Service]\nLimitNOFILE={target}\n");
+
+    if dropin.is_file() && fs::read_to_string(&dropin).is_ok_and(|text| text == content) {
+        return NofileOutcome::Already;
+    }
+    if let Err(err) = fs::create_dir_all(&dropin_dir) {
+        return NofileOutcome::Failed {
+            detail: format!("create {}: {err}", dropin_dir.display()),
+        };
+    }
+    if dropin.is_file() {
+        let backup = dropin.with_extension("conf.bak");
+        if let Err(err) = fs::copy(&dropin, &backup) {
+            return NofileOutcome::Failed {
+                detail: format!("backup {}: {err}", dropin.display()),
+            };
+        }
+    }
+    let body = content.strip_suffix('\n').unwrap_or(&content);
+    if let Err(err) = write_bytes_atomic(&dropin, body.as_bytes()) {
+        return NofileOutcome::Failed {
+            detail: format!("write {}: {err}", dropin.display()),
+        };
+    }
+    match run_service_command("systemctl", &["daemon-reload"]) {
+        Ok(()) => NofileOutcome::Updated { path: dropin },
+        Err(detail) => NofileOutcome::Failed { detail },
+    }
+}
+
+fn ensure_upstart_nofile(definition_path: &Path, target: u64) -> NofileOutcome {
+    let original = match fs::read_to_string(definition_path) {
+        Ok(text) => text,
+        Err(err) => {
+            return NofileOutcome::Failed {
+                detail: format!("read {}: {err}", definition_path.display()),
+            };
+        }
+    };
+    if !original.contains(UPSTART_GENERATED_MARKER) {
+        return NofileOutcome::NotOurs;
+    }
+    let Some(updated) = with_nofile_limit(&original, target) else {
+        return NofileOutcome::Already;
+    };
+    let backup = definition_path.with_extension("conf.bak-nofile");
+    if let Err(err) = fs::copy(definition_path, &backup) {
+        return NofileOutcome::Failed {
+            detail: format!("backup {}: {err}", definition_path.display()),
+        };
+    }
+    let body = updated.strip_suffix('\n').unwrap_or(&updated);
+    if let Err(err) = write_bytes_atomic(definition_path, body.as_bytes()) {
+        return NofileOutcome::Failed {
+            detail: format!("write {}: {err}", definition_path.display()),
+        };
+    }
+    // 先停：0.6.5 只有在 job **不处于运行中**时 reload 才会被下一次 start 采用。
+    let _ = run_service_command("initctl", &["stop", SERVICE_NAME]);
+    if let Err(detail) = reload_and_verify_upstart() {
+        restore_upstart(definition_path, &backup);
+        return NofileOutcome::Failed { detail };
+    }
+    // Upstart 0.6.5（RHEL 6 / CentOS 6）的**实测行为**：job 处于运行中时，
+    // `reload-configuration` 之后的 `initctl restart` 不会拿到新定义（limits 仍是旧值）；
+    // 必须 `stop → reload → start`。所以迁移要自己完成这次启动——调用方的 `restart`
+    // 步骤随后还会再重启一次，属于幂等的额外开销。
+    if let Err(detail) = run_service_command("initctl", &["start", SERVICE_NAME]) {
+        restore_upstart(definition_path, &backup);
+        return NofileOutcome::Failed { detail };
+    }
+    NofileOutcome::Updated {
+        path: definition_path.to_path_buf(),
+    }
+}
+
+/// 定义写坏 / 重启失败时恢复原状：把备份放回、reload、把 job 拉起来。
+///
+/// 宁可这一次不修，也不能把一个起不来的 job 留在盘上。
+fn restore_upstart(definition_path: &Path, backup: &Path) {
+    let _ = fs::copy(backup, definition_path);
+    let _ = run_service_command("initctl", &["reload-configuration"]);
+    let _ = run_service_command("initctl", &["start", SERVICE_NAME]);
+}
+
+fn reload_and_verify_upstart() -> Result<(), String> {
+    run_service_command("initctl", &["reload-configuration"])?;
+    // 解析失败时 upstart 可能「reload 成功、job 没了」；用 status 作为最终判据。
+    run_service_command("initctl", &["status", SERVICE_NAME])
+}
+
+fn run_service_command(program: &str, args: &[&str]) -> Result<(), String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|err| format!("run {program}: {err}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr)
+        .trim()
+        .replace('\n', " ");
+    if stderr.is_empty() {
+        Err(format!(
+            "{program} {} exited with {}",
+            args.join(" "),
+            output.status
+        ))
+    } else {
+        Err(format!("{program} {} failed: {stderr}", args.join(" ")))
+    }
+}
+
+/// 纯文本变换：`Some(new)` = 需要写盘，`None` = 已经满足。
+///
+/// 规则（只升不降、幂等）：
+///   * 已有 `limit nofile <soft> <hard>`：任一低于目标 → 替换成目标值；重复行折叠成一条；
+///   * 都不低于目标 → 不动（运营方主动调得更高时绝不降回来）；
+///   * 没有：插在 `respawn limit unlimited` 之后；没有它则插在 `script` 之前；再没有就追加。
+pub(crate) fn with_nofile_limit(text: &str, target: u64) -> Option<String> {
+    let desired = format!("limit nofile {target} {target}");
+    let had_trailing_newline = text.ends_with('\n');
+    let mut found = false;
+    let mut changed = false;
+    let mut out: Vec<String> = Vec::new();
+
+    for line in text.lines() {
+        let Some((soft, hard)) = parse_nofile_limit(line) else {
+            out.push(line.to_string());
+            continue;
+        };
+        if !found {
+            found = true;
+            if soft >= target && hard >= target {
+                out.push(line.to_string());
+            } else {
+                out.push(desired.clone());
+                changed = true;
+            }
+        } else {
+            // 两行 `limit nofile` 的语义不确定：只保留第一条。
+            changed = true;
+        }
+    }
+
+    if !found {
+        let insert_at = if let Some(index) = out
+            .iter()
+            .position(|line| line.trim() == "respawn limit unlimited")
+        {
+            index + 1
+        } else if let Some(index) = out.iter().position(|line| line.trim() == "script") {
+            index
+        } else {
+            out.len()
+        };
+        out.insert(insert_at, desired);
+        changed = true;
+    }
+
+    if !changed {
+        return None;
+    }
+    let mut joined = out.join("\n");
+    if had_trailing_newline {
+        joined.push('\n');
+    }
+    Some(joined)
+}
+
+fn parse_nofile_limit(line: &str) -> Option<(u64, u64)> {
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "limit" || parts.next()? != "nofile" {
+        return None;
+    }
+    let soft = parts.next()?.parse().ok()?;
+    let hard = parts.next()?.parse().ok()?;
+    Some((soft, hard))
 }
 
 /// 删除服务定义（不做任何服务管理器调用），返回是否真的删掉了文件。

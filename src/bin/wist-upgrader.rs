@@ -13,7 +13,8 @@ use std::time::Duration;
 use wist_agentd::config::agent_config::AgentConfig;
 use wist_agentd::config_runtime;
 use wist_agentd::upgrade::{
-    DEFAULT_READY_WAIT, RestartPlan, UpgradeOptions, UpgradeRequest, apply, default_restart_plan,
+    DEFAULT_READY_WAIT, RestartPlan, ServiceDefinitionPlan, UpgradeOptions, UpgradeRequest, apply,
+    default_restart_plan,
 };
 
 const USAGE: &str = "\
@@ -154,6 +155,12 @@ async fn execute(args: Args) -> Result<(), String> {
             RestartPlan::None
         } else {
             default_restart_plan()
+        },
+        // 演练不动服务定义；真升级在重启前把 nofile 抬到目标（失败不致命）。
+        service_definition: if args.dry_run {
+            ServiceDefinitionPlan::None
+        } else {
+            ServiceDefinitionPlan::Nofile(wist_agentd::service::SERVICE_NOFILE_LIMIT)
         },
     };
 

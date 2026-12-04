@@ -21,8 +21,8 @@ use wist_agentd::config::agent_config::{
     AgentConfig, AgentSection, ControlPlaneSection, PathsSection,
 };
 use wist_agentd::upgrade::{
-    AGENTD_BIN_NAME, EXEC_BIN_NAME, RestartPlan, UPGRADE_HEARTBEAT_FILE, UPGRADE_RECORD_FILE,
-    UPGRADER_BIN_NAME, UpgradeOptions, UpgradeRecord, UpgradeRequest, apply,
+    AGENTD_BIN_NAME, EXEC_BIN_NAME, RestartPlan, ServiceDefinitionPlan, UPGRADE_HEARTBEAT_FILE,
+    UPGRADE_RECORD_FILE, UPGRADER_BIN_NAME, UpgradeOptions, UpgradeRecord, UpgradeRequest, apply,
 };
 use wist_contracts::agent_state::{AgentRuntimeState, RuntimeMode};
 use wist_shared::fs::{read_json, write_json_atomic};
@@ -206,6 +206,8 @@ impl Sandbox {
             dry_run: false,
             ready_wait,
             restart,
+            // 沙箱不碰本机的 `/etc/init` / `/etc/systemd`。
+            service_definition: ServiceDefinitionPlan::None,
         };
         apply(&config, &request, &options).await
     }
@@ -514,6 +516,7 @@ async fn the_record_persists_its_step_while_the_upgrade_is_in_flight() {
         dry_run: false,
         ready_wait: Duration::from_secs(5),
         restart: sandbox.restart_stub("noop", TO),
+        service_definition: ServiceDefinitionPlan::None,
     };
     let handle = tokio::spawn(async move { apply(&config, &request, &options).await });
 

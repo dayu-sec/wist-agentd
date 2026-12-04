@@ -144,6 +144,21 @@ pub struct UpgradeOptions {
     pub dry_run: bool,
     pub ready_wait: Duration,
     pub restart: RestartPlan,
+    /// 换件之后、重启之前对**已安装服务定义**做的事。
+    ///
+    /// 默认 `None`：单元测试 / 演练不应该碰本机的 `/etc/init` 或 `/etc/systemd`。
+    /// 生产路径（`wist-upgrader --apply`）显式要求 `Nofile(SERVICE_NOFILE_LIMIT)`。
+    pub service_definition: ServiceDefinitionPlan,
+}
+
+/// 换件后对服务定义的处理方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceDefinitionPlan {
+    /// 不碰服务定义。
+    #[default]
+    None,
+    /// 把已安装定义里的 nofile 抬到目标（只升不降；失败不影响升级成败）。
+    Nofile(u64),
 }
 
 impl Default for UpgradeOptions {
@@ -152,6 +167,7 @@ impl Default for UpgradeOptions {
             dry_run: true,
             ready_wait: DEFAULT_READY_WAIT,
             restart: RestartPlan::None,
+            service_definition: ServiceDefinitionPlan::None,
         }
     }
 }
@@ -1384,7 +1400,12 @@ pub async fn apply(
     spawn_heartbeat(state_dir.clone());
     let mut record = UpgradeRecord::new(request);
     match apply_inner(config, request, options, &state_dir, &mut record).await {
-        Ok(()) => record.finish("succeeded", ""),
+        Ok(()) => {
+            // 成功路径也要保留 `detail`：`service_definition` 非致命步的结论
+            // （`definition=updated|already|not_ours|failed`）要能被控制面看到。
+            let detail = std::mem::take(&mut record.detail);
+            record.finish("succeeded", detail);
+        }
         Err(err) => {
             // 回滚过的结果与「纯失败」必须分开：前者机器已经回到原样，后者可能停在中间态。
             let status = if record.status == "rolled_back" {
@@ -1456,6 +1477,19 @@ async fn apply_inner(
     let backups = install_binaries(&staged, &bin_dir, &request.current_version, options.dry_run)?;
     if options.dry_run {
         return Ok(());
+    }
+
+    // 服务定义的 nofile 迁移：**非致命**。写失败不回滚二进制 —— 否则刚装上的新
+    // `wist-upgrader` 会被一起换回旧版，下次升级又跑旧逻辑，这个修复永远落不了地。
+    // 必须放在 `restart` 之前：upstart 要先 `initctl reload-configuration` 才会读到新定义。
+    if let ServiceDefinitionPlan::Nofile(target) = options.service_definition {
+        record.step("service_definition");
+        let _ = store_record(state_dir, record);
+        let outcome = crate::service::ensure_nofile_limit(target);
+        if !record.detail.is_empty() {
+            record.detail.push_str("; ");
+        }
+        record.detail.push_str(&format!("definition={outcome}"));
     }
 
     record.step("restart");

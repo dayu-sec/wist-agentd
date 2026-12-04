@@ -25,10 +25,10 @@ use crate::telemetry::warp_parse::{
 mod support;
 
 use support::{
-    build_file_input_config, capacity_failure, catchup_stall_failure, headless_lines_failure,
-    invalid_output_failure, missing_input_failure, noise_dropped_failure, processing_failure,
-    replay_spool_only, selection_filtered_failure, spool_paused_reason, truncated_failure,
-    unsupported_target, uplink_failure, withheld_failure,
+    build_file_input_config_with_cap, capacity_failure, catchup_stall_failure,
+    effective_max_files_for, headless_lines_failure, invalid_output_failure, missing_input_failure,
+    noise_dropped_failure, processing_failure, replay_spool_only, selection_filtered_failure,
+    spool_paused_reason, truncated_failure, unsupported_target, uplink_failure, withheld_failure,
 };
 
 // 生效输出解析要给主循环用（它在短路前算），所以在同一层再导出一次；
@@ -316,6 +316,10 @@ pub(super) async fn process_telemetry_inputs(
     // 本 tick 用过哪些句柄、哪些没人用了：用完就把没人用的关掉（撤活 / 文件消失之后
     // 不该继续占 fd）。起点在此、终点在本函数末尾 —— 拍内多条输入共用同一份。
     let inputs = work.log_inputs();
+    // 本拍的工作集上限：按实际 `RLIMIT_NOFILE` 与 input 数量收敛。
+    // 容器 / CentOS 6 的默认 nofile 是 1024，而 `max_working_set` 默认 2048 ——
+    // 不收敛的话，一拍内就会撞上 `EMFILE`（见 `event=NofileBudget`）。
+    let max_files = effective_max_files_for(config, inputs.len());
     let handle_mark = runtime.handles.begin_tick();
     for entry in &inputs {
         process_telemetry_input(
@@ -326,6 +330,7 @@ pub(super) async fn process_telemetry_inputs(
             &mut tick,
             next_seq,
             &budget,
+            max_files,
             &mut runtime.handles,
             &mut runtime.stalls,
         )
@@ -851,6 +856,7 @@ async fn process_telemetry_input<S: RecordSink>(
     tick: &mut TelemetryTick,
     next_seq: &mut u64,
     budget: &CatchupBudget,
+    max_files: usize,
     handles: &mut LogFileHandles,
     stalls: &mut CatchupStalls,
 ) {
@@ -897,6 +903,7 @@ async fn process_telemetry_input<S: RecordSink>(
             source_path.clone(),
             sink,
             next_seq,
+            max_files,
             handles,
         )
         .await
@@ -1021,6 +1028,8 @@ async fn process_telemetry_input<S: RecordSink>(
     }
 }
 
+// 参数同样是不同来源（配置 / 输入 / 出口 / 预算 / 句柄表），再包一层只会把调用点弄长。
+#[allow(clippy::too_many_arguments)]
 async fn process_input_with_sink<S: RecordSink>(
     config: &AgentConfig,
     input: &LogFileInputSection,
@@ -1028,9 +1037,10 @@ async fn process_input_with_sink<S: RecordSink>(
     source_path: PathBuf,
     sink: &mut S,
     next_seq: &mut u64,
+    max_files: usize,
     handles: &mut LogFileHandles,
 ) -> io::Result<ProcessOutcome> {
-    let config = build_file_input_config(config, input, source_path, origin);
+    let config = build_file_input_config_with_cap(config, input, source_path, origin, max_files);
     if is_family_target(&input.path) {
         let mut processor = FileFamilyProcessor::new(config, sink);
         processor

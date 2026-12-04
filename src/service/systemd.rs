@@ -17,7 +17,7 @@
 use std::path::PathBuf;
 
 use crate::error::AgentdResult;
-use crate::service::{SERVICE_NAME, ServiceSpec};
+use crate::service::{SERVICE_NAME, SERVICE_NOFILE_LIMIT, ServiceSpec};
 
 const SYSTEM_UNIT_DIR: &str = "/etc/systemd/system";
 const UNIT_FILE_NAME: &str = "wist-agentd.service";
@@ -72,7 +72,7 @@ pub fn unit_text(spec: &ServiceSpec) -> String {
     text.push_str(&format!("SyslogIdentifier={SERVICE_NAME}\n"));
     text.push_str("StandardOutput=journal\n");
     text.push_str("StandardError=journal\n");
-    text.push_str("LimitNOFILE=65536\n");
+    text.push_str(&format!("LimitNOFILE={SERVICE_NOFILE_LIMIT}\n"));
     text.push_str("NoNewPrivileges=true\n");
     text.push('\n');
     text.push_str("[Install]\n");

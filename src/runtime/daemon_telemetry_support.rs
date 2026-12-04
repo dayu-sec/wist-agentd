@@ -1,10 +1,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::config::agent_config::{AgentConfig, LogFileInputSection, LogsOutputSection};
 use wist_api::uplink::AgentUplinkGrant;
 
 use crate::telemetry::logs::InputOrigin;
+use crate::telemetry::logs::files::file_handles::DEFAULT_MAX_OPEN_HANDLES;
 use crate::telemetry::logs::files::file_reader::ReadLimits;
 use crate::telemetry::logs::files::file_watcher::StartupPosition;
 use crate::telemetry::logs::files::{
@@ -19,6 +21,86 @@ use crate::telemetry::warp_parse::RecordSink;
 use super::{TelemetryFailure, TelemetryFailureKind};
 
 pub(super) const SPOOL_REPLAY_BATCH_SIZE: usize = 128;
+
+/// 给 socket / spool / WAL / 状态文件留的 fd 余量（不进工作集预算）。
+const FD_HEADROOM: u64 = 128;
+/// nofile 小到连「句柄表 + 余量」都装不下时，不再按它压工作集：
+/// 那种环境本身就不具有运行采集器的条件，压到 1 只会把问题变成“什么也采不到”。
+const MIN_USABLE_NOFILE: u64 = 64;
+
+/// 进程的 `RLIMIT_NOFILE` 软上限（拿不到返回 `None`）。
+fn nofile_soft_limit() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` 只写传入的结构体，不读其它进程内存。
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+            return Some(limit.rlim_cur);
+        }
+    }
+    None
+}
+
+/// 每 input 的工作集上限：配置值 与「nofile 扣掉保留量后的一半」取小。
+///
+/// 为什么要除以 2：一拍内的峰值 ≈ 上一拍保留的句柄（≤ 512）+ 本轮新打开的句柄。
+/// 只保证 `inputs × max_files ≤ nofile` 不够，必须再给保留量留出同样多的空间。
+pub(super) fn effective_max_files(
+    configured: usize,
+    input_count: usize,
+    soft_nofile: Option<u64>,
+) -> usize {
+    let configured = configured.max(1);
+    let Some(soft) = soft_nofile else {
+        return configured;
+    };
+    let reserved = DEFAULT_MAX_OPEN_HANDLES as u64 + FD_HEADROOM;
+    let usable = soft.saturating_sub(reserved);
+    if usable < MIN_USABLE_NOFILE {
+        // 上限本身就不够：压工作集救不了，保持配置值并由 `event=NofileBudget` 暴露。
+        return configured;
+    }
+    let per_input = (usable / input_count.max(1) as u64 / 2).max(1);
+    configured.min(per_input as usize)
+}
+
+/// 本拍实际用的工作集上限（读取进程事实），必要时打一条 `event=NofileBudget`。
+pub(super) fn effective_max_files_for(config: &AgentConfig, input_count: usize) -> usize {
+    let configured = configured_max_files(config);
+    let soft = nofile_soft_limit();
+    let effective = effective_max_files(configured, input_count, soft);
+    note_nofile_budget(configured, input_count, effective, soft);
+    effective
+}
+
+/// 配置里的工作集上限（`0` = 回退到单 input 的默认值）。
+pub(super) fn configured_max_files(config: &AgentConfig) -> usize {
+    if config.telemetry.logs.max_working_set == 0 {
+        DEFAULT_MAX_FILES_PER_INPUT
+    } else {
+        config.telemetry.logs.max_working_set
+    }
+}
+
+static LAST_LOGGED_BUDGET: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// 工作集被 nofile 压低时报告一次（值变化才报，避免每 tick 刷屏）。
+fn note_nofile_budget(configured: usize, input_count: usize, effective: usize, soft: Option<u64>) {
+    if effective >= configured {
+        return;
+    }
+    if LAST_LOGGED_BUDGET.swap(effective, Ordering::Relaxed) == effective {
+        return;
+    }
+    log::warn!(
+        "event=NofileBudget configured={configured} effective={effective} inputs={input_count} \
+         soft={soft:?} detail=\"RLIMIT_NOFILE is too small for the configured working set; \
+         raise nofile or narrow the sources\""
+    );
+}
 
 /// 本轮该用哪个输出 —— 本机 `[telemetry.logs.output]` 与控制面 grant 合流后的结论。
 ///
@@ -82,11 +164,31 @@ pub(super) async fn replay_spool_only<S: RecordSink>(
     Ok(Some(ProcessOutcome::spool_replay_only(replayed)))
 }
 
+/// 测试 / 默认路径：工作集上限取配置值（生产路径按本拍 fd 预算走
+/// [`build_file_input_config_with_cap`]）。
+#[cfg(test)]
 pub(super) fn build_file_input_config(
     config: &AgentConfig,
     input: &LogFileInputSection,
     source_path: PathBuf,
     origin: &InputOrigin,
+) -> FileInputConfig {
+    build_file_input_config_with_cap(
+        config,
+        input,
+        source_path,
+        origin,
+        configured_max_files(config),
+    )
+}
+
+/// 同 [`build_file_input_config`]，但工作集上限由调用方按本拍的 fd 预算给出。
+pub(super) fn build_file_input_config_with_cap(
+    config: &AgentConfig,
+    input: &LogFileInputSection,
+    source_path: PathBuf,
+    origin: &InputOrigin,
+    max_files: usize,
 ) -> FileInputConfig {
     FileInputConfig {
         agent_id: config
@@ -105,11 +207,7 @@ pub(super) fn build_file_input_config(
         suffixes: input.suffixes.clone(),
         filters: input.filters.clone(),
         drop_if_contains: input.drop_if_contains.clone(),
-        max_files: if config.telemetry.logs.max_working_set == 0 {
-            DEFAULT_MAX_FILES_PER_INPUT
-        } else {
-            config.telemetry.logs.max_working_set
-        },
+        max_files: max_files.max(1),
         max_new_files: DEFAULT_MAX_NEW_FILES_PER_TICK,
         max_tracked_files: config.telemetry.logs.max_tracked_files.max(1),
         rescan_interval_ms: DEFAULT_RESCAN_INTERVAL_MS,
@@ -405,8 +503,9 @@ fn startup_position_for(input: &LogFileInputSection) -> StartupPosition {
 #[cfg(test)]
 mod tests {
     use super::{
-        InputOrigin, TelemetryFailureKind, Withheld, build_file_input_config, capacity_failure,
-        effective_output, headless_lines_failure, multiline_mode_for, selection_filtered_failure,
+        InputOrigin, TelemetryFailureKind, Withheld, build_file_input_config,
+        build_file_input_config_with_cap, capacity_failure, effective_max_files, effective_output,
+        headless_lines_failure, multiline_mode_for, selection_filtered_failure,
         startup_position_for, truncated_failure, unsupported_target, uplink_failure,
         withheld_failure,
     };
@@ -630,6 +729,34 @@ mod tests {
         assert_eq!(built.stat_rate_ceiling, 12_345);
         assert_eq!(built.max_files, 7, "max_working_set → 工作集上限");
         assert_eq!(built.max_tracked_files, 99);
+    }
+
+    #[test]
+    fn working_set_shrinks_to_fit_the_nofile_budget() {
+        // (1024 - (512 句柄表 + 128 余量)) / inputs / 2
+        assert_eq!(effective_max_files(2048, 1, Some(1024)), 192);
+        assert_eq!(effective_max_files(2048, 2, Some(1024)), 96);
+        // 预算宽裕时保持配置值。
+        assert_eq!(effective_max_files(2048, 1, Some(65_536)), 2048);
+        assert_eq!(effective_max_files(2048, 8, Some(65_536)), 2048);
+        // 拿不到 limit 就不猜。
+        assert_eq!(effective_max_files(2048, 4, None), 2048);
+        // 上限小到连保留量都装不下：压工作集救不了，别把采集压成 1。
+        assert_eq!(effective_max_files(2048, 1, Some(256)), 2048);
+        // 输入很多时也不会算出 0。
+        assert!(effective_max_files(2048, 10_000, Some(1024)) >= 1);
+    }
+
+    #[test]
+    fn the_effective_cap_is_applied_to_the_file_input_config() {
+        let built = build_file_input_config_with_cap(
+            &config_with_agent(None),
+            &input(),
+            PathBuf::from("/var/log/app.log"),
+            &InputOrigin::default(),
+            192,
+        );
+        assert_eq!(built.max_files, 192);
     }
 
     #[test]

@@ -124,6 +124,13 @@ struct ObservedProcess {
     /// `/proc/<pid>/cgroup` 推出来的 systemd 单元（已归一，如 `kafka`）。
     /// 非 Linux / 不在 systemd 单元里时是 `None`。
     service_unit: Option<String>,
+    /// JVM 主类（如 `kafka.Kafka`、`org.apache.zookeeper...`）；只在可执行是 java 时填。
+    ///
+    /// 中间件用 JVM 跑时，可执行名永远是 `java`；不把主类带出来，
+    /// 治理规则只能看到一个没有语义的 `java`。
+    jvm_main: Option<String>,
+    /// `java -jar` 的 jar 文件名（如 `kafka_2.13.jar`）。
+    jvm_jar: Option<String>,
 }
 
 impl ObservedProcess {
@@ -164,6 +171,14 @@ fn process_attributes(process: &ObservedProcess) -> BTreeMap<String, String> {
     if let Some(unit) = &process.service_unit {
         attributes.insert("service.unit".to_string(), unit.clone());
     }
+    // JVM 应用身份：中间件（Kafka / ZooKeeper / Nacos）用 java 跑，
+    // 可执行名本身没有语义，主类和 jar 名才是。
+    if let Some(main) = &process.jvm_main {
+        attributes.insert("process.jvm.main".to_string(), main.clone());
+    }
+    if let Some(jar) = &process.jvm_jar {
+        attributes.insert("process.jvm.jar".to_string(), jar.clone());
+    }
     attributes
 }
 
@@ -197,6 +212,7 @@ fn list_processes() -> io::Result<Vec<ObservedProcess>> {
         // cgroup 只读一次：容器归属与 systemd 单元都从同一条路径推出来
         // （两次读会让发现 tick 的 `/proc` 读取量翻倍）。
         let cgroup_path = crate::discovery::cgroup::process_cgroup_path(pid);
+        let (jvm_main, jvm_jar) = linux_jvm_identity(pid, name.as_deref());
         processes.push(ObservedProcess {
             pid,
             identity,
@@ -208,6 +224,8 @@ fn list_processes() -> io::Result<Vec<ObservedProcess>> {
             service_unit: cgroup_path
                 .as_deref()
                 .and_then(crate::discovery::cgroup::unit_from_cgroup_path),
+            jvm_main,
+            jvm_jar,
         });
     }
     Ok(processes)
@@ -258,6 +276,61 @@ fn read_process_comm(pid: u32) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// JVM 应用身份：`java -jar kafka.jar` 或 `java -cp ... kafka.Kafka`。
+///
+/// 只看主类与 jar 名，**不看整条命令行**：参数里出现 `kafka` 字样
+/// （`--bootstrap-server`）不代表这台机在跑 Kafka。
+#[cfg(any(target_os = "linux", test))]
+fn jvm_identity(command_line: &str) -> (Option<String>, Option<String>) {
+    let tokens: Vec<&str> = command_line.split_whitespace().collect();
+    let mut jar: Option<String> = None;
+    let mut main: Option<String> = None;
+    for (index, token) in tokens.iter().enumerate() {
+        if *token == "-jar" {
+            if let Some(path) = tokens.get(index + 1) {
+                jar = path.rsplit('/').next().map(str::to_string);
+            }
+            continue;
+        }
+        // classpath 本身不是应用身份；它后面跟的主类才是。
+        if *token == "-cp" || *token == "-classpath" {
+            continue;
+        }
+        if main.is_none()
+            && jar.is_none()
+            && !token.starts_with('-')
+            && !token.starts_with('/')
+            && token.contains('.')
+            && !token.ends_with(".jar")
+            && !token.ends_with(".properties")
+            && !token.ends_with(".xml")
+            && !token.ends_with(".yml")
+            && !token.ends_with(".yaml")
+        {
+            main = Some((*token).to_string());
+        }
+    }
+    (main, jar)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_jvm_identity(pid: u32, executable: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(executable) = executable else {
+        return (None, None);
+    };
+    if executable.rsplit('/').next() != Some("java") {
+        return (None, None);
+    }
+    let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return (None, None);
+    };
+    if bytes.is_empty() {
+        return (None, None);
+    }
+    let text = String::from_utf8_lossy(&bytes).replace('\0', " ");
+    jvm_identity(&text)
+}
+
 #[cfg(all(unix, not(target_os = "linux")))]
 fn list_processes() -> io::Result<Vec<ObservedProcess>> {
     // 一次 `ps -axo` 拿到全表：进程名与身份令牌（`lstart`）来自同一行。
@@ -284,6 +357,9 @@ fn list_processes() -> io::Result<Vec<ObservedProcess>> {
             // macOS 没有 systemd；launchd 的 label 需要 `launchctl` 子进程，
             // 本阶段不采（`app` 在 macOS 上留空，符合规范 §3.4「判不出就留空」）。
             service_unit: None,
+            // macOS 的进程表来自 `ps`，本阶段不带完整命令行。
+            jvm_main: None,
+            jvm_jar: None,
         })
         .collect())
 }
@@ -327,6 +403,8 @@ mod tests {
             identity_unavailable: false,
             container_id: Some("3f2c9f3c1b8e".to_string()),
             service_unit: None,
+            jvm_main: None,
+            jvm_jar: None,
         };
 
         let attributes = process_attributes(&observed);
@@ -356,6 +434,8 @@ mod tests {
             identity_unavailable: false,
             container_id: None,
             service_unit: Some("ssh".to_string()),
+            jvm_main: None,
+            jvm_jar: None,
         };
 
         let attributes = process_attributes(&observed);
@@ -382,6 +462,8 @@ mod tests {
             identity_unavailable: false,
             container_id: Some("3f2c9f3c1b8e".to_string()),
             service_unit: None,
+            jvm_main: None,
+            jvm_jar: None,
         };
 
         assert_eq!(
@@ -403,9 +485,31 @@ mod tests {
             identity_unavailable: false,
             container_id: None,
             service_unit: None,
+            jvm_main: None,
+            jvm_jar: None,
         };
 
         assert_eq!(observed.resource_id("host-1"), "host-1:pid:42");
         assert_eq!(observed.target_id("host-1"), "host-1:pid:42:process");
+    }
+
+    #[test]
+    fn jvm_identity_reads_main_class_or_jar() {
+        // Kafka 的典型启动方式：classpath 里很多路径，真正的身份是最后的 launcher 类。
+        assert_eq!(
+            super::jvm_identity(
+                "java -Xmx4g -cp /opt/kafka/libs/* kafka.Kafka /opt/kafka/config/server.properties"
+            ),
+            (Some("kafka.Kafka".to_string()), None)
+        );
+        assert_eq!(
+            super::jvm_identity("java -jar /opt/kafka/libs/kafka_2.13.jar --override x=y"),
+            (None, Some("kafka_2.13.jar".to_string()))
+        );
+        // `-Dkafka...` 是系统属性，不是应用身份；`-jar` 一旦出现就不再取主类。
+        assert_eq!(
+            super::jvm_identity("java -Dkafka.bootstrap.servers=x -jar /opt/tool.jar"),
+            (None, Some("tool.jar".to_string()))
+        );
     }
 }
