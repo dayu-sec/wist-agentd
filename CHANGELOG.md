@@ -3,6 +3,20 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [0.51.4-alpha] - 2026-12-04
+
+### 修复（JVM 身份误判）
+
+- `jvm_identity` 只跳过了 `-cp` / `-classpath` 这两个**选项本身**，没跳过它们的**值**：
+  相对 classpath（`conf:libs/a.b:c`）里带点，会被误当成主类，把业务应用判成错误的服务。
+  现在 `-cp` / `-classpath` / `--class-path` 的下一项一律跳过。
+
+### 测试
+
+- `process_attributes` 补 JVM key 契约测试（`process.jvm.main` / `process.jvm.jar` 是跨组件
+  读取的名字，改名会被测试拦下）。
+- Docker 镜像回落拆出「根目录可传」的纯函数并补单测：缺失 / 损坏 / 空镜像名一律留空。
+
 ## [0.51.3-alpha] - 2026-12-04
 
 ### 修复（Linux 构建失败）

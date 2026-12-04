@@ -285,7 +285,14 @@ fn jvm_identity(command_line: &str) -> (Option<String>, Option<String>) {
     let tokens: Vec<&str> = command_line.split_whitespace().collect();
     let mut jar: Option<String> = None;
     let mut main: Option<String> = None;
+    // `-cp` 的值**本身不是应用身份**；相对 classpath（`conf:libs/a.b:c`）里带点，
+    // 不显式跳过就会被误当成主类。
+    let mut skip_next = false;
     for (index, token) in tokens.iter().enumerate() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
         if *token == "-jar" {
             if let Some(path) = tokens.get(index + 1) {
                 jar = path.rsplit('/').next().map(str::to_string);
@@ -293,7 +300,8 @@ fn jvm_identity(command_line: &str) -> (Option<String>, Option<String>) {
             continue;
         }
         // classpath 本身不是应用身份；它后面跟的主类才是。
-        if *token == "-cp" || *token == "-classpath" {
+        if matches!(*token, "-cp" | "-classpath" | "--class-path") {
+            skip_next = true;
             continue;
         }
         if main.is_none()
@@ -392,6 +400,27 @@ mod tests {
     fn own_process_has_an_absolute_executable_path() {
         let name = super::linux_process_name(std::process::id()).expect("own process");
         assert!(name.starts_with('/'), "not a path: {name}");
+    }
+
+    /// JVM 身份的两个 key 是跨组件契约（网关/atlas 按这两个名字读）；改名必须在这里挂掉。
+    #[test]
+    fn a_java_process_reports_its_jvm_identity() {
+        let observed = ObservedProcess {
+            pid: 4200,
+            identity: Some("linux_proc_start:1".to_string()),
+            name: Some("/usr/bin/java".to_string()),
+            identity_unavailable: false,
+            container_id: None,
+            service_unit: Some("kafka.service".to_string()),
+            jvm_main: Some("kafka.Kafka".to_string()),
+            jvm_jar: None,
+        };
+        let attributes = process_attributes(&observed);
+        assert_eq!(
+            attributes.get("process.jvm.main").map(String::as_str),
+            Some("kafka.Kafka")
+        );
+        assert!(!attributes.contains_key("process.jvm.jar"));
     }
 
     #[test]
@@ -510,6 +539,19 @@ mod tests {
         assert_eq!(
             super::jvm_identity("java -Dkafka.bootstrap.servers=x -jar /opt/tool.jar"),
             (None, Some("tool.jar".to_string()))
+        );
+    }
+
+    #[test]
+    fn jvm_identity_skips_relative_classpath_values() {
+        // 相对 classpath 里带点（`libs/a.b`）—— 不能被当成主类。
+        assert_eq!(
+            super::jvm_identity("java -cp conf:libs/a.b:c kafka.Kafka"),
+            (Some("kafka.Kafka".to_string()), None)
+        );
+        assert_eq!(
+            super::jvm_identity("java --class-path app.jar:libs/* com.example.Main"),
+            (Some("com.example.Main".to_string()), None)
         );
     }
 }

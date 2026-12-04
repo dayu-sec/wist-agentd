@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -469,10 +469,20 @@ fn discover_container_image(
 }
 
 fn docker_container_image(container_id: &str) -> Option<String> {
-    let path = PathBuf::from("/var/lib/docker/containers")
-        .join(container_id)
-        .join("config.v2.json");
-    let text = fs::read_to_string(path).ok()?;
+    docker_container_image_in(Path::new(DOCKER_CONTAINERS_ROOT), container_id)
+}
+
+/// Docker 的 data-root 默认在 `/var/lib/docker`；可配成别的目录时这里读不到
+/// （拿不到就留空，不拿容器名猜）。
+const DOCKER_CONTAINERS_ROOT: &str = "/var/lib/docker/containers";
+
+/// 从 `<data-root>/containers/<id>/config.v2.json` 的 `Config.Image` 取镜像引用。
+///
+/// 单独抽成“根目录可传”的形态，是为了能单测解析与缺失/损坏文件的行为 —— 否则这段
+/// 只能靠现场 Docker 才能验证。
+fn docker_container_image_in(containers_root: &Path, container_id: &str) -> Option<String> {
+    let text =
+        fs::read_to_string(containers_root.join(container_id).join("config.v2.json")).ok()?;
     let parsed: DockerContainerConfig = serde_json::from_str(&text).ok()?;
     parsed
         .config
@@ -525,6 +535,42 @@ mod tests {
         ContainerRuntimeRoot, OciRuntimeSpec, discover_container_image,
         discover_containers_in_roots,
     };
+
+    #[test]
+    fn docker_image_falls_back_to_the_container_config() {
+        let root = temp_dir("docker-image");
+        let container = root.join("containers").join("abc123");
+        fs::create_dir_all(&container).expect("mkdir");
+        fs::write(
+            container.join("config.v2.json"),
+            r#"{"Config":{"Image":" docker.io/library/postgres:16.16 "}}"#,
+        )
+        .expect("write config");
+        assert_eq!(
+            super::docker_container_image_in(&root.join("containers"), "abc123"),
+            Some("docker.io/library/postgres:16.16".to_string())
+        );
+
+        // 缺失 / 损坏 / 空镜像名：一律留空，不拿容器名猜。
+        assert_eq!(
+            super::docker_container_image_in(&root.join("containers"), "missing"),
+            None
+        );
+        fs::write(container.join("config.v2.json"), b"{not json").expect("write bad");
+        assert_eq!(
+            super::docker_container_image_in(&root.join("containers"), "abc123"),
+            None
+        );
+        fs::write(
+            container.join("config.v2.json"),
+            r#"{"Config":{"Image":"   "}}"#,
+        )
+        .expect("write empty");
+        assert_eq!(
+            super::docker_container_image_in(&root.join("containers"), "abc123"),
+            None
+        );
+    }
 
     #[test]
     fn container_image_comes_from_the_runtime_annotations() {
