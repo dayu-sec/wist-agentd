@@ -15,14 +15,52 @@ use wist_shared::fs::ensure_parent;
 use crate::telemetry::metrics::samples::VmMetricLine;
 
 pub(crate) trait RecordSink {
-    async fn write_records(&mut self, records: &[TelemetryRecord]) -> io::Result<()>;
+    async fn write_records(&mut self, records: &[TelemetryRecord]) -> RecordWrite;
+}
+
+/// 一批记录写到出口的结果：**按记录前缀**记账。
+///
+/// 为什么不是 `io::Result<()>`：慢对端（背压）下写停住时，前面的记录已经完整在线上；
+/// 把它们也算成失败，调用方就会把整批落 spool 重放 —— 同一条日志投递两次，而且在下游
+/// 持续背压时被反复放大（issue #55）。
+#[derive(Debug)]
+#[must_use = "忽略投递结果会静默丢掉没送达的记录（见 issue #55）"]
+pub(crate) struct RecordWrite {
+    delivered: usize,
+    error: Option<io::Error>,
+}
+
+impl RecordWrite {
+    pub(crate) fn complete(delivered: usize) -> Self {
+        Self {
+            delivered,
+            error: None,
+        }
+    }
+
+    pub(crate) fn partial(delivered: usize, error: io::Error) -> Self {
+        Self {
+            delivered,
+            error: Some(error),
+        }
+    }
+
+    /// 已经**完整**写到出口的记录数：`records[..delivered()]` 不必重发。
+    pub(crate) fn delivered(&self) -> usize {
+        self.delivered
+    }
+
+    /// 整批写完时 `None`。
+    pub(crate) fn into_error(self) -> Option<io::Error> {
+        self.error
+    }
 }
 
 impl<T> RecordSink for &mut T
 where
     T: RecordSink + ?Sized,
 {
-    async fn write_records(&mut self, records: &[TelemetryRecord]) -> io::Result<()> {
+    async fn write_records(&mut self, records: &[TelemetryRecord]) -> RecordWrite {
         (**self).write_records(records).await
     }
 }
@@ -68,7 +106,7 @@ pub(crate) enum TelemetryRecordSink {
 }
 
 impl RecordSink for TelemetryRecordSink {
-    async fn write_records(&mut self, records: &[TelemetryRecord]) -> io::Result<()> {
+    async fn write_records(&mut self, records: &[TelemetryRecord]) -> RecordWrite {
         match self {
             Self::File(sink) => sink.write_records(records).await,
             Self::Tcp(sink) => sink.write_records(records).await,
@@ -246,31 +284,44 @@ impl FileRecordSink {
 }
 
 impl RecordSink for FileRecordSink {
-    async fn write_records(&mut self, records: &[TelemetryRecord]) -> io::Result<()> {
+    async fn write_records(&mut self, records: &[TelemetryRecord]) -> RecordWrite {
         if records.is_empty() {
-            return Ok(());
+            return RecordWrite::complete(0);
         }
-        self.write_records_inner(records)
-            .await
-            .map_err(uplink_write_error)
+        match self.write_records_inner(records).await {
+            Ok(delivered) => RecordWrite::complete(delivered),
+            Err((delivered, err)) => RecordWrite::partial(delivered, uplink_write_error(err)),
+        }
     }
 }
 
 impl FileRecordSink {
-    async fn write_records_inner(&mut self, records: &[TelemetryRecord]) -> io::Result<()> {
-        ensure_parent(&self.path)?;
+    /// 逐条写，失败时返回**已经写完的条数**：调用方只需要补写剩下的，不必整批重发。
+    async fn write_records_inner(
+        &mut self,
+        records: &[TelemetryRecord],
+    ) -> Result<usize, (usize, io::Error)> {
+        ensure_parent(&self.path).map_err(|err| (0, err))?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
-            .await?;
+            .await
+            .map_err(|err| (0, err))?;
+        let mut delivered = 0usize;
         for record in records {
-            let encoded = serde_json::to_vec(record).map_err(io::Error::other)?;
-            file.write_all(&encoded).await?;
-            file.write_all(b"\n").await?;
+            let encoded =
+                serde_json::to_vec(record).map_err(|err| (delivered, io::Error::other(err)))?;
+            file.write_all(&encoded)
+                .await
+                .map_err(|err| (delivered, err))?;
+            file.write_all(b"\n")
+                .await
+                .map_err(|err| (delivered, err))?;
+            delivered += 1;
         }
-        file.sync_all().await?;
-        Ok(())
+        file.sync_all().await.map_err(|err| (delivered, err))?;
+        Ok(delivered)
     }
 }
 
@@ -324,10 +375,10 @@ const TCP_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_WRITE_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// 写停住后，「把剩下的半帧写完」的上限。
 ///
-/// 只保「不留半帧」，不保「很快」：这一轮已经失败、调用方会把整批落 spool 重放，
-/// 收尾慢一点没有代价；把连接直接关掉才是有代价的（接收端会把半帧当记录）。
+/// 只保「不留半帧」，不保「很快」，而且**只用于不落 spool 的控制类帧**：那些帧没有第二次
+/// 机会。记录帧会落 spool 重放，停住时直接放弃尾巴（见 [`StallTail`]）。
 const TCP_WRITE_FINISH_TIMEOUT: Duration = Duration::from_secs(60);
-/// 退避初始时长与上限（失败翻倍、成功重置）。
+/// 退避初始时长与上限（失败翻倍；整段写成功才重置为初始值）。
 const TCP_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const TCP_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
@@ -355,7 +406,10 @@ pub(crate) struct TcpRecordSink {
     stream: Option<TcpStream>,
     /// 退避窗口内不允许再尝试连接的时间点（指数退避）。
     next_attempt_at: Option<Instant>,
-    /// 当前退避时长：失败翻倍、成功重置为初始值。
+    /// 当前退避时长：**写失败**翻倍、整段写成功才重置为初始值。
+    ///
+    /// 为什么不是 connect 成功就重置：背压事故的形态正是「连接能建、写不出去」（下游端口
+    /// 可连、读得极慢）。那样重置会让退避永远停在第二个档位，等于没有退避（issue #55）。
     backoff: Duration,
 }
 
@@ -407,7 +461,8 @@ impl TcpRecordSink {
             Ok(Ok(stream)) => {
                 enable_keepalive(&stream);
                 self.stream = Some(stream);
-                self.backoff = TCP_BACKOFF_INITIAL;
+                // 只清窗口，**不动退避**：能连上不等于对端在收，退避的复位在
+                // `write_payload` 整段写成功那一支。
                 self.next_attempt_at = None;
                 Ok(())
             }
@@ -425,16 +480,14 @@ impl TcpRecordSink {
         }
     }
 
-    /// 写一段已分帧的字节到连接；失败时重置连接并进入指数退避，以便下次重连。
+    /// 写一段已分帧的字节；失败时丢掉连接并进入指数退避，下次重连。
     ///
-    /// 关键不变量：**这条连接上不留半个帧**。上送固定 `len`，接收端在 EOF 上会丢弃凑不齐
-    /// 长度的尾巴（不会当记录交付），但这一帧也就丢了；所以写停住且已出去一部分时，仍然把
-    /// 剩余字节写完再关（见 [`finish_in_background`]）。
-    ///
-    /// 例外只有一种：链路真的断了（`PayloadWrite::Failed`）或进程被直接杀掉 —— 那时本端
-    /// 已经无法再写，残尾只能由接收端丢弃；数据本身由 spool 兜住。
-    async fn write_payload(&mut self, payload: &[u8]) -> io::Result<()> {
-        self.ensure_connected().await?;
+    /// `tail` 决定写停住后线上那条尾巴怎么处理：记录帧会落 spool 重放，所以直接放弃；
+    /// 不落 spool 的控制类帧才需要后台补完（见 [`StallTail`]）。
+    async fn write_payload(&mut self, payload: &[u8], tail: StallTail) -> PayloadOutcome {
+        if let Err(err) = self.ensure_connected().await {
+            return PayloadOutcome::unknown(err);
+        }
         let mut stream = self.stream.take().expect("connected");
         match write_payload_bytes(
             &mut stream,
@@ -445,25 +498,47 @@ impl TcpRecordSink {
         .await
         {
             PayloadWrite::Complete => {
+                // 整段写成功才是「对端真的在收」—— 退避只在这里复位。
+                //
+                // 已知局限：指标 / 事实这类**小帧**即使对端不读也能塞进发送缓冲，
+                // 它们的成功会把这个共享 sink 的退避拉回初始值，从而部分减弱背压时的退避
+                // 保护。代价仅限重试节奏；真正止血的是 spool 游标（不重发已送达部分），
+                // 所以这里不引入“成功了多少字节才算健康”的启发式。
+                self.backoff = TCP_BACKOFF_INITIAL;
                 self.stream = Some(stream);
-                Ok(())
+                PayloadOutcome::complete(payload.len())
             }
             PayloadWrite::Failed(err) => {
                 self.schedule_backoff();
-                Err(self.tag_target(err))
+                // 连接已坏：错误前出去多少字节**不可知**，只能当作一条都没写出去（宁重不丢）。
+                PayloadOutcome::unknown(self.tag_target(err))
             }
             PayloadWrite::Stalled { written } => {
                 self.schedule_backoff();
-                if should_finish_in_background(written, payload.len()) {
+                if tail == StallTail::Finish && should_finish_in_background(written, payload.len())
+                {
                     // 线上已经有半帧：交给后台把剩余字节写完再关。绝不在这里直接关。
                     finish_in_background(stream, payload[written..].to_vec());
                 }
-                // `written == 0`：一个字节都没出去，直接关是干净的（走 drop）。
-                Err(self.tag_target(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "tcp write stalled (no progress)",
-                )))
+                // 其余情况（`written == 0`，或记录帧选择放弃尾巴）直接关：
+                // 一个字节都没出去是干净的；`len` 分帧下半帧会被接收端丢掉，数据由 spool 兜住。
+                PayloadOutcome::stalled(
+                    written,
+                    self.tag_target(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "tcp write stalled (no progress)",
+                    )),
+                )
             }
+        }
+    }
+
+    /// 写一帧**不落 spool** 的帧：停住时补完尾巴，丢一帧就没有第二次。
+    async fn write_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        let payload = build_payload_bytes(frame, self.framing);
+        match self.write_payload(&payload, StallTail::Finish).await.error {
+            None => Ok(()),
+            Some(err) => Err(err),
         }
     }
 
@@ -474,15 +549,13 @@ impl TcpRecordSink {
         metrics: &VmMetricLine,
     ) -> io::Result<()> {
         let frame = build_metrics_frame(envelope, metrics)?;
-        self.write_payload(&build_payload_bytes(&frame, self.framing))
-            .await
+        self.write_frame(&frame).await
     }
 
     /// 写入一帧事实帧（` OBSFACT: ` 标记 + 契约对象 JSON 正文）。
     pub(crate) async fn write_fact(&mut self, envelope: &DataFrame, body: &[u8]) -> io::Result<()> {
         let frame = build_fact_frame(envelope, body)?;
-        self.write_payload(&build_payload_bytes(&frame, self.framing))
-            .await
+        self.write_frame(&frame).await
     }
 
     /// 写入一帧原文发现快照（` DSNAP: ` 标记 + 契约对象 JSON 正文）。
@@ -492,8 +565,7 @@ impl TcpRecordSink {
         body: &[u8],
     ) -> io::Result<()> {
         let frame = build_discovery_frame(envelope, body)?;
-        self.write_payload(&build_payload_bytes(&frame, self.framing))
-            .await
+        self.write_frame(&frame).await
     }
 
     /// 写入一帧调查报告（` IVSREP: ` 标记 + `Report` JSON 正文）。
@@ -503,15 +575,13 @@ impl TcpRecordSink {
         body: &[u8],
     ) -> io::Result<()> {
         let frame = build_investigation_frame(envelope, body)?;
-        self.write_payload(&build_payload_bytes(&frame, self.framing))
-            .await
+        self.write_frame(&frame).await
     }
 
     /// 写入一帧流记录（` FLOW: ` 标记 + `HostFlowRecord` JSON 正文）。
     pub(crate) async fn write_flow(&mut self, envelope: &DataFrame, body: &[u8]) -> io::Result<()> {
         let frame = build_flow_frame(envelope, body)?;
-        self.write_payload(&build_payload_bytes(&frame, self.framing))
-            .await
+        self.write_frame(&frame).await
     }
 
     /// 测试用：缩短退避窗口，避免真实等待默认的 1s。
@@ -533,21 +603,80 @@ impl TcpRecordSink {
 }
 
 impl RecordSink for TcpRecordSink {
-    async fn write_records(&mut self, records: &[TelemetryRecord]) -> io::Result<()> {
+    async fn write_records(&mut self, records: &[TelemetryRecord]) -> RecordWrite {
         if records.is_empty() {
-            return Ok(());
+            return RecordWrite::complete(0);
         }
 
-        let mut payload = Vec::new();
-        for record in records {
-            let frame = build_record_frame(record)?;
-            payload.extend_from_slice(&build_payload_bytes(&frame, self.framing));
-        }
+        let (payload, frame_ends) = match build_records_payload(records, self.framing) {
+            Ok(built) => built,
+            Err(err) => return RecordWrite::partial(0, uplink_write_error(err)),
+        };
 
-        self.write_payload(&payload)
-            .await
-            .map_err(uplink_write_error)
+        // 记录帧会落 spool 重放：停住时直接放弃半帧（`len` 下接收端会丢弃它），
+        // 比「后台补完 + 整批重放」造成的双投好（issue #55）。
+        // `line` 分帧没有长度前缀，残尾会被当成一条记录，所以那种情况仍按旧行为补完，
+        // 且不按前缀记账（补完的那部分马上会被重放一遍）。
+        let tail = match self.framing {
+            TcpFraming::Len => StallTail::Abandon,
+            TcpFraming::Line => StallTail::Finish,
+        };
+        let outcome = self.write_payload(&payload, tail).await;
+        match outcome.error {
+            None => RecordWrite::complete(records.len()),
+            Some(err) => {
+                let delivered =
+                    delivered_records(&frame_ends, outcome.delivered_bytes, self.framing);
+                RecordWrite::partial(delivered, uplink_write_error(err))
+            }
+        }
     }
+}
+
+/// 把一批记录拼成**一个** payload，并记下每一帧的结束偏移。
+///
+/// 结束偏移是「停住时知道哪几条已经完整送达」的唯一依据：帧是串行写出的，
+/// 落在第 k 个结束偏移之前的字节，就是前 k 条记录的完整帧。
+fn build_records_payload(
+    records: &[TelemetryRecord],
+    framing: TcpFraming,
+) -> io::Result<(Vec<u8>, Vec<usize>)> {
+    let mut payload = Vec::new();
+    let mut frame_ends = Vec::with_capacity(records.len());
+    for record in records {
+        let frame = build_record_frame(record)?;
+        payload.extend_from_slice(&build_payload_bytes(&frame, framing));
+        frame_ends.push(payload.len());
+    }
+    Ok((payload, frame_ends))
+}
+
+/// 已经完整写到出口的记录数。
+///
+/// `written == None` = 不可知（连接坏了）：只能当作一条都没写出去 —— 宁重不丢。
+fn delivered_records(frame_ends: &[usize], written: Option<usize>, framing: TcpFraming) -> usize {
+    let Some(written) = written else {
+        return 0;
+    };
+    if framing == TcpFraming::Line {
+        // `line` 下停住的残尾会被后台补完、当场送达；按前缀记账会让它再被重放一次。
+        return 0;
+    }
+    frame_ends.partition_point(|end| *end <= written)
+}
+
+/// 写停住后怎么处理线上那条尾巴。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StallTail {
+    /// 把剩余字节写完再关（见 [`finish_in_background`]）。
+    ///
+    /// 用于**不落 spool** 的控制类帧（指标 / 事实 / 快照 / 调查 / 流）：丢一帧就没有第二次。
+    Finish,
+    /// 直接关连接，让接收端按分帧规则丢掉尾巴。
+    ///
+    /// 只用于**会落 spool 重放**的记录帧：放弃的只是那一条，重放会补上；而补完会让它
+    /// 当场送达一次、重放再送达一次（issue #55）。
+    Abandon,
 }
 
 /// 一次 payload 写的结局。
@@ -565,11 +694,41 @@ enum PayloadWrite {
     Failed(io::Error),
 }
 
+/// [`TcpRecordSink::write_payload`] 的返回：把「写到哪儿了」与「怎么错的」分开。
+#[derive(Debug)]
+struct PayloadOutcome {
+    /// 完整写出的字节数；`None` = 不可知（连接坏了）。
+    delivered_bytes: Option<usize>,
+    error: Option<io::Error>,
+}
+
+impl PayloadOutcome {
+    fn complete(delivered_bytes: usize) -> Self {
+        Self {
+            delivered_bytes: Some(delivered_bytes),
+            error: None,
+        }
+    }
+
+    fn stalled(written: usize, error: io::Error) -> Self {
+        Self {
+            delivered_bytes: Some(written),
+            error: Some(error),
+        }
+    }
+
+    fn unknown(error: io::Error) -> Self {
+        Self {
+            delivered_bytes: None,
+            error: Some(error),
+        }
+    }
+}
+
 /// 写停住后是否需要把剩余字节交给后台补完。
 ///
 /// 只有「已经出去了一部分、但还没写完」才需要；`written == 0` 时线上没有半帧，
-/// 直接关连接是干净的。若 0 字节也交给后台重写，调用方会同时把整批落 spool 重放，
-/// 造成重复投递。
+/// 直接关连接是干净的。
 fn should_finish_in_background(written: usize, total: usize) -> bool {
     written > 0 && written < total
 }
@@ -618,15 +777,14 @@ where
 
 /// 把「已经写了半截」的剩余字节写完再关连接。
 ///
-/// 为什么必须有：上送固定 `len` 分帧，接收端在 EOF 上会把凑不齐长度的尾巴丢掉 —— 不会
-/// 产生半条记录，但这一帧也就真的丢了，只能等 spool 重放。写完剩余字节让这一帧**当场送达**，
-/// 而不是把「这一帧能不能到」完全压在重放上。
+/// 只用于 [`StallTail::Finish`]（不落 spool 的控制类帧）：那些帧没有第二次机会，
+/// 写完才能当场送达。记录帧走 [`StallTail::Abandon`] —— 它们会落 spool 重放，
+/// 补完反而会让同一批数据投递两次（issue #55）。
 ///
-/// 为什么放后台而不是这里 await：这一轮已经失败（调用方会把整批落 spool，下一轮重放），
-/// 但半帧不能就这么留在线上；进度等不起，收尾可以慢慢来。
+/// 为什么放后台而不是这里 await：这一轮已经失败，但半帧不能就这么留在线上；
+/// 进度等不起，收尾可以慢慢来。
 ///
-/// 剩余字节写不完（对端真的死了）时只能如实告警：那种情况下没有数据面侧能做的事，
-/// 数据本身也已经由 spool 兜住。
+/// 剩余字节写不完（对端真的死了）时只能如实告警：那种情况下没有数据面侧能做的事。
 fn finish_in_background<S>(mut stream: S, rest: Vec<u8>)
 where
     S: AsyncWrite + Send + Unpin + 'static,
@@ -796,14 +954,18 @@ mod tests {
         std::env::temp_dir().join(format!("wist-agentd-warp-parse-{name}-{suffix}.ndjson"))
     }
 
+    /// 一批记录整批写完（`RecordWrite` 不是 `Result`，用不了 `.expect`）。
+    fn assert_complete(outcome: super::RecordWrite, expected: usize) {
+        assert_eq!(outcome.delivered(), expected, "整批都该送达");
+        assert!(outcome.into_error().is_none(), "整批写完不该带错误");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn file_record_sink_writes_ndjson() {
         let path = temp_file("file-sink");
         let mut sink = FileRecordSink::new(path.clone());
 
-        sink.write_records(&[record("a"), record("b")])
-            .await
-            .expect("write records");
+        assert_complete(sink.write_records(&[record("a"), record("b")]).await, 2);
 
         let written = fs::read_to_string(&path).expect("read output");
         assert!(written.contains("\"body\":\"a\""));
@@ -827,9 +989,11 @@ mod tests {
         });
         let mut sink = TcpRecordSink::new("127.0.0.1".to_string(), port, TcpFraming::Line);
 
-        sink.write_records(&[record("line-a"), record("line-b")])
-            .await
-            .expect("write records");
+        assert_complete(
+            sink.write_records(&[record("line-a"), record("line-b")])
+                .await,
+            2,
+        );
 
         let body = server.await.expect("join");
         let lines: Vec<&str> = body.lines().collect();
@@ -892,7 +1056,8 @@ mod tests {
         let err = sink
             .write_records(&[record("a")])
             .await
-            .expect_err("connect refused");
+            .into_error()
+            .expect("connect refused");
         // 错误必须挂上**目标地址**：OS 只说“连不上”，不说“连谁”；
         // 而目标现在由控制面下发，运维看到第一行就得知道是哪个 `host:port`。
         assert!(
@@ -905,7 +1070,8 @@ mod tests {
         let err = sink
             .write_records(&[record("b")])
             .await
-            .expect_err("backoff");
+            .into_error()
+            .expect("backoff");
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         assert!(
             err.to_string().contains(&format!("127.0.0.1:{port}:")),
@@ -919,7 +1085,8 @@ mod tests {
         let err = sink
             .write_records(&[record("c")])
             .await
-            .expect_err("retried connect must fail");
+            .into_error()
+            .expect("retried connect must fail");
         assert_ne!(
             err.kind(),
             io::ErrorKind::WouldBlock,
@@ -951,7 +1118,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn tcp_sink_resets_backoff_on_successful_connect() {
+    async fn tcp_sink_resets_backoff_after_a_fully_written_payload() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let server = tokio::spawn(async move {
@@ -965,9 +1132,9 @@ mod tests {
         sink.backoff = TCP_BACKOFF_MAX;
         sink.next_attempt_at = Some(Instant::now() - Duration::from_secs(1));
 
-        sink.write_records(&[record("a")]).await.expect("write");
+        assert_complete(sink.write_records(&[record("a")]).await, 1);
 
-        // 成功连接后：退避重置为初始值、退避窗口清除。
+        // 整段写成功 = 对端真的在收：退避重置为初始值、退避窗口清除。
         assert_eq!(sink.backoff, TCP_BACKOFF_INITIAL);
         assert!(sink.next_attempt_at.is_none());
         server.await.expect("server");
@@ -1173,6 +1340,83 @@ mod tests {
         assert!(!super::should_finish_in_background(0, 10));
         assert!(super::should_finish_in_background(1, 10));
         assert!(!super::should_finish_in_background(10, 10));
+    }
+
+    #[test]
+    fn delivered_records_only_counts_complete_frames_in_len_framing() {
+        // 一批 3 条，帧结束偏移分别是 10 / 30 / 60。
+        let ends = [10usize, 30, 60];
+
+        assert_eq!(super::delivered_records(&ends, Some(0), TcpFraming::Len), 0);
+        assert_eq!(super::delivered_records(&ends, Some(9), TcpFraming::Len), 0);
+        assert_eq!(
+            super::delivered_records(&ends, Some(10), TcpFraming::Len),
+            1,
+            "刚好写到第一帧末尾：第一条算送达"
+        );
+        assert_eq!(
+            super::delivered_records(&ends, Some(45), TcpFraming::Len),
+            2,
+            "停在第二帧中间：只能算前两条"
+        );
+        assert_eq!(
+            super::delivered_records(&ends, Some(60), TcpFraming::Len),
+            3
+        );
+
+        // 连接坏了：写出多少不可知，只能当作一条都没写出去（宁重不丢）。
+        assert_eq!(super::delivered_records(&ends, None, TcpFraming::Len), 0);
+        // `line` 分帧下残尾会被后台补完、当场送达，按前缀记账会让它再被重放一次。
+        assert_eq!(
+            super::delivered_records(&ends, Some(45), TcpFraming::Line),
+            0
+        );
+    }
+
+    #[test]
+    fn record_payload_frames_line_up_with_the_frame_ends() {
+        // 记账的依据是「帧结束偏移」：它必须与真实拼出的字节一一对应，否则会少算/多算。
+        let records = [record("a"), record("b"), record("c")];
+        let (payload, ends) =
+            super::build_records_payload(&records, TcpFraming::Len).expect("build payload");
+
+        assert_eq!(ends.len(), records.len());
+        assert_eq!(*ends.last().expect("last end"), payload.len());
+
+        let frames = extract_len_frames(&payload);
+        assert_eq!(frames.len(), records.len(), "每一帧都必须能被完整拆出");
+        for (index, frame) in frames.iter().enumerate() {
+            let expected = super::build_record_frame(&records[index]).expect("frame");
+            assert_eq!(frame, &expected, "frame {index} 内容不一致");
+            assert!(
+                *ends.get(index).expect("end") >= expected.len(),
+                "结束偏移必须盖住整帧"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_successful_connect_alone_does_not_reset_the_backoff() {
+        // 背压的形态是「能连、写不出去」：connect 成功若复位退避，重试节奏会永远停在第二档。
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.expect("accept");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let mut sink = TcpRecordSink::new("127.0.0.1".to_string(), port, TcpFraming::Len);
+        sink.backoff = TCP_BACKOFF_MAX;
+        sink.next_attempt_at = Some(Instant::now() - Duration::from_secs(1));
+
+        sink.ensure_connected().await.expect("connect");
+
+        assert_eq!(
+            sink.backoff, TCP_BACKOFF_MAX,
+            "仅仅连上不代表对端在收，退避要到整段写成功才复位"
+        );
+        assert!(sink.next_attempt_at.is_none());
+        server.await.expect("server");
     }
 
     #[test]

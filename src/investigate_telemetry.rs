@@ -428,7 +428,10 @@ fn backlog_finding(config: &AgentConfig, inputs: &[EffectiveInput], top: usize) 
             }
         };
         readable += 1;
-        let size = metadata.len();
+        // 已回放的前缀不算积压：长故障期间文件里可能大部分是送达过的数据。
+        let size = metadata
+            .len()
+            .saturating_sub(crate::telemetry::spool::consumed_prefix_bytes(&path));
         if size == 0 {
             continue;
         }
@@ -471,7 +474,7 @@ fn backlog_finding(config: &AgentConfig, inputs: &[EffectiveInput], top: usize) 
     let mut finding = Finding::new("telemetry.backlog", status, title, detail)
         .rows(rows)
         .coverage(coverage)
-        .limit("积压按 spool 文件字节数估算；是否 `pause` 由运行时决定（`spool_over_limit` 当前只有 `pause`）")
+        .limit("积压按“还没送出去的字节数”估算（已回放前缀不计）；是否 `pause` 由运行时决定（`spool_over_limit` 当前只有 `pause`）")
         .limit("只统计 agentd 自己的 spool；平台侧是否收到不在这一题里");
     if backlogged + at_cap > 0 {
         finding = finding.hint(

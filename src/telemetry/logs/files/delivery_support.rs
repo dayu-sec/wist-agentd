@@ -54,6 +54,9 @@ async fn spool_pending(
 ///
 /// 直发失败的原因要**带出去**（第三个返回值）：这一层过去把 sink 错误吞在 `Err(_) => spool` 里，
 /// 于是第一次出口失败是完全静默的（只有下一轮的回放失败才会报）。
+///
+/// 只落**没送出去的那一段**：写停住时前缀已经完整到对端了，整批再落一遍就是重复投递
+/// （issue #55）。
 async fn deliver_fresh<S: RecordSink>(
     sink: &mut S,
     spool_path: &Path,
@@ -69,22 +72,30 @@ async fn deliver_fresh<S: RecordSink>(
         spool::append_records_async(spool_path, &overflowed).await?;
     }
     if !staged.is_empty() {
-        match sink.write_records(&staged).await {
-            Ok(()) => emitted_directly = staged.len(),
-            Err(err) => {
-                spooled += staged.len();
-                let detail = err.to_string();
-                // 落盘也失败时，别让**次生错误**盖住根因（出口写失败才是要查的那个）。
-                if let Err(spool_err) = spool::append_records_async(spool_path, &staged).await {
-                    return Err(io::Error::new(
-                        spool_err.kind(),
-                        format!(
-                            "{spool_err}; while buffering records that failed to send: {detail}"
-                        ),
-                    ));
-                }
-                sink_error = Some(detail);
+        let total = staged.len();
+        let outcome = sink.write_records(&staged).await;
+        let delivered = outcome.delivered().min(total);
+        emitted_directly = delivered;
+        // “没报错但只送达一部分”是破坏契约的：按失败处理，把尾巴落 spool，别静默丢。
+        let error = outcome.into_error().or_else(|| {
+            (delivered < total).then(|| {
+                io::Error::other(format!(
+                    "record sink reported success after {delivered}/{total} records"
+                ))
+            })
+        });
+        if let Some(err) = error {
+            let pending = &staged[delivered..];
+            spooled += pending.len();
+            let detail = err.to_string();
+            // 落盘也失败时，别让**次生错误**盖住根因（出口写失败才是要查的那个）。
+            if let Err(spool_err) = spool::append_records_async(spool_path, pending).await {
+                return Err(io::Error::new(
+                    spool_err.kind(),
+                    format!("{spool_err}; while buffering records that failed to send: {detail}"),
+                ));
             }
+            sink_error = Some(detail);
         }
     }
 
@@ -107,7 +118,7 @@ pub(super) async fn replay_spool_if_present<S: RecordSink>(
 mod tests {
     use super::{deliver_records, replay_spool_if_present};
     use crate::telemetry::spool;
-    use crate::telemetry::warp_parse::RecordSink;
+    use crate::telemetry::warp_parse::{RecordSink, RecordWrite};
     use std::fs;
     use std::io;
     use std::path::PathBuf;
@@ -118,15 +129,26 @@ mod tests {
     struct TestSink {
         records: Vec<TelemetryRecord>,
         fail_writes: bool,
+        /// 失败前先送达这么多条（模拟写停住，前缀已经到对端）。
+        partial_delivery: Option<usize>,
+        /// 破坏契约：声称成功但只送达这么多条。
+        silent_partial: Option<usize>,
     }
 
     impl RecordSink for TestSink {
-        async fn write_records(&mut self, records: &[TelemetryRecord]) -> io::Result<()> {
+        async fn write_records(&mut self, records: &[TelemetryRecord]) -> RecordWrite {
+            if let Some(limit) = self.silent_partial {
+                let delivered = limit.min(records.len());
+                self.records.extend_from_slice(&records[..delivered]);
+                return RecordWrite::complete(delivered);
+            }
             if self.fail_writes {
-                return Err(io::Error::other("sink unavailable"));
+                let delivered = self.partial_delivery.unwrap_or(0).min(records.len());
+                self.records.extend_from_slice(&records[..delivered]);
+                return RecordWrite::partial(delivered, io::Error::other("sink unavailable"));
             }
             self.records.extend_from_slice(records);
-            Ok(())
+            RecordWrite::complete(records.len())
         }
     }
 
@@ -272,6 +294,107 @@ mod tests {
         );
         assert!(sink.records.is_empty());
         assert_eq!(spool::load_records(&spool_path).expect("load").len(), 2);
+
+        let _ = fs::remove_file(&spool_path);
+    }
+
+    #[tokio::test]
+    async fn deliver_records_spools_only_the_undelivered_tail_when_the_sink_stalls() {
+        // 写停住时前缀已经完整到对端了：整批再落 spool 就是重复投递（issue #55）。
+        let spool_path = temp_spool_path("sink-partial");
+        let mut sink = TestSink {
+            fail_writes: true,
+            partial_delivery: Some(1),
+            ..TestSink::default()
+        };
+
+        let outcome = deliver_records(
+            &mut sink,
+            &spool_path,
+            4096,
+            vec![record("a"), record("b"), record("c")],
+        )
+        .await
+        .expect("deliver");
+
+        assert_eq!(sink.records.len(), 1, "送达的那条不该被重发");
+        assert_eq!(outcome.emitted_directly, 1);
+        assert_eq!(outcome.spooled, 2, "只落没送出去的两条");
+        assert!(outcome.sink_error.is_some());
+
+        let spooled = spool::load_records(&spool_path).expect("load");
+        let bodies: Vec<&str> = spooled.iter().map(|record| record.body.as_str()).collect();
+        assert_eq!(bodies, ["b", "c"], "spool 里只能有没送达的部分");
+
+        let _ = fs::remove_file(&spool_path);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_direct_send_then_replay_delivers_each_record_once() {
+        // 端到端（交付层 → spool → 回放）：直发停住时只把尾巴落 spool，
+        // 下一轮回放只补发那部分。两条路径合起来，每条记录恰好投递一次。
+        let spool_path = temp_spool_path("stall-then-replay");
+        let mut stalled = TestSink {
+            fail_writes: true,
+            partial_delivery: Some(1),
+            ..TestSink::default()
+        };
+
+        let first = deliver_records(
+            &mut stalled,
+            &spool_path,
+            4096,
+            vec![record("a"), record("b"), record("c")],
+        )
+        .await
+        .expect("deliver");
+
+        assert_eq!(first.emitted_directly, 1);
+        assert_eq!(first.spooled, 2);
+
+        let mut recovered = TestSink::default();
+        let replayed = replay_spool_if_present(&mut recovered, &spool_path, 128)
+            .await
+            .expect("replay");
+
+        assert_eq!(replayed, 2);
+        let direct_bodies: Vec<&str> = stalled.records.iter().map(|r| r.body.as_str()).collect();
+        let replayed_bodies: Vec<&str> =
+            recovered.records.iter().map(|r| r.body.as_str()).collect();
+        assert_eq!(direct_bodies, ["a"], "直发部分不能重发");
+        assert_eq!(replayed_bodies, ["b", "c"], "回放只补发尾巴");
+        assert!(
+            !spool::has_records_async(&spool_path)
+                .await
+                .expect("has records"),
+            "排空后 spool 要清掉"
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_records_spools_the_tail_when_the_sink_claims_a_partial_success() {
+        // 没报错就等于整批送达；破坏契约时不能静默丢尾巴。
+        let spool_path = temp_spool_path("silent-partial");
+        let mut liar = TestSink {
+            silent_partial: Some(1),
+            ..TestSink::default()
+        };
+
+        let outcome = deliver_records(
+            &mut liar,
+            &spool_path,
+            4096,
+            vec![record("a"), record("b"), record("c")],
+        )
+        .await
+        .expect("deliver");
+
+        assert_eq!(outcome.emitted_directly, 1);
+        assert_eq!(outcome.spooled, 2);
+        assert!(outcome.sink_error.is_some());
+        let spooled = spool::load_records(&spool_path).expect("load");
+        let bodies: Vec<&str> = spooled.iter().map(|record| record.body.as_str()).collect();
+        assert_eq!(bodies, ["b", "c"]);
 
         let _ = fs::remove_file(&spool_path);
     }

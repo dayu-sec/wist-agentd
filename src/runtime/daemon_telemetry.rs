@@ -539,7 +539,7 @@ pub(super) async fn process_exporters(
                 // 永久丢掉（journal 不会因为你没发成功就回滚）。宁可下一轮重读一次。
                 let mut delivered = true;
                 if !records.is_empty()
-                    && let Err(err) = sink.write_records(&records).await
+                    && let Some(err) = sink.write_records(&records).await.into_error()
                 {
                     delivered = false;
                     log::error!(

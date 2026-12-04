@@ -1670,12 +1670,22 @@ async fn spool_check(config: &AgentConfig) -> Check {
     let (mut files, mut bytes, mut corrupt) = (0u64, 0u64, 0u64);
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().to_string();
+        // 回放游标 / 压缩临时文件不是积压数据，别把它们的条数与字节算进“spool 积压”。
+        if name.ends_with(".cursor") || name.ends_with(".compact") {
+            continue;
+        }
         if name.ends_with(".bad") {
             corrupt += 1;
         }
         if let Ok(meta) = entry.metadata().await {
             files += 1;
-            bytes += meta.len();
+            // 已回放的前缀不算积压（只有数据文件有游标；`.bad` 等证据文件原样计入）。
+            let consumed = if name.ends_with(".ndjson") {
+                crate::telemetry::spool::consumed_prefix_bytes(&entry.path())
+            } else {
+                0
+            };
+            bytes += meta.len().saturating_sub(consumed);
         }
     }
     let detail = format!("{files} 个文件 / {} KiB", bytes / 1024);
@@ -3043,11 +3053,18 @@ mod tests {
         let spool = root.join("spool").join("logs");
         std::fs::create_dir_all(&spool).expect("create spool");
         std::fs::write(spool.join("input-a.ndjson"), b"{}\n").expect("write");
+        // 回放游标不是积压数据：它不该把“spool 积压”的条数撑大。
+        std::fs::write(spool.join("input-a.ndjson.cursor"), b"128").expect("write cursor");
         let mut config: AgentConfig =
             toml::from_str(&crate::config_runtime::default_config_template())
                 .expect("default config parses");
         config.paths.state_dir = root.to_string_lossy().to_string();
-        assert_eq!(spool_check(&config).await.status, Status::Ok);
+        let clean = spool_check(&config).await;
+        assert_eq!(clean.status, Status::Ok);
+        assert!(
+            clean.title.contains("没有明显") && clean.detail.contains("1 个文件"),
+            "游标/临时文件不能算成积压文件：{clean:?}"
+        );
 
         std::fs::write(spool.join("input-a.ndjson.bad"), b"broken\n").expect("write bad");
         let with_corrupt = spool_check(&config).await;

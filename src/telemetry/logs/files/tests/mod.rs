@@ -56,12 +56,15 @@ impl RecordSink for TestSink {
     async fn write_records(
         &mut self,
         records: &[wist_contracts::telemetry_record::TelemetryRecord],
-    ) -> io::Result<()> {
+    ) -> crate::telemetry::warp_parse::RecordWrite {
         if self.fail_writes {
-            return Err(io::Error::other("sink unavailable"));
+            return crate::telemetry::warp_parse::RecordWrite::partial(
+                0,
+                io::Error::other("sink unavailable"),
+            );
         }
         self.records.extend_from_slice(records);
-        Ok(())
+        crate::telemetry::warp_parse::RecordWrite::complete(records.len())
     }
 }
 
