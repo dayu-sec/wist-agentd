@@ -212,7 +212,7 @@ fn list_processes() -> io::Result<Vec<ObservedProcess>> {
         // cgroup 只读一次：容器归属与 systemd 单元都从同一条路径推出来
         // （两次读会让发现 tick 的 `/proc` 读取量翻倍）。
         let cgroup_path = crate::discovery::cgroup::process_cgroup_path(pid);
-        let (jvm_main, jvm_jar) = linux_jvm_identity(pid, name.as_deref());
+        let (jvm_main, jvm_jar) = linux_jvm_identity(pid, Some(name.as_str()));
         processes.push(ObservedProcess {
             pid,
             identity,

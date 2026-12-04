@@ -3,6 +3,14 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [0.51.3-alpha] - 2026-12-04
+
+### 修复（Linux 构建失败）
+
+- `src/discovery/process.rs` 的 Linux 分支把 `String` 当成 `Option` 调了 `as_deref()`：
+  该函数只在 `#[cfg(target_os = "linux")]` 下编译，macOS 本地与 CI 都发现不了，
+  导致 0.51.2 的 Linux 构建失败（0.51.2 未产出任何制品）。改为 `Some(name.as_str())`。
+
 ## [0.51.2-alpha] - 2026-12-04
 
 ### 新增（容器镜像身份 + JVM 中间件识别）
