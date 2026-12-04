@@ -5,9 +5,12 @@
 //! 一条记录 = 一个**部署位**（systemd unit / 容器 / `.app` / argv0），不是一份文件。
 //! 只有满足下面任一条才进清单：
 //!
-//! - **A 对外监听**：持有稳定端口（< 32768）且 bind 地址不是回环；
-//! - **C 属于治理类别**：可执行名 / unit 名 / 包名命中类别规则（数据库、MQ、缓存、
-//!   Web、运行时、采集器）。
+//! - **A 对外监听**：持有稳定端口（`service_endpoint` 上的端口 < 32768）且 bind 地址不是回环；
+//!   容器的**发布端口**（`container_port`）不受临时区间限制：`-p 55439:5432` 是部署决策，
+//!   不是内核分配给客户端 socket 的临时端口；
+//! - **C 属于治理类别**：可执行名 / unit 名 / 包名 / 镜像名命中类别规则（数据库、MQ、缓存、
+//!   Web、运行时、采集器）。容器只看镜像，镜像命中就进——**不要求它发布了宿主端口**
+//!   （只在容器内网跑的库同样是“这台机器在跑什么”）；
 //!
 //! 其余一律丢弃（`<defunct>`、shell、浏览器 helper、系统守护……）。这就是“5%”的来源：
 //! 筛在 host 上做，中心只拿到策展后的结果。
@@ -181,6 +184,18 @@ fn collect_units(snapshot: &DiscoverySnapshot) -> Vec<Unit> {
     }
 
     let mut units: BTreeMap<(&'static str, String), Unit> = BTreeMap::new();
+    // 容器即使没有发布端口也是「这台机器上在跑什么」：先从容器资源建 unit，
+    // 后面的进程/发布端口只是往上挂监听。镜像身份在 render 里决定它算不算关键服务。
+    for id in container_images.keys() {
+        units.insert(
+            (ANCHOR_CONTAINER, id.clone()),
+            Unit {
+                anchor_kind: ANCHOR_CONTAINER,
+                anchor_value: id.clone(),
+                ..Unit::default()
+            },
+        );
+    }
     for facts in processes.values() {
         let Some((kind, value)) = anchor_of(facts) else {
             continue;
@@ -221,7 +236,11 @@ fn collect_units(snapshot: &DiscoverySnapshot) -> Vec<Unit> {
             continue;
         };
         // 临时端口段不是“服务在对外提供什么”，只是客户端 socket / 端口池的副产物。
-        if port >= EPHEMERAL_PORT_START {
+        //
+        // 只对 `service_endpoint` 成立：容器发布端口（`container_port`）是部署者写下的
+        // `-p 55439:5432`，端口号落在临时区间也只说明运维挑了高位端口，不是临时 socket ——
+        // 套这条过滤会让整台机器的高位发布数据库直接从快照里消失。
+        if is_endpoint && port >= EPHEMERAL_PORT_START {
             continue;
         }
         let listener = SoftwareListener {
@@ -1015,6 +1034,73 @@ mod tests {
             ),
         ]);
         assert!(build_with(&snapshot, &|_| None).is_empty());
+    }
+
+    #[test]
+    fn container_without_published_ports_is_governed_by_its_image() {
+        // 内部资源：只在容器内网监听的 PG，宿主没有发布端口，也要进治理清单。
+        let snapshot = make_snapshot(vec![resource(
+            "container",
+            &[
+                ("container.id", "pg9"),
+                ("container.name", "wist-field-stack-cost-pg"),
+                (
+                    "container.image",
+                    "docker.m.daocloud.io/library/postgres:16.16",
+                ),
+            ],
+        )]);
+        let rows = build_with(&snapshot, &|_| None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].anchor_kind, ANCHOR_CONTAINER);
+        assert_eq!(rows[0].package_name, "postgres");
+        assert!(rows[0].listeners.is_empty());
+        assert_eq!(rows[0].roles, vec!["middleware".to_string()]);
+    }
+
+    #[test]
+    fn container_with_an_unclassified_image_is_not_governed() {
+        let snapshot = make_snapshot(vec![resource(
+            "container",
+            &[
+                ("container.id", "app1"),
+                ("container.name", "some-business-app"),
+                ("container.image", "ghcr.io/acme/business-app:1.0"),
+            ],
+        )]);
+        assert!(build_with(&snapshot, &|_| None).is_empty());
+    }
+
+    #[test]
+    fn published_container_port_in_the_ephemeral_range_is_kept() {
+        // `-p 127.0.0.1:55439:5432`：宿主端口在临时区间，但这是部署者写下的映射。
+        // 按临时端口丢掉，会让整台机器的高位发布数据库从快照里直接消失。
+        let snapshot = make_snapshot(vec![
+            resource(
+                "container",
+                &[
+                    ("container.id", "pg1"),
+                    ("container.name", "warp-hub-dev-pg"),
+                    ("container.image", "postgres:16"),
+                ],
+            ),
+            resource(
+                "container_port",
+                &[
+                    ("container.id", "pg1"),
+                    ("endpoint.protocol", "tcp"),
+                    ("endpoint.bind.ip", "127.0.0.1"),
+                    ("endpoint.bind.port", "55439"),
+                ],
+            ),
+        ]);
+        let rows = build_with(&snapshot, &|_| None);
+        assert_eq!(rows.len(), 1, "发布端口不能被当作临时端口丢掉");
+        assert_eq!(rows[0].anchor_kind, ANCHOR_CONTAINER);
+        assert_eq!(rows[0].package_name, "postgres");
+        assert_eq!(rows[0].listeners.len(), 1);
+        assert_eq!(rows[0].listeners[0].port, 55439);
+        assert_eq!(rows[0].roles, vec!["middleware".to_string()]);
     }
 
     #[test]

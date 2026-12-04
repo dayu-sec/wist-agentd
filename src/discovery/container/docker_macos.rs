@@ -59,27 +59,18 @@ pub(crate) fn scan_containers() -> MacContainerScan {
         if !socket.exists() {
             continue;
         }
-        let Some(raw) = request(&socket, "/containers/json") else {
-            unreadable = Some((
-                socket.clone(),
-                "Docker socket 无法连接或无响应（运行时正在启动 / 权限不够）".to_string(),
-            ));
-            continue;
-        };
-        let Some((headers, body)) = split_response(&raw) else {
-            unreadable = Some((
-                socket.clone(),
-                "Docker 响应头不完整（无法解析）".to_string(),
-            ));
-            continue;
-        };
-        let body = if header_has(&headers, "transfer-encoding", "chunked") {
-            dechunk(body)
-        } else {
-            body.to_vec()
+        let body = match read_json(&socket, "/containers/json") {
+            Ok(body) => body,
+            Err(detail) => {
+                unreadable = Some((socket.clone(), detail));
+                continue;
+            }
         };
         match parse_containers(&body) {
-            Ok(containers) => return MacContainerScan::Observed(containers),
+            Ok(mut containers) => {
+                fill_unresolved_images(&socket, &mut containers);
+                return MacContainerScan::Observed(containers);
+            }
             Err(err) => {
                 unreadable = Some((
                     socket.clone(),
@@ -206,6 +197,70 @@ struct PortJson {
     proto: String,
 }
 
+/// 一次 GET 并解出 JSON 体（含 `Transfer-Encoding: chunked`）。
+fn read_json(socket: &PathBuf, path: &str) -> Result<Vec<u8>, String> {
+    let raw = request(socket, path)
+        .ok_or_else(|| "Docker socket 无法连接或无响应（运行时正在启动 / 权限不够）".to_string())?;
+    let (headers, body) =
+        split_response(&raw).ok_or_else(|| "Docker 响应头不完整（无法解析）".to_string())?;
+    Ok(if header_has(&headers, "transfer-encoding", "chunked") {
+        dechunk(body)
+    } else {
+        body.to_vec()
+    })
+}
+
+/// 列表接口给的镜像引用是不是「认不出是什么镜像」：只剩 ID / digest。
+///
+/// 镜像被重新打过 tag、或容器直接按 ID 启动时，`/containers/json` 只回
+/// `sha256:820b…`；而容器配置里仍留着创建时的 `postgres:16`。
+fn unresolved_image_reference(image: &str) -> bool {
+    let bare = image.trim().split('@').next().unwrap_or_default();
+    if bare.is_empty() {
+        return true;
+    }
+    let hex_only = |value: &str| value.len() >= 12 && value.bytes().all(|b| b.is_ascii_hexdigit());
+    match bare.strip_prefix("sha256:") {
+        Some(rest) => hex_only(rest),
+        None => hex_only(bare),
+    }
+}
+
+/// 给认不出镜像的容器补一次 `inspect`：镜像名是判定“跑着什么服务”的唯一身份。
+///
+/// 只对认不出的那几条发请求（正常现场是个位数），不把 30 个容器各问一遍。
+fn fill_unresolved_images(socket: &PathBuf, containers: &mut [DockerContainer]) {
+    for container in containers {
+        if !unresolved_image_reference(&container.image) {
+            continue;
+        }
+        if let Ok(body) = read_json(socket, &format!("/containers/{}/json", container.id))
+            && let Some(image) = parse_config_image(&body)
+        {
+            container.image = image;
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ContainerInspect {
+    #[serde(rename = "Config", default)]
+    config: Option<InspectConfig>,
+}
+
+#[derive(serde::Deserialize)]
+struct InspectConfig {
+    #[serde(rename = "Image", default)]
+    image: String,
+}
+
+fn parse_config_image(body: &[u8]) -> Option<String> {
+    let inspect: ContainerInspect = serde_json::from_slice(body).ok()?;
+    let image = inspect.config?.image;
+    let image = image.trim();
+    (!image.is_empty()).then(|| image.to_string())
+}
+
 fn parse_containers(body: &[u8]) -> Result<Vec<DockerContainer>, serde_json::Error> {
     let rows: Vec<ContainerJson> = serde_json::from_slice(body)?;
     Ok(rows
@@ -312,6 +367,46 @@ mod tests {
         assert!(dechunk(b"not-a-chunk\r\n").is_empty());
         // 声明长度大于实际：把剩下的都给出去，而不是丢数据。
         assert_eq!(dechunk(b"ff\r\nabc"), b"abc".to_vec());
+    }
+
+    #[test]
+    fn unresolved_image_reference_detects_ids_digests_and_empty() {
+        for unresolved in [
+            "sha256:820b1558a744efeda508506fd85bff573cec8b6941ff4790ef4884a526dd6e86",
+            "820b1558a744",
+            "",
+        ] {
+            assert!(
+                unresolved_image_reference(unresolved),
+                "{unresolved:?} 应要再问一次"
+            );
+        }
+        for resolved in [
+            "postgres:16",
+            "docker.io/library/postgres:16",
+            "nginx",
+            "repo@sha256:820b1558a744efeda508506fd85bff573cec8b6941ff4790ef4884a526dd6e86",
+            "registry.local:5000/team/app:1",
+        ] {
+            assert!(
+                !unresolved_image_reference(resolved),
+                "{resolved:?} 不应多问"
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_config_image_is_recovered() {
+        // 真实形状：列表里的 `Image` 是 digest，容器配置里留着创建时的镜像名。
+        let body = br#"{"Id":"abc","Image":"sha256:820b1558a744",
+          "Config":{"Image":"docker.m.daocloud.io/library/postgres:16"}}"#;
+        assert_eq!(
+            parse_config_image(body).as_deref(),
+            Some("docker.m.daocloud.io/library/postgres:16")
+        );
+        assert_eq!(parse_config_image(br#"{"Id":"abc"}"#), None);
+        assert_eq!(parse_config_image(br#"{"Config":{"Image":"   "}}"#), None);
+        assert_eq!(parse_config_image(b"not json"), None);
     }
 
     #[test]

@@ -3,6 +3,25 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
 
+## [0.51.5-alpha] - 2026-12-04
+
+### 修复（容器识别）
+
+- **容器发布端口不再被当作临时端口**：`-p 55439:5432` 的宿主端口落在内核临时区间
+  （≥ 32768），之前整条容器 unit 被丢弃 —— 高位发布的 PG / MySQL 直接从快照里消失。
+  临时端口过滤现在只作用于 `service_endpoint`（客户端 socket）；`container_port` 是部署者
+  写下的映射，不进这道闸。
+- **镜像引用只剩 digest 时回退 `Config.Image`**：镜像重新打过 tag / 容器按 ID 启动时
+  `/containers/json` 只回 `sha256:…`，之前认不出是什么服务。现在只对认不出的容器补一次
+  `GET /containers/{id}/json`，取创建时的镜像名。
+- **没有发布端口的容器也进治理清单**：容器只在容器内网监听时同样是「这台机器在跑什么」，
+  镜像命中治理类别即入选（中心用容器名定位，见 contracts 0.17.2）。
+
+### 测试
+
+- `governed`：高位发布端口入选 / 无端口容器按镜像入选 / 未分类镜像仍丢弃。
+- `docker_macos`：digest 引用判定 / `Config.Image` 解析。
+
 ## [0.51.4-alpha] - 2026-12-04
 
 ### 修复（JVM 身份误判）
