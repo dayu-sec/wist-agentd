@@ -558,6 +558,15 @@ fn run_with_stdin(
     stdin_text: &str,
     timeout: Duration,
 ) -> Result<Run, OpError> {
+    // 子进程独立成组：超时时连它派生的孙进程一起杀。否则 `sh -c "sleep 5"` /
+    // `sudo psql` 这类会留下孤儿孙进程，它们仍持有 stdout/stderr 管道，读线程会
+    // 一直阻塞到孙进程自己退出 —— 超时就形同虚设（Linux CI 实测到）。
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -569,6 +578,7 @@ fn run_with_stdin(
                 format!("启动本机命令失败（需要 root / docker / sudo）：{err}"),
             )
         })?;
+    let pid = child.id();
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(stdin_text.as_bytes()).map_err(|err| {
             OpError::new(
@@ -590,8 +600,7 @@ fn run_with_stdin(
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_tree(&mut child, pid);
                 let _ = out_reader.join();
                 let _ = err_reader.join();
                 return Err(OpError::new(
@@ -601,9 +610,9 @@ fn run_with_stdin(
             }
         }
         if Instant::now() >= deadline {
-            // 超时必须杀掉子进程：否则 `docker exec` 会一直挂着，后续 step 也会卡。
-            let _ = child.kill();
-            let _ = child.wait();
+            // 超时必须杀掉子进程与它的进程组：否则 `docker exec` / `sudo psql` 派生
+            // 的孙进程会继续持有管道，读线程 join 会等到它自己退出。
+            kill_tree(&mut child, pid);
             let _ = out_reader.join();
             let _ = err_reader.join();
             return Err(OpError::new(
@@ -619,6 +628,24 @@ fn run_with_stdin(
         stdout: out_reader.join().unwrap_or_default(),
         stderr: err_reader.join().unwrap_or_default(),
     })
+}
+
+/// 杀掉子进程及其进程组。
+///
+/// 只杀直接子进程不够：`sh -c …` / `sudo …` 派生的孙进程仍持有 stdout/stderr 管道，
+/// 读线程的 `join` 会一直等到孙进程退出。`process_group(0)` 已让子进程当组长，
+/// 这里用负 pid 给整组发 SIGKILL。
+fn kill_tree(child: &mut std::process::Child, pid: u32) {
+    if pid != 0 {
+        #[cfg(unix)]
+        // SAFETY: `pid` 是本进程刚 spawn 的子进程 id；信号只影响该进程组，不涉及
+        // Rust 内存安全。
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn read_pipe<R: Read>(mut pipe: R) -> String {
@@ -1051,7 +1078,9 @@ mod tests {
     #[test]
     fn a_hung_command_is_killed_at_the_deadline() {
         let mut command = Command::new("sh");
-        command.args(["-c", "sleep 5"]);
+        // 刻意让 shell 再派一个孙进程（`& wait`）：只杀直接子进程时，孙进程会继续
+        // 持有 stdout/stderr 管道，读线程的 join 会一直等到它自己退出。
+        command.args(["-c", "sleep 5 & wait"]);
         let started = Instant::now();
 
         let result = run_with_stdin(command, "", Duration::from_millis(100));
