@@ -36,8 +36,48 @@
 `blks_read` / `blks_hit` 是**块**计数，采集侧按 8 KiB 换算成字节上报：
 消费方不需要知道 `BLCKSZ`，也不会因为哪天块大小变了而读到错量级。
 
-**没进 P0 的**：`pg_stat_statements`（要装扩展）、锁等待细节、WAL 生成速率（要跨轮差分）、
-autovacuum 进度（要 `pg_stat_progress_vacuum`，版本差异大）。
+**没进 P0 的**：`pg_stat_statements`（要装扩展）、autovacuum 进度（要
+`pg_stat_progress_vacuum`，版本差异大）。其中锁等待、WAL、checkpoint 已在 P1 补上。
+
+## 2.1 P1 诊断指标（2026-12-05）
+
+P0 只回答「活着 / 大概多少」；P1 回答「为什么慢 / 会不会崩」。全部来自 `pg_stat_*`，
+**不依赖扩展**；某组查询不可读时只丢该组指标并记 warning。
+
+| 指标 | 事实键 | 类型 | 数据源 / 口径 |
+|---|---|---|---|
+| `pg_connections_client` | `pg.connections.client` | gauge `{state}` | `pg_stat_activity` **只数 `client backend`**；后台进程不算连接 |
+| `pg_locks_blocked_sessions` | `pg.locks.blocked_sessions` | gauge | `pg_locks` 里 `granted = false` 的 distinct pid |
+| `pg_locks_max_blocked_query_seconds` | `pg.locks.max_blocked_query_seconds` | gauge | 被阻塞会话里最久的 `query_start`（是查询总时长，不是纯锁等待） |
+| `pg_xact_longest_seconds` | `pg.xact.longest_seconds` | gauge | 最久活动事务 |
+| `pg_xact_idle_in_transaction_seconds` | `pg.xact.idle_in_transaction_seconds` | gauge | 最久 `idle in transaction` |
+| `pg_wait_sessions` | `pg.wait.sessions` | gauge `{wait_type}` | `wait_event_type` 聚合（TopN 20） |
+| `pg_checkpoint_requested_total` | `pg.checkpoint.requested.total` | counter | `pg_stat_bgwriter` |
+| `pg_checkpoint_buffers_backend_total` | `pg.checkpoint.buffers_backend.total` | counter | 同上（后端被迫刷脏页） |
+| `pg_wal_bytes_total` | `pg.wal.bytes.total` | counter By | `pg_stat_wal`（PG14+） |
+| `pg_wal_buffers_full_total` | `pg.wal.buffers_full.total` | counter | 同上 |
+| `pg_io_bytes_total` | `pg.io.bytes.total` | counter By `{op,backend}` | `pg_stat_io`（PG16+），`次数 × op_bytes` |
+| `pg_temp_files_total` | `pg.temp.files.total` | counter | `pg_stat_database.temp_files` |
+| `pg_dead_tuples` | `pg.dead_tuples` | gauge `{table}` | `pg_stat_user_tables`，**TopN 20** |
+| `pg_xid_age` | `pg.xid.age` | gauge | `max(age(datfrozenxid))` |
+| `pg_replication_slot_retained_bytes` | `pg.replication.slot_retained_bytes` | gauge By `{slot}` | `pg_replication_slots` |
+| `pg_replication_slots_inactive` | `pg.replication.slots_inactive` | gauge | 同上 |
+| `pg_archive_failed_total` | `pg.archive.failed.total` | counter | `pg_stat_archiver` |
+
+两条纪律：**表级只出 TopN**；等待事件只到 `wait_event_type`。
+
+版本与口径：
+
+- `backend_type` 需要 PG10+；`pg_stat_wal` 需要 14+；`pg_stat_io` 需要 16+。
+  低版本只**降级不出**对应指标（记一条 warning），不会伪造 0。
+- `pg.connections.client` 的 `state` 已归一成 snake_case（`idle_in_transaction`）。
+- `pg_connections_current` 只数 `client backend`，**不含 walsender**；
+  如果“连接打满”也要覆盖复制连接，需要另行扩展口径。
+- P1 每轮多了约 10 条查询；默认 5s 单轮超时在慢库/远端库上可能偏紧，
+  可按现场调 `[postgres] timeout_ms`。
+
+> `pg_connections_current` 保留，但口径已修正为 **client backend**（原来把 checkpointer /
+> bgwriter 等后台进程也算进去，实测会把 2 个真实连接报成 7）。
 
 ## 3. 怎么连
 
@@ -57,6 +97,15 @@ CREATE ROLE "wist-probe" LOGIN PASSWORD '<随机密码>';
 GRANT pg_monitor TO "wist-probe";
 -- pg_monitor 覆盖 pg_stat_* 与 pg_read_all_settings，不需要 superuser
 ```
+
+> 内置的「采集审批 → 自动开通」（`db.provision.apply`）不会发送明文密码：agentd 在本地
+> 计算 `SCRAM-SHA-256$<iter>:<salt>$<stored>:<server>` verifier，直接
+> `ALTER ROLE ... PASSWORD '<verifier>'`。这样 `log_statement=all`、`pg_stat_statements`、
+> `pg_stat_activity` 只看得到 verifier，明文只留在本机 `0400` 的密码文件里。
+>
+> **前提**：该实例的 `pg_hba.conf` 对 `wist-probe` 用 `scram-sha-256`（PG14+ 默认）。
+> 若站点仍是 `md5`，SCRAM verifier 无法参与 md5 认证 —— 要么把这条 hba 改成 `scram-sha-256`，
+> 要么改用手工投放明文密码（自动开通会拒）。
 
 ```
 # pg_hba.conf：host 上走近回环；容器 / k8s 走节点地址

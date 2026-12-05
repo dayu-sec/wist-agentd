@@ -16,7 +16,7 @@
 //!
 //! 设计见 `docs/design/metrics-collection-runtime.md`。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -132,12 +132,31 @@ enum ScanKind {
     Doris(super::doris::DorisTargetSettings),
 }
 
-/// SQL 类域的标识（三个域共用一套扫描槽与状态机）。
+/// SQL 类域的标识（三个域共用一套扫描机制，但**扫描槽与代次各管各的**）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SqlDomain {
     Mysql,
     Postgres,
     Doris,
+}
+
+fn same_scan_domain(left: &ScanKind, right: &ScanKind) -> bool {
+    matches!(
+        (left, right),
+        (ScanKind::Kafka(_), ScanKind::Kafka(_))
+            | (ScanKind::Mysql(_), ScanKind::Mysql(_))
+            | (ScanKind::Postgres(_), ScanKind::Postgres(_))
+            | (ScanKind::Doris(_), ScanKind::Doris(_))
+    )
+}
+
+fn scan_matches_sql_domain(kind: &ScanKind, domain: SqlDomain) -> bool {
+    matches!(
+        (kind, domain),
+        (ScanKind::Mysql(_), SqlDomain::Mysql)
+            | (ScanKind::Postgres(_), SqlDomain::Postgres)
+            | (ScanKind::Doris(_), SqlDomain::Doris)
+    )
 }
 
 /// 扫描作业的产物。
@@ -160,13 +179,22 @@ struct Scheduler {
     pg: BTreeMap<String, SqlState<super::postgres::PgProbeConfig>>,
     /// key = `doris:<host>:<port>` / `doris:<凭据 key>`。
     doris: BTreeMap<String, SqlState<super::doris::DorisProbeConfig>>,
-    pending_scan: Option<PendingScan>,
+    /// 自探扫描队列：**按域去重**，一个域不覆盖另一个域。
+    ///
+    /// 主循环在同一 tick 里会依次投递 MySQL / PostgreSQL / Doris；原来共用一个
+    /// `Option` 槽，后投的会覆盖先投的 —— PG/MySQL 永远轮不到 Doris 之外的域。
+    /// 现在每个域各留一条，调度循环按 FIFO 逐个跑。
+    pending_scans: VecDeque<PendingScan>,
     scan_inflight: bool,
     /// 自探代次：每次投递 / 撤授权 +1，用来丢弃晚到的扫描结果。
     ///
-    /// Kafka 与 SQL 各自一份：撤 Kafka 授权不该连带作废一个刚投递的 SQL 扫描。
+    /// Kafka 与 SQL 各自一份；SQL 三个域**再各记一个最新代次** —— 共用一个代次
+    /// 会让先投的域结果永远「过期」。
     scan_epoch: u64,
     sql_scan_epoch: u64,
+    mysql_scan_epoch: u64,
+    pg_scan_epoch: u64,
+    doris_scan_epoch: u64,
     /// 已授权但本机没有可达端点：只打一条，端点回来时复位。
     no_endpoint_logged: bool,
     /// SQL 侧的同一条口径（MySQL）。
@@ -207,12 +235,26 @@ impl Scheduler {
                 self.scan_epoch = self.scan_epoch.wrapping_add(1);
                 self.scan_epoch
             }
-            ScanKind::Mysql(_) | ScanKind::Postgres(_) | ScanKind::Doris(_) => {
+            ScanKind::Mysql(_) => {
                 self.sql_scan_epoch = self.sql_scan_epoch.wrapping_add(1);
+                self.mysql_scan_epoch = self.sql_scan_epoch;
+                self.sql_scan_epoch
+            }
+            ScanKind::Postgres(_) => {
+                self.sql_scan_epoch = self.sql_scan_epoch.wrapping_add(1);
+                self.pg_scan_epoch = self.sql_scan_epoch;
+                self.sql_scan_epoch
+            }
+            ScanKind::Doris(_) => {
+                self.sql_scan_epoch = self.sql_scan_epoch.wrapping_add(1);
+                self.doris_scan_epoch = self.sql_scan_epoch;
                 self.sql_scan_epoch
             }
         };
-        self.pending_scan = Some(PendingScan {
+        // 同一域只留最新一条（revision 变化会重复投递）；不同域互不覆盖。
+        self.pending_scans
+            .retain(|scan| !same_scan_domain(&scan.kind, &kind));
+        self.pending_scans.push_back(PendingScan {
             epoch,
             snapshot,
             kind,
@@ -283,12 +325,8 @@ impl Scheduler {
     /// 撤授权：停采、作废待执行 / 在途的扫描。
     fn revoke(&mut self) {
         self.scan_epoch = self.scan_epoch.wrapping_add(1);
-        if matches!(
-            self.pending_scan.as_ref().map(|scan| &scan.kind),
-            Some(ScanKind::Kafka(_))
-        ) {
-            self.pending_scan = None;
-        }
+        self.pending_scans
+            .retain(|scan| !matches!(scan.kind, ScanKind::Kafka(_)));
         self.no_endpoint_logged = false;
         self.reconcile(Vec::new());
     }
@@ -324,7 +362,7 @@ impl Scheduler {
     }
 
     fn scan_can_start(&self) -> bool {
-        !self.scan_inflight && self.pending_scan.is_some()
+        !self.scan_inflight && !self.pending_scans.is_empty()
     }
 
     /// 取一个到期的 SQL 实例（排好下一轮时间、置在飞标记）。
@@ -350,19 +388,17 @@ impl Scheduler {
     /// 只作废**本域**的那一次：撤 MySQL 授权不该连带丢掉一个刚投递的 PG / Doris 扫描。
     fn cancel_sql_scan(&mut self, domain: SqlDomain) {
         self.sql_scan_epoch = self.sql_scan_epoch.wrapping_add(1);
-        let matches_domain = match self.pending_scan.as_ref().map(|scan| &scan.kind) {
-            Some(ScanKind::Mysql(_)) => domain == SqlDomain::Mysql,
-            Some(ScanKind::Postgres(_)) => domain == SqlDomain::Postgres,
-            Some(ScanKind::Doris(_)) => domain == SqlDomain::Doris,
-            _ => false,
-        };
-        if matches_domain {
-            self.pending_scan = None;
+        match domain {
+            SqlDomain::Mysql => self.mysql_scan_epoch = self.sql_scan_epoch,
+            SqlDomain::Postgres => self.pg_scan_epoch = self.sql_scan_epoch,
+            SqlDomain::Doris => self.doris_scan_epoch = self.sql_scan_epoch,
         }
+        self.pending_scans
+            .retain(|scan| !scan_matches_sql_domain(&scan.kind, domain));
     }
 
     fn begin_scan(&mut self) -> Option<PendingScan> {
-        let scan = self.pending_scan.take()?;
+        let scan = self.pending_scans.pop_front()?;
         self.scan_inflight = true;
         Some(scan)
     }
@@ -617,12 +653,13 @@ impl Scheduler {
             log::warn!("event=DiscoveryScanFailed detail=\"扫描作业异常，本轮不更新端点\"");
             return;
         };
-        // 代号按域比对：Kafka 的扫描结果不能拿 SQL 的代次来判有效。
+        // 代号按域比对：Kafka 的扫描结果不能拿 SQL 的代次来判有效；
+        // SQL 的三个域也必须各比各的 —— 共用一个代次会让先投的域被后投的顶掉。
         let current = match &product {
             ScanProduct::Kafka(_) => self.scan_epoch,
-            ScanProduct::Mysql(_) | ScanProduct::Postgres(_) | ScanProduct::Doris(_) => {
-                self.sql_scan_epoch
-            }
+            ScanProduct::Mysql(_) => self.mysql_scan_epoch,
+            ScanProduct::Postgres(_) => self.pg_scan_epoch,
+            ScanProduct::Doris(_) => self.doris_scan_epoch,
         };
         if epoch != current {
             return;
@@ -1514,6 +1551,98 @@ mod tests {
             runtime.begin_next_due_sql().is_none(),
             "刷新目标集合不等于重启采集"
         );
+    }
+
+    /// 同一 tick 依次投递三个 SQL 域：三个都要真正扫到。
+    ///
+    /// 回归：原来共用一个 `pending_scan`（后投覆盖先投）+ 一个 `sql_scan_epoch`，
+    /// 现场只看到 Doris 的扫描，PG/MySQL 永远不出 `DbTargetAdded`。
+    #[test]
+    fn every_sql_domain_requested_in_one_tick_is_scanned() {
+        let mut runtime = Scheduler::default();
+        runtime.request_scan(None, ScanKind::Mysql(Default::default()));
+        runtime.request_scan(None, ScanKind::Postgres(Default::default()));
+        runtime.request_scan(None, ScanKind::Doris(Default::default()));
+
+        let mut applied = Vec::new();
+        while let Some(scan) = runtime.begin_scan() {
+            runtime.scan_inflight = false;
+            match scan.kind {
+                ScanKind::Mysql(_) => {
+                    applied.push("mysql");
+                    runtime
+                        .finish_scan(scan.epoch, Some(ScanProduct::Mysql(vec![sql_config(3306)])));
+                }
+                ScanKind::Postgres(_) => {
+                    applied.push("postgres");
+                    runtime.finish_scan(
+                        scan.epoch,
+                        Some(ScanProduct::Postgres(vec![pg_config(5432)])),
+                    );
+                }
+                ScanKind::Doris(_) => {
+                    applied.push("doris");
+                    runtime.finish_scan(
+                        scan.epoch,
+                        Some(ScanProduct::Doris(vec![doris_config(9030)])),
+                    );
+                }
+                ScanKind::Kafka(_) => unreachable!(),
+            }
+        }
+
+        assert_eq!(applied, ["mysql", "postgres", "doris"]);
+        assert_eq!(runtime.sql.len(), 1);
+        assert_eq!(runtime.pg.len(), 1);
+        assert_eq!(runtime.doris.len(), 1);
+    }
+
+    #[test]
+    fn a_second_request_for_the_same_domain_replaces_the_pending_one() {
+        let mut runtime = Scheduler::default();
+        runtime.request_scan(None, ScanKind::Postgres(Default::default()));
+        let first_epoch = runtime.pg_scan_epoch;
+        runtime.request_scan(None, ScanKind::Postgres(Default::default()));
+        let second_epoch = runtime.pg_scan_epoch;
+        assert!(second_epoch > first_epoch);
+
+        let scan = runtime.begin_scan().expect("pending");
+        assert_eq!(scan.epoch, second_epoch, "同域只保留最新一条");
+        assert!(runtime.begin_scan().is_none());
+    }
+
+    #[test]
+    fn revoking_pg_keeps_other_sql_scans_pending() {
+        let mut runtime = Scheduler::default();
+        runtime.request_scan(None, ScanKind::Postgres(Default::default()));
+        runtime.request_scan(None, ScanKind::Doris(Default::default()));
+
+        runtime.revoke_pg();
+
+        let scan = runtime.begin_scan().expect("Doris 仍待扫");
+        assert!(matches!(scan.kind, ScanKind::Doris(_)));
+    }
+
+    #[test]
+    fn a_stale_doris_result_is_dropped_after_a_newer_request() {
+        let mut runtime = Scheduler::default();
+        runtime.request_scan(None, ScanKind::Doris(Default::default()));
+        let first = runtime.begin_scan().expect("first");
+        runtime.request_scan(None, ScanKind::Doris(Default::default()));
+        let second = runtime.begin_scan().expect("second");
+        assert!(second.epoch > first.epoch);
+
+        runtime.finish_scan(
+            first.epoch,
+            Some(ScanProduct::Doris(vec![doris_config(9030)])),
+        );
+        assert!(runtime.doris.is_empty(), "旧代次的结果必须丢弃");
+
+        runtime.finish_scan(
+            second.epoch,
+            Some(ScanProduct::Doris(vec![doris_config(9031)])),
+        );
+        assert_eq!(runtime.doris.len(), 1);
     }
 
     #[test]

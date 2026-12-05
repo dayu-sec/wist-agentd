@@ -200,6 +200,75 @@ pub(super) async fn collect_with(
             Some(count) => push_labeled(&mut labeled, "doris.be.tablets", &count.to_string(), &be),
             None => warnings.push(format!("BE {be} 的 TabletNum 不是整数")),
         }
+        // ---- P1：磁盘/内存/CPU/在跑查询 ----
+        // 列在老版本可能不存在：**不存在就静默跳过**（不刷 warning），存在但读不出才报。
+        // 版本差异：2.x 是 `DataUsedCapacity`，更早的版本只有 `DataUsed`。
+        push_optional_size(
+            &mut labeled,
+            &be,
+            row,
+            "DataUsedCapacity",
+            "doris.be.data_used_bytes",
+            &mut warnings,
+        );
+        if !row.contains_key("DataUsedCapacity") {
+            push_optional_size(
+                &mut labeled,
+                &be,
+                row,
+                "DataUsed",
+                "doris.be.data_used_bytes",
+                &mut warnings,
+            );
+        }
+        push_optional_percent(
+            &mut labeled,
+            &be,
+            row,
+            "UsedPct",
+            "doris.be.used_ratio",
+            &mut warnings,
+        );
+        push_optional_percent(
+            &mut labeled,
+            &be,
+            row,
+            "MaxDiskUsedPct",
+            "doris.be.max_disk_used_ratio",
+            &mut warnings,
+        );
+        push_optional_size(
+            &mut labeled,
+            &be,
+            row,
+            "MemUsed",
+            "doris.be.mem_used_bytes",
+            &mut warnings,
+        );
+        push_optional_size(
+            &mut labeled,
+            &be,
+            row,
+            "MemLimit",
+            "doris.be.mem_limit_bytes",
+            &mut warnings,
+        );
+        push_optional_int(
+            &mut labeled,
+            &be,
+            row,
+            "CpuCores",
+            "doris.be.cpu_cores",
+            &mut warnings,
+        );
+        push_optional_int(
+            &mut labeled,
+            &be,
+            row,
+            "NumRunningQueries",
+            "doris.be.running_queries",
+            &mut warnings,
+        );
     }
 
     if alive < rows.len() {
@@ -242,6 +311,75 @@ fn push_labeled(out: &mut Vec<MetricsLabeledFact>, key: &str, value: &str, be: &
         value: value.to_string(),
         labels: vec![StringKeyValue::new("be", be.to_string())],
     });
+}
+
+fn push_optional_size(
+    out: &mut Vec<MetricsLabeledFact>,
+    be: &str,
+    row: &Row,
+    column: &str,
+    key: &str,
+    warnings: &mut Vec<String>,
+) {
+    let Some(raw) = row.get(column) else {
+        return;
+    };
+    match parse_size(raw) {
+        Some(bytes) => push_labeled(out, key, &bytes.to_string(), be),
+        None => warnings.push(format!("BE {be} 的 {column} 读不出字节数：{raw:?}")),
+    }
+}
+
+fn push_optional_percent(
+    out: &mut Vec<MetricsLabeledFact>,
+    be: &str,
+    row: &Row,
+    column: &str,
+    key: &str,
+    warnings: &mut Vec<String>,
+) {
+    let Some(raw) = row.get(column) else {
+        return;
+    };
+    match parse_percent(raw) {
+        Some(ratio) => push_labeled(out, key, &ratio_text(ratio), be),
+        None => warnings.push(format!("BE {be} 的 {column} 读不出百分比：{raw:?}")),
+    }
+}
+
+/// 浮点比例 → 稳定的十进制串（`0.47700000000000004` 会让看板/测试都难对）。
+fn ratio_text(value: f64) -> String {
+    let mut text = format!("{value:.6}");
+    while text.contains('.') && text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    text
+}
+
+fn push_optional_int(
+    out: &mut Vec<MetricsLabeledFact>,
+    be: &str,
+    row: &Row,
+    column: &str,
+    key: &str,
+    warnings: &mut Vec<String>,
+) {
+    let Some(raw) = row.get(column) else {
+        return;
+    };
+    match raw.trim().parse::<i64>() {
+        Ok(value) => push_labeled(out, key, &value.to_string(), be),
+        Err(_) => warnings.push(format!("BE {be} 的 {column} 不是整数：{raw:?}")),
+    }
+}
+
+/// `UsedPct` / `MaxDiskUsedPct` 是 `"47.7 %"` 这类带百分号的串。
+fn parse_percent(raw: &str) -> Option<f64> {
+    let raw = raw.trim().trim_end_matches('%').trim();
+    raw.parse::<f64>().ok().map(|value| value / 100.0)
 }
 
 /// `SHOW BACKENDS` 的容量列是**带单位的人类可读串**（`1.000 TB` / `512.000 GB`）。
@@ -619,6 +757,84 @@ mod tests {
             result.warnings.iter().any(|w| w.contains("1 / 2")),
             "掉线要留痕：{:?}",
             result.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_saturation_is_reported_per_be() {
+        let mut transport = Fake::with(vec![row(&[
+            ("IP", "10.0.0.1"),
+            ("HeartbeatPort", "9050"),
+            ("Alive", "true"),
+            ("TotalCapacity", "1.000 TB"),
+            ("AvailCapacity", "512.000 GB"),
+            ("TabletNum", "120"),
+            ("DataUsedCapacity", "488.000 GB"),
+            ("UsedPct", " 47.7 %"),
+            ("MaxDiskUsedPct", "52.1 %"),
+            ("MemUsed", "1.500 GB"),
+            ("MemLimit", "4.000 GB"),
+            ("CpuCores", "16"),
+            ("NumRunningQueries", "3"),
+        ])]);
+
+        let result = collect_with(&mut transport, &config()).await;
+
+        let be = "10.0.0.1:9050";
+        assert_eq!(
+            labeled(&result, "doris.be.data_used_bytes", be),
+            Some("523986010112")
+        );
+        assert_eq!(labeled(&result, "doris.be.used_ratio", be), Some("0.477"));
+        assert_eq!(
+            labeled(&result, "doris.be.max_disk_used_ratio", be),
+            Some("0.521")
+        );
+        assert_eq!(
+            labeled(&result, "doris.be.mem_used_bytes", be),
+            Some("1610612736")
+        );
+        assert_eq!(
+            labeled(&result, "doris.be.mem_limit_bytes", be),
+            Some("4294967296")
+        );
+        assert_eq!(labeled(&result, "doris.be.cpu_cores", be), Some("16"));
+        assert_eq!(labeled(&result, "doris.be.running_queries", be), Some("3"));
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    }
+
+    #[test]
+    fn percents_parse_with_or_without_a_space() {
+        let close = |actual: Option<f64>, expected: f64| {
+            let value = actual.expect("percent");
+            assert!(
+                (value - expected).abs() < 1e-9,
+                "expected {expected}, got {value}"
+            );
+        };
+        close(parse_percent("47.7 %"), 0.477);
+        close(parse_percent("47.7%"), 0.477);
+        close(parse_percent(" 0.0 % "), 0.0);
+        assert_eq!(parse_percent("n/a"), None);
+    }
+
+    #[tokio::test]
+    async fn an_older_backend_uses_dataused_when_datacapacity_is_absent() {
+        let mut transport = Fake::with(vec![row(&[
+            ("IP", "10.0.0.1"),
+            ("HeartbeatPort", "9050"),
+            ("Alive", "true"),
+            ("TotalCapacity", "1.000 TB"),
+            ("AvailCapacity", "512.000 GB"),
+            ("TabletNum", "1"),
+            ("DataUsed", "488.000 GB"),
+        ])]);
+
+        let result = collect_with(&mut transport, &config()).await;
+
+        assert_eq!(
+            labeled(&result, "doris.be.data_used_bytes", "10.0.0.1:9050"),
+            Some("523986010112")
         );
     }
 

@@ -1,7 +1,25 @@
 # 更新日志
 
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
-版本号遵循[语义化版本](https://semver.org/lang/zh-CN)。
+版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
+
+## [0.52.0-alpha] - 2026-12-05
+
+### 新增（数据库采集 P1 + 采集开通）
+
+- **P1 诊断指标**（PG / MySQL / Doris）：阻塞与锁等待、长事务与「事务中空闲」、
+  checkpoint / WAL / IO、临时文件、死元组 TopN、复制槽保留量；MySQL 行锁 / 临时表 /
+  打开文件；Doris 容量 / 内存 / CPU / 运行查询。指标 spec 在 `wist-metrics 0.24.0`。
+- **`db.provision.preview` / `db.provision.apply`**：审批通过后在本机用 root / docker 入口
+  创建 `wist-probe` 只读账号，随机密码写入 `secrets/<engine>/<key>/password`（0400）。
+  目标只能来自本机自探，SQL 为固定模板；PG 只下发 SCRAM verifier（明文不出进程）。
+- **调度器**：同一拍内 pg / mysql / doris 三个 SQL 域都会自探，不再互相覆盖。
+
+### 安全
+
+- `db.provision.apply` 即使 `[attestation] enforced = false` 也必须带可信签发证明。
+- `wist-probe` 已存在时默认拒绝；只有计划显式 `rotate_existing` 才轮换密码。
+- 错误详情先脱敏再截断；Doris 不再授予 `ADMIN_PRIV`（只建账号）。
 
 ## [0.51.6-alpha] - 2026-12-04
 

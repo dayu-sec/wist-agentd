@@ -228,6 +228,18 @@ const VARIABLES_SQL: &str = "SHOW GLOBAL VARIABLES";
 /// MySQL 8.0.22+ 用 REPLICA 术语，老版本只有 SLAVE；TiDB 两条都不支持。
 const REPLICA_SQL: [&str; 2] = ["SHOW REPLICA STATUS", "SHOW SLAVE STATUS"];
 
+/// 最久事务：`information_schema.innodb_trx`（TiDB / 无权限时静默跳过）。
+const XACT_SQL: &str = "SELECT COALESCE(MAX(TIMESTAMPDIFF(SECOND, trx_started, NOW())), 0) AS longest \
+     FROM information_schema.innodb_trx";
+/// 锁等待：MySQL 8 用 `performance_schema`，5.7 用 `information_schema`。
+/// 按**事务**去重：一个事务可能同时等多个行锁，`COUNT(*)` 会把它数成多个会话。
+const LOCK_SQL: [&str; 2] = [
+    "SELECT COUNT(DISTINCT REQUESTING_ENGINE_TRANSACTION_ID) AS blocked \
+     FROM performance_schema.data_lock_waits",
+    "SELECT COUNT(DISTINCT requesting_trx_id) AS blocked \
+     FROM information_schema.innodb_lock_waits",
+];
+
 /// 采集一轮（传输可注入）。
 pub(super) async fn collect_with(
     transport: &mut dyn SqlTransport,
@@ -317,6 +329,42 @@ pub(super) async fn collect_with(
         "mysql.innodb.buffer_pool.size_bytes",
     );
 
+    // ---- P1 诊断：连接 churn / 锁 / 临时表 / 文件表句柄 ----
+    facts.int(
+        &status,
+        "Status",
+        "Threads_created",
+        "mysql.threads.created.total",
+    );
+    facts.int(
+        &status,
+        "Status",
+        "Created_tmp_disk_tables",
+        "mysql.tmp.disk_tables.total",
+    );
+    facts.int(
+        &status,
+        "Status",
+        "Innodb_row_lock_waits",
+        "mysql.innodb.row_lock_waits.total",
+    );
+    millis_fact(
+        &mut facts,
+        &status,
+        "Status",
+        "Innodb_row_lock_time",
+        "mysql.innodb.row_lock_time_seconds.total",
+    );
+    facts.int(
+        &status,
+        "Status",
+        "Innodb_rows_read",
+        "mysql.innodb.rows_read.total",
+    );
+    facts.int(&status, "Status", "Open_files", "mysql.open.files");
+    facts.int(&status, "Status", "Open_tables", "mysql.open.tables");
+    collect_diagnostics(transport, &mut facts).await;
+
     collect_replication(transport, &mut facts).await;
 
     warnings.extend(facts.warnings);
@@ -326,6 +374,68 @@ pub(super) async fn collect_with(
         failed: 0,
         last_error: None,
         warnings,
+    }
+}
+
+/// 毫秒计数 → 秒（`Innodb_row_lock_time` 是毫秒）。
+fn millis_fact(
+    facts: &mut Facts,
+    table: &BTreeMap<String, String>,
+    source: &str,
+    name: &str,
+    key: &str,
+) {
+    match table.get(name) {
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(ms) => facts.push(key, &(ms / 1000).to_string()),
+            Err(_) => facts
+                .warnings
+                .push(format!("{source}.{name} 不是整数：{raw}")),
+        },
+        None => facts.warnings.push(format!("{source} 缺少 {name}")),
+    }
+}
+
+/// 长事务 / 锁等待。
+///
+/// 失败时**不伪造 0**，而是记一条 warning：`WarningGate` 按内容去重，所以 TiDB /
+/// 旧版本 / 没开 `performance_schema` 的机器只会打一次，不会刷日志；但「没有读数」
+/// 与「读数是 0」在运维眼里必须能区分。
+async fn collect_diagnostics(transport: &mut dyn SqlTransport, facts: &mut Facts) {
+    match transport.query(XACT_SQL).await {
+        Ok(rows) => {
+            if let Some(value) = rows.into_iter().next().and_then(|row| {
+                row.get("longest")
+                    .and_then(|raw| raw.trim().parse::<i64>().ok())
+            }) {
+                facts.push("mysql.xact.longest_seconds", &value.to_string());
+            }
+        }
+        Err(err) => facts
+            .warnings
+            .push(format!("长事务视图不可读（TiDB / 旧版本 / 无权限）：{err}")),
+    }
+
+    let mut lock_error = None;
+    for sql in LOCK_SQL {
+        match transport.query(sql).await {
+            Ok(rows) => {
+                if let Some(value) = rows.into_iter().next().and_then(|row| {
+                    row.get("blocked")
+                        .and_then(|raw| raw.trim().parse::<i64>().ok())
+                }) {
+                    facts.push("mysql.locks.blocked_sessions", &value.to_string());
+                }
+                lock_error = None;
+                break;
+            }
+            Err(err) => lock_error = Some(err),
+        }
+    }
+    if let Some(err) = lock_error {
+        facts.warnings.push(format!(
+            "锁等待视图不可读（performance_schema 未开启 / 无权限 / TiDB）：{err}"
+        ));
     }
 }
 
@@ -686,6 +796,13 @@ mod tests {
             ("Bytes_sent", "2000"),
             ("Innodb_buffer_pool_pages_total", "8192"),
             ("Innodb_buffer_pool_pages_free", "1024"),
+            ("Threads_created", "42"),
+            ("Created_tmp_disk_tables", "5"),
+            ("Innodb_row_lock_waits", "11"),
+            ("Innodb_row_lock_time", "2500"),
+            ("Innodb_rows_read", "777"),
+            ("Open_files", "64"),
+            ("Open_tables", "128"),
         ])
     }
 
@@ -733,11 +850,64 @@ mod tests {
             ("mysql.innodb.buffer_pool.page_count", "8192"),
             ("mysql.innodb.buffer_pool.page_free_count", "1024"),
             ("mysql.innodb.buffer_pool.size_bytes", "134217728"),
+            ("mysql.threads.created.total", "42"),
+            ("mysql.tmp.disk_tables.total", "5"),
+            ("mysql.innodb.row_lock_waits.total", "11"),
+            ("mysql.innodb.row_lock_time_seconds.total", "2"),
+            ("mysql.innodb.rows_read.total", "777"),
+            ("mysql.open.files", "64"),
+            ("mysql.open.tables", "128"),
             ("mysql.replication.running", "1"),
             ("mysql.replication.lag_seconds", "5"),
         ] {
             assert_eq!(fact_value(&result, key), Some(expected), "fact `{key}`");
         }
+    }
+
+    #[tokio::test]
+    async fn p1_diagnostics_report_long_transactions_and_blocked_sessions() {
+        let mut transport = Fake::default()
+            .with(STATUS_SQL, healthy_status())
+            .with(VARIABLES_SQL, healthy_variables())
+            .with(XACT_SQL, Ok(vec![row(&[("longest", "180")])]))
+            .with(LOCK_SQL[0], Ok(vec![row(&[("blocked", "2")])]));
+
+        let result = collect_with(&mut transport, &config()).await;
+
+        assert_eq!(
+            fact_value(&result, "mysql.xact.longest_seconds"),
+            Some("180")
+        );
+        assert_eq!(
+            fact_value(&result, "mysql.locks.blocked_sessions"),
+            Some("2")
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_diagnostic_views_are_reported_not_zeroed() {
+        let mut transport = Fake::default()
+            .with(STATUS_SQL, healthy_status())
+            .with(VARIABLES_SQL, healthy_variables())
+            .with(XACT_SQL, Err("denied".to_string()))
+            .with(LOCK_SQL[0], Err("denied".to_string()))
+            .with(LOCK_SQL[1], Err("denied".to_string()));
+
+        let result = collect_with(&mut transport, &config()).await;
+
+        assert_eq!(result.failed, 0);
+        assert_eq!(fact_value(&result, "mysql.xact.longest_seconds"), None);
+        assert_eq!(fact_value(&result, "mysql.locks.blocked_sessions"), None);
+        assert!(
+            result.warnings.iter().any(|w| w.contains("长事务")),
+            "{:?}",
+            result.warnings
+        );
+        assert!(
+            result.warnings.iter().any(|w| w.contains("锁等待")),
+            "{:?}",
+            result.warnings
+        );
     }
 
     #[tokio::test]

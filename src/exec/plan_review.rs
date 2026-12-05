@@ -139,6 +139,24 @@ fn requires_attestation(risk: RiskLevel) -> bool {
     policy_min_approvers(risk) > 0
 }
 
+/// 无论 `[attestation] enforced` 是否开启，**都必须**带可信签发证明的 op。
+///
+/// 这些 op 的副作用不可撤销（在数据库里创建/轮换特权账号、落盘密码），不能把
+/// 安全性押在一个默认关闭的部署开关上：`enforced = false` 的本意是「灰度期先观察
+/// 低风险动作」，不是「允许无签名地建库账号」。
+const ATTESTATION_ALWAYS_REQUIRED_OPS: &[&str] = &[opcode::db_provision::APPLY_SPEC.id];
+
+/// 计划里是否包含「必须验签」的 op（见 [`ATTESTATION_ALWAYS_REQUIRED_OPS`]）。
+fn plan_requires_attestation(plan: &ActionPlan) -> bool {
+    plan.program.steps.iter().any(|step| {
+        step.kind == wist_contracts::action_plan::STEP_KIND_INVOKE
+            && step
+                .op
+                .as_deref()
+                .is_some_and(|op| ATTESTATION_ALWAYS_REQUIRED_OPS.contains(&op))
+    })
+}
+
 pub fn review(
     plan: &ActionPlan,
     config: &AgentConfig,
@@ -213,17 +231,27 @@ fn review_attestation(
     config: &AgentConfig,
     now: OffsetDateTime,
 ) -> Result<AttestationReport, Rejection> {
-    let enforced = config.attestation.enforced;
-    let needs_attestation = requires_attestation(plan.constraints.risk_level);
+    // 「必须验签」有两类来源：风险等级（受部署开关控制）与 op 本身（**不受开关控制**）。
+    // 后者是 op 级兜底：即使运维把 `[attestation] enforced` 关掉，特权账号开通也必须
+    // 有可信签名，否则直接拒绝。
+    let hard_required = plan_requires_attestation(plan);
+    let enforced = config.attestation.enforced || hard_required;
+    let needs_attestation = requires_attestation(plan.constraints.risk_level) || hard_required;
 
     let Some(attestation) = plan.attestation.as_ref() else {
         if enforced && needs_attestation {
             return Err(Rejection::new(
                 codes::ATTESTATION_MISSING,
-                format!(
-                    "风险等级 {:?} 的计划必须带签发证明（attestation）",
-                    plan.constraints.risk_level
-                ),
+                if hard_required {
+                    "该计划包含创建数据库账号的操作，必须带签发证明（attestation），\
+                     且不受 [attestation] enforced 开关影响"
+                        .to_string()
+                } else {
+                    format!(
+                        "风险等级 {:?} 的计划必须带签发证明（attestation）",
+                        plan.constraints.risk_level
+                    )
+                },
             ));
         }
         return Ok(AttestationReport::not_required(enforced, needs_attestation));
@@ -587,6 +615,77 @@ mod tests {
         plan.constraints.risk_level = RiskLevel::R2;
         let err = review(&plan, &config, NOW_MS).expect_err("must reject");
         assert_eq!(err.code, codes::ATTESTATION_MISSING);
+    }
+
+    /// 把计划改成「创建数据库账号」的 op（R2，需要审批）。
+    fn provision_plan() -> ActionPlan {
+        let mut plan = plan("2030-01-01T00:00:00Z");
+        plan.constraints.risk_level = RiskLevel::R2;
+        plan.constraints.approval_mode = ApprovalMode::Required;
+        plan.constraints.approval_ref = Some("apv-1".to_string());
+        plan.constraints.required_capabilities =
+            vec![opcode::db_provision::APPLY_SPEC.id.to_string()];
+        plan.program.steps[0].op = Some(opcode::db_provision::APPLY_SPEC.id.to_string());
+        plan.program.steps[0].args = Some(serde_json::json!({
+            "engine": "postgres",
+            "service_key": "container-abc123",
+            "rotate_existing": false,
+        }));
+        plan
+    }
+
+    /// 关掉 `[attestation] enforced` 也不能放行创建数据库账号：这是 op 级兜底。
+    #[test]
+    fn provisioning_is_rejected_without_attestation_even_in_observed_mode() {
+        let config = config();
+        assert!(!config.attestation.enforced);
+        let err = review(&provision_plan(), &config, NOW_MS).expect_err("must reject");
+        assert_eq!(err.code, codes::ATTESTATION_MISSING);
+        assert!(err.detail.contains("数据库账号"), "{}", err.detail);
+    }
+
+    /// observed 模式下，其它 R2 计划里签名坏了只记录；开通 op 必须真的拦。
+    #[test]
+    fn provisioning_with_a_bad_signature_is_rejected_even_in_observed_mode() {
+        let signer = Signer::new("provision-observed");
+        let mut config = enforced_config(&signer);
+        config.attestation.enforced = false;
+        let mut plan = attested_plan(&signer, RiskLevel::R2, &["user:alice"]);
+        plan.constraints.required_capabilities =
+            vec![opcode::db_provision::APPLY_SPEC.id.to_string()];
+        plan.program.steps[0].op = Some(opcode::db_provision::APPLY_SPEC.id.to_string());
+        plan.program.steps[0].args = Some(serde_json::json!({
+            "engine": "postgres",
+            "service_key": "container-abc123",
+            "rotate_existing": false,
+        }));
+        let mut attestation = plan.attestation.clone().expect("attestation");
+        attestation.plan_digest = plan_digest(&plan);
+        attestation.signature = "00".repeat(64);
+        plan.attestation = Some(attestation);
+        let err = review(&plan, &config, NOW_MS).expect_err("bad signature must reject");
+        assert_eq!(err.code, codes::SIGNATURE_INVALID);
+    }
+
+    #[test]
+    fn provisioning_with_a_valid_attestation_passes() {
+        let signer = Signer::new("provision-ok");
+        let config = enforced_config(&signer);
+        let mut plan = attested_plan(&signer, RiskLevel::R2, &["user:alice"]);
+        plan.constraints.required_capabilities =
+            vec![opcode::db_provision::APPLY_SPEC.id.to_string()];
+        plan.program.steps[0].op = Some(opcode::db_provision::APPLY_SPEC.id.to_string());
+        plan.program.steps[0].args = Some(serde_json::json!({
+            "engine": "postgres",
+            "service_key": "container-abc123",
+            "rotate_existing": false,
+        }));
+        let mut attestation = plan.attestation.clone().expect("attestation");
+        attestation.plan_digest = plan_digest(&plan);
+        attestation.signature = signer.sign(&attestation.signing_payload());
+        plan.attestation = Some(attestation);
+        let outcome = review(&plan, &config, NOW_MS).expect("valid");
+        assert!(outcome.attestation.verified);
     }
 
     #[test]

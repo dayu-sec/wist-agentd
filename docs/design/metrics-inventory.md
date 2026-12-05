@@ -271,6 +271,15 @@ macOS 的 cgroup 在独立的 Linux VM 里，宿主读不到 —— 所以 macOS
 | `mysql_innodb_buffer_pool_pages` | gauge_i64 | 1 | buffer pool 页数 |
 | `mysql_innodb_buffer_pool_pages_free` | gauge_i64 | 1 | buffer pool 空闲页数 |
 | `mysql_innodb_buffer_pool_size_bytes` | gauge_i64 | By | buffer pool 大小 |
+| `mysql_threads_created_total` | counter_i64 | 1 | 累计创建的连接线程（churn） |
+| `mysql_tmp_disk_tables_total` | counter_i64 | 1 | 累计落盘的临时表 |
+| `mysql_innodb_row_lock_waits_total` | counter_i64 | 1 | 累计行锁等待 |
+| `mysql_innodb_row_lock_time_seconds_total` | counter_i64 | s | 累计行锁等待时间（毫秒 → 秒） |
+| `mysql_innodb_rows_read_total` | counter_i64 | 1 | 累计读取行数 |
+| `mysql_open_files` | gauge_i64 | 1 | 打开的文件句柄 |
+| `mysql_open_tables` | gauge_i64 | 1 | 打开的表 |
+| `mysql_xact_longest_seconds` | gauge_i64 | s | 最久事务时长 |
+| `mysql_locks_blocked_sessions` | gauge_i64 | 1 | 被锁阻塞的会话数 |
 | `mysql_replication_lag_seconds` | gauge_f64 | s | 复制延迟（仅副本） |
 | `mysql_replication_running` | gauge_i64 | 1 | 复制线程是否运行（仅副本） |
 
@@ -284,7 +293,24 @@ macOS 的 cgroup 在独立的 Linux VM 里，宿主读不到 —— 所以 macOS
 |---|---|---|---|
 | `pg_up` | gauge_i64 | 1 | 实例可达 |
 | `pg_uptime_seconds` | gauge_i64 | s | 运行时长 |
-| `pg_connections_current` | gauge_i64 | 1 | 当前连接数 |
+| `pg_connections_current` | gauge_i64 | 1 | 当前连接数（**仅 client backend**） |
+| `pg_connections_client` | gauge_i64 | 1 | 按 `state` 拆的客户端连接（`active` / `idle` / `idle_in_transaction`） |
+| `pg_locks_blocked_sessions` | gauge_i64 | 1 | 被锁阻塞的会话数 |
+| `pg_locks_max_blocked_query_seconds` | gauge_i64 | s | 被阻塞查询的总时长（从 `query_start` 起算） |
+| `pg_xact_longest_seconds` | gauge_i64 | s | 最久事务 |
+| `pg_xact_idle_in_transaction_seconds` | gauge_i64 | s | 最久 `idle in transaction` |
+| `pg_wait_sessions` | gauge_i64 | 1 | 按 `wait_type` 聚合的等待会话数 |
+| `pg_checkpoint_requested_total` | counter_i64 | 1 | 累计强制 checkpoint |
+| `pg_checkpoint_buffers_backend_total` | counter_i64 | 1 | 后端进程刷脏页次数 |
+| `pg_wal_bytes_total` | counter_i64 | By | 累计 WAL 字节 |
+| `pg_wal_buffers_full_total` | counter_i64 | 1 | WAL buffer 写满次数 |
+| `pg_io_bytes_total` | counter_i64 | By | 按 `op`（read/write/extend/evict）+ `backend` 拆的 IO 字节 |
+| `pg_temp_files_total` | counter_i64 | 1 | 累计临时文件个数 |
+| `pg_dead_tuples` | gauge_i64 | 1 | 死元组（TopN 表，`table` label） |
+| `pg_xid_age` | gauge_i64 | 1 | `age(datfrozenxid)` |
+| `pg_replication_slot_retained_bytes` | gauge_i64 | By | 复制槽保留的 WAL（`slot` label） |
+| `pg_replication_slots_inactive` | gauge_i64 | 1 | inactive 复制槽数 |
+| `pg_archive_failed_total` | counter_i64 | 1 | 归档失败次数 |
 | `pg_connections_max` | gauge_i64 | 1 | 连接数上限 |
 | `pg_xact_commit_total` | counter_i64 | 1 | 累计提交事务 |
 | `pg_xact_rollback_total` | counter_i64 | 1 | 累计回滚事务 |
@@ -308,7 +334,14 @@ macOS 的 cgroup 在独立的 Linux VM 里，宿主读不到 —— 所以 macOS
 | `doris_be_up` | gauge_i64 | 1 | `be` | BE 存活 |
 | `doris_be_capacity_bytes` | gauge_i64 | By | `be` | BE 容量 |
 | `doris_be_available_bytes` | gauge_i64 | By | `be` | BE 可用空间 |
-| `doris_be_tablets` | gauge_i64 | 1 | `be` | BE 上的 tablet 数 |
+| `doris_be_tablets` | gauge_i64 | 1 | `be` | BE tablet 数 |
+| `doris_be_data_used_bytes` | gauge_i64 | By | `be` | BE 已用数据量 |
+| `doris_be_used_ratio` | gauge_f64 | 1 | `be` | 磁盘使用率（0..1） |
+| `doris_be_max_disk_used_ratio` | gauge_f64 | 1 | `be` | 单盘最高使用率 |
+| `doris_be_mem_used_bytes` | gauge_i64 | By | `be` | BE 已用内存 |
+| `doris_be_mem_limit_bytes` | gauge_i64 | By | `be` | BE 内存上限 |
+| `doris_be_cpu_cores` | gauge_i64 | 1 | `be` | BE CPU 核数 |
+| `doris_be_running_queries` | gauge_i64 | 1 | `be` | BE 正在跑的查询 |
 
 ## 9. 常用查询
 

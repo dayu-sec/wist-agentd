@@ -18,7 +18,7 @@ use wist_contracts::discovery::StringKeyValue;
 
 use super::collection::ProbeResult;
 use super::mysql::{BoxFuture, Facts, Row, SqlTransport};
-use super::runtime::MetricsCollectionTargetSample;
+use super::runtime::{MetricsCollectionTargetSample, MetricsLabeledFact};
 
 /// 采集域：与 `wist_metrics::spec` 里 `pg_metrics` 对应。
 pub const COLLECTION_KIND: &str = "pg_metrics";
@@ -182,7 +182,42 @@ pub fn targets_from_instances(
 /// 一台实例一轮要跑的三条查询。刻意都用 `pg_stat_*`，不依赖任何扩展。
 const SERVER_SQL: &str = "SELECT extract(epoch from now() - pg_postmaster_start_time())::bigint AS uptime, \
      current_setting('max_connections') AS max_connections, pg_is_in_recovery() AS in_recovery";
-const ACTIVITY_SQL: &str = "SELECT count(*) AS connections FROM pg_stat_activity";
+const ACTIVITY_SQL: &str = "SELECT count(*) AS connections FROM pg_stat_activity \
+     WHERE backend_type = 'client backend'";
+/// 连接按状态拆开：`idle in transaction` 是「拿着事务不提交」的直接证据。
+const ACTIVITY_STATE_SQL: &str = "SELECT COALESCE(state, 'unknown') AS state, count(*) AS count \
+     FROM pg_stat_activity WHERE backend_type = 'client backend' GROUP BY 1 ORDER BY 2 DESC";
+/// 被锁阻塞的会话数与最久等待：`pg_locks` 里 `granted = false` 的行。
+const LOCK_SQL: &str = "SELECT count(DISTINCT l.pid) AS blocked, \
+     COALESCE(max(EXTRACT(EPOCH FROM now() - a.query_start)), 0)::bigint AS max_blocked_query \
+     FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted";
+/// 最久事务 / 最久 `idle in transaction`。
+const XACT_SQL: &str = "SELECT COALESCE(max(EXTRACT(EPOCH FROM now() - xact_start)), 0)::bigint AS longest, \
+     COALESCE(max(EXTRACT(EPOCH FROM now() - state_change)) \
+       FILTER (WHERE state = 'idle in transaction'), 0)::bigint AS idle_in_tx \
+     FROM pg_stat_activity WHERE backend_type = 'client backend' AND xact_start IS NOT NULL";
+/// 等待事件只到 `wait_event_type`；TopN 防止异常分布把基数拉高。
+const WAIT_SQL: &str = "SELECT wait_event_type, count(*) AS count FROM pg_stat_activity \
+     WHERE backend_type = 'client backend' AND wait_event_type IS NOT NULL \
+     GROUP BY 1 ORDER BY 2 DESC LIMIT 20";
+const BGWRITER_SQL: &str = "SELECT checkpoints_req, buffers_backend FROM pg_stat_bgwriter";
+const WAL_SQL: &str = "SELECT wal_bytes::bigint AS wal_bytes, wal_buffers_full FROM pg_stat_wal";
+/// PG16 `pg_stat_io`：按进程类型汇总成字节（`op_bytes` 是块大小）。
+const IO_SQL: &str = "SELECT backend_type, \
+     COALESCE(sum(reads * op_bytes), 0)::bigint AS read_bytes, \
+     COALESCE(sum(writes * op_bytes), 0)::bigint AS write_bytes, \
+     COALESCE(sum(extends * op_bytes), 0)::bigint AS extend_bytes, \
+     COALESCE(sum(evictions * op_bytes), 0)::bigint AS evict_bytes \
+     FROM pg_stat_io GROUP BY backend_type";
+/// 死元组 TopN：只对 TopN 打 `table` label，避免几千张表的基数。
+const DEAD_TUPLE_SQL: &str = "SELECT schemaname || '.' || relname AS table_name, n_dead_tup \
+     FROM pg_stat_user_tables WHERE n_dead_tup > 0 ORDER BY n_dead_tup DESC LIMIT 20";
+const XID_SQL: &str =
+    "SELECT COALESCE(max(age(datfrozenxid)), 0)::bigint AS xid_age FROM pg_database";
+const SLOT_SQL: &str = "SELECT slot_name, active, \
+     COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn), 0)::bigint AS retained_bytes \
+     FROM pg_replication_slots";
+const ARCHIVE_SQL: &str = "SELECT failed_count FROM pg_stat_archiver";
 /// 事务 / IO / 库大小：按**实例**汇总（除模板库外），不带库 label。
 ///
 /// 探针账号不属于任何业务库，指标也没有 `database` label；若只看 `current_database()`
@@ -194,6 +229,7 @@ const DATABASE_SQL: &str = "SELECT COALESCE(sum(xact_commit), 0)::bigint AS xact
      COALESCE(sum(temp_bytes), 0)::bigint AS temp_bytes, \
      COALESCE(sum(blks_read), 0)::bigint AS blks_read, \
      COALESCE(sum(blks_hit), 0)::bigint AS blks_hit, \
+     COALESCE(sum(temp_files), 0)::bigint AS temp_files, \
      COALESCE(sum(pg_database_size(datname)), 0)::bigint AS size_bytes \
      FROM pg_stat_database WHERE datname NOT IN ('template0', 'template1')";
 const REPLICA_SQL: &str =
@@ -255,6 +291,7 @@ pub(super) async fn collect_with(
     };
 
     let mut facts = Facts::default();
+    let mut labeled_facts: Vec<MetricsLabeledFact> = Vec::new();
     facts.push("pg.up", "1");
     int_fact(&mut facts, &server, "uptime", "pg.uptime.seconds");
     int_fact(&mut facts, &server, "max_connections", "pg.connections.max");
@@ -276,6 +313,8 @@ pub(super) async fn collect_with(
         );
         int_fact(&mut facts, &database, "deadlocks", "pg.deadlocks.total");
         int_fact(&mut facts, &database, "temp_bytes", "pg.temp.bytes.total");
+        // 临时文件**个数**：大量小排序落盘会被字节总量稀释，个数更敏感。
+        int_fact(&mut facts, &database, "temp_files", "pg.temp.files.total");
         int_fact(
             &mut facts,
             &database,
@@ -296,6 +335,8 @@ pub(super) async fn collect_with(
             "pg.cache.hit_bytes.total",
         );
     }
+
+    collect_diagnostics(transport, &mut facts, &mut labeled_facts, &mut warnings).await;
 
     // 复制：只在备库上有意义。主库不出这两条（不补 0）。
     let in_recovery = match server.get("in_recovery") {
@@ -328,11 +369,258 @@ pub(super) async fn collect_with(
 
     warnings.extend(facts.warnings);
     ProbeResult {
-        targets: vec![sample(config, facts.facts)],
+        targets: vec![sample(config, facts.facts, labeled_facts)],
         attempted: 1,
         failed: 0,
         last_error: None,
         warnings,
+    }
+}
+
+/// P1 诊断面：每一组独立降级 —— 某条查询不可读只丢它自己的指标。
+async fn collect_diagnostics(
+    transport: &mut dyn SqlTransport,
+    facts: &mut Facts,
+    labeled: &mut Vec<MetricsLabeledFact>,
+    warnings: &mut Vec<String>,
+) {
+    // 1) 连接按状态
+    for row in optional_rows(
+        transport,
+        ACTIVITY_STATE_SQL,
+        "连接状态（pg_stat_activity）",
+        warnings,
+    )
+    .await
+    {
+        let (Some(state), Some(count)) = (row.get("state"), int_of(&row, "count")) else {
+            warnings.push("连接状态行的 state/count 读不出来".to_string());
+            continue;
+        };
+        // PG 的状态里有空格 / 括号：收敛成闭集，别把原始文本直接塞进 label。
+        let state = normalize_connection_state(state);
+        if state.is_empty() {
+            continue;
+        }
+        labeled.push(labeled_fact(
+            "pg.connections.client",
+            &count.to_string(),
+            &[("state", state)],
+        ));
+    }
+
+    // 2) 锁阻塞 + 最久等待
+    if let Some(row) =
+        first_row(optional_rows(transport, LOCK_SQL, "锁等待（pg_locks）", warnings).await)
+    {
+        int_fact(facts, &row, "blocked", "pg.locks.blocked_sessions");
+        int_fact(
+            facts,
+            &row,
+            "max_blocked_query",
+            "pg.locks.max_blocked_query_seconds",
+        );
+    }
+
+    // 3) 长事务 / idle in transaction
+    if let Some(row) = first_row(
+        optional_rows(
+            transport,
+            XACT_SQL,
+            "事务时长（pg_stat_activity）",
+            warnings,
+        )
+        .await,
+    ) {
+        int_fact(facts, &row, "longest", "pg.xact.longest_seconds");
+        int_fact(
+            facts,
+            &row,
+            "idle_in_tx",
+            "pg.xact.idle_in_transaction_seconds",
+        );
+    }
+
+    // 4) 等待事件分布
+    for row in optional_rows(
+        transport,
+        WAIT_SQL,
+        "等待事件（pg_stat_activity）",
+        warnings,
+    )
+    .await
+    {
+        let (Some(kind), Some(count)) = (row.get("wait_event_type"), int_of(&row, "count")) else {
+            continue;
+        };
+        if kind.trim().is_empty() {
+            continue;
+        }
+        labeled.push(labeled_fact(
+            "pg.wait.sessions",
+            &count.to_string(),
+            &[("wait_type", kind.clone())],
+        ));
+    }
+
+    // 5) checkpoint / WAL
+    if let Some(row) = first_row(
+        optional_rows(
+            transport,
+            BGWRITER_SQL,
+            "检查点（pg_stat_bgwriter）",
+            warnings,
+        )
+        .await,
+    ) {
+        int_fact(
+            facts,
+            &row,
+            "checkpoints_req",
+            "pg.checkpoint.requested.total",
+        );
+        int_fact(
+            facts,
+            &row,
+            "buffers_backend",
+            "pg.checkpoint.buffers_backend.total",
+        );
+    }
+    if let Some(row) =
+        first_row(optional_rows(transport, WAL_SQL, "WAL（pg_stat_wal）", warnings).await)
+    {
+        int_fact(facts, &row, "wal_bytes", "pg.wal.bytes.total");
+        int_fact(facts, &row, "wal_buffers_full", "pg.wal.buffers_full.total");
+    }
+
+    // 6) IO 按进程类型（PG16 `pg_stat_io`）
+    for row in optional_rows(transport, IO_SQL, "IO（pg_stat_io）", warnings).await {
+        let Some(backend) = row.get("backend_type") else {
+            continue;
+        };
+        for (column, op) in [
+            ("read_bytes", "read"),
+            ("write_bytes", "write"),
+            ("extend_bytes", "extend"),
+            ("evict_bytes", "evict"),
+        ] {
+            if let Some(value) = int_of(&row, column) {
+                labeled.push(labeled_fact(
+                    "pg.io.bytes.total",
+                    &value.to_string(),
+                    &[("op", op.to_string()), ("backend", backend.clone())],
+                ));
+            }
+        }
+    }
+
+    // 7) 死元组 TopN
+    for row in optional_rows(
+        transport,
+        DEAD_TUPLE_SQL,
+        "死元组（pg_stat_user_tables）",
+        warnings,
+    )
+    .await
+    {
+        let (Some(table), Some(dead)) = (row.get("table_name"), int_of(&row, "n_dead_tup")) else {
+            continue;
+        };
+        labeled.push(labeled_fact(
+            "pg.dead_tuples",
+            &dead.to_string(),
+            &[("table", table.clone())],
+        ));
+    }
+
+    // 8) xid age
+    if let Some(row) =
+        first_row(optional_rows(transport, XID_SQL, "xid age（pg_database）", warnings).await)
+    {
+        int_fact(facts, &row, "xid_age", "pg.xid.age");
+    }
+
+    // 9) 复制槽：保留字节 + inactive 个数
+    let slots = optional_rows(
+        transport,
+        SLOT_SQL,
+        "复制槽（pg_replication_slots）",
+        warnings,
+    )
+    .await;
+    let mut inactive = 0i64;
+    for row in &slots {
+        let Some(slot) = row.get("slot_name") else {
+            continue;
+        };
+        if let Some(bytes) = int_of(row, "retained_bytes") {
+            labeled.push(labeled_fact(
+                "pg.replication.slot_retained_bytes",
+                &bytes.to_string(),
+                &[("slot", slot.clone())],
+            ));
+        }
+        let active = row
+            .get("active")
+            .map(|value| value.eq_ignore_ascii_case("true") || value.trim() == "1")
+            .unwrap_or(false);
+        if !active {
+            inactive += 1;
+        }
+    }
+    if !slots.is_empty() {
+        facts.push("pg.replication.slots_inactive", &inactive.to_string());
+    }
+
+    // 10) 归档失败
+    if let Some(row) =
+        first_row(optional_rows(transport, ARCHIVE_SQL, "归档（pg_stat_archiver）", warnings).await)
+    {
+        int_fact(facts, &row, "failed_count", "pg.archive.failed.total");
+    }
+}
+
+/// 可选查询：失败只记 warning 并返回空集，不影响其它指标。
+async fn optional_rows(
+    transport: &mut dyn SqlTransport,
+    sql: &'static str,
+    label: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<Row> {
+    match transport.query(sql).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            warnings.push(format!("{label} 不可读：{err}（相关指标本轮缺失）"));
+            Vec::new()
+        }
+    }
+}
+
+fn int_of(row: &Row, column: &str) -> Option<i64> {
+    row.get(column)?.trim().parse().ok()
+}
+
+/// `pg_stat_activity.state` → 闭集（值里有空格/括号，不适合直接做 label）。
+fn normalize_connection_state(raw: &str) -> String {
+    match raw.trim() {
+        "active" => "active".to_string(),
+        "idle" => "idle".to_string(),
+        "idle in transaction" => "idle_in_transaction".to_string(),
+        "idle in transaction (aborted)" => "idle_in_transaction_aborted".to_string(),
+        "fastpath function call" => "fastpath_function_call".to_string(),
+        "disabled" => "disabled".to_string(),
+        other => other.replace(' ', "_"),
+    }
+}
+
+fn labeled_fact(key: &str, value: &str, labels: &[(&str, String)]) -> MetricsLabeledFact {
+    MetricsLabeledFact {
+        key: key.to_string(),
+        value: value.to_string(),
+        labels: labels
+            .iter()
+            .map(|(key, value)| StringKeyValue::new(*key, value.clone()))
+            .collect(),
     }
 }
 
@@ -365,7 +653,11 @@ fn bytes_from_blocks(facts: &mut Facts, row: &Row, column: &str, fact_key: &str)
     }
 }
 
-fn sample(config: &PgProbeConfig, facts: Vec<StringKeyValue>) -> MetricsCollectionTargetSample {
+fn sample(
+    config: &PgProbeConfig,
+    facts: Vec<StringKeyValue>,
+    labeled: Vec<MetricsLabeledFact>,
+) -> MetricsCollectionTargetSample {
     let instance = config.instance();
     MetricsCollectionTargetSample {
         candidate_id: instance.clone(),
@@ -375,7 +667,7 @@ fn sample(config: &PgProbeConfig, facts: Vec<StringKeyValue>) -> MetricsCollecti
         resource_ref: instance,
         execution_hints: Vec::new(),
         runtime_facts: facts,
-        labeled_facts: Vec::new(),
+        labeled_facts: labeled,
     }
 }
 
@@ -571,6 +863,7 @@ mod tests {
             ("temp_bytes", "4096"),
             ("blks_read", "10"),
             ("blks_hit", "90"),
+            ("temp_files", "2"),
             ("size_bytes", "8192"),
         ])])
     }
@@ -609,6 +902,249 @@ mod tests {
             "主库不出复制序列"
         );
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    }
+
+    fn labeled_value<'a>(
+        result: &'a ProbeResult,
+        key: &str,
+        labels: &[(&str, &str)],
+    ) -> Option<&'a str> {
+        result.targets[0]
+            .labeled_facts
+            .iter()
+            .find(|fact| {
+                fact.key == key
+                    && labels.iter().all(|(key, value)| {
+                        fact.labels
+                            .iter()
+                            .any(|label| label.key == *key && label.value == *value)
+                    })
+            })
+            .map(|fact| fact.value.as_str())
+    }
+
+    #[tokio::test]
+    async fn p1_diagnostics_map_to_the_documented_facts() {
+        let (server, activity) = primary();
+        let mut transport = Fake::default()
+            .with(SERVER_SQL, server)
+            .with(ACTIVITY_SQL, activity)
+            .with(DATABASE_SQL, database())
+            .with(
+                ACTIVITY_STATE_SQL,
+                Ok(vec![
+                    row(&[("state", "active"), ("count", "2")]),
+                    row(&[("state", "idle in transaction"), ("count", "1")]),
+                ]),
+            )
+            .with(
+                LOCK_SQL,
+                Ok(vec![row(&[("blocked", "1"), ("max_blocked_query", "42")])]),
+            )
+            .with(
+                XACT_SQL,
+                Ok(vec![row(&[("longest", "300"), ("idle_in_tx", "120")])]),
+            )
+            .with(
+                WAIT_SQL,
+                Ok(vec![row(&[("wait_event_type", "Lock"), ("count", "1")])]),
+            )
+            .with(
+                BGWRITER_SQL,
+                Ok(vec![row(&[
+                    ("checkpoints_req", "5"),
+                    ("buffers_backend", "100"),
+                ])]),
+            )
+            .with(
+                WAL_SQL,
+                Ok(vec![row(&[
+                    ("wal_bytes", "1000"),
+                    ("wal_buffers_full", "3"),
+                ])]),
+            )
+            .with(
+                IO_SQL,
+                Ok(vec![row(&[
+                    ("backend_type", "client backend"),
+                    ("read_bytes", "4096"),
+                    ("write_bytes", "8192"),
+                    ("extend_bytes", "0"),
+                    ("evict_bytes", "0"),
+                ])]),
+            )
+            .with(
+                DEAD_TUPLE_SQL,
+                Ok(vec![row(&[
+                    ("table_name", "public.orders"),
+                    ("n_dead_tup", "55"),
+                ])]),
+            )
+            .with(XID_SQL, Ok(vec![row(&[("xid_age", "12345")])]))
+            .with(
+                SLOT_SQL,
+                Ok(vec![row(&[
+                    ("slot_name", "replica_a"),
+                    ("active", "false"),
+                    ("retained_bytes", "2048"),
+                ])]),
+            )
+            .with(ARCHIVE_SQL, Ok(vec![row(&[("failed_count", "2")])]));
+
+        let result = collect_with(&mut transport, &config()).await;
+
+        assert_eq!(result.failed, 0);
+        for (key, expected) in [
+            ("pg.locks.blocked_sessions", "1"),
+            ("pg.locks.max_blocked_query_seconds", "42"),
+            ("pg.xact.longest_seconds", "300"),
+            ("pg.xact.idle_in_transaction_seconds", "120"),
+            ("pg.checkpoint.requested.total", "5"),
+            ("pg.checkpoint.buffers_backend.total", "100"),
+            ("pg.wal.bytes.total", "1000"),
+            ("pg.wal.buffers_full.total", "3"),
+            ("pg.xid.age", "12345"),
+            ("pg.replication.slots_inactive", "1"),
+            ("pg.archive.failed.total", "2"),
+        ] {
+            assert_eq!(fact_value(&result, key), Some(expected), "fact `{key}`");
+        }
+        assert_eq!(
+            labeled_value(&result, "pg.connections.client", &[("state", "active")]),
+            Some("2")
+        );
+        assert_eq!(
+            labeled_value(
+                &result,
+                "pg.connections.client",
+                &[("state", "idle_in_transaction")]
+            ),
+            Some("1")
+        );
+        assert_eq!(
+            labeled_value(&result, "pg.wait.sessions", &[("wait_type", "Lock")]),
+            Some("1")
+        );
+        assert_eq!(
+            labeled_value(
+                &result,
+                "pg.io.bytes.total",
+                &[("op", "write"), ("backend", "client backend")]
+            ),
+            Some("8192")
+        );
+        assert_eq!(
+            labeled_value(&result, "pg.dead_tuples", &[("table", "public.orders")]),
+            Some("55")
+        );
+        assert_eq!(
+            labeled_value(
+                &result,
+                "pg.replication.slot_retained_bytes",
+                &[("slot", "replica_a")]
+            ),
+            Some("2048")
+        );
+        // 每个带 label 的事实都必须有声明，且 label 集合与声明**恰好一致**：
+        // 少一个维度会把多台/多状态叠成一条线，多一个维度上游会静默丢弃。
+        for fact in &result.targets[0].labeled_facts {
+            let spec = wist_metrics::spec::find_metric_spec(COLLECTION_KIND, &fact.key)
+                .unwrap_or_else(|| panic!("fact `{}` 没有指标声明", fact.key));
+            let mut declared: Vec<&str> = spec.dynamic_labels.to_vec();
+            let mut produced: Vec<&str> =
+                fact.labels.iter().map(|label| label.key.as_str()).collect();
+            declared.sort_unstable();
+            produced.sort_unstable();
+            assert_eq!(produced, declared, "`{}` 的 label 与声明不一致", spec.name);
+        }
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_failures_only_drop_their_own_facts() {
+        let (server, activity) = primary();
+        let denied = || Err("permission denied".to_string());
+        let mut transport = Fake::default()
+            .with(SERVER_SQL, server)
+            .with(ACTIVITY_SQL, activity)
+            .with(DATABASE_SQL, database())
+            .with(ACTIVITY_STATE_SQL, denied())
+            .with(LOCK_SQL, denied())
+            .with(XACT_SQL, denied())
+            .with(WAIT_SQL, denied())
+            .with(BGWRITER_SQL, denied())
+            .with(WAL_SQL, denied())
+            .with(IO_SQL, denied())
+            .with(DEAD_TUPLE_SQL, denied())
+            .with(XID_SQL, denied())
+            .with(SLOT_SQL, denied())
+            .with(ARCHIVE_SQL, denied());
+
+        let result = collect_with(&mut transport, &config()).await;
+
+        assert_eq!(result.failed, 0, "诊断查询失败不能拖垮整轮");
+        assert_eq!(fact_value(&result, "pg.up"), Some("1"));
+        assert_eq!(fact_value(&result, "pg.uptime.seconds"), Some("3600"));
+        assert_eq!(fact_value(&result, "pg.temp.files.total"), Some("2"));
+        for key in [
+            "pg.locks.blocked_sessions",
+            "pg.xact.longest_seconds",
+            "pg.checkpoint.requested.total",
+            "pg.wal.bytes.total",
+            "pg.xid.age",
+            "pg.archive.failed.total",
+        ] {
+            assert_eq!(fact_value(&result, key), None, "{key} 不该伪造 0");
+        }
+        assert!(result.targets[0].labeled_facts.is_empty());
+        assert!(
+            result.warnings.len() >= 10,
+            "每组失败都要留痕：{:?}",
+            result.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn no_replication_slots_does_not_fake_zero() {
+        let (server, activity) = primary();
+        let mut transport = Fake::default()
+            .with(SERVER_SQL, server)
+            .with(ACTIVITY_SQL, activity)
+            .with(DATABASE_SQL, database());
+
+        let result = collect_with(&mut transport, &config()).await;
+
+        assert_eq!(fact_value(&result, "pg.replication.slots_inactive"), None);
+    }
+
+    #[tokio::test]
+    async fn blank_connection_states_are_not_labelled() {
+        let (server, activity) = primary();
+        let mut transport = Fake::default()
+            .with(SERVER_SQL, server)
+            .with(ACTIVITY_SQL, activity)
+            .with(DATABASE_SQL, database())
+            .with(
+                ACTIVITY_STATE_SQL,
+                Ok(vec![
+                    row(&[("state", ""), ("count", "3")]),
+                    row(&[("state", "active"), ("count", "2")]),
+                ]),
+            );
+
+        let result = collect_with(&mut transport, &config()).await;
+
+        assert_eq!(
+            labeled_value(&result, "pg.connections.client", &[("state", "active")]),
+            Some("2")
+        );
+        assert!(
+            !result.targets[0]
+                .labeled_facts
+                .iter()
+                .any(|fact| fact.labels.iter().any(|label| label.value.is_empty())),
+            "空状态不能落成空 label"
+        );
     }
 
     #[tokio::test]
@@ -798,6 +1334,23 @@ mod tests {
 
         assert_eq!(result.failed, 1);
         assert!(result.last_error.unwrap().contains("未投放凭据"));
+    }
+
+    #[test]
+    fn connection_states_are_normalized_to_a_closed_set() {
+        assert_eq!(
+            normalize_connection_state("idle in transaction"),
+            "idle_in_transaction"
+        );
+        assert_eq!(
+            normalize_connection_state("idle in transaction (aborted)"),
+            "idle_in_transaction_aborted"
+        );
+        assert_eq!(
+            normalize_connection_state("fastpath function call"),
+            "fastpath_function_call"
+        );
+        assert_eq!(normalize_connection_state(" active "), "active");
     }
 
     #[test]

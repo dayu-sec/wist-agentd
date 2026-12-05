@@ -25,6 +25,7 @@ use crate::config::agent_config::AgentConfig;
 
 pub mod cleanup;
 pub mod config;
+pub mod db_provision;
 pub mod file;
 pub mod log_rotate;
 pub mod logs;
@@ -136,6 +137,10 @@ pub mod codes {
     pub const INVALID_NOW: &str = "invalid_now";
     pub const APPROVAL_MISSING: &str = "approval_missing";
     pub const CAPABILITY_MISSING: &str = "capability_missing";
+    // `db.provision.*`：目标必须来自本机自探，不接受调用方指定容器 / 地址。
+    pub const TARGET_NOT_DISCOVERED: &str = "target_not_discovered";
+    pub const PROVISION_FAILED: &str = "provision_failed";
+    pub const SECRET_WRITE_FAILED: &str = "secret_write_failed";
     // `config.*` 变更：前四个发生在「写之前」，后两个是写/验阶段的失败。
     pub const BACKUP_UNAVAILABLE: &str = "backup_unavailable";
     pub const BACKUP_MISSING: &str = "backup_missing";
@@ -183,6 +188,8 @@ const PROD_REGISTRY: &[OpSpec] = &[
     file::READ_RANGE_SPEC,
     file::FIND_SPEC,
     file::HASH_SPEC,
+    db_provision::PREVIEW_SPEC,
+    db_provision::APPLY_SPEC,
     config::INSPECT_SPEC,
     config::BACKUP_SPEC,
     config::APPLY_SPEC,

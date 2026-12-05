@@ -30,9 +30,25 @@ agentd 以 root 跑在数据库机器上，**进程本身就是证据**：端口
 | `mysql_replication_lag_seconds` | `mysql.replication.lag_seconds` | gauge | 读写分离里唯一的「跟不跟得上」 |
 | `mysql_replication_running` | `mysql.replication.running` | gauge | 延迟读数此时可能不可信 |
 
-**没进 P0 的**：`performance_schema` 系（等待事件、锁）、`exporter` 系的 per-schema 统计、
+**没进 P0 的**：`performance_schema` 的等待事件明细、`exporter` 系的 per-schema 统计、
 InnoDB 命中率（需要跨轮差分）、TiDB 的 region/GC 指标。理由：它们要么需要额外权限
 （`performance_schema` 打开），要么需要跨轮状态，先不把复杂度引进来。
+
+## 2.1 P1 诊断指标（2026-12-05）
+
+| 指标 | 事实键 | 类型 | 口径 |
+|---|---|---|---|
+| `mysql_threads_created_total` | `mysql.threads.created.total` | counter | `Threads_created`（连接 churn） |
+| `mysql_tmp_disk_tables_total` | `mysql.tmp.disk_tables.total` | counter | `Created_tmp_disk_tables` |
+| `mysql_innodb_row_lock_waits_total` | `mysql.innodb.row_lock_waits.total` | counter | `Innodb_row_lock_waits` |
+| `mysql_innodb_row_lock_time_seconds_total` | `mysql.innodb.row_lock_time_seconds.total` | counter s | `Innodb_row_lock_time`（毫秒 → 秒） |
+| `mysql_innodb_rows_read_total` | `mysql.innodb.rows_read.total` | counter | `Innodb_rows_read` |
+| `mysql_open_files` | `mysql.open.files` | gauge | `Open_files` |
+| `mysql_open_tables` | `mysql.open.tables` | gauge | `Open_tables` |
+| `mysql_xact_longest_seconds` | `mysql.xact.longest_seconds` | gauge | `information_schema.innodb_trx` 最久事务 |
+| `mysql_locks_blocked_sessions` | `mysql.locks.blocked_sessions` | gauge | `performance_schema.data_lock_waits`（8.0）/ `innodb_lock_waits`（5.7） |
+
+最后两条在 TiDB / 旧版本 / 无权限时**静默跳过**（不刷日志），其余指标照常上报。
 
 ## 3. 怎么连
 

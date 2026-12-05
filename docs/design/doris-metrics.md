@@ -31,6 +31,20 @@
 **掉线的 BE 只出 `up=0`**，不出容量与 tablet：那几个列此时是上一轮的残留或 0，
 按 0 报等于伪造。
 
+### 2.1 P1：BE 饱和度（2026-12-05）
+
+仍然只用 `SHOW BACKENDS`，按 BE 拆；**列不存在就静默跳过**（兼容旧版本），存在但解析不了才记 warning。
+
+| 指标 | 事实键 | 类型 | 来源列 |
+|---|---|---|---|
+| `doris_be_data_used_bytes` | `doris.be.data_used_bytes` | gauge | `DataUsedCapacity` |
+| `doris_be_used_ratio` | `doris.be.used_ratio` | gauge | `UsedPct`（`47.7 %` → `0.477`） |
+| `doris_be_max_disk_used_ratio` | `doris.be.max_disk_used_ratio` | gauge | `MaxDiskUsedPct` |
+| `doris_be_mem_used_bytes` | `doris.be.mem_used_bytes` | gauge | `MemUsed` |
+| `doris_be_mem_limit_bytes` | `doris.be.mem_limit_bytes` | gauge | `MemLimit` |
+| `doris_be_cpu_cores` | `doris.be.cpu_cores` | gauge | `CpuCores` |
+| `doris_be_running_queries` | `doris.be.running_queries` | gauge | `NumRunningQueries` |
+
 ## 3. 怎么连
 
 ```
@@ -39,18 +53,22 @@
 CA  ：/etc/wist-agentd/secrets/doris/<key>/ca.pem（可选）
 ```
 
-FE 上创建一个只读账号即可（Doris 的权限模型里 `SHOW BACKENDS` 需要 admin 或
-`ADMIN_PRIV`；若不想给太高权限，用 **Node 级别的只读运维账号**）：
+FE 上创建一个只读账号即可。采集器**只用** `SHOW BACKENDS`，所以按版本取最小权限：
+
+- **Doris 4.x**：只 `CREATE USER`（默认的 `information_schema` / `mysql` 只读即可），不要再加 GRANT；
+- **Doris 2.x / 3.x**：`SHOW BACKENDS` 需要节点级特权，用 `NODE_PRIV`（能看节点、但不能建删用户/库表）；
+- **不要用 `ADMIN_PRIV`**：它等同集群管理员（建删用户、DROP 库表、GRANT），对只读探针是严重过权。
 
 ```sql
 -- 账号名必须和 agentd 发送的完全一致：`wist-probe`（连字符）
 CREATE USER 'wist-probe' IDENTIFIED BY '<随机密码>';
-GRANT ADMIN_PRIV ON *.*.* TO 'wist-probe';
+-- 仅 2.x / 3.x 需要；4.x 不需要任何 GRANT
+GRANT NODE_PRIV ON *.*.* TO 'wist-probe';
 ```
 
-> Doris 没有更细的「只看节点」权限：`SHOW BACKENDS` 属于管理语句。
-> 如果客户不接受，替代方案是只用 FE 的 HTTP 接口（`/api/show_proc`）——
-> 那是另一个传输，作为 P1 的可选项，不在本轮。
+> 内置的「采集审批 → 自动开通」（`db.provision.apply`）只 `CREATE USER`（4.x 默认权限
+> 即可），**不授任何特权**，更不会授 `ADMIN_PRIV`。2.x/3.x 需要 `SHOW BACKENDS` 时，
+> 由运维手工补：`GRANT NODE_PRIV ON *.*.* TO 'wist-probe';`。
 
 ## 4. 失败怎么表现
 

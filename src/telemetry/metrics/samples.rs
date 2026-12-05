@@ -110,6 +110,21 @@ pub struct VmMetricLabels {
     /// Doris BE（`doris_be_*`）：`ip:heartbeat_port`，一台 FE 管多台 BE。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub be: Option<String>,
+    /// 等待事件大类（`pg_wait_sessions`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_type: Option<String>,
+    /// IO 操作类型（`pg_io_bytes_total`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+    /// 发起 IO 的进程类型（`pg_io_bytes_total`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// 表名（`pg_dead_tuples` 的 TopN）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+    /// 复制槽名（`pg_replication_slot_retained_bytes`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -169,6 +184,11 @@ pub fn build_vm_metric_lines_with(
                     group: label_value(&sample.labels, label::GROUP).map(str::to_string),
                     topic: label_value(&sample.labels, label::TOPIC).map(str::to_string),
                     be: label_value(&sample.labels, label::BE).map(str::to_string),
+                    wait_type: label_value(&sample.labels, label::WAIT_TYPE).map(str::to_string),
+                    op: label_value(&sample.labels, label::OP).map(str::to_string),
+                    backend: label_value(&sample.labels, label::BACKEND).map(str::to_string),
+                    table: label_value(&sample.labels, label::TABLE).map(str::to_string),
+                    slot: label_value(&sample.labels, label::SLOT).map(str::to_string),
                     target_kind: label_value(&sample.labels, label::TARGET_KIND)
                         .map(str::to_string),
                     outcome: label_value(&sample.labels, label::OUTCOME).map(str::to_string),
@@ -438,7 +458,16 @@ fn push_metric_sample(
     // 枚举类 fact：取值进 `state` label，样本值恒为 1（一热）。
     // 其它声明的维度（如 `kafka_consumergroup_state` 的 `group`）必须一起带上 ——
     // 丢掉它会让所有组的状态叠成一条序列。
-    if spec.dynamic_labels.contains(&"state") {
+    //
+    // 例外：**数值事实自带 `state` label**（如 `pg.connections.client` 按会话状态拆的
+    // 连接数）。这种事实的 value 是计数，不是状态名；不能走一热分支，否则每个状态
+    // 都变成 1，计数全丢。
+    //
+    // 判据同时看 label 与取值：只看 label 会把 `kafka_consumergroup_state` 这类
+    // 「值才是状态、label 里恰好也带着 state」的事实误判成普通数值。
+    let numeric_with_state_label = fact_labels.iter().any(|label| label.key == "state")
+        && raw_value.trim().parse::<f64>().is_ok();
+    if spec.dynamic_labels.contains(&"state") && !numeric_with_state_label {
         let mut labels: Vec<StringKeyValue> = spec
             .dynamic_labels
             .iter()
@@ -677,6 +706,27 @@ mod tests {
         assert_eq!(line.metric.mountpoint.as_deref(), Some("/data"));
         assert_eq!(line.metric.fstype.as_deref(), Some("xfs"));
         assert_eq!(line.timestamps[0], 1_776_556_800_000);
+    }
+
+    #[test]
+    fn a_numeric_fact_with_a_state_label_keeps_its_value() {
+        let mut sample_target = target("succeeded", "postgres:1");
+        sample_target.labeled_facts = vec![MetricsLabeledFact {
+            key: "pg.connections.client".to_string(),
+            value: "7".to_string(),
+            labels: vec![StringKeyValue::new("state", "active")],
+        }];
+        let snapshot = build_samples_snapshot(&snapshot("pg_metrics", vec![sample_target]));
+        let samples = &group_with_sample(&snapshot, "pg_connections_client").samples;
+
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].value.as_i64(), Some(7), "计数不能被一热成 1");
+        assert!(
+            samples[0]
+                .labels
+                .iter()
+                .any(|label| label.key == "state" && label.value == "active")
+        );
     }
 
     #[test]

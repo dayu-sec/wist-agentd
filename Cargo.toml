@@ -1,6 +1,6 @@
 [package]
 name = "wist-agentd"
-version = "0.51.6" #@gxl:set(version)
+version = "0.52.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 
@@ -57,7 +57,7 @@ wist-api = { version = "0.16" }
 # 本地联调：切 path（整条链一起切）
 #wist-api = { version = "0.13", path = "../wist-api" }
 # 规范指标名 / label 键 / 单位换算（与网关写入侧共用）。
-wist-metrics = { version = "0.23" }
+wist-metrics = { version = "0.24" }
 # 本地联调：切 path（整条链一起切）
 #wist-metrics = { version = "0.20", path = "../wist-metrics" }
 wist-shared = { version = "0.2" }
@@ -152,5 +152,9 @@ path = "src/bin/wist-upgrader.rs"
 # wist-contracts = { path = "../wist-contracts" }
 # wist-api = { path = "../wist-api" }
 # wist-validate = { path = "../wist-validate" }
+#
+# 2026-12-05：数据库 P1 指标（pg/mysql/doris 的阻塞、checkpoint/WAL/IO、死元组等）在
+# `wist-metrics` 里新增了 spec。**0.24.0 已发布**，patch 已注回 registry（留着会让 CI 报
+# `patch location ... does not contain packages`）。
 # wist-metrics = { path = "../wist-metrics" }
 
