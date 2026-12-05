@@ -603,7 +603,7 @@ async fn report_status_to_control_plane(
 
 /// 采集状态里**只有新模型才有的字段**。旧网关的 v1 报文是 `deny_unknown_fields`，
 /// 见到任何一个就**整份拒收**（见 [`legacy_status_body`]）。
-const COLLECTION_NEW_FIELDS: [&str; 3] = ["prerequisites", "result", "reasons"];
+const COLLECTION_NEW_FIELDS: [&str; 4] = ["prerequisites", "result", "reasons", "targets"];
 
 /// 这份上报正文里**有没有**旧网关认不出的东西（有才值得降级重发）。
 fn has_new_collection_fields(body: &serde_json::Value) -> bool {
@@ -4845,6 +4845,12 @@ mod tests {
                             "subject": "smartctl",
                             "detail": "工具缺失：/usr/sbin/smartctl（装上后自动恢复）"
                         }],
+                        "targets": [{
+                            "target_ref": "postgres:127.0.0.1:55432",
+                            "resource_ref": "postgres:127.0.0.1:55432",
+                            "status": "failed",
+                            "last_error": "connection refused"
+                        }],
                         "observed_at": "2026-11-10T00:00:00Z",
                         "status": "unknown",
                         "detail": "工具缺失：/usr/sbin/smartctl（装上后自动恢复）"
@@ -4981,6 +4987,13 @@ mod tests {
             observed_at: "2026-11-10T00:00:00Z".to_string(),
             status: "unknown".to_string(),
             detail: "工具缺失".to_string(),
+            // 必须非空：`targets` 空时 `skip_serializing_if` 会把它省掉，覆盖度断言就看不见了。
+            targets: vec![wist_contracts::local_work::AgentLocalCollectionTarget {
+                target_ref: "postgres:127.0.0.1:55432".to_string(),
+                resource_ref: "postgres:127.0.0.1:55432".to_string(),
+                status: "failed".to_string(),
+                last_error: Some("connection refused".to_string()),
+            }],
         };
         let serialized = serde_json::to_value(&full).expect("serialize");
         let keys: BTreeSet<&str> = serialized
@@ -6345,6 +6358,7 @@ mod tests {
                 observed_at: "2026-11-08T00:00:00Z".to_string(),
                 status: wist_contracts::local_work::collection_status::DEGRADED.to_string(),
                 detail: "1/2 个采集任务失败".to_string(),
+                targets: Vec::new(),
             },
         );
         let with = build_local_work(&grant, "2026-11-08T00:00:00Z", Some(&health));
@@ -6425,6 +6439,7 @@ mod tests {
                 observed_at: "2026-11-08T00:00:00Z".to_string(),
                 status: wist_contracts::local_work::collection_status::FAILED.to_string(),
                 detail: "source path does not exist".to_string(),
+                targets: Vec::new(),
             },
         );
         let outcome = report_status_to_control_plane(

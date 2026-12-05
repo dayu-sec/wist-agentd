@@ -16,8 +16,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use wist_contracts::local_work::{
-    AgentLocalCollection, CollectionReason, collection_prerequisites, collection_reason_kind,
-    collection_result, collection_status,
+    AgentLocalCollection, AgentLocalCollectionTarget, CollectionReason, collection_prerequisites,
+    collection_reason_kind, collection_result, collection_status,
 };
 use wist_metrics::provider::MetricsCollectionOutcome;
 
@@ -195,8 +195,48 @@ fn unit_metric_domains(unit: &WorkSpecUnit) -> Vec<&'static str> {
     declared
 }
 
+/// 采集面级结果 + **逐目标**结果（指标类才有）。
+///
+/// 为什么包一层：`assess_inner` 的判定是「面」级聚合，而实例列表要的是「这个 target
+/// 采没采上」。`metric_outcomes.sample_targets` 本来就有逐目标结果，这里原样带出去。
 #[allow(clippy::too_many_arguments)]
 fn assess(
+    standing: &StandingWorkRecord,
+    spec_failure: Option<&str>,
+    unsupported: &[UnsupportedUnit],
+    exporters: &[WorkExporterRun],
+    exporter_failures: &[ExporterFailure],
+    telemetry_failures: &[TelemetryFailure],
+    metrics_failures: &[super::metrics_support::MetricsFailure],
+    metric_outcomes: &[MetricsCollectionOutcome],
+    flow_grants: &[WorkFlowGrant],
+    flow: &FlowReport,
+    uplink_enabled: bool,
+    now: &str,
+) -> AgentLocalCollection {
+    let mut collection = assess_inner(
+        standing,
+        spec_failure,
+        unsupported,
+        exporters,
+        exporter_failures,
+        telemetry_failures,
+        metrics_failures,
+        metric_outcomes,
+        flow_grants,
+        flow,
+        uplink_enabled,
+        now,
+    );
+    // 关闸时不采，旧 tick 的结果也不能冒充「这个实例现在采着」。
+    if uplink_enabled {
+        collection.targets = metric_targets(standing, metric_outcomes);
+    }
+    collection
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assess_inner(
     standing: &StandingWorkRecord,
     spec_failure: Option<&str>,
     unsupported: &[UnsupportedUnit],
@@ -591,6 +631,58 @@ fn assess(
 /// 结构化原因上限：报告要小，页面扫一眼；完整原因在 agent 日志里。
 const MAX_REASON_ITEMS: usize = 5;
 
+/// 逐目标结果上限：常驻面最多几百个目标，带前 N 个即可；超出不影响面级结论。
+const MAX_TARGET_ITEMS: usize = 200;
+
+/// 把本 tick 的指标结果折成**逐目标**结果（网关按 `target_ref` join 回实例）。
+///
+/// 只取**这个采集面自己声明的域**：一台机同时跑着主机 / 进程 / 容器 / 数据库指标，
+/// 每个面只该报自己那些目标的成败 —— 否则任何一面的报文都会带上其它域的实例，
+/// 实例列表就会拿不相干的结果去对号。
+fn metric_targets(
+    standing: &StandingWorkRecord,
+    outcomes: &[MetricsCollectionOutcome],
+) -> Vec<AgentLocalCollectionTarget> {
+    let domains: BTreeSet<&'static str> = standing
+        .units
+        .iter()
+        .filter(|unit| unit.capability == "collect_metrics")
+        .flat_map(unit_metric_domains)
+        .collect();
+    if domains.is_empty() {
+        return Vec::new();
+    }
+    let mut targets: Vec<AgentLocalCollectionTarget> = Vec::new();
+    for outcome in outcomes {
+        if !domains.contains(outcome.collection_kind.as_str()) {
+            continue;
+        }
+        for sample in &outcome.sample_targets {
+            if targets.len() >= MAX_TARGET_ITEMS {
+                return targets;
+            }
+            // 空身份 join 不回去，只会让报文里多一条谁也对不上的记录。
+            if sample.target_ref.trim().is_empty() {
+                continue;
+            }
+            // 同一个目标出现在多个域里时只留第一条（面级结论已经回答了整体状态）。
+            if targets
+                .iter()
+                .any(|known| known.target_ref == sample.target_ref)
+            {
+                continue;
+            }
+            targets.push(AgentLocalCollectionTarget {
+                target_ref: sample.target_ref.clone(),
+                resource_ref: sample.resource_ref.clone(),
+                status: sample.status.clone(),
+                last_error: sample.last_error.clone(),
+            });
+        }
+    }
+    targets
+}
+
 /// 旧 `detail` 的上限（与旧页面一致：最多 3 条 + 省略计数）。
 const MAX_DETAIL_ITEMS: usize = 3;
 
@@ -660,6 +752,7 @@ fn build_collection(
         observed_at: now.to_string(),
         status: legacy_status(result, prerequisites).to_string(),
         detail,
+        targets: Vec::new(),
     }
 }
 
@@ -944,6 +1037,177 @@ mod tests {
             labeled_facts: Vec::new(),
             sample_targets: Vec::new(),
         }
+    }
+
+    fn target(
+        target_ref: &str,
+        status: &str,
+        last_error: Option<&str>,
+    ) -> wist_metrics::provider::MetricsCollectionTargetSample {
+        wist_metrics::provider::MetricsCollectionTargetSample {
+            candidate_id: target_ref.to_string(),
+            target_ref: target_ref.to_string(),
+            status: status.to_string(),
+            last_error: last_error.map(str::to_string),
+            resource_ref: target_ref.to_string(),
+            execution_hints: Vec::new(),
+            runtime_facts: Vec::new(),
+            labeled_facts: Vec::new(),
+        }
+    }
+
+    fn outcome_with_targets(
+        kind: &str,
+        samples: Vec<wist_metrics::provider::MetricsCollectionTargetSample>,
+    ) -> MetricsCollectionOutcome {
+        let mut outcome = outcome(kind, "partial", samples.len(), 0, samples.len(), None);
+        outcome.sample_targets = samples;
+        outcome
+    }
+
+    /// 每个实例的成败各自带走 —— 实例页要的就是“这一个采没采上”。
+    #[test]
+    fn each_database_instance_carries_its_own_result() {
+        let work = metrics_work("DatabaseMetrics");
+        let result = assess(
+            &work,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[outcome_with_targets(
+                "pg_metrics",
+                vec![
+                    target("postgres:127.0.0.1:55432", "succeeded", None),
+                    target(
+                        "postgres:127.0.0.1:55433",
+                        "failed",
+                        Some("connection refused"),
+                    ),
+                ],
+            )],
+            &[],
+            &FlowReport::default(),
+            true,
+            "2026-11-08T00:00:00Z",
+        );
+        assert_eq!(result.targets.len(), 2, "{:?}", result.targets);
+        assert_eq!(result.targets[0].target_ref, "postgres:127.0.0.1:55432");
+        assert_eq!(result.targets[0].status, "succeeded");
+        assert_eq!(result.targets[0].last_error, None);
+        assert_eq!(result.targets[1].status, "failed");
+        assert_eq!(
+            result.targets[1].last_error.as_deref(),
+            Some("connection refused")
+        );
+    }
+
+    /// 别的域的目标不进这一面：否则实例列表会拿不相干的结果去对号。
+    #[test]
+    fn targets_from_domains_the_face_does_not_declare_are_not_reported() {
+        let work = metrics_work("DatabaseMetrics");
+        let result = assess(
+            &work,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[outcome_with_targets(
+                "host_metrics",
+                vec![target("host-1:host", "succeeded", None)],
+            )],
+            &[],
+            &FlowReport::default(),
+            true,
+            "2026-11-08T00:00:00Z",
+        );
+        assert!(
+            result.targets.is_empty(),
+            "主机指标不属于数据库面：{:?}",
+            result.targets
+        );
+    }
+
+    /// 空身份 join 不回去；同名目标只留一条。
+    #[test]
+    fn empty_and_duplicate_targets_are_skipped() {
+        let work = metrics_work("DatabaseMetrics");
+        let result = assess(
+            &work,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[outcome_with_targets(
+                "pg_metrics",
+                vec![
+                    target("   ", "succeeded", None),
+                    target("postgres:127.0.0.1:55432", "succeeded", None),
+                    target("postgres:127.0.0.1:55432", "failed", Some("late")),
+                ],
+            )],
+            &[],
+            &FlowReport::default(),
+            true,
+            "2026-11-08T00:00:00Z",
+        );
+        assert_eq!(result.targets.len(), 1, "{:?}", result.targets);
+        assert_eq!(result.targets[0].status, "succeeded");
+    }
+
+    /// 上报上限：超出的目标不把报文撑大（面级结论不受影响）。
+    #[test]
+    fn target_results_are_capped() {
+        let work = metrics_work("DatabaseMetrics");
+        let samples = (0..MAX_TARGET_ITEMS + 30)
+            .map(|index| target(&format!("postgres:127.0.0.1:{index}"), "succeeded", None))
+            .collect();
+        let result = assess(
+            &work,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[outcome_with_targets("pg_metrics", samples)],
+            &[],
+            &FlowReport::default(),
+            true,
+            "2026-11-08T00:00:00Z",
+        );
+        assert_eq!(result.targets.len(), MAX_TARGET_ITEMS);
+    }
+
+    /// 关闸时不采：上一轮的结果不能冒充“现在采着”。
+    #[test]
+    fn a_closed_uplink_reports_no_targets() {
+        let work = metrics_work("DatabaseMetrics");
+        let result = assess(
+            &work,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[outcome_with_targets(
+                "pg_metrics",
+                vec![target("postgres:127.0.0.1:55432", "succeeded", None)],
+            )],
+            &[],
+            &FlowReport::default(),
+            false,
+            "2026-11-08T00:00:00Z",
+        );
+        assert_eq!(result.result, collection_result::CANCELLED);
+        assert!(result.targets.is_empty(), "{:?}", result.targets);
     }
 
     #[test]
