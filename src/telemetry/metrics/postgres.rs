@@ -681,10 +681,13 @@ pub(super) async fn probe_once(config: &PgProbeConfig) -> ProbeResult {
     let password = match tokio::fs::read_to_string(&config.password_file).await {
         Ok(text) => text.trim().to_string(),
         Err(err) => {
-            return failed(format!(
-                "读不到密码文件 {}：{err}（该实例未投放凭据）",
-                config.password_file
-            ));
+            return failed(
+                config,
+                format!(
+                    "读不到密码文件 {}：{err}（该实例未投放凭据）",
+                    config.password_file
+                ),
+            );
         }
     };
 
@@ -700,10 +703,13 @@ pub(super) async fn probe_once(config: &PgProbeConfig) -> ProbeResult {
             .ssl_mode(sqlx::postgres::PgSslMode::VerifyCa)
             .ssl_root_cert(std::path::Path::new(ca)),
         (TlsMode::VerifyCa, None) => {
-            return failed(format!(
-                "实例 {} 要求校验服务端证书，但没有配置 ca.pem",
-                config.instance()
-            ));
+            return failed(
+                config,
+                format!(
+                    "实例 {} 要求校验服务端证书，但没有配置 ca.pem",
+                    config.instance()
+                ),
+            );
         }
         (TlsMode::Prefer, _) => options.ssl_mode(sqlx::postgres::PgSslMode::Prefer),
     };
@@ -711,13 +717,16 @@ pub(super) async fn probe_once(config: &PgProbeConfig) -> ProbeResult {
     let connect = sqlx::PgConnection::connect_with(&options);
     let mut conn = match tokio::time::timeout(config.timeout, connect).await {
         Ok(Ok(conn)) => conn,
-        Ok(Err(err)) => return failed(format!("连接 {} 失败：{err}", config.addr())),
+        Ok(Err(err)) => return failed(config, format!("连接 {} 失败：{err}", config.addr())),
         Err(_) => {
-            return failed(format!(
-                "连接 {} 超时（{}ms）",
-                config.addr(),
-                config.timeout.as_millis()
-            ));
+            return failed(
+                config,
+                format!(
+                    "连接 {} 超时（{}ms）",
+                    config.addr(),
+                    config.timeout.as_millis()
+                ),
+            );
         }
     };
 
@@ -733,17 +742,22 @@ pub(super) async fn probe_once(config: &PgProbeConfig) -> ProbeResult {
     let mut transport = PgTransport { conn };
     match tokio::time::timeout(config.timeout, collect_with(&mut transport, config)).await {
         Ok(result) => result,
-        Err(_) => failed(format!(
-            "采集 {} 超时（{}ms）",
-            config.addr(),
-            config.timeout.as_millis()
-        )),
+        Err(_) => failed(
+            config,
+            format!(
+                "采集 {} 超时（{}ms）",
+                config.addr(),
+                config.timeout.as_millis()
+            ),
+        ),
     }
 }
 
-fn failed(error: String) -> ProbeResult {
+/// 整轮失败时也要留下一条逐目标结果：网关按 `target_ref` 把结果 join 回实例，
+/// 否则页面只能显示一句采集面级的聚合错误，定位不到是哪个实例。
+fn failed(config: &PgProbeConfig, error: String) -> ProbeResult {
     ProbeResult {
-        targets: Vec::new(),
+        targets: vec![super::collection::failed_target(&config.instance(), &error)],
         attempted: 1,
         failed: 1,
         last_error: Some(error),
@@ -1323,17 +1337,70 @@ mod tests {
             result.last_error.unwrap().contains("没有配置 ca.pem"),
             "不能静默降级到明文"
         );
+        // 这条失败走的是与「读不到密码」不同的分支，同样要点名目标。
+        let sample = result.targets.first().expect("失败也要留下逐目标结果");
+        assert_eq!(sample.status, "failed");
+        assert_eq!(sample.target_ref, "postgres:127.0.0.1:5432");
+        assert!(
+            sample
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("ca.pem")
+        );
     }
 
+    /// 失败的那一轮**也必须点名目标**。
+    ///
+    /// 网关按 `target_ref` 把逐目标结果 join 回关键服务实例；空的 `targets[]` 只能显示
+    /// 一句采集面级的聚合错误 —— 现场表现就是「N 个实例 0 采集中，但指不出是哪一个」。
+    /// 同时守住原来的约束：失败**不补 0 值**（否则会被读成「库很空」）。
     #[tokio::test]
-    async fn a_missing_password_file_is_a_failed_round() {
+    async fn a_missing_password_file_fails_the_round_but_still_names_the_target() {
         let mut config = config();
         config.password_file = "/nonexistent/wist-agentd/pg-password".to_string();
 
         let result = probe_once(&config).await;
 
-        assert_eq!(result.failed, 1);
+        assert_eq!((result.attempted, result.failed), (1, 1));
+        let sample = result.targets.first().expect("失败也要留下逐目标结果");
+        assert_eq!(sample.status, "failed");
+        assert_eq!(sample.target_ref, "postgres:127.0.0.1:5432");
+        assert_eq!(sample.resource_ref, "postgres:127.0.0.1:5432");
+        assert!(sample.runtime_facts.is_empty(), "失败不能补 0 值");
+        assert!(sample.labeled_facts.is_empty());
+        assert!(
+            sample
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("未投放凭据")
+        );
         assert!(result.last_error.unwrap().contains("未投放凭据"));
+    }
+
+    /// 容器实例的 `target_ref` 必须与网关口径逐字一致（`postgres:container-<容器名>`）：
+    /// 这是「采集中 / 未采」能不能对到具体实例上的唯一依据。
+    #[tokio::test]
+    async fn a_container_target_keeps_the_joinable_identity_on_failure() {
+        let mut config = config().with_identity(
+            "container-warp-hub-dev-pg",
+            "postgres:container-warp-hub-dev-pg".to_string(),
+        );
+        config.password_file =
+            "/nonexistent/secrets/postgres/container-warp-hub-dev-pg/password".to_string();
+
+        let result = probe_once(&config).await;
+
+        let sample = result.targets.first().expect("失败也要留下逐目标结果");
+        assert_eq!(sample.target_ref, "postgres:container-warp-hub-dev-pg");
+        assert!(
+            sample
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("container-warp-hub-dev-pg")
+        );
     }
 
     #[test]

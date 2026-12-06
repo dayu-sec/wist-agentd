@@ -184,8 +184,11 @@ impl CollectorOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeResult {
     pub targets: Vec<MetricsCollectionTargetSample>,
-    /// 本轮**尝试**的目标数：成功时 = `targets.len()`；整轮失败时仍记 1（且 `failed = 1`），
+    /// 本轮**尝试**的目标数：整轮失败时仍记 1（且 `failed = 1`），
     /// 保证 `succeeded <= attempted`。
+    ///
+    /// SQL 采集器失败时也会带一条 [`failed_target`] 样本，所以那种情况下
+    /// `targets.len()` 也等于 `attempted`；Kafka 则按 broker 数计目标，两者不强相等。
     pub attempted: usize,
     pub failed: usize,
     pub last_error: Option<String>,
@@ -195,6 +198,26 @@ pub struct ProbeResult {
     /// 单独立项是因为这类缺失在上面的汇总里看不见：没有它，现场只能看到
     /// 「`kafka_log_dir.size_bytes` 没有数据」而猜不出是哪个 broker、哪个 API。
     pub warnings: Vec<String>,
+}
+
+/// 一整轮在**读到凭据 / 建连之前**就失败时的逐目标结果。
+///
+/// 为什么失败也要留一条：网关按 `target_ref` 把逐目标结果 join 回关键服务实例。
+/// 空的 `targets[]` 只能显示一句采集面级的聚合错误（现场表现：N 个实例「0 采集中」，
+/// 但指不出是哪一个、为什么）。
+///
+/// `runtime_facts` 必须为空：失败**不补 0**，否则「读不到密码」会被读成「库很空」。
+pub(super) fn failed_target(instance: &str, error: &str) -> MetricsCollectionTargetSample {
+    MetricsCollectionTargetSample {
+        candidate_id: instance.to_string(),
+        target_ref: instance.to_string(),
+        status: "failed".to_string(),
+        last_error: Some(error.to_string()),
+        resource_ref: instance.to_string(),
+        execution_hints: Vec::new(),
+        runtime_facts: Vec::new(),
+        labeled_facts: Vec::new(),
+    }
 }
 
 /// warnings 的日志闸门：内容变了（包括从「有」变成「没有」）才打。
@@ -246,6 +269,9 @@ pub(super) fn probe_outcome<'a>(
     collection_kind: &str,
     configured: bool,
     results: impl Iterator<Item = &'a ProbeResult>,
+    // `stale_targets`：有结果、但已超过保鲜期没更新过的目标数（探针停摆）。
+    // 它们**不进** `sample_targets`：一份一小时前的结论不能当成此刻的采集结果。
+    stale_targets: usize,
 ) -> Option<MetricsCollectionOutcome> {
     if !configured {
         return None;
@@ -270,14 +296,26 @@ pub(super) fn probe_outcome<'a>(
     targets.retain(|target| seen.insert(target.resource_ref.clone()));
 
     if !any_result {
+        // 有目标、但没有任何一份「还新鲜」的结果：那是探针停摆，不是「首轮未完成」。
+        // 把旧结果当现状上报会让人去修一个已经不存在的故障；如实退回待定并说明原因。
+        let (attempted, last_error) = if stale_targets > 0 {
+            (
+                stale_targets,
+                Some(format!(
+                    "{stale_targets} 个目标的探针已停摆（连续多轮没有新结果），暂不判定当前状态"
+                )),
+            )
+        } else {
+            (0, None)
+        };
         return Some(MetricsCollectionOutcome {
             collection_kind: collection_kind.to_string(),
             status: "pending".to_string(),
-            attempted_targets: 0,
+            attempted_targets: attempted,
             succeeded_targets: 0,
             failed_targets: 0,
-            dropped_targets: 0,
-            last_error: None,
+            dropped_targets: stale_targets,
+            last_error,
             runtime_facts: Vec::new(),
             labeled_facts: Vec::new(),
             sample_targets: Vec::new(),
@@ -300,7 +338,9 @@ pub(super) fn probe_outcome<'a>(
         attempted_targets: attempted,
         succeeded_targets: succeeded,
         failed_targets: failed,
-        dropped_targets: 0,
+        // 停摆的目标「本批没采到」：既不算成功也不算失败，但也不能静默丢弃 ——
+        // 记到契约里的 `dropped_targets`（与「超出采样上限」同一个口径）。
+        dropped_targets: stale_targets,
         last_error,
         runtime_facts: Vec::new(),
         labeled_facts: Vec::new(),
@@ -443,10 +483,74 @@ mod tests {
         assert!(gate.changed(&[warning]), "恢复之后再坏，得能再打一次");
     }
 
+    /// 失败样本本身的形状：三个身份字段都等于实例、状态是 `failed`、**一条 fact 都没有**。
+    ///
+    /// 三个身份字段相同是刻意的：`probe_outcome` 按 `resource_ref` 去重，
+    /// 网关按 `target_ref` join 回实例，`candidate_id` 给将来的候选关联用。
+    #[test]
+    fn a_failed_target_carries_the_identity_and_no_facts() {
+        let sample = failed_target("postgres:container-pg-1", "读不到密码文件");
+
+        assert_eq!(sample.candidate_id, "postgres:container-pg-1");
+        assert_eq!(sample.target_ref, "postgres:container-pg-1");
+        assert_eq!(sample.resource_ref, "postgres:container-pg-1");
+        assert_eq!(sample.status, "failed");
+        assert_eq!(sample.last_error.as_deref(), Some("读不到密码文件"));
+        assert!(sample.runtime_facts.is_empty(), "失败不能补 0 值");
+        assert!(sample.labeled_facts.is_empty());
+        assert!(sample.execution_hints.is_empty());
+    }
+
+    /// 一个成功 + 一个失败：两条结果都要留着，面级结论是 `partial`。
+    ///
+    /// 这条防的是「把失败目标过滤掉」：过滤之后 `succeeded_targets` 仍是 1、
+    /// `failed_targets` 仍是 1，聚合结论看起来没变，但页面就再也 join 不到那个失败的实例了。
+    #[test]
+    fn a_mixed_round_keeps_both_targets_and_reports_partial() {
+        let succeeded = ProbeResult {
+            targets: vec![MetricsCollectionTargetSample {
+                candidate_id: "postgres:container-pg-1".to_string(),
+                target_ref: "postgres:container-pg-1".to_string(),
+                status: "succeeded".to_string(),
+                last_error: None,
+                resource_ref: "postgres:container-pg-1".to_string(),
+                execution_hints: Vec::new(),
+                runtime_facts: vec![wist_contracts::discovery::StringKeyValue::new("pg.up", "1")],
+                labeled_facts: Vec::new(),
+            }],
+            attempted: 1,
+            failed: 0,
+            last_error: None,
+            warnings: Vec::new(),
+        };
+        let failed = ProbeResult {
+            targets: vec![failed_target("postgres:container-pg-2", "读不到密码文件")],
+            attempted: 1,
+            failed: 1,
+            last_error: Some("读不到密码文件".to_string()),
+            warnings: Vec::new(),
+        };
+
+        let outcome = probe_outcome("pg_metrics", true, [&succeeded, &failed].into_iter(), 0)
+            .expect("授权了就有域");
+
+        assert_eq!(outcome.status, "partial");
+        assert_eq!(outcome.attempted_targets, 2);
+        assert_eq!(outcome.succeeded_targets, 1);
+        assert_eq!(outcome.failed_targets, 1);
+        assert_eq!(outcome.sample_targets.len(), 2, "失败目标不能被过滤掉");
+        assert!(
+            outcome
+                .sample_targets
+                .iter()
+                .any(|target| target.status == "failed" && target.target_ref.ends_with("pg-2"))
+        );
+    }
+
     #[test]
     fn a_probe_outcome_is_absent_without_a_grant() {
         assert!(
-            probe_outcome("kafka_broker_metrics", false, std::iter::empty()).is_none(),
+            probe_outcome("kafka_broker_metrics", false, std::iter::empty(), 0).is_none(),
             "没授权就不能凭空出一个域"
         );
     }
@@ -454,10 +558,75 @@ mod tests {
     #[test]
     fn a_probe_outcome_is_pending_before_the_first_round() {
         let outcome =
-            probe_outcome("mysql_metrics", true, std::iter::empty()).expect("授权了就有域");
+            probe_outcome("mysql_metrics", true, std::iter::empty(), 0).expect("授权了就有域");
         assert_eq!(outcome.collection_kind, "mysql_metrics");
         assert_eq!(outcome.status, "pending");
         assert_eq!(outcome.attempted_targets, 0);
         assert!(outcome.sample_targets.is_empty());
+        assert!(outcome.last_error.is_none(), "首轮未完成不需要额外解释");
+    }
+
+    /// 有目标、但结果都已过期：**不能**报成「失败」或「成功」，要退回待定并说明原因。
+    ///
+    /// 这就是「错误文本一字不变、`observed_at` 却一直新」的防线：探针停摆时宁可说
+    /// 「不知道」，也不能拿一小时前的结论冒充现在。
+    #[test]
+    fn stalled_targets_are_reported_as_pending_with_a_reason() {
+        let outcome = probe_outcome("pg_metrics", true, std::iter::empty::<&ProbeResult>(), 2)
+            .expect("授权了就有域");
+
+        assert_eq!(outcome.status, "pending");
+        assert_eq!(outcome.attempted_targets, 2, "停摆的目标要如实计数");
+        assert_eq!(outcome.succeeded_targets, 0);
+        assert_eq!(outcome.failed_targets, 0, "停摆不等于失败");
+        assert_eq!(outcome.dropped_targets, 2, "停摆的目标不能静默丢弃");
+        assert!(outcome.sample_targets.is_empty(), "旧结果不能当现状上报");
+        assert!(
+            outcome.last_error.unwrap_or_default().contains("停摆"),
+            "要说清楚为什么暂不判定"
+        );
+    }
+
+    /// 失败的目标必须**原样穿过** `probe_outcome`：网关靠 `sample_targets[].target_ref`
+    /// 把结果 join 回关键服务实例，这里丢掉就等于在页面上把「哪个实例没采上」也丢掉了。
+    #[test]
+    fn a_failed_target_survives_into_the_outcome() {
+        let result = ProbeResult {
+            targets: vec![MetricsCollectionTargetSample {
+                candidate_id: "postgres:container-pg-1".to_string(),
+                target_ref: "postgres:container-pg-1".to_string(),
+                status: "failed".to_string(),
+                last_error: Some("读不到密码文件".to_string()),
+                resource_ref: "postgres:container-pg-1".to_string(),
+                execution_hints: Vec::new(),
+                runtime_facts: Vec::new(),
+                labeled_facts: Vec::new(),
+            }],
+            attempted: 1,
+            failed: 1,
+            last_error: Some("读不到密码文件".to_string()),
+            warnings: Vec::new(),
+        };
+
+        let outcome =
+            probe_outcome("pg_metrics", true, [&result].into_iter(), 0).expect("授权了就有域");
+
+        assert_eq!(outcome.status, "failed");
+        assert_eq!(outcome.attempted_targets, 1);
+        assert_eq!(outcome.failed_targets, 1);
+        assert_eq!(outcome.succeeded_targets, 0);
+        assert_eq!(outcome.sample_targets.len(), 1);
+        assert_eq!(
+            outcome.sample_targets[0].target_ref,
+            "postgres:container-pg-1"
+        );
+        assert_eq!(outcome.sample_targets[0].status, "failed");
+        assert!(
+            outcome.sample_targets[0]
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("密码文件")
+        );
     }
 }

@@ -591,10 +591,13 @@ pub(super) async fn probe_once(config: &MysqlProbeConfig) -> ProbeResult {
     let password = match tokio::fs::read_to_string(&config.password_file).await {
         Ok(text) => text.trim().to_string(),
         Err(err) => {
-            return failed(format!(
-                "读不到密码文件 {}：{err}（该实例未投放凭据）",
-                config.password_file
-            ));
+            return failed(
+                config,
+                format!(
+                    "读不到密码文件 {}：{err}（该实例未投放凭据）",
+                    config.password_file
+                ),
+            );
         }
     };
 
@@ -611,10 +614,13 @@ pub(super) async fn probe_once(config: &MysqlProbeConfig) -> ProbeResult {
             .ssl_ca(std::path::Path::new(ca)),
         // 配了 `VerifyCa` 却没有 CA 文件：不静默降级，按失败报出来（配置错误要说清楚）。
         (TlsMode::VerifyCa, None) => {
-            return failed(format!(
-                "实例 {} 要求校验服务端证书，但没有配置 ca.pem",
-                config.instance()
-            ));
+            return failed(
+                config,
+                format!(
+                    "实例 {} 要求校验服务端证书，但没有配置 ca.pem",
+                    config.instance()
+                ),
+            );
         }
         (TlsMode::Preferred, _) => options.ssl_mode(sqlx::mysql::MySqlSslMode::Preferred),
     };
@@ -622,13 +628,16 @@ pub(super) async fn probe_once(config: &MysqlProbeConfig) -> ProbeResult {
     let connect = sqlx::MySqlConnection::connect_with(&options);
     let mut conn = match tokio::time::timeout(config.timeout, connect).await {
         Ok(Ok(conn)) => conn,
-        Ok(Err(err)) => return failed(format!("连接 {} 失败：{err}", config.addr())),
+        Ok(Err(err)) => return failed(config, format!("连接 {} 失败：{err}", config.addr())),
         Err(_) => {
-            return failed(format!(
-                "连接 {} 超时（{}ms）",
-                config.addr(),
-                config.timeout.as_millis()
-            ));
+            return failed(
+                config,
+                format!(
+                    "连接 {} 超时（{}ms）",
+                    config.addr(),
+                    config.timeout.as_millis()
+                ),
+            );
         }
     };
 
@@ -647,11 +656,14 @@ pub(super) async fn probe_once(config: &MysqlProbeConfig) -> ProbeResult {
     let result = tokio::time::timeout(config.timeout, collect_with(&mut transport, config)).await;
     match result {
         Ok(result) => result,
-        Err(_) => failed(format!(
-            "采集 {} 超时（{}ms）",
-            config.addr(),
-            config.timeout.as_millis()
-        )),
+        Err(_) => failed(
+            config,
+            format!(
+                "采集 {} 超时（{}ms）",
+                config.addr(),
+                config.timeout.as_millis()
+            ),
+        ),
     }
 }
 
@@ -661,9 +673,10 @@ impl MysqlProbeConfig {
     }
 }
 
-fn failed(error: String) -> ProbeResult {
+/// 整轮失败时也要留下一条逐目标结果（网关按 `target_ref` join 回实例）。
+fn failed(config: &MysqlProbeConfig, error: String) -> ProbeResult {
     ProbeResult {
-        targets: Vec::new(),
+        targets: vec![super::collection::failed_target(&config.instance(), &error)],
         attempted: 1,
         failed: 1,
         last_error: Some(error),
@@ -1150,10 +1163,22 @@ mod tests {
             error.contains("没有配置 ca.pem"),
             "不能静默降级到明文：{error}"
         );
+        // 这条失败走的是与「读不到密码」不同的分支，同样要点名目标。
+        let sample = result.targets.first().expect("失败也要留下逐目标结果");
+        assert_eq!(sample.status, "failed");
+        assert_eq!(sample.target_ref, "mysql:127.0.0.1:3306");
+        assert!(
+            sample
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("ca.pem")
+        );
     }
 
+    /// 失败轮次**也要点名目标**（网关按 `target_ref` join 回实例），但不许补 0 值。
     #[tokio::test]
-    async fn a_missing_password_file_is_a_failed_round_not_an_empty_one() {
+    async fn a_missing_password_file_is_a_failed_round_that_still_names_the_target() {
         let mut config = config();
         config.password_file = "/nonexistent/wist-agentd/password".to_string();
 
@@ -1161,7 +1186,10 @@ mod tests {
 
         assert_eq!(result.attempted, 1);
         assert_eq!(result.failed, 1);
-        assert!(result.targets.is_empty());
+        let sample = result.targets.first().expect("失败也要留下逐目标结果");
+        assert_eq!(sample.status, "failed");
+        assert_eq!(sample.target_ref, "mysql:127.0.0.1:3306");
+        assert!(sample.runtime_facts.is_empty(), "失败不能补 0 值");
         let error = result.last_error.unwrap();
         assert!(error.contains("未投放凭据"), "{error}");
     }

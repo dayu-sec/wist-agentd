@@ -143,9 +143,13 @@ async fn a_wrong_password_fails_the_round_without_faking_zeroes() {
     let result = probe_once(&live.config).await;
 
     assert_eq!((result.attempted, result.failed), (1, 1));
+    // 失败**不补 0 值**（否则会被读成「库很空」）；但仍要留下一条点名目标的失败结果，
+    // 否则网关无法把「这个实例没采上」显示到页面上。
+    let sample = result.targets.first().expect("失败也要留下逐目标结果");
+    assert_eq!(sample.status, "failed");
     assert!(
-        result.targets.is_empty(),
-        "失败时必须没有样本（补 0 会被读成「库很空」）"
+        sample.runtime_facts.is_empty(),
+        "失败时不能有任何 fact（补 0 会被读成「库很空」）"
     );
     let error = result.last_error.unwrap_or_default();
     assert!(

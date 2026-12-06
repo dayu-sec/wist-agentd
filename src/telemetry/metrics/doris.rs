@@ -435,10 +435,13 @@ pub(super) async fn probe_once(config: &DorisProbeConfig) -> ProbeResult {
     let password = match tokio::fs::read_to_string(&config.password_file).await {
         Ok(text) => text.trim().to_string(),
         Err(err) => {
-            return failed(format!(
-                "读不到密码文件 {}：{err}（该 FE 未投放凭据）",
-                config.password_file
-            ));
+            return failed(
+                config,
+                format!(
+                    "读不到密码文件 {}：{err}（该 FE 未投放凭据）",
+                    config.password_file
+                ),
+            );
         }
     };
 
@@ -459,30 +462,37 @@ pub(super) async fn probe_once(config: &DorisProbeConfig) -> ProbeResult {
     let connect = sqlx::MySqlConnection::connect_with(&options);
     let conn = match tokio::time::timeout(config.timeout, connect).await {
         Ok(Ok(conn)) => conn,
-        Ok(Err(err)) => return failed(format!("连接 {} 失败：{err}", config.addr())),
+        Ok(Err(err)) => return failed(config, format!("连接 {} 失败：{err}", config.addr())),
         Err(_) => {
-            return failed(format!(
-                "连接 {} 超时（{}ms）",
-                config.addr(),
-                config.timeout.as_millis()
-            ));
+            return failed(
+                config,
+                format!(
+                    "连接 {} 超时（{}ms）",
+                    config.addr(),
+                    config.timeout.as_millis()
+                ),
+            );
         }
     };
 
     let mut transport = DorisTransport { conn };
     match tokio::time::timeout(config.timeout, collect_with(&mut transport, config)).await {
         Ok(result) => result,
-        Err(_) => failed(format!(
-            "采集 {} 超时（{}ms）",
-            config.addr(),
-            config.timeout.as_millis()
-        )),
+        Err(_) => failed(
+            config,
+            format!(
+                "采集 {} 超时（{}ms）",
+                config.addr(),
+                config.timeout.as_millis()
+            ),
+        ),
     }
 }
 
-fn failed(error: String) -> ProbeResult {
+/// 整轮失败时也要留下一条逐目标结果（网关按 `target_ref` join 回实例）。
+fn failed(config: &DorisProbeConfig, error: String) -> ProbeResult {
     ProbeResult {
-        targets: Vec::new(),
+        targets: vec![super::collection::failed_target(&config.instance(), &error)],
         attempted: 1,
         failed: 1,
         last_error: Some(error),
@@ -599,6 +609,32 @@ mod tests {
                 ("TabletNum", "3"),
             ]),
         ]
+    }
+
+    /// 失败轮次**也要点名目标**（网关按 `target_ref` join 回实例），但不许补 0 值。
+    #[tokio::test]
+    async fn a_missing_password_file_is_a_failed_round_that_still_names_the_target() {
+        let mut config = config();
+        config.password_file = "/nonexistent/wist-agentd/password".to_string();
+
+        let result = probe_once(&config).await;
+
+        assert_eq!(result.attempted, 1);
+        assert_eq!(result.failed, 1);
+        let sample = result.targets.first().expect("失败也要留下逐目标结果");
+        assert_eq!(sample.status, "failed");
+        assert_eq!(sample.candidate_id, "doris:127.0.0.1:9030");
+        assert_eq!(sample.target_ref, "doris:127.0.0.1:9030");
+        assert_eq!(sample.resource_ref, "doris:127.0.0.1:9030");
+        assert!(sample.runtime_facts.is_empty(), "失败不能补 0 值");
+        assert!(
+            sample
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("未投放凭据")
+        );
+        assert!(result.last_error.unwrap_or_default().contains("未投放凭据"));
     }
 
     /// Doris 4.x 把 `IP` 列改叫 `Host`（4.1 实测）。只认旧名会**一行都读不出来**：

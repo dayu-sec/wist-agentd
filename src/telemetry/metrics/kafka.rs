@@ -318,6 +318,12 @@ fn probe_with_budget(
             Err(err) => last_error = Some(format!("{addr}: {err}")),
         }
     }
+    // 全部 bootstrap 都失败：**不**合成逐目标样本。
+    //
+    // 与 SQL 三域（`collection::failed_target`）刻意不同：Kafka 的 `target_ref` 是
+    // `kafka:<cluster>:<broker>`，而网关只用 `target_ref` join **关键服务实例**
+    // （postgres / mysql / doris / …），Kafka 不在其中；在这里造一条 ref 只会多一条
+    // 谁也 join 不回去的记录。面级结论已经由 `failed` 计数与 `last_error` 表达。
     ProbeResult {
         targets: Vec::new(),
         attempted: config.bootstrap_servers.len(),

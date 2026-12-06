@@ -77,6 +77,10 @@ struct KafkaState {
     /// warnings 的日志闸门（内容变了才打）。
     gate: WarningGate,
     latest: Option<ProbeResult>,
+    /// `latest` 的写出时刻。用来判断「这伤结果是不是已经过期」——
+    /// 探针停摆（panic / 卡死 / 结果被丢弃）时 `latest` 会停在很早的那一刻，
+    /// 没有它就只能把旧结果当成「现在的状态」无限重放。
+    latest_at: Option<Instant>,
     inflight: bool,
     started_at: Option<Instant>,
     stalled_logged: bool,
@@ -91,6 +95,8 @@ struct SqlState<C> {
     next_at: Instant,
     gate: WarningGate,
     latest: Option<ProbeResult>,
+    /// 同 [`KafkaState::latest_at`]。
+    latest_at: Option<Instant>,
     inflight: bool,
     started_at: Option<Instant>,
     stalled_logged: bool,
@@ -103,6 +109,7 @@ impl<C> SqlState<C> {
             config,
             gate: WarningGate::default(),
             latest: None,
+            latest_at: None,
             inflight: false,
             started_at: None,
             stalled_logged: false,
@@ -469,6 +476,7 @@ impl Scheduler {
             }
         }
         state.latest = Some(result);
+        state.latest_at = Some(Instant::now());
     }
 
     fn finish_sql(&mut self, key: &str, result: ProbeResult) {
@@ -622,6 +630,7 @@ impl Scheduler {
                             groups: GroupCache::default(),
                             gate: WarningGate::default(),
                             latest: None,
+                            latest_at: None,
                             inflight: false,
                             started_at: None,
                             stalled_logged: false,
@@ -724,38 +733,70 @@ impl Scheduler {
     }
 
     fn kafka_outcome(&self) -> Option<MetricsCollectionOutcome> {
+        let (fresh, stale) = split_stale(self.kafka.values().filter_map(|state| {
+            let latest = state.latest.as_ref()?;
+            Some((
+                latest,
+                state.latest_at,
+                staleness_window(state.config.interval),
+            ))
+        }));
         super::collection::probe_outcome(
             kafka::COLLECTION_KIND,
             !self.kafka.is_empty(),
-            self.kafka
-                .values()
-                .filter_map(|state| state.latest.as_ref()),
+            fresh.into_iter(),
+            stale,
         )
     }
 
     fn sql_outcome(&self) -> Option<MetricsCollectionOutcome> {
+        let (fresh, stale) = split_stale(self.sql.values().filter_map(|state| {
+            let latest = state.latest.as_ref()?;
+            Some((
+                latest,
+                state.latest_at,
+                staleness_window(state.config.interval),
+            ))
+        }));
         super::collection::probe_outcome(
             super::mysql::COLLECTION_KIND,
             !self.sql.is_empty(),
-            self.sql.values().filter_map(|state| state.latest.as_ref()),
+            fresh.into_iter(),
+            stale,
         )
     }
 
     fn pg_outcome(&self) -> Option<MetricsCollectionOutcome> {
+        let (fresh, stale) = split_stale(self.pg.values().filter_map(|state| {
+            let latest = state.latest.as_ref()?;
+            Some((
+                latest,
+                state.latest_at,
+                staleness_window(state.config.interval),
+            ))
+        }));
         super::collection::probe_outcome(
             super::postgres::COLLECTION_KIND,
             !self.pg.is_empty(),
-            self.pg.values().filter_map(|state| state.latest.as_ref()),
+            fresh.into_iter(),
+            stale,
         )
     }
 
     fn doris_outcome(&self) -> Option<MetricsCollectionOutcome> {
+        let (fresh, stale) = split_stale(self.doris.values().filter_map(|state| {
+            let latest = state.latest.as_ref()?;
+            Some((
+                latest,
+                state.latest_at,
+                staleness_window(state.config.interval),
+            ))
+        }));
         super::collection::probe_outcome(
             super::doris::COLLECTION_KIND,
             !self.doris.is_empty(),
-            self.doris
-                .values()
-                .filter_map(|state| state.latest.as_ref()),
+            fresh.into_iter(),
+            stale,
         )
     }
 
@@ -777,6 +818,37 @@ impl Scheduler {
         }
         outcomes
     }
+}
+
+/// 一条探针结果的**保鲜期**：3 个采集周期（下限 30s）。
+///
+/// 为什么是 3 轮而不是 1 轮：慢一轮是正常抖动（大库的慢查询、机器负载），
+/// 连坏三轮才说明探针本身停摆了。
+///
+/// 为什么必须有它：`latest` 一旦停止更新（panic / 卡死 / 结果被丢弃），旧结果
+/// 会被无限重放成「现在的状态」—— 现场看到的就是「错误文本一字不变、快照时间戳
+/// 却一直新」。那是拿旧结论去制造一个新的“当前故障”。
+fn staleness_window(interval: Duration) -> Duration {
+    interval.saturating_mul(3).max(Duration::from_secs(30))
+}
+
+/// 把最近结果分成「还新鲜」与「已停摆」两组，并回报后者的目标数。
+///
+/// `latest_at` 缺失只在两种情况下成立：状态刚建好（还没有 `latest`）或者
+/// 升级前的老进程——两者都按新鲜处理，避免升级瞬间把所有目标误判成停摆。
+fn split_stale<'a>(
+    entries: impl Iterator<Item = (&'a ProbeResult, Option<Instant>, Duration)>,
+) -> (Vec<&'a ProbeResult>, usize) {
+    let now = Instant::now();
+    let mut fresh = Vec::new();
+    let mut stale = 0usize;
+    for (latest, latest_at, window) in entries {
+        match latest_at {
+            Some(at) if now.duration_since(at) > window => stale += 1,
+            _ => fresh.push(latest),
+        }
+    }
+    (fresh, stale)
 }
 
 /// 集群的稳定键：bootstrap 列表拼起来。
@@ -867,6 +939,7 @@ fn finish_probe<C>(
         }
     }
     state.latest = Some(result);
+    state.latest_at = Some(Instant::now());
 }
 
 fn stalled<C>(state: &mut SqlState<C>, now: Instant, domain: &str, key: &str, budget: Duration) {
@@ -1068,12 +1141,26 @@ fn spawn_worker() {
     }
 }
 
+/// 采集线程专用的 runtime。
+///
+/// **必须同时启用 `io` 与 `time`**：SQL（MySQL / PostgreSQL / Doris）与 Kafka 探针都要
+/// 建 TCP 连接，只要缺 `enable_io()`，`sqlx` 在创建 socket 时就会 panic（
+/// `A Tokio 1.x context was found, but IO is disabled`）。
+///
+/// 为什么这个 bug 很难看见：panic 被调度循环当成「作业失败」处理（`clear_inflight`），
+/// 下一轮重试再 panic；`latest` 永远不更新，上报就一直重放上一轮的错误 —— 现场看起来
+/// 像「密码文件读不到」，实际是「探针根本没跑成功过一轮」。只有主机三域（不碰网络）
+/// 不受影响，所以页面上一半指标是好的。
+fn collector_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+}
+
 fn run_forever() {
     loop {
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-        {
+        let runtime = match collector_runtime() {
             Ok(runtime) => runtime,
             Err(err) => {
                 log::warn!("event=CollectorRuntimeFailed detail=\"{err}\"");
@@ -1254,6 +1341,103 @@ mod tests {
     use super::*;
     use crate::telemetry::metrics::runtime::MetricsCollectionTargetSample;
     use wist_contracts::discovery::StringKeyValue;
+
+    /// 采集线程的 runtime **必须**启用 IO driver。
+    ///
+    /// 只用 `enable_time()` 时，`sqlx` 建连会在创建 socket 的那一步 panic
+    /// （`A Tokio 1.x context was found, but IO is disabled`）。panic 被调度循环
+    /// 当成一次作业失败清掉在飞标记，下一轮再 panic —— 结果是探针永远产出不了
+    /// 新的 `latest`，上报一直重放上一轮的错误（现场表现：密码文件已经就位，
+    /// 页面却一直报「读不到密码文件」）。
+    #[test]
+    fn the_collector_runtime_enables_io() {
+        let runtime = collector_runtime().expect("collector runtime");
+        let bound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await.is_ok() })
+        }));
+        assert!(
+            matches!(bound, Ok(true)),
+            "采集 runtime 缺少 enable_io()：SQL 探针建 TCP 连接会 panic，结果永不刷新"
+        );
+    }
+
+    /// `enable_time()` 也不能丢：所有探针都用 `tokio::time::timeout` 兜超时，
+    /// 缺 time driver 同样会 panic（只是文案换成 "time is disabled"）。
+    #[test]
+    fn the_collector_runtime_enables_time() {
+        let runtime = collector_runtime().expect("collector runtime");
+        let slept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await })
+        }));
+        assert!(
+            slept.is_ok(),
+            "采集 runtime 缺少 enable_time()：探针的超时包装会 panic"
+        );
+    }
+
+    /// 作业 panic 后目标必须能重新排上，而不是永远卡在「在飞」。
+    ///
+    /// 这是本次现场 bug 的第二半：runtime 缺 IO 时每轮作业都 panic，
+    /// `clear_inflight` 虽然每轮清一次，但 `latest` 仍是上一轮的旧结果。
+    #[test]
+    fn a_crashed_round_is_rescheduled_instead_of_stuck_in_flight() {
+        let mut runtime = Scheduler::default();
+        runtime.apply_pg_targets(vec![pg_config(5432)]);
+        let key = "postgres:127.0.0.1:5432".to_string();
+
+        assert!(runtime.begin_next_due_pg().is_some(), "首轮到期");
+        assert!(
+            runtime.begin_next_due_pg().is_none(),
+            "在飞期间不得重复排同一条目标"
+        );
+
+        // 作业 panic：调度循环走 `clear_inflight`。把下一轮时间拨回来，它必须还能被选中。
+        runtime.clear_inflight();
+        runtime.pg.get_mut(&key).expect("目标仍在").next_at =
+            Instant::now() - Duration::from_millis(1);
+        assert_eq!(
+            runtime.begin_next_due_pg().map(|(key, _)| key),
+            Some(key),
+            "清掉在飞标记后必须能重新排上"
+        );
+    }
+
+    /// 探针停摆后，旧结果**不得**继续当作「当前状态」上报。
+    ///
+    /// 现场症状：错误文本一字不变、`observed_at` 却一直新 —— 因为 `latest` 停在很早
+    /// 那一刻，而上报每拍都要重建快照。超过保鲜期就该退回 `pending` 并说明原因，
+    /// 而不是把一个多小时前的结论报成「现在」。
+    #[test]
+    fn a_probe_result_older_than_the_staleness_window_is_not_reported_as_current() {
+        let mut runtime = Scheduler::default();
+        runtime.apply_pg_targets(vec![pg_config(5432)]);
+        let key = "postgres:127.0.0.1:5432".to_string();
+
+        let (_key, _collector) = runtime.begin_next_due_pg().expect("首轮到期");
+        runtime.finish_pg(&key, probe_result(1, 1, &key));
+        assert_eq!(
+            runtime.pg_outcome().expect("域存在").status,
+            "failed",
+            "新鲜的结果照旧上报"
+        );
+
+        // 模拟停摆：结果还在，但已经超过 3 个采集周期（interval = 30s）没有更新。
+        runtime.pg.get_mut(&key).expect("目标仍在").latest_at =
+            Some(Instant::now() - Duration::from_secs(91));
+
+        let outcome = runtime.pg_outcome().expect("授权没撤，域仍在");
+        assert_eq!(outcome.status, "pending", "过期的旧结果不得再当作当前状态");
+        assert!(
+            outcome
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("停摆"),
+            "要说明为什么暂不判定：{:?}",
+            outcome.last_error
+        );
+        assert!(outcome.sample_targets.is_empty());
+    }
 
     fn cluster_config(addr: &str) -> KafkaProbeConfig {
         KafkaProbeConfig::new(

@@ -1651,6 +1651,118 @@ mod tests {
         );
     }
 
+    /// 失败的目标必须以 `targets[]` 上报（带 `target_ref` + 原因）：
+    /// 网关按 `target_ref` 把结果 join 回关键服务实例，缺了它页面只能显示
+    /// 一句采集面级的聚合错误，看不出是哪个实例没采上。
+    #[test]
+    fn a_failed_metrics_target_reaches_the_uplink_with_its_reason() {
+        let work = metrics_work("DatabaseMetrics");
+        let outcome = MetricsCollectionOutcome {
+            collection_kind: "pg_metrics".to_string(),
+            status: "failed".to_string(),
+            attempted_targets: 1,
+            succeeded_targets: 0,
+            failed_targets: 1,
+            dropped_targets: 0,
+            last_error: Some("读不到密码文件".to_string()),
+            runtime_facts: Vec::new(),
+            labeled_facts: Vec::new(),
+            sample_targets: vec![wist_metrics::provider::MetricsCollectionTargetSample {
+                candidate_id: "postgres:container-warp-hub-dev-pg".to_string(),
+                target_ref: "postgres:container-warp-hub-dev-pg".to_string(),
+                status: "failed".to_string(),
+                last_error: Some("读不到密码文件 /etc/…/password".to_string()),
+                resource_ref: "postgres:container-warp-hub-dev-pg".to_string(),
+                execution_hints: Vec::new(),
+                runtime_facts: Vec::new(),
+                labeled_facts: Vec::new(),
+            }],
+        };
+        let result = assess(
+            &work,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[outcome],
+            &[],
+            &FlowReport::default(),
+            true,
+            "2026-11-08T00:00:00Z",
+        );
+
+        assert_eq!(result.status, collection_status::FAILED);
+        assert_eq!(
+            result.targets.len(),
+            1,
+            "失败目标必须上报，否则网关无法定位到实例"
+        );
+        assert_eq!(
+            result.targets[0].target_ref,
+            "postgres:container-warp-hub-dev-pg"
+        );
+        assert_eq!(result.targets[0].status, "failed");
+        assert!(
+            result.targets[0]
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("读不到密码文件")
+        );
+    }
+
+    /// 关闸（数据面上送暂停）时本机不采：**不能**把上一轮的失败当成「现在的事实」报上去。
+    ///
+    /// 逐目标结果一旦无条件上报，暂停期就会持续向网关扔一条永远不更新的失败，
+    /// 页面既看不出「已暂停」，也看不出「旧数据」。
+    #[test]
+    fn a_failed_target_is_not_reported_while_the_uplink_is_gated_off() {
+        let work = metrics_work("DatabaseMetrics");
+        let outcome = MetricsCollectionOutcome {
+            collection_kind: "pg_metrics".to_string(),
+            status: "failed".to_string(),
+            attempted_targets: 1,
+            succeeded_targets: 0,
+            failed_targets: 1,
+            dropped_targets: 0,
+            last_error: Some("读不到密码文件".to_string()),
+            runtime_facts: Vec::new(),
+            labeled_facts: Vec::new(),
+            sample_targets: vec![wist_metrics::provider::MetricsCollectionTargetSample {
+                candidate_id: "postgres:container-warp-hub-dev-pg".to_string(),
+                target_ref: "postgres:container-warp-hub-dev-pg".to_string(),
+                status: "failed".to_string(),
+                last_error: Some("读不到密码文件".to_string()),
+                resource_ref: "postgres:container-warp-hub-dev-pg".to_string(),
+                execution_hints: Vec::new(),
+                runtime_facts: Vec::new(),
+                labeled_facts: Vec::new(),
+            }],
+        };
+        let result = assess(
+            &work,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[outcome],
+            &[],
+            &FlowReport::default(),
+            false,
+            "2026-11-08T00:00:00Z",
+        );
+
+        assert_eq!(result.status, collection_status::PAUSED);
+        assert!(
+            result.targets.is_empty(),
+            "关闸时不能上报逐目标结果（会变成一条永不更新的旧失败）"
+        );
+    }
+
     #[test]
     fn a_spec_failure_is_failed() {
         let result = assess(
