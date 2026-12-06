@@ -4,7 +4,7 @@
 //! 后者必须说出来：`Ok` + 空列表会把「非 root 读不到 `/run/containerd`」当成「这台机器
 //! 没跑容器」，而下游对这两件事的结论相反（空集 vs 该采而采不了）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -121,6 +121,34 @@ impl DiscoveryProbe for ContainerDiscoveryProbe {
                 health: "healthy".to_string(),
                 source: self.name().to_string(),
             });
+            // 发布端口是独立资源：`governed` 会按 `container.id` 把它挂到容器 unit 上
+            // （宿主 `service_endpoint` 挂的是 `docker-proxy`，挂不到容器）。
+            for port in &container.ports {
+                let mut attributes = BTreeMap::from([
+                    ("container.id".to_string(), container.container_id.clone()),
+                    ("container.name".to_string(), container.name.clone()),
+                    ("endpoint.protocol".to_string(), "tcp".to_string()),
+                    ("endpoint.bind.ip".to_string(), port.host_ip.clone()),
+                    ("endpoint.bind.port".to_string(), port.host_port.to_string()),
+                    (
+                        "endpoint.container.port".to_string(),
+                        port.container_port.to_string(),
+                    ),
+                ]);
+                if let Some(image) = &container.image {
+                    attributes.insert("container.image".to_string(), image.clone());
+                }
+                resources.push(DiscoveredResource {
+                    resource_id: format!("{}:port:{}", container.container_id, port.host_port),
+                    kind: "container_port".to_string(),
+                    origin_idx: 0,
+                    attributes,
+                    discovered_at: discovered_at.clone(),
+                    last_seen_at: discovered_at.clone(),
+                    health: "healthy".to_string(),
+                    source: self.name().to_string(),
+                });
+            }
             targets.push(DiscoveredTarget {
                 target_id: container.container_id,
                 kind: "container".to_string(),
@@ -245,6 +273,11 @@ struct ObservedContainer {
     /// 容器里的软件没有宿主包记录，镜像名是它唯一的稳定身份来源；
     /// 拿不到就留空（不拿容器名猜）。
     image: Option<String>,
+    /// 发布到宿主的 TCP 端口（`host_ip:host_port → container_port`）。
+    ///
+    /// Linux Docker 从 `config.v2.json` / `hostconfig.json` 读；containerd / k8s
+    /// 没有这种端口绑定，通常为空。
+    ports: Vec<ObservedContainerPort>,
     runtime: &'static str,
     runtime_namespace: Option<String>,
     pid: Option<u32>,
@@ -253,6 +286,14 @@ struct ObservedContainer {
     k8s_pod_uid: Option<String>,
     k8s_pod_name: Option<String>,
     k8s_container_name: Option<String>,
+}
+
+/// 一条容器发布端口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedContainerPort {
+    host_ip: String,
+    host_port: u16,
+    container_port: u16,
 }
 
 #[derive(Debug, Deserialize, ::jumo_derive::Jumo)]
@@ -382,11 +423,20 @@ fn read_runtime_root(root: &ContainerRuntimeRoot) -> io::Result<Vec<ObservedCont
         }
         let task_dir = entry.path();
         let runtime_spec = read_runtime_spec(&task_dir);
+        // Docker 的 `config.v2.json` / `hostconfig.json` 是 Linux 上**唯一**能拿到
+        // 发布端口的地方：宿主侧监听属于 `docker-proxy`，它的 cgroup 不在容器里。
+        let docker = if root.runtime == "docker" {
+            docker_container_metadata(&container_id)
+        } else {
+            DockerContainerMetadata::default()
+        };
 
         containers.push(ObservedContainer {
-            name: discover_container_name(runtime_spec.as_ref(), &container_id)
-                .unwrap_or_else(|| container_id.to_string()),
+            name: discover_container_name(runtime_spec.as_ref())
+                .or_else(|| docker.name.clone())
+                .unwrap_or_else(|| container_id.clone()),
             image: discover_container_image(runtime_spec.as_ref(), root.runtime, &container_id),
+            ports: docker.ports,
             container_id,
             runtime: root.runtime,
             runtime_namespace: root.runtime_namespace.map(str::to_string),
@@ -414,10 +464,7 @@ fn read_runtime_root(root: &ContainerRuntimeRoot) -> io::Result<Vec<ObservedCont
     Ok(containers)
 }
 
-fn discover_container_name(
-    runtime_spec: Option<&OciRuntimeSpec>,
-    container_id: &str,
-) -> Option<String> {
+fn discover_container_name(runtime_spec: Option<&OciRuntimeSpec>) -> Option<String> {
     runtime_spec
         .and_then(|spec| {
             [
@@ -428,8 +475,8 @@ fn discover_container_name(
             .into_iter()
             .find_map(|key| spec.annotations.get(key).cloned())
         })
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| Some(container_id.to_string()))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn discover_annotation(runtime_spec: Option<&OciRuntimeSpec>, key: &str) -> Option<String> {
@@ -472,6 +519,100 @@ fn docker_container_image(container_id: &str) -> Option<String> {
     docker_container_image_in(Path::new(DOCKER_CONTAINERS_ROOT), container_id)
 }
 
+/// Docker 容器的名称与发布端口。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct DockerContainerMetadata {
+    name: Option<String>,
+    ports: Vec<ObservedContainerPort>,
+}
+
+/// 从 Docker 的 `config.v2.json` + `hostconfig.json` 读容器名与发布端口。
+///
+/// 为什么是这两份文件：Linux 上发布端口由宿主 `docker-proxy` 监听，它的 cgroup
+/// 在 `docker.service` 里、**不在容器 cgroup**，端点探针无法把端口归到容器。
+/// Docker 自己在这两份文件里记录了 `HostPort → ContainerPort` 的绑定，是唯一可靠来源。
+fn docker_container_metadata(container_id: &str) -> DockerContainerMetadata {
+    docker_container_metadata_in(Path::new(DOCKER_CONTAINERS_ROOT), container_id)
+}
+
+fn docker_container_metadata_in(
+    containers_root: &Path,
+    container_id: &str,
+) -> DockerContainerMetadata {
+    let dir = containers_root.join(container_id);
+    let mut meta = DockerContainerMetadata::default();
+
+    if let Ok(text) = fs::read_to_string(dir.join("config.v2.json"))
+        && let Ok(parsed) = serde_json::from_str::<DockerContainerConfig>(&text)
+    {
+        meta.name = parsed
+            .name
+            .map(|value| value.trim().trim_start_matches('/').to_string())
+            .filter(|value| !value.is_empty());
+        if let Some(network) = parsed.network_settings {
+            meta.ports = docker_ports_from_bindings(&network.ports);
+        }
+    }
+
+    // `hostconfig.json` 的 `PortBindings` 是「发布」的权威来源；与
+    // `NetworkSettings.Ports` 合并去重（两者通常一致，但 Docker 版本 / 状态重启后可能只留一份）。
+    if let Ok(text) = fs::read_to_string(dir.join("hostconfig.json"))
+        && let Ok(parsed) = serde_json::from_str::<DockerHostConfig>(&text)
+    {
+        for port in docker_ports_from_bindings(&parsed.port_bindings) {
+            if !meta.ports.iter().any(|known| {
+                known.host_ip == port.host_ip
+                    && known.host_port == port.host_port
+                    && known.container_port == port.container_port
+            }) {
+                meta.ports.push(port);
+            }
+        }
+    }
+
+    // `container_port` 的 resource_id 按 host_port 生成；同一 host_port 的多条绑定
+    // （`0.0.0.0` 与 `::`）只留第一条，否则会产出重复 resource_id。
+    let mut seen = BTreeSet::new();
+    meta.ports.retain(|port| seen.insert(port.host_port));
+    meta
+}
+
+fn docker_ports_from_bindings(
+    bindings: &BTreeMap<String, Option<Vec<DockerPortBinding>>>,
+) -> Vec<ObservedContainerPort> {
+    let mut out = Vec::new();
+    for (key, values) in bindings {
+        let Some(values) = values else {
+            continue;
+        };
+        let Some((port, protocol)) = key.rsplit_once('/') else {
+            continue;
+        };
+        if !protocol.eq_ignore_ascii_case("tcp") {
+            continue;
+        }
+        let Ok(container_port) = port.trim().parse::<u16>() else {
+            continue;
+        };
+        for binding in values {
+            let Ok(host_port) = binding.host_port.trim().parse::<u16>() else {
+                continue;
+            };
+            let host_ip = binding.host_ip.trim();
+            out.push(ObservedContainerPort {
+                host_ip: if host_ip.is_empty() {
+                    "0.0.0.0".to_string()
+                } else {
+                    host_ip.to_string()
+                },
+                host_port,
+                container_port,
+            });
+        }
+    }
+    out
+}
+
 /// Docker 的 data-root 默认在 `/var/lib/docker`；可配成别的目录时这里读不到
 /// （拿不到就留空，不拿容器名猜）。
 const DOCKER_CONTAINERS_ROOT: &str = "/var/lib/docker/containers";
@@ -495,12 +636,36 @@ fn docker_container_image_in(containers_root: &Path, container_id: &str) -> Opti
 struct DockerContainerConfig {
     #[serde(default, rename = "Config")]
     config: Option<DockerContainerConfigInner>,
+    #[serde(default, rename = "Name")]
+    name: Option<String>,
+    #[serde(default, rename = "NetworkSettings")]
+    network_settings: Option<DockerNetworkSettings>,
 }
 
 #[derive(Debug, Deserialize)]
 struct DockerContainerConfigInner {
     #[serde(default, rename = "Image")]
     image: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DockerNetworkSettings {
+    #[serde(default, rename = "Ports")]
+    ports: BTreeMap<String, Option<Vec<DockerPortBinding>>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DockerHostConfig {
+    #[serde(default, rename = "PortBindings")]
+    port_bindings: BTreeMap<String, Option<Vec<DockerPortBinding>>>,
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+struct DockerPortBinding {
+    #[serde(default, rename = "HostIp")]
+    host_ip: String,
+    #[serde(default, rename = "HostPort")]
+    host_port: String,
 }
 
 fn discover_container_pid(task_dir: &std::path::Path) -> Option<u32> {
@@ -570,6 +735,82 @@ mod tests {
             super::docker_container_image_in(&root.join("containers"), "abc123"),
             None
         );
+    }
+
+    #[test]
+    fn docker_metadata_reads_name_and_published_ports() {
+        let root = temp_dir("docker-ports");
+        let container = root.join("containers").join("abc123");
+        fs::create_dir_all(&container).expect("mkdir");
+        fs::write(
+            container.join("config.v2.json"),
+            r#"{
+  "Name": "/wist-field-stack-web",
+  "Config": {"Image": "example/web:1"},
+  "NetworkSettings": {
+    "Ports": {
+      "443/tcp": [{"HostIp":"0.0.0.0","HostPort":"8443"}],
+      "80/tcp": null
+    }
+  }
+}"#,
+        )
+        .expect("write config");
+        // 与 config 里的同一条绑定重复：合并后只应剩一条。
+        fs::write(
+            container.join("hostconfig.json"),
+            r#"{
+  "PortBindings": {
+    "443/tcp": [
+      {"HostIp":"0.0.0.0","HostPort":"8443"},
+      {"HostIp":"::","HostPort":"8443"}
+    ]
+  }
+}"#,
+        )
+        .expect("write hostconfig");
+
+        let meta = super::docker_container_metadata_in(&root.join("containers"), "abc123");
+        assert_eq!(meta.name.as_deref(), Some("wist-field-stack-web"));
+        assert_eq!(
+            meta.ports,
+            vec![super::ObservedContainerPort {
+                host_ip: "0.0.0.0".to_string(),
+                host_port: 8443,
+                container_port: 443,
+            }],
+            "同一 host_port 的 IPv4/IPv6 绑定只能留一条"
+        );
+    }
+
+    #[test]
+    fn unpublished_container_ports_are_not_emitted() {
+        let root = temp_dir("docker-no-ports");
+        let container = root.join("containers").join("pg123");
+        fs::create_dir_all(&container).expect("mkdir");
+        fs::write(
+            container.join("config.v2.json"),
+            r#"{
+  "Name": "/cost-pg",
+  "Config": {"Image": "postgres:16.16"},
+  "NetworkSettings": {"Ports": {"5432/tcp": null}}
+}"#,
+        )
+        .expect("write config");
+
+        let meta = super::docker_container_metadata_in(&root.join("containers"), "pg123");
+        assert_eq!(meta.name.as_deref(), Some("cost-pg"));
+        assert!(
+            meta.ports.is_empty(),
+            "没有 HostPort 的端口不是发布端口：{:?}",
+            meta.ports
+        );
+    }
+
+    #[test]
+    fn container_name_without_annotations_is_unknown() {
+        // 交给调用方用 Docker `Name` / 容器 ID 兜底；这里不能编一个名字。
+        assert_eq!(super::discover_container_name(None), None);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //!
 //! - 端口：宿主进程按「该进程自己的 netns / 监听表」取（Linux `/proc/<pid>/net/tcp`，
 //!   macOS libproc）；容器里的库按**容器发布端口**取（`container_port` 资源，
-//!   目前由 macOS 的 Docker 探针产出）；
+//!   Linux Docker 从 `config.v2.json` / `hostconfig.json` 产出，macOS 从 Docker socket 产出）；
 //! - 地址：先回环（同 netns / compose 发布了端口），再该 netns 的非回环地址
 //!   （docker bridge IP / pod IP）；
 //! - 身份：host 用端口，容器用 pod / 容器名（一个节点上多个 3306 不会互相覆盖凭据）。
@@ -165,7 +165,8 @@ fn push_unique(addrs: &mut Vec<String>, candidates: Vec<String>) {
     }
 }
 
-/// 容器发布到宿主的 TCP 端口（目前只有 macOS 的容器探针会产出）。
+/// 容器发布到宿主的 TCP 端口（Linux Docker 从 `config.v2.json` / `hostconfig.json` 产出，
+/// macOS 从 Docker socket 产出）。
 pub(crate) const CONTAINER_PORT_KIND: &str = "container_port";
 
 /// 一个「容器里的库」候选：宿主看不到它的进程，只能看到发布出来的端口。
