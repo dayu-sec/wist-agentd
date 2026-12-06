@@ -270,8 +270,10 @@ fn is_safe_bin_dir(dir: &str) -> bool {
         })
 }
 
+// 响应**不**用 `deny_unknown_fields`：网关是可以独立升级的生产方，多一个键
+// （不论新旧）都不该让整份策略被拒 —— 那会变成“策略永远不生效且只留一行 warn”。
+// 请求侧仍然严格。需要改变语义时，响应带 `schema`，未知版本才 fail-closed。
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Returned {
     api_version: String,
     kind: String,
@@ -283,15 +285,12 @@ struct Returned {
     bin_dirs: Vec<String>,
     #[serde(default)]
     exporters: Vec<ReturnedOverride>,
-    /// 网关回的时间戳（审计用）。**必须在这里显式声明** 或者允许未知字段：
-    /// 这个结构是 `deny_unknown_fields` 的，网关只要多一个键，整份响应就会被拒 ——
-    /// 那就变成“策略永远不生效且只留一行 warn”，而这条路径没有其它验证手段。
+    /// 网关回的时间戳（审计用）。
     #[serde(default)]
     returned_at: String,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ReturnedOverride {
     id: String,
     #[serde(default)]
@@ -526,5 +525,19 @@ mod tests {
         std::fs::write(path_for(&dir), b"{not json").expect("write bad");
         assert!(load(&dir).is_none(), "坏文件当作没有，而不是让启动失败");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 响应是网关写的、且网关可以独立升级：多一个字段不能把整份策略打挂。
+    #[test]
+    fn an_unknown_response_field_is_ignored() {
+        let body = r#"{"api_version":"v1","kind":"exporter_policy",
+            "exporters_version":4,"platform":"linux",
+            "bin_dirs":["/usr/bin"],
+            "exporters":[{"id":"dmesg","period_secs":120,"future_knob":true}],
+            "schema":"v2","returned_at":"2026-12-06T00:00:00Z"}"#;
+        let returned: Returned =
+            serde_json::from_str(body).expect("additive fields must not break");
+        assert_eq!(returned.exporters_version, 4);
+        assert_eq!(returned.exporters[0].id, "dmesg");
     }
 }

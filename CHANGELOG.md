@@ -14,6 +14,12 @@
   配置里显式钉死的同名 `key_id` **优先**，自动同步盖不掉它。
 - 响应按**宽容**方式解析（不 `deny_unknown_fields`）：网关后续加字段（如 `fingerprint`）
   不会让旧 agentd 整份拒掉、导致自动下发静默失效。
+- 响应带 `schema`（`wist.attestation_keys/v1`）：缺失视为 v1（兼容旧网关）；
+  **未知版本 fail-closed**（不应用、保留本地旧锚）。
+- 新增 golden 夹具（与网关同名）：`tests/fixtures/attestation_keys_response_v1.json`，
+  两侧各自断言同一份形状。
+- 同步把 `exporter-policy` / `source-search-policy` 的**响应**解码改成宽容解析：
+  网关多一个字段不该让整份策略静默不生效（请求侧仍然严格）。
 - 遇到 `unknown_signing_key` 时会**现场拉一次再验**（不用等下一个同步周期），
   减少「审批刚签完却要等几分钟」的坑。
 - 旧网关（404）/ 断网 / 坏响应：保留本地已有锚，不清空、不报错。

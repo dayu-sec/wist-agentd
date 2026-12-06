@@ -278,8 +278,9 @@ fn sanitize(mut policy: SourceSearchPolicy) -> SourceSearchPolicy {
     policy
 }
 
+// 响应**不**用 `deny_unknown_fields`：网关可独立升级，多一个键不该让整份搜索策略被拒
+// （否则表现为“搜索范围静默不生效”）。请求侧仍然严格。
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Returned {
     #[serde(default)]
     api_version: String,
@@ -295,7 +296,6 @@ struct Returned {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ServiceRow {
     service: String,
     #[serde(default)]
@@ -401,5 +401,18 @@ mod tests {
         let mut keys = keys;
         keys.sort();
         assert_eq!(keys, ["catalog_version", "fetched_at", "services"]);
+    }
+
+    /// 响应是网关写的、且网关可以独立升级：多一个字段不能把整份搜索策略打挂。
+    #[test]
+    fn an_unknown_response_field_is_ignored() {
+        let body = r#"{"api_version":"v1","kind":"source_search_policy",
+            "catalog_version":15,
+            "services":[{"service":"nginx","roots":["/var/log/nginx"],"future_knob":1}],
+            "schema":"v2","returned_at":"2026-12-06T00:00:00Z"}"#;
+        let returned: Returned =
+            serde_json::from_str(body).expect("additive fields must not break");
+        assert_eq!(returned.catalog_version, 15);
+        assert_eq!(returned.services[0].service, "nginx");
     }
 }

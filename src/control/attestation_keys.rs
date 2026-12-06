@@ -33,6 +33,13 @@ use crate::exec::attestation::{MAX_PUBLIC_KEY_PEM_BYTES, parse_ed25519_public_ke
 
 /// 与网关约定的 `kind`（网关侧同名常量在 `api/attestation_keys.rs`）。
 const POLL_KIND: &str = "attestation_keys";
+
+/// 响应契约版本（与网关 `api/attestation_keys.rs::SCHEMA_V1` **同一个字符串**）。
+///
+/// 规则：同版本内未知字段一律忽略（允许网关加诊断信息）；**未知版本 fail-closed** ——
+/// 因为新版本可能携带改变信任判定的语义（有效期 / 吐销列表 / 算法）。
+/// golden 夹具：`tests/fixtures/attestation_keys_response_v1.json`（网关侧同名）。
+const SCHEMA_V1: &str = "wist.attestation_keys/v1";
 /// 拉取超时：与其它 `:poll` 同量级（不能吃掉 3s 的主循环 tick）。
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// 与网关/验签侧同一个上限。
@@ -106,6 +113,14 @@ pub(crate) async fn refresh(config: &AgentConfig, dir: &Path) -> Option<usize> {
             "attestation keys: unexpected response (api_version={:?} kind={:?}) from {url}",
             returned.api_version,
             returned.kind
+        );
+        return None;
+    }
+    // 缺失 schema = v1（兼容尚未带本字段的网关）；未知版本一律不应用，保留本地已有锚。
+    if !returned.schema.is_empty() && returned.schema != SCHEMA_V1 {
+        log::warn!(
+            "attestation keys: unsupported schema {:?} from {url}（fail-closed：保留本地已有锚）",
+            returned.schema
         );
         return None;
     }
@@ -237,6 +252,9 @@ fn is_valid_key_id(key_id: &str) -> bool {
 // 请求侧（网关）仍然严格：那是我们自己的报文，多了字段就是 bug。
 #[derive(Debug, Deserialize)]
 struct Returned {
+    /// 响应契约版本；缺失视为 v1（旧网关）。
+    #[serde(default)]
+    schema: String,
     api_version: String,
     kind: String,
     #[serde(default)]
@@ -428,6 +446,52 @@ mod tests {
         let config = config_for(&endpoint, &state);
         assert_eq!(refresh(&config, &dir).await, None);
         assert!(key_path(&dir, "site-k1").is_file(), "坏响应不能删本地锚");
+        server.await.expect("server");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **形状钉死**：网关侧用同一份夹具断言序列化（`wist-gateway/tests/fixtures/`）。
+    /// 两侧任一侧改字段，另一侧的测试就会提醒同步。
+    #[test]
+    fn the_gateway_golden_fixture_decodes() {
+        let golden = include_str!("../../tests/fixtures/attestation_keys_response_v1.json");
+        let returned: Returned = serde_json::from_str(golden).expect("decode golden fixture");
+        assert_eq!(returned.schema, SCHEMA_V1);
+        assert_eq!(returned.api_version, API_VERSION_V1);
+        assert_eq!(returned.kind, POLL_KIND);
+        assert_eq!(returned.keys.len(), 1);
+        assert_eq!(returned.keys[0].key_id, "ed25519-fe01f5b22313d6c5");
+        assert!(
+            parse_ed25519_public_key_pem(&returned.keys[0].public_key).is_ok(),
+            "夹具里的公钥必须是合法的 Ed25519 SPKI PEM"
+        );
+    }
+
+    /// 未知 schema 可能携带改变信任判定的语义：一律 fail-closed，保留本地已有锚。
+    #[tokio::test]
+    async fn an_unknown_schema_is_fail_closed() {
+        let root = scratch_dir("schema");
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).expect("state");
+        let dir = keys_dir(&root);
+        std::fs::create_dir_all(&dir).expect("keys dir");
+        std::fs::write(key_path(&dir, "site-k1"), pem(1)).expect("seed");
+
+        let body = serde_json::json!({
+            "schema": "wist.attestation_keys/v2",
+            "api_version": "v1",
+            "kind": "attestation_keys",
+            "keys": [{ "key_id": "site-k2", "public_key": pem(2) }],
+            "returned_at": "2026-12-06T00:00:00Z",
+        })
+        .to_string();
+        let (endpoint, server) = mock_gateway(200, body).await;
+        let config = config_for(&endpoint, &state);
+
+        assert_eq!(refresh(&config, &dir).await, None);
+        assert!(key_path(&dir, "site-k1").is_file(), "未知版本不能清旧锚");
+        assert!(!key_path(&dir, "site-k2").is_file(), "未知版本不能应用");
         server.await.expect("server");
 
         let _ = std::fs::remove_dir_all(&root);
