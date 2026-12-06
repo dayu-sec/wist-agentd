@@ -3,6 +3,28 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.55.0-alpha] - 2026-12-06
+
+**修复 Linux 容器发布端口丢失；Kafka 采集身份与中心侧对齐。**
+
+### 修复（Linux 容器发布端口）
+
+- Linux 容器探针现在从 Docker 的 `config.v2.json` / `hostconfig.json` 读取容器名与发布端口，
+  产出 `container_port` 资源；`governed` 会把它挂到**容器 unit** 上。
+- 此前 Linux 上发布端口由宿主 `docker-proxy` 持有，端点探针只能把监听归到
+  `docker.service`，容器的关键服务 `endpoints` 恒为空 → 页面误判「仅容器内网」。
+- 容器内数据库的自探也复用这批发布端口（`db_source::container_ports`），
+  Linux 上不再只能依赖宿主进程路径。
+- 注意：容器服务的 key 可能从容器 ID 变成发布端口 / 容器名，旧的 grants / 审批单
+  不跨 key，需对受影响实例重新授权 / 申请。
+
+### 变更（Kafka）
+
+- Kafka 采集目标的本机实例身份改用中心侧 `target_ref`
+  （`kafka:<host>:<port>` / `kafka:container-<名>`），`kafka:<cluster>:<broker>` 留在
+  `resource_ref`；只采本机 broker。
+- 整轮失败也会带一条 `failed` 目标，网关能点出是哪个实例。
+
 ## [0.54.0-alpha] - 2026-12-06
 
 ### 新增（审批公钥自动同步，不用再手工改 agentd.toml）
