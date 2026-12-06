@@ -12,6 +12,8 @@
   `<config-dir>/attestation/keys/<key_id>.pem`；网关吐销后本地文件会被删掉。
 - **验签路径仍然只读本地**（`agentd.toml` 的 `trusted_keys` + 该目录），不做任何网络 I/O；
   配置里显式钉死的同名 `key_id` **优先**，自动同步盖不掉它。
+- 响应按**宽容**方式解析（不 `deny_unknown_fields`）：网关后续加字段（如 `fingerprint`）
+  不会让旧 agentd 整份拒掉、导致自动下发静默失效。
 - 遇到 `unknown_signing_key` 时会**现场拉一次再验**（不用等下一个同步周期），
   减少「审批刚签完却要等几分钟」的坑。
 - 旧网关（404）/ 断网 / 坏响应：保留本地已有锚，不清空、不报错。

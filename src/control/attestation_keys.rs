@@ -232,23 +232,28 @@ fn is_valid_key_id(key_id: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
 }
 
+// 响应**故意不用 `deny_unknown_fields`**：网关后续加字段（本端点就刚加过 `fingerprint`）
+// 不应让旧 agentd 整份拒掉 —— 那会让「自动下发」静默失效，而这里没有别的验证手段。
+// 请求侧（网关）仍然严格：那是我们自己的报文，多了字段就是 bug。
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Returned {
     api_version: String,
     kind: String,
     #[serde(default)]
     keys: Vec<ReturnedKey>,
-    /// 网关回的时间戳（审计用）。显式声明：这个结构是 `deny_unknown_fields` 的。
+    /// 网关回的时间戳（审计用）。
     #[serde(default)]
     returned_at: String,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ReturnedKey {
     key_id: String,
     public_key: String,
+    /// 网关给的指纹：只做诊断，不参与信任判定（信任只看 PEM 本身）。
+    #[serde(default)]
+    #[allow(dead_code)]
+    fingerprint: String,
 }
 
 #[cfg(test)]
@@ -349,9 +354,11 @@ mod tests {
         let body = serde_json::json!({
             "api_version": "v1",
             "kind": "attestation_keys",
+            // 网关后续加字段（本端点就刚加过 fingerprint）不能把旧 agent 整份拒掉。
+            "schema": "wist.attestation_keys/v1",
             "keys": [
-                { "key_id": "site-k1", "public_key": pem(2) },
-                { "key_id": "site-k2", "public_key": pem(3) },
+                { "key_id": "site-k1", "public_key": pem(2), "fingerprint": "fh-2" },
+                { "key_id": "site-k2", "public_key": pem(3), "fingerprint": "fh-3" },
             ],
             "returned_at": "2026-12-06T00:00:00Z",
         })
@@ -382,10 +389,10 @@ mod tests {
             "api_version": "v1",
             "kind": "attestation_keys",
             "keys": [
-                { "key_id": "../escape", "public_key": pem(1) },
-                { "key_id": "", "public_key": pem(2) },
-                { "key_id": "bad-pem", "public_key": "not a pem" },
-                { "key_id": "good-key", "public_key": pem(3) },
+                { "key_id": "../escape", "public_key": pem(1), "fingerprint": "x" },
+                { "key_id": "", "public_key": pem(2), "fingerprint": "x" },
+                { "key_id": "bad-pem", "public_key": "not a pem", "fingerprint": "x" },
+                { "key_id": "good-key", "public_key": pem(3), "fingerprint": "x" },
             ],
             "returned_at": "2026-12-06T00:00:00Z",
         })
