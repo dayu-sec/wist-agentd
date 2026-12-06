@@ -1,14 +1,21 @@
 # 计划签发信任锚的下发与轮换（存量机队）
 
-> 状态：**设计稿（未实现）**。本文只描述方案与落地顺序，不代表代码已存在。
+> 状态：**已部分实现（自动下发已落地）**。`control::attestation_keys` + 网关
+> `POST /api/v1/agent/attestation-keys:poll` 已实现下方 §3 的「目录化 + 网关下发」；
+> 升级搭车、按目录签名包（§4/§5）仍未实现。
 > 上游设计：[`wist-gateway/docs/design/plan-attestation.md`](../../../wist-gateway/docs/design/plan-attestation.md)
 > （类型 / 规范化 / 审批 / 签名 / 验签语义），以及
 > [`plan-external-signing.md`](../../../wist-gateway/docs/design/plan-external-signing.md)
 > （**谁持私钥**：审批人侧 CLI，网关只收签名）。本文只回答那个文档没回答的问题：
 > **已经装好的机器，公钥怎么下去、怎么换。**
 >
-> **分期**：第一期（外部签发 + CLI）用现有 `trusted_keys` 列表就够（一把钥匙，手工/CM 铺）；
-> 本文的目录化 + 升级搭车是**第二期**，解决规模与轮换，**不是先决条件**。
+> **落地形态（2026-12-06）**：运维在网关登记审批公钥一次
+> （`/api/v1/admin/approver-keys`）→ agentd 每 5 分钟（及 `refresh --all`）拉一次
+> `/api/v1/agent/attestation-keys:poll` → 原子写到
+> `<config-dir>/attestation/keys/<key_id>.pem` → **验签只读本地**（配置 + 该目录）。
+> 网关吊销一把锚后，下一次拉取会删掉 agent 本地对应文件。配置里显式钉死的同名
+> `key_id` 优先（自动同步盖不掉运维的显式决定）。遇到 `unknown_signing_key` 时 agentd
+> 还会**现场拉一次再验**，不用等下一个周期。
 
 ## 1. 问题
 

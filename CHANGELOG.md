@@ -3,6 +3,19 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.54.0-alpha] - 2026-12-06
+
+### 新增（审批公钥自动同步，不用再手工改 agentd.toml）
+
+- **信任锚自动下发**：后台每 5 分钟（及 `refresh --all`）拉一次
+  `/api/v1/agent/attestation-keys:poll`，把网关登记过的审批公钥**原子写入**
+  `<config-dir>/attestation/keys/<key_id>.pem`；网关吐销后本地文件会被删掉。
+- **验签路径仍然只读本地**（`agentd.toml` 的 `trusted_keys` + 该目录），不做任何网络 I/O；
+  配置里显式钉死的同名 `key_id` **优先**，自动同步盖不掉它。
+- 遇到 `unknown_signing_key` 时会**现场拉一次再验**（不用等下一个同步周期），
+  减少「审批刚签完却要等几分钟」的坑。
+- 旧网关（404）/ 断网 / 坏响应：保留本地已有锚，不清空、不报错。
+
 ## [0.53.0-alpha] - 2026-12-06
 
 ### 新增（采集状态报到实例级）

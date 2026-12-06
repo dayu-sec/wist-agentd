@@ -20,6 +20,8 @@
 //! 路径白名单（`allow.paths`）不在这里判：它由需要路径的 op 在执行时逐次校验，
 //! 因为只有具体 op 才知道「这个路径是干什么用的」。
 
+use std::path::Path;
+
 use time::OffsetDateTime;
 use wist_contracts::action_plan::{
     ActionPlan, ActionPlanAttestation, ApprovalMode, RiskLevel, plan_digest,
@@ -162,6 +164,18 @@ pub fn review(
     config: &AgentConfig,
     now_ms: i64,
 ) -> Result<ReviewOutcome, Rejection> {
+    review_with_keys(plan, config, None, now_ms)
+}
+
+/// 同 [`review`]，但额外加载网关同步下来的信任锚目录（`<config-dir>/attestation/keys`）。
+///
+/// 验签本身**仍然只读本地文件**：这个目录只是被一个独立的后台拉取写入的，不是「验签时向网关要」。
+pub fn review_with_keys(
+    plan: &ActionPlan,
+    config: &AgentConfig,
+    managed_keys_dir: Option<&Path>,
+    now_ms: i64,
+) -> Result<ReviewOutcome, Rejection> {
     wist_validate::action_plan::validate_action_plan(plan)
         .map_err(|err| Rejection::new(err.code, "计划结构不合法（见 error_code）"))?;
 
@@ -221,7 +235,7 @@ pub fn review(
         ));
     }
 
-    let attestation = review_attestation(plan, config, now)?;
+    let attestation = review_attestation(plan, config, managed_keys_dir, now)?;
     Ok(ReviewOutcome { attestation })
 }
 
@@ -229,6 +243,7 @@ pub fn review(
 fn review_attestation(
     plan: &ActionPlan,
     config: &AgentConfig,
+    managed_keys_dir: Option<&Path>,
     now: OffsetDateTime,
 ) -> Result<AttestationReport, Rejection> {
     // 「必须验签」有两类来源：风险等级（受部署开关控制）与 op 本身（**不受开关控制**）。
@@ -259,7 +274,7 @@ fn review_attestation(
 
     let approval_id = Some(attestation.approval.approval_id.clone());
     let approvers = attestation.approval.approvers.len();
-    let failure = check_attestation(plan, attestation, config, now).err();
+    let failure = check_attestation(plan, attestation, config, managed_keys_dir, now).err();
 
     // 只有「该拦的风险等级 + 强制开关」才真的拒绝；其余只记录。
     if let Some(failure) = &failure
@@ -284,6 +299,7 @@ fn check_attestation(
     plan: &ActionPlan,
     attestation: &ActionPlanAttestation,
     config: &AgentConfig,
+    managed_keys_dir: Option<&Path>,
     now: OffsetDateTime,
 ) -> Result<(), Rejection> {
     // 形状（算法 / 签名长度 / 审批人非空且不重复 / 窗口顺序 / 引用一致）已经由
@@ -303,7 +319,7 @@ fn check_attestation(
     }
 
     // 2. 信任锚 + 验签。
-    let keys = TrustedKeys::from_section(&config.attestation)
+    let keys = TrustedKeys::from_section_with_dir(&config.attestation, managed_keys_dir)
         .map_err(|failure| Rejection::new(failure.code, failure.detail))?;
     let Some(public_key) = keys.get(&attestation.key_id) else {
         return Err(Rejection::new(

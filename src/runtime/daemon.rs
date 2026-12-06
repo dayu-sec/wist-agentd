@@ -1538,9 +1538,36 @@ struct CommandTurn {
 /// 一次 `disk` 调查默认 120s，等于让心跳、命令认领、采集一起停两分钟（现场表现正是
 /// 「一直等认领」）。单测只要断言「这一轮立刻返回、没有 ack、扫描被交给独立任务」，
 /// 这个错就再也改不回来。
+/// 测试入口：不带网关同步目录（只验证命令处理本身）。
+#[cfg(test)]
 async fn handle_command_queue(
     queue: Vec<(AgentCommand, CommandSource)>,
     config: &AgentConfig,
+    inflight: &mut Vec<InflightInvestigation>,
+    history: &mut commands::CommandHistory,
+    last_refresh_facts: &mut Option<Instant>,
+    refresh_facts_interval: Duration,
+    now_ms: i64,
+) -> CommandTurn {
+    handle_command_queue_with_keys(
+        queue,
+        config,
+        None,
+        inflight,
+        history,
+        last_refresh_facts,
+        refresh_facts_interval,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_command_queue_with_keys(
+    queue: Vec<(AgentCommand, CommandSource)>,
+    config: &AgentConfig,
+    // 网关同步下来的信任锚目录（`<config-dir>/attestation/keys`）。
+    managed_keys_dir: Option<&Path>,
     inflight: &mut Vec<InflightInvestigation>,
     history: &mut commands::CommandHistory,
     last_refresh_facts: &mut Option<Instant>,
@@ -1603,9 +1630,37 @@ async fn handle_command_queue(
                 // 执行交给调度器（下一次 drain），这里只回 ack。
                 let plan = *plan;
                 let action_id = plan.meta.action_id.clone();
-                let (outcome, detail) = match crate::exec::plan_review::review(
-                    &plan, config, now_ms,
-                ) {
+                let review_outcome = crate::exec::plan_review::review_with_keys(
+                    &plan,
+                    config,
+                    managed_keys_dir,
+                    now_ms,
+                );
+                // 本机还不认识这把签发钥匙：可能是网关刚登记 / 刚轮换了审批公钥。
+                // 现场拉一次再验，避免「必须等下一个同步周期才能执行」的坑。
+                let review_outcome = match review_outcome {
+                    Err(rejection)
+                        if rejection.code == crate::exec::opcode::codes::UNKNOWN_SIGNING_KEY =>
+                    {
+                        match managed_keys_dir {
+                            Some(dir)
+                                if crate::control::attestation_keys::refresh(config, dir)
+                                    .await
+                                    .is_some() =>
+                            {
+                                crate::exec::plan_review::review_with_keys(
+                                    &plan,
+                                    config,
+                                    Some(dir),
+                                    now_ms,
+                                )
+                            }
+                            _ => Err(rejection),
+                        }
+                    }
+                    other => other,
+                };
+                let (outcome, detail) = match review_outcome {
                     Ok(review) => {
                         // 签发证明的结论必须留痕：enforced=false 时它不拦，但必须看得见。
                         let attestation_note = review
@@ -2177,6 +2232,8 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
     // 导出器运行参数（搜索目录 / 周期）：启动时先用**上次落盘**的那份（重启后不必等一次拉取），
     // 之后在循环里按最小间隔刷新。拿不到 = 内置表（`BIN_DIRS` + 默认周期）。
     let mut last_exporter_policy_fetch: Option<Instant> = None;
+    // 审批人签发公钥（信任锚）：锚变化极少，按独立的长间隔拉；首次启动立刻拉一次。
+    let mut last_attestation_keys_fetch: Option<Instant> = None;
     {
         let state_dir = std::path::Path::new(&loop_ctx.config.paths.state_dir);
         apply_exporter_policy(crate::control::exporter_policy::load(state_dir).as_ref());
@@ -2311,6 +2368,8 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
     let exec_bin = loop_ctx.exec_bin;
     let upgrader_bin = loop_ctx.upgrader_bin;
     let config_dir = loop_ctx.config_dir;
+    // 网关同步下来的信任锚目录：验签时从这里读，拉取（`control::attestation_keys`）往里写。
+    let attestation_keys_dir = crate::control::attestation_keys::keys_dir(config_dir);
     let mut runtime_config: AgentConfig = loop_ctx.config.clone();
     // 选择类 label：本机 `[metrics.labels]`（若有）已废弃 —— 仍可解析（旧 toml 必须还能启动），
     // 但**不再生效**：值一律来自网关。启动时如实提醒一次，否则现场会以为“我配了却没贴上”。
@@ -2444,9 +2503,10 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
         pending_command_acks.extend(investigation_acks);
         let mut history_dirty = investigation_recorded;
         // 命令队列在 `handle_command_queue` 里单独一层：它不允许 `await` 扫描（见那个函数的注释）。
-        let turn = handle_command_queue(
+        let turn = handle_command_queue_with_keys(
             queue,
             &runtime_config,
+            Some(&attestation_keys_dir),
             &mut inflight_investigations,
             &mut command_history,
             &mut last_refresh_facts,
@@ -2573,6 +2633,15 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
             loop_ctx.config,
             &mut last_exporter_policy_fetch,
             force_refresh,
+        )
+        .await;
+        // 审批人签发公钥（信任锚）：网关登记一次，这里自动铺到本机目录。
+        // 拿不到（旧网关 / 断网）就保留本地已有锚。
+        refresh_attestation_keys(
+            loop_ctx.config,
+            &attestation_keys_dir,
+            &mut last_attestation_keys_fetch,
+            force_refresh || force_policies,
         )
         .await;
         // 上送启用要**先于**工作授权与采集：否则会出现「工作已应用、上送还关着」的一个 tick
@@ -3474,6 +3543,30 @@ async fn refresh_source_search_policy(
     // 成功时 `refresh` 自己落盘并打一行 `SourceSearchPolicyApplied`；失败只留日志。
     let state_dir = std::path::Path::new(&config.paths.state_dir);
     let _ = crate::control::source_search_policy::refresh(config, state_dir).await;
+}
+
+/// 信任锚的拉取间隔：锚只在登记 / 轮换时变，按独立的长间隔拉即可。
+const ATTESTATION_KEYS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+
+/// 拉一次审批人签发公钥（信任锚）并落到本机目录。
+///
+/// 失败什么都不改（沿用本地已有的锚）：旧网关 404 / 断网 / 坏响应都不该把「本机能验的计划」
+/// 变成验不了。首次启动即拉一次（`last_fetch = None`）。
+async fn refresh_attestation_keys(
+    config: &AgentConfig,
+    keys_dir: &Path,
+    last_fetch: &mut Option<Instant>,
+    force: bool,
+) {
+    let now = Instant::now();
+    if !force
+        && let Some(at) = *last_fetch
+        && at.elapsed() < ATTESTATION_KEYS_REFRESH_INTERVAL
+    {
+        return;
+    }
+    *last_fetch = Some(now);
+    let _ = crate::control::attestation_keys::refresh(config, keys_dir).await;
 }
 
 /// 拉取并应用选择类 label（`env` / `cluster` / `app` / …）。

@@ -1,12 +1,18 @@
 //! 计划签发证明（`ActionPlanAttestation`）的**本地验签**。
 //!
 //! 被管端只做两件事：**算摘要**、**验签名**。它不审批、不签发，也不需要知道审批怎么走 ——
-//! 那两件事属于控制面。这里唯一的信任输入是本地配置里的**公钥**（钉死在机器上）。
+//! 那两件事属于控制面。这里唯一的信任输入是本地文件里的**公钥**。
 //!
 //! 三条刻意的取舍：
 //!
-//! 1. **公钥只能来自本地文件**（绝对路径）。绝不「每次向网关要公钥」：那等于让被控方
-//!    自己决定信任谁，验签就退化成装饰。
+//! 1. **验签只读本地文件**。绝不「验签时向网关要公钥」：那等于让被控方自己在验签那一刻
+//!    决定信任谁，验签就退化成装饰。锚有两个来源，**都是本地文件**：`agentd.toml` 的
+//!    `[attestation].trusted_keys`（运维显式钉死，**优先**），以及
+//!    `<config-dir>/attestation/keys/<key_id>.pem`（网关登记的公钥由后台任务同步而来，
+//!    见 `control::attestation_keys`）。验签路径对后者只做磁盘读，不做网络 I/O。
+//!    为什么允许第二种：网关本来就能经升级通道下发任意二进制（同一威胁模型），把「登记一次、
+//!    自动铺到全机队」替代「scp + vim + 重启」并不降低现有安全等级；而锚**不能**来自请求报文
+//!    本身（那才是真的自证）。
 //! 2. **不做多算法协商**。`algorithm` 不是 `ed25519` 就是拒 —— 算法协商是最经典的降级面。
 //! 3. **验签失败不区分「签名错」和「密钥不对」**（对外同一个 `signature_invalid`）：
 //!    这两者的区别只对攻击者有用。
@@ -15,7 +21,7 @@
 //! 被管端不依赖控制面的代码（那是它要逆反的信任边界）。两边的测试各自钉住自己的实现。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -28,7 +34,10 @@ const ED25519_PUBLIC_KEY_SPKI_PREFIX: [u8; 12] = [
 
 /// 公钥 PEM 的大小上限。一个 Ed25519 SPKI 公钥只有 113 字节；8 KiB 已经宽得离谱。
 /// 加它是为了不让一份被换成几个 G 的“公钥文件”把 agentd 读死。
-const MAX_PUBLIC_KEY_PEM_BYTES: u64 = 8 * 1024;
+pub(crate) const MAX_PUBLIC_KEY_PEM_BYTES: u64 = 8 * 1024;
+
+/// 信任锚总数上限（配置 + 网关下发）。轮换期并存两把是常态，32 已经宽得离谱。
+const MAX_TRUSTED_KEYS: usize = 32;
 
 /// 验签/加载信任锚的失败。`code` 与 `plan_review::Rejection` 同一套词表。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +70,18 @@ impl TrustedKeys {
     /// **每次 review 都重新读文件**，是有意的：换公钥不需要重启 agentd，
     /// 下一份计划就按新锚验。代价是一次磁盘读 —— 与一条响应的其余开销相比可忽略。
     pub fn from_section(section: &AttestationSection) -> Result<Self, AttestationFailure> {
+        Self::from_section_with_dir(section, None)
+    }
+
+    /// 配置段 + 网关同步目录（`<config-dir>/attestation/keys`）。
+    ///
+    /// 两者都是**本地文件**：目录由 `control::attestation_keys` 的后台拉取写入，
+    /// 验签路径本身不做任何网络 I/O。同名 `key_id` 以**配置为准**（运维钉死的锚不能被
+    /// 一份自动同步的文件盖掉），仅打一行告警。
+    pub fn from_section_with_dir(
+        section: &AttestationSection,
+        managed_dir: Option<&Path>,
+    ) -> Result<Self, AttestationFailure> {
         let mut keys = BTreeMap::new();
         for entry in &section.trusted_keys {
             let key_id = entry.key_id.trim();
@@ -86,35 +107,11 @@ impl TrustedKeys {
                     ),
                 ));
             }
-            let metadata = std::fs::metadata(path).map_err(|err| {
-                AttestationFailure::new(
-                    crate::exec::opcode::codes::ATTESTATION_KEY_UNAVAILABLE,
-                    format!("读取公钥 {} 失败：{err}", path.display()),
-                )
-            })?;
-            if metadata.len() > MAX_PUBLIC_KEY_PEM_BYTES {
-                return Err(AttestationFailure::new(
-                    crate::exec::opcode::codes::ATTESTATION_KEY_INVALID,
-                    format!(
-                        "公钥 {} 太大（{} 字节，上限 {MAX_PUBLIC_KEY_PEM_BYTES}）",
-                        path.display(),
-                        metadata.len()
-                    ),
-                ));
-            }
-            let pem = std::fs::read_to_string(path).map_err(|err| {
-                AttestationFailure::new(
-                    crate::exec::opcode::codes::ATTESTATION_KEY_UNAVAILABLE,
-                    format!("读取公钥 {} 失败：{err}", path.display()),
-                )
-            })?;
-            let raw = parse_ed25519_public_key_pem(&pem).map_err(|err| {
-                AttestationFailure::new(
-                    crate::exec::opcode::codes::ATTESTATION_KEY_INVALID,
-                    format!("公钥 {} 不是合法的 Ed25519 SPKI PEM：{err}", path.display()),
-                )
-            })?;
+            let raw = read_public_key(path)?;
             keys.insert(key_id.to_string(), raw);
+        }
+        if let Some(dir) = managed_dir {
+            load_managed_keys(dir, &mut keys);
         }
         Ok(Self { keys })
     }
@@ -127,9 +124,102 @@ impl TrustedKeys {
         self.keys.is_empty()
     }
 
-    /// 声明的 key_id 集合（诊断用：告诉运维「本机到底信哪几把」）。
+    /// 声明的 key_id 集合（诊断用：告诉运维“本机到底信哪几把”）。
     pub fn key_ids(&self) -> BTreeSet<&str> {
         self.keys.keys().map(String::as_str).collect()
+    }
+}
+
+/// 读一份公钥文件：超限 / 读不到 / 不是 Ed25519 SPKI PEM 都算失败（配置里的一条失败就整份拒）。
+fn read_public_key(path: &Path) -> Result<Vec<u8>, AttestationFailure> {
+    let metadata = std::fs::metadata(path).map_err(|err| {
+        AttestationFailure::new(
+            crate::exec::opcode::codes::ATTESTATION_KEY_UNAVAILABLE,
+            format!("读取公钥 {} 失败：{err}", path.display()),
+        )
+    })?;
+    if metadata.len() > MAX_PUBLIC_KEY_PEM_BYTES {
+        return Err(AttestationFailure::new(
+            crate::exec::opcode::codes::ATTESTATION_KEY_INVALID,
+            format!(
+                "公钥 {} 太大（{} 字节，上限 {MAX_PUBLIC_KEY_PEM_BYTES}）",
+                path.display(),
+                metadata.len()
+            ),
+        ));
+    }
+    let pem = std::fs::read_to_string(path).map_err(|err| {
+        AttestationFailure::new(
+            crate::exec::opcode::codes::ATTESTATION_KEY_UNAVAILABLE,
+            format!("读取公钥 {} 失败：{err}", path.display()),
+        )
+    })?;
+    parse_ed25519_public_key_pem(&pem).map_err(|err| {
+        AttestationFailure::new(
+            crate::exec::opcode::codes::ATTESTATION_KEY_INVALID,
+            format!("公钥 {} 不是合法的 Ed25519 SPKI PEM：{err}", path.display()),
+        )
+    })
+}
+
+/// 扫描网关同步目录：文件名（stem）= `key_id`，内容 = SPKI PEM。
+///
+/// 单份坏文件 / 非 `.pem` / 同名冲突都**不**让整份信任集失败：这个目录是我们自己的后台任务
+/// 写的，一个写坏的文件不该让全部 R2 计划停摆（配置里的显式锚仍然是 fail-closed）。
+fn load_managed_keys(dir: &Path, keys: &mut BTreeMap<String, Vec<u8>>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            log::warn!(
+                "event=AttestationManagedKeysUnreadable dir={} detail={err}",
+                dir.display()
+            );
+            return;
+        }
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    // 稳定顺序：同名的重复（理论上不可能）也不能把结果交给文件系统顺序。
+    paths.sort();
+    for path in paths {
+        if path.extension().and_then(|ext| ext.to_str()) != Some("pem") {
+            continue;
+        }
+        if keys.len() >= MAX_TRUSTED_KEYS {
+            log::warn!(
+                "event=AttestationManagedKeysCapped cap={MAX_TRUSTED_KEYS} dir={}",
+                dir.display()
+            );
+            break;
+        }
+        let Some(key_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let key_id = key_id.trim();
+        if key_id.is_empty() {
+            continue;
+        }
+        match read_public_key(&path) {
+            Ok(raw) => {
+                if let Some(existing) = keys.get(key_id) {
+                    if existing != &raw {
+                        // 运维在配置里钉死的锚不能被一份自动同步的文件盖掉。
+                        log::warn!(
+                            "event=AttestationManagedKeyIgnored key_id={key_id} detail=\"与 agentd.toml 里的同名锚不同；以配置为准\""
+                        );
+                    }
+                    continue;
+                }
+                keys.insert(key_id.to_string(), raw);
+            }
+            Err(failure) => log::warn!(
+                "event=AttestationManagedKeyUnreadable path={} detail={}",
+                path.display(),
+                failure.detail
+            ),
+        }
     }
 }
 
@@ -339,6 +429,82 @@ mod tests {
         assert!(keys.get("k2").is_none());
         assert!(!keys.is_empty());
         assert_eq!(keys.key_ids().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wist-attestation-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    /// 网关后台同步下来的锚能被验签路径读到（文件名就是 key_id）。
+    #[test]
+    fn managed_keys_are_loaded_from_the_directory() {
+        let dir = scratch_dir("managed");
+        std::fs::write(dir.join("site-k1.pem"), ed25519_public_key_pem(&[3u8; 32])).expect("write");
+        // 非 `.pem` 文件（比如同步过程留下的临时文件）不该被当成锚。
+        std::fs::write(
+            dir.join("site-k2.pem.tmp"),
+            ed25519_public_key_pem(&[4u8; 32]),
+        )
+        .expect("write");
+
+        let keys = TrustedKeys::from_section_with_dir(&AttestationSection::default(), Some(&dir))
+            .expect("load");
+        assert_eq!(keys.get("site-k1"), Some([3u8; 32].as_slice()));
+        assert!(keys.get("site-k2").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 运维在配置里钉死的锚不能被一份自动同步的文件盖掉。
+    #[test]
+    fn config_wins_over_a_conflicting_managed_file() {
+        let dir = scratch_dir("conflict");
+        std::fs::write(dir.join("k1.pem"), ed25519_public_key_pem(&[8u8; 32])).expect("write");
+        let pinned = dir.join("pinned.pem");
+        std::fs::write(&pinned, ed25519_public_key_pem(&[9u8; 32])).expect("write");
+        let section = AttestationSection {
+            enforced: false,
+            trusted_keys: vec![crate::config::agent_config::AttestationKeySection {
+                key_id: "k1".to_string(),
+                public_key_pem_file: pinned.display().to_string(),
+            }],
+        };
+
+        let keys = TrustedKeys::from_section_with_dir(&section, Some(&dir)).expect("load");
+        assert_eq!(keys.get("k1"), Some([9u8; 32].as_slice()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 目录里一个写坏的文件不该让全部 R2 计划停摆；缺目录（从未同步过）也一样。
+    #[test]
+    fn a_broken_managed_file_is_skipped_and_a_missing_dir_is_fine() {
+        let dir = scratch_dir("broken");
+        std::fs::write(dir.join("bad.pem"), "not a pem").expect("write");
+        std::fs::write(dir.join("good.pem"), ed25519_public_key_pem(&[5u8; 32])).expect("write");
+
+        let keys = TrustedKeys::from_section_with_dir(&AttestationSection::default(), Some(&dir))
+            .expect("load");
+        assert_eq!(keys.get("good"), Some([5u8; 32].as_slice()));
+        assert!(keys.get("bad").is_none());
+
+        let missing = TrustedKeys::from_section_with_dir(
+            &AttestationSection::default(),
+            Some(&dir.join("does-not-exist")),
+        )
+        .expect("missing dir is fine");
+        assert!(missing.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

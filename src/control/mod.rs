@@ -16,6 +16,8 @@ pub mod log_sources;
 // 拿不到 = 不搜索，行为与 L2b 一致。
 /// 导出器运行参数（二进制搜索目录 / 周期 / 超时）：网关下发、落盘、回落到内置表。
 pub mod exporter_policy;
+// 审批人签发公钥（信任锚）的自动下发：网关登记一次 → agentd 拉到本地目录 → 验签只读本地。
+pub mod attestation_keys;
 pub mod source_search_policy;
 // 选择类 label（env / cluster / app / …）：网关下发、本机只缓存。
 // 合并与准入都在网关，agentd 复核后贴到指标上（[metrics.labels] 已废弃）。

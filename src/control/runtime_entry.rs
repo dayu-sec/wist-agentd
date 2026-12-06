@@ -309,14 +309,20 @@ async fn run_local_plan(
         // 手工执行与网关下发走**同一套**本地终审：过期 / 目标 / 能力 / 审批
         // 不会因为「是人敲的命令」就被跳过。否则现场会以为验过了。
         Some(config) => {
-            let outcome = crate::exec::plan_review::review(&plan, config, now_ts_ms()).map_err(
-                |rejection| {
-                    AgentdReason::system_error().to_err().with_detail(format!(
-                        "计划未通过本地终审（{}）：{}",
-                        rejection.code, rejection.detail
-                    ))
-                },
-            )?;
+            // 信任锚与网关同步目录都算本地输入（验签本身不做网络 I/O）。
+            let keys_dir = crate::control::attestation_keys::keys_dir(&config_root);
+            let outcome = crate::exec::plan_review::review_with_keys(
+                &plan,
+                config,
+                Some(&keys_dir),
+                now_ts_ms(),
+            )
+            .map_err(|rejection| {
+                AgentdReason::system_error().to_err().with_detail(format!(
+                    "计划未通过本地终审（{}）：{}",
+                    rejection.code, rejection.detail
+                ))
+            })?;
             if let Some(summary) = outcome.attestation.summary() {
                 eprintln!("attestation: {summary}");
             }
