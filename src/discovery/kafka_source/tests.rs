@@ -192,6 +192,64 @@ fn detects_a_broker_from_server_properties() {
     assert_eq!(cluster.source_ref, "port:9092", "身份用端口，pid 重启不换");
 }
 
+/// 中心侧实例身份：宿主用回环 + 最小 bind 端口（网关对每个端点都列回环）。
+#[test]
+fn local_ref_uses_the_loopback_of_the_lowest_bind_port() {
+    let (proc, resources) = broker_fixture();
+    let clusters = resolve(&snapshot(resources), &proc, &FakeReach::default());
+    assert_eq!(clusters[0].bind_ports, vec![9092]);
+    assert_eq!(
+        clusters[0].local_ref.as_deref(),
+        Some("kafka:127.0.0.1:9092")
+    );
+}
+
+/// 容器里的 broker 用容器名做身份（与网关 `container_credential_key` 同口径）。
+#[test]
+fn a_containerised_broker_uses_the_container_name_identity() {
+    let mut proc = FakeProc::default();
+    proc.argv.insert(
+        7,
+        args(&[
+            "java",
+            "kafka.Kafka",
+            "/opt/bitnami/kafka/config/server.properties",
+        ]),
+    );
+    proc.environ.insert(
+        7,
+        args(&[
+            "KAFKA_CFG_LISTENERS=PLAINTEXT://:9092",
+            "KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092",
+        ]),
+    );
+    let mut process = process_resource(7, "java");
+    process
+        .attributes
+        .insert("container.id".to_string(), "abc123".to_string());
+    let container = DiscoveredResource {
+        resource_id: "container:abc123".to_string(),
+        kind: "container".to_string(),
+        origin_idx: 0,
+        attributes: BTreeMap::from([
+            ("container.id".to_string(), "abc123".to_string()),
+            ("container.name".to_string(), "Wist_Kafka-1".to_string()),
+        ]),
+        discovered_at: "2026-11-05T00:00:00Z".to_string(),
+        last_seen_at: "2026-11-05T00:00:00Z".to_string(),
+        health: "healthy".to_string(),
+        source: "container".to_string(),
+    };
+    let resources = vec![process, container, endpoint_resource(7, "0.0.0.0", 9092)];
+    let clusters = resolve(&snapshot(resources), &proc, &FakeReach::default());
+    assert_eq!(clusters.len(), 1, "{clusters:?}");
+    assert_eq!(
+        clusters[0].local_ref.as_deref(),
+        Some("kafka:container-wist-kafka-1"),
+        "容器名要和网关同一套 sanitize"
+    );
+}
+
 #[test]
 fn container_env_is_used_when_no_config_file_is_readable() {
     let mut proc = FakeProc::default();

@@ -70,6 +70,18 @@ pub struct KafkaClusterEntry {
     pub evidence: String,
     pub detail: String,
     pub confidence: i64,
+    /// 本机这个 broker 在**中心侧**的实例身份（`kafka:<host>:<port>` /
+    /// `kafka:container-<容器名>`），与网关 `target_refs_of` 逐字同口径。
+    ///
+    /// 网关只用 `target_ref` 把逐目标采集结果 join 回关键服务实例；没有它，
+    /// Kafka 的样本永远对不上实例（页面恒「未采」）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_ref: Option<String>,
+    /// 本机 broker 的宿主侧监听端口（`tcp_ports` 里的 bind 端口）。
+    ///
+    /// 用于在 `Metadata` 返回的**整个集群** broker 列表里认出「哪一个是本机」。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bind_ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -205,6 +217,8 @@ trait KafkaProc {
 struct ObservedProcess {
     pid: u32,
     exe: String,
+    /// 进程所属容器（`/proc/<pid>/cgroup` 推出来的 id）。
+    container_id: Option<String>,
 }
 
 fn resolve(
@@ -213,6 +227,7 @@ fn resolve(
     reach: &dyn Reachability,
 ) -> Vec<KafkaClusterEntry> {
     let ports = tcp_ports(snapshot);
+    let containers = super::db_source::container_identities(snapshot);
     let mut out = Vec::new();
     let mut inspected = 0usize;
 
@@ -232,11 +247,16 @@ fn resolve(
         inspected += 1;
         let environ = proc.nul_list(process.pid, ProcFile::Environ);
         let source_ref = identity(&ports, process.pid);
+        let bind_ports: Vec<u16> = ports
+            .get(&process.pid)
+            .map(|list| list.iter().map(|(_, port)| *port).collect())
+            .unwrap_or_default();
+        let local_ref = local_ref_of(&process, &bind_ports, &containers);
 
         let Some(cluster) = cluster_from_evidence(&process, &argv, &environ, proc, &ports) else {
             continue;
         };
-        out.push(finalize(cluster, source_ref, reach));
+        out.push(finalize(cluster, source_ref, local_ref, bind_ports, reach));
     }
     out
 }
@@ -333,6 +353,8 @@ fn cluster_from_evidence(
 fn finalize(
     cluster: RawCluster,
     source_ref: String,
+    local_ref: Option<String>,
+    bind_ports: Vec<u16>,
     reach: &dyn Reachability,
 ) -> KafkaClusterEntry {
     let mut seen = BTreeSet::new();
@@ -370,7 +392,41 @@ fn finalize(
         evidence: cluster.evidence.to_string(),
         detail: cluster.detail,
         confidence: cluster.confidence,
+        local_ref,
+        bind_ports,
     }
+}
+
+/// 本机 broker 的中心侧身份。
+///
+/// 与网关 `collection_request::container_credential_key` / `target_refs_of` 同口径：
+/// - 容器：`kafka:container-<容器名>`（没有名字时才退回容器 ID）；
+/// - 宿主：`kafka:127.0.0.1:<最小 bind 端口>` —— 网关对每个宿主侧端点都同时给
+///   回环与绑定 IP 两个 ref，回环那一条在任何绑定地址下都存在。
+///
+/// **必须两边同步**：名字对不上时表现是「库/队列在采，但页面永远未采」，不报错。
+fn local_ref_of(
+    process: &ObservedProcess,
+    bind_ports: &[u16],
+    containers: &BTreeMap<String, super::db_source::ContainerIdentity>,
+) -> Option<String> {
+    if let Some(container_id) = process
+        .container_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let name = containers
+            .get(container_id)
+            .and_then(|identity| identity.name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(container_id);
+        let key = super::db_source::sanitize_key(&format!("container-{name}"));
+        return Some(format!("kafka:{key}"));
+    }
+    let port = bind_ports.iter().copied().min()?;
+    Some(format!("kafka:127.0.0.1:{port}"))
 }
 
 fn endpoint_rank(endpoint: &KafkaEndpointEntry) -> u8 {
@@ -403,7 +459,11 @@ fn processes(snapshot: &DiscoverySnapshot) -> Vec<ObservedProcess> {
                 .get("process.executable.name")
                 .cloned()
                 .unwrap_or_default();
-            Some(ObservedProcess { pid, exe })
+            Some(ObservedProcess {
+                pid,
+                exe,
+                container_id: resource.attributes.get("container.id").cloned(),
+            })
         })
         .collect()
 }

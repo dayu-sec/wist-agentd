@@ -48,6 +48,22 @@ const API_KEY_METADATA: i16 = 3;
 /// `DescribeLogDirs` 的 API key（协商结果 v0-v4；v4 才带可用空间）。
 const API_KEY_DESCRIBE_LOG_DIRS: i16 = 35;
 
+/// 本机这个 broker 的采集身份（在一个可能的集群里，只有它是本机的）。
+///
+/// Kafka 的 `Metadata` 会返回**整个集群**的 broker；每台 broker 机器上又都跑着一份
+/// agentd。所以采集必须回答两个问题：
+/// - 哪个 broker 是本机（其余 broker 的样本由它们自己的 agentd 发，别重复采）；
+/// - 本机的样本要用中心侧认得出来的 `target_ref`（网关按它 join 关键服务实例）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KafkaLocalInstance {
+    /// 中心侧实例身份：`kafka:<host>:<port>` 或 `kafka:container-<容器名>`。
+    pub target_ref: String,
+    /// 本机 broker 的 `node.id`（来自 `server.properties` / 容器环境；可能未知）。
+    pub broker_id: Option<i32>,
+    /// 本机宿主侧监听端口，用于在 `Metadata` 里认出本机 broker。
+    pub ports: Vec<u16>,
+}
+
 /// 探测配置（来自 `[kafka]` 段）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KafkaProbeConfig {
@@ -67,6 +83,8 @@ pub struct KafkaProbeConfig {
     pub capacity_budget: Duration,
     /// 传输与认证参数；默认 `PLAINTEXT`（`with_security` 才会改）。
     pub security: OwnedSecurityConfig,
+    /// 本机实例身份；`None` = 没从自探里认出来（例如测试 / 旧路径）。
+    pub local: Option<KafkaLocalInstance>,
 }
 
 impl KafkaProbeConfig {
@@ -87,6 +105,7 @@ impl KafkaProbeConfig {
             group_interval: Duration::from_millis(GROUP_INTERVAL_DEFAULT_MS),
             capacity_budget: Duration::from_millis(CAPACITY_BUDGET_DEFAULT_MS),
             security: OwnedSecurityConfig::default(),
+            local: None,
         }
     }
 
@@ -100,6 +119,12 @@ impl KafkaProbeConfig {
     pub fn with_groups(mut self, groups: GroupPolicy, group_interval_ms: u64) -> Self {
         self.groups = groups;
         self.group_interval = Duration::from_millis(group_interval_ms);
+        self
+    }
+
+    /// 装上本机实例身份（由自探给出）。
+    pub fn with_local_instance(mut self, local: KafkaLocalInstance) -> Self {
+        self.local = Some(local);
         self
     }
 }
@@ -204,6 +229,15 @@ pub fn targets_from_clusters(
                 .then(|| ca_path.clone())
                 .filter(|path| std::path::Path::new(path).is_file()),
         });
+        // 自探给出了本机身份才带上：没有它就只能按旧口径发全集群样本（网关 join 不上）。
+        let config = match cluster.local_ref.clone() {
+            Some(target_ref) => config.with_local_instance(KafkaLocalInstance {
+                target_ref,
+                broker_id: cluster.broker_id,
+                ports: cluster.bind_ports.clone(),
+            }),
+            None => config,
+        };
         out.push(config);
     }
     out
@@ -266,14 +300,25 @@ fn probe_with_budget(
                 // 单个 broker 拿不到就少一条容量读数（缺序列），不影响其余指标；
                 // 但**必须留一条可定位的记录**（哪个 broker、哪个 API、什么原因）。
                 // 整轮用量封顶：超时就少采尾部 broker 的容量，而不是拖死探测线程。
+                //
+                // 认出本机 broker 时**只采它**：`Metadata` 返回全集群，重复采其余 broker
+                // 对同一台机器毫无收益，却会与它们自己的 agentd 产生重复序列。
                 let started = std::time::Instant::now();
                 let mut log_dirs = BTreeMap::new();
-                for (index, broker) in metadata.brokers.iter().enumerate() {
+                let selected: Vec<&Broker> = match config
+                    .local
+                    .as_ref()
+                    .and_then(|local| select_local_broker(&metadata, local))
+                {
+                    Some(broker) => vec![broker],
+                    None => metadata.brokers.iter().collect(),
+                };
+                for (index, broker) in selected.iter().enumerate() {
                     if started.elapsed() >= capacity_budget {
                         warnings.push(format!(
                             "容量面超过预算 {}ms：后 {} 个 broker 本轮不采（拓扑与 lag 不受影响）",
                             capacity_budget.as_millis(),
-                            metadata.brokers.len() - index
+                            selected.len() - index
                         ));
                         break;
                     }
@@ -302,7 +347,8 @@ fn probe_with_budget(
                     }
                 }
 
-                let mut result = build_targets(&metadata, &log_dirs);
+                let mut result =
+                    build_targets_with_local(&metadata, &log_dirs, config.local.as_ref());
                 result.warnings = warnings;
                 // 组读数挂在集群级 target 上（身份是 `kafka:<cluster>`，组名与 topic 只做 label）。
                 let cluster_ref = format!("kafka:{}", metadata.cluster_key);
@@ -318,17 +364,29 @@ fn probe_with_budget(
             Err(err) => last_error = Some(format!("{addr}: {err}")),
         }
     }
-    // 全部 bootstrap 都失败：**不**合成逐目标样本。
+    // 全部 bootstrap 都失败。
     //
-    // 与 SQL 三域（`collection::failed_target`）刻意不同：Kafka 的 `target_ref` 是
-    // `kafka:<cluster>:<broker>`，而网关只用 `target_ref` join **关键服务实例**
-    // （postgres / mysql / doris / …），Kafka 不在其中；在这里造一条 ref 只会多一条
-    // 谁也 join 不回去的记录。面级结论已经由 `failed` 计数与 `last_error` 表达。
+    // 知道本机实例身份时，**照样出一条 `failed` 样本**：网关现在按 `target_ref`
+    // join Kafka 实例（与 SQL 三域同一个口径），点出「哪个实例连不上」比只说
+    // 「面级失败」有用得多。没有身份（旧路径 / 测试）时仍不发 —— 一条谁也 join
+    // 不回去的 ref 只会多一条杂音。
+    let error = last_error
+        .clone()
+        .unwrap_or_else(|| "no bootstrap server configured".to_string());
+    if let Some(local) = config.local.as_ref() {
+        return ProbeResult {
+            targets: vec![super::collection::failed_target(&local.target_ref, &error)],
+            attempted: 1,
+            failed: 1,
+            last_error: Some(error),
+            warnings: Vec::new(),
+        };
+    }
     ProbeResult {
         targets: Vec::new(),
         attempted: config.bootstrap_servers.len(),
         failed: config.bootstrap_servers.len(),
-        last_error: last_error.or_else(|| Some("no bootstrap server configured".to_string())),
+        last_error: Some(error),
         warnings: Vec::new(),
     }
 }
@@ -354,66 +412,51 @@ pub(super) fn probe_once_with_cache(
     probe_once(config, cache)
 }
 
-/// 把一次元数据回答翻译成指标目标。
+/// 把一次元数据回答翻译成指标目标（无本机身份；仅用于单测与真 broker 验收）。
 ///
-/// 每个 broker 一个 `sample_target`：`resource_ref` 即实例身份
+/// 每个 broker 一个 `sample_target`：`resource_ref` 即资源身份
 /// （`kafka:<cluster>:<broker_id>`），因此不需要额外的 `broker_id` label。
 ///
 /// `attempted` 用**目标数**（broker + 1 个集群级），不用 bootstrap 地址数：
 /// 后者与 `succeeded_targets` 不同口径，会让 3 个 broker 的集群报出
 /// "attempted=1 / succeeded=4"（self-observability 里自相矛盾）。
+#[cfg(test)]
 pub fn build_targets(
     metadata: &Metadata,
     log_dir_totals: &BTreeMap<i32, LogDirTotals>,
 ) -> ProbeResult {
+    build_targets_with_local(metadata, log_dir_totals, None)
+}
+
+/// 同 `build_targets`，但知道本机是哪个 broker 时**只发它的样本**。
+///
+/// 三份身份各归各位：
+/// - `target_ref`：中心侧实例身份（`kafka:127.0.0.1:<port>` / `kafka:container-<name>`），
+///   网关按它 join 关键服务；
+/// - `resource_ref`：资源身份（`kafka:<cluster>:<broker_id>`），指标序列按它区分；
+/// - `candidate_id`：将来到候选关联用，与 `target_ref` 同形。
+pub fn build_targets_with_local(
+    metadata: &Metadata,
+    log_dir_totals: &BTreeMap<i32, LogDirTotals>,
+    local: Option<&KafkaLocalInstance>,
+) -> ProbeResult {
     let mut targets = Vec::with_capacity(metadata.brokers.len() + 1);
 
-    for broker in &metadata.brokers {
-        let led: Vec<&PartitionInfo> = metadata
-            .partitions
-            .iter()
-            .filter(|partition| partition.leader == broker.node_id)
-            .collect();
-        let under_replicated = metadata
-            .partitions
-            .iter()
-            .filter(|partition| {
-                partition.replicas.contains(&broker.node_id)
-                    && partition.isr.len() < partition.replicas.len()
-            })
-            .count();
-
-        let mut facts = vec![
-            fact("kafka.broker.up", "1"),
-            fact(
-                "kafka.broker.is_controller",
-                if metadata.controller_id == broker.node_id {
-                    "1"
-                } else {
-                    "0"
-                },
-            ),
-            fact("kafka.partition.count", &led.len().to_string()),
-            fact(
-                "kafka.partition.under_replicated",
-                &under_replicated.to_string(),
-            ),
-        ];
-        // 拿不到容量的 broker 不发这条 —— 不补 0（0 会被当成"磁盘空"）。
-        if let Some(totals) = log_dir_totals.get(&broker.node_id) {
-            facts.push(fact(
-                "kafka.log_dir.size_bytes",
-                &totals.size_bytes.to_string(),
-            ));
-            // 可用空间只有 `DescribeLogDirs v4` 才有；更老的 broker 就少这一条（不伪造）。
-            if let Some(usable) = totals.usable_bytes {
-                facts.push(fact("kafka.log_dir.usable_bytes", &usable.to_string()));
-            }
-        }
-        targets.push(target(
-            &format!("kafka:{}:{}", metadata.cluster_key, broker.node_id),
-            facts,
-        ));
+    // 认得出本机 broker 就只发它：其余 broker 的样本由它们自己的 agentd 发。
+    // 认不出来（旧发现路径 / node.id 未配置）时退回旧口径（全集群），至少指标不断。
+    let local_broker = local.and_then(|local| select_local_broker(metadata, local));
+    let brokers: Vec<&Broker> = match local_broker {
+        Some(broker) => vec![broker],
+        None => metadata.brokers.iter().collect(),
+    };
+    for broker in brokers {
+        // 只有「本机那一个」才用中心侧身份；多出来的 broker 沿用资源身份，
+        // 否则几条样本会抢同一个 `target_ref`。
+        let target_ref = local_broker
+            .filter(|selected| selected.node_id == broker.node_id)
+            .and(local)
+            .map(|local| local.target_ref.as_str());
+        targets.push(broker_target(metadata, broker, log_dir_totals, target_ref));
     }
 
     // 离线分区是集群级的：没有 leader，归到某个 broker 会重复计数。
@@ -436,14 +479,103 @@ pub fn build_targets(
     }
 }
 
+/// 在 `Metadata` 返回的全集群列表里认出本机 broker。
+///
+/// 先看 `node.id`（最权威：来自本机的 `server.properties` / 容器环境），再比端口
+/// （同一个端口在本机出现才说明是它）。都认不出且集群只有一个 broker 时才直取那一个。
+fn select_local_broker<'a>(
+    metadata: &'a Metadata,
+    local: &KafkaLocalInstance,
+) -> Option<&'a Broker> {
+    if let Some(id) = local.broker_id
+        && let Some(broker) = metadata.brokers.iter().find(|broker| broker.node_id == id)
+    {
+        return Some(broker);
+    }
+    let by_port: Vec<&Broker> = metadata
+        .brokers
+        .iter()
+        .filter(|broker| {
+            local
+                .ports
+                .iter()
+                .any(|port| i32::from(*port) == broker.port)
+        })
+        .collect();
+    match by_port.as_slice() {
+        [broker] => Some(*broker),
+        _ => (metadata.brokers.len() == 1).then(|| &metadata.brokers[0]),
+    }
+}
+
+/// 一个 broker 的样本。`target_ref` 缺省时与 `resource_ref` 同形（旧口径）。
+fn broker_target(
+    metadata: &Metadata,
+    broker: &Broker,
+    log_dir_totals: &BTreeMap<i32, LogDirTotals>,
+    target_ref: Option<&str>,
+) -> MetricsCollectionTargetSample {
+    let led: Vec<&PartitionInfo> = metadata
+        .partitions
+        .iter()
+        .filter(|partition| partition.leader == broker.node_id)
+        .collect();
+    let under_replicated = metadata
+        .partitions
+        .iter()
+        .filter(|partition| {
+            partition.replicas.contains(&broker.node_id)
+                && partition.isr.len() < partition.replicas.len()
+        })
+        .count();
+
+    let mut facts = vec![
+        fact("kafka.broker.up", "1"),
+        fact(
+            "kafka.broker.is_controller",
+            if metadata.controller_id == broker.node_id {
+                "1"
+            } else {
+                "0"
+            },
+        ),
+        fact("kafka.partition.count", &led.len().to_string()),
+        fact(
+            "kafka.partition.under_replicated",
+            &under_replicated.to_string(),
+        ),
+    ];
+    // 拿不到容量的 broker 不发这条 —— 不补 0（0 会被当成"磁盘空"）。
+    if let Some(totals) = log_dir_totals.get(&broker.node_id) {
+        facts.push(fact(
+            "kafka.log_dir.size_bytes",
+            &totals.size_bytes.to_string(),
+        ));
+        // 可用空间只有 `DescribeLogDirs v4` 才有；更老的 broker 就少这一条（不伪造）。
+        if let Some(usable) = totals.usable_bytes {
+            facts.push(fact("kafka.log_dir.usable_bytes", &usable.to_string()));
+        }
+    }
+    let resource_ref = format!("kafka:{}:{}", metadata.cluster_key, broker.node_id);
+    target_with_refs(&resource_ref, target_ref.unwrap_or(&resource_ref), facts)
+}
+
 fn fact(key: &str, value: &str) -> StringKeyValue {
     StringKeyValue::new(key, value.to_string())
 }
 
 fn target(resource_ref: &str, runtime_facts: Vec<StringKeyValue>) -> MetricsCollectionTargetSample {
+    target_with_refs(resource_ref, resource_ref, runtime_facts)
+}
+
+fn target_with_refs(
+    resource_ref: &str,
+    target_ref: &str,
+    runtime_facts: Vec<StringKeyValue>,
+) -> MetricsCollectionTargetSample {
     MetricsCollectionTargetSample {
-        candidate_id: resource_ref.to_string(),
-        target_ref: resource_ref.to_string(),
+        candidate_id: target_ref.to_string(),
+        target_ref: target_ref.to_string(),
         status: "succeeded".to_string(),
         last_error: None,
         resource_ref: resource_ref.to_string(),
@@ -1607,6 +1739,60 @@ mod tests {
         assert!(facts.contains(&("kafka.log_dir.usable_bytes", "9000")));
     }
 
+    /// 本机身份：`target_ref` 是中心侧实例身份，`resource_ref` 仍是资源身份。
+    #[test]
+    fn local_identity_becomes_the_target_ref_not_the_resource_ref() {
+        let local = KafkaLocalInstance {
+            target_ref: "kafka:127.0.0.1:9092".to_string(),
+            broker_id: Some(1),
+            ports: vec![9092],
+        };
+        let result = build_targets_with_local(&metadata(), &BTreeMap::new(), Some(&local));
+        assert_eq!(result.targets.len(), 2, "只发本机 broker + 集群级");
+        let broker = &result.targets[0];
+        assert_eq!(broker.target_ref, "kafka:127.0.0.1:9092");
+        assert_eq!(broker.resource_ref, "kafka:abc:1");
+        assert_eq!(broker.candidate_id, broker.target_ref);
+        assert_eq!(broker.status, "succeeded");
+        assert_eq!(result.targets[1].resource_ref, "kafka:abc");
+        assert_eq!(result.attempted, 2, "attempted 与目标数同口径");
+    }
+
+    /// 没有 `node.id` 时用端口认；端口在本集群里唯一才算数。
+    #[test]
+    fn local_broker_is_matched_by_port_when_it_is_unique() {
+        let mut metadata = metadata();
+        metadata.brokers[1].port = 9093;
+        let local = KafkaLocalInstance {
+            target_ref: "kafka:127.0.0.1:9093".to_string(),
+            broker_id: None,
+            ports: vec![9093],
+        };
+        let result = build_targets_with_local(&metadata, &BTreeMap::new(), Some(&local));
+        assert_eq!(result.targets.len(), 2, "只发本机 broker + 集群级");
+        assert_eq!(result.targets[0].resource_ref, "kafka:abc:2");
+        assert_eq!(result.targets[0].target_ref, "kafka:127.0.0.1:9093");
+    }
+
+    /// 端口分不出唯一 broker 时不猜：退回全集群（此时不能用实例身份抢 ref）。
+    #[test]
+    fn ambiguous_local_broker_falls_back_to_the_whole_cluster() {
+        let local = KafkaLocalInstance {
+            target_ref: "kafka:127.0.0.1:9092".to_string(),
+            broker_id: None,
+            ports: vec![9092],
+        };
+        let result = build_targets_with_local(&metadata(), &BTreeMap::new(), Some(&local));
+        assert_eq!(result.targets.len(), 3, "2 broker + 集群级");
+        assert!(
+            result
+                .targets
+                .iter()
+                .all(|target| target.target_ref == target.resource_ref),
+            "认不出本机时不能让多条样本抢同一个 target_ref"
+        );
+    }
+
     #[test]
     fn parses_describe_log_dirs_v0_and_skips_future_replicas() {
         let mut buf = Vec::new();
@@ -1808,6 +1994,32 @@ mod tests {
         );
     }
 
+    /// 知道本机身份时，失败轮次也要点出是哪个实例：网关按 `target_ref` join。
+    #[test]
+    fn a_failed_round_still_points_at_the_local_instance() {
+        let config = KafkaProbeConfig::new(
+            vec!["127.0.0.1:1".to_string()],
+            "wist-agentd-test".to_string(),
+            200,
+            1_000,
+        )
+        .with_local_instance(KafkaLocalInstance {
+            target_ref: "kafka:container-kafka".to_string(),
+            broker_id: Some(7),
+            ports: vec![9092],
+        });
+        let result = probe_once(&config, &mut GroupCache::default());
+        assert_eq!(result.attempted, 1);
+        assert_eq!(result.failed, 1);
+        assert_eq!(result.targets.len(), 1, "失败也要留一条逐目标结果");
+        assert_eq!(result.targets[0].target_ref, "kafka:container-kafka");
+        assert_eq!(result.targets[0].status, "failed");
+        assert!(
+            result.targets[0].runtime_facts.is_empty(),
+            "失败不补 0，否则会被读成磁盘空"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // 自探 → 采集配置
     // -----------------------------------------------------------------------
@@ -1845,6 +2057,8 @@ mod tests {
             evidence: "server_properties".to_string(),
             detail: String::new(),
             confidence: 90,
+            local_ref: Some("kafka:127.0.0.1:9092".to_string()),
+            bind_ports: vec![9092],
         }
     }
 
