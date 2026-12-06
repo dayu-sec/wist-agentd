@@ -3,6 +3,20 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.56.0-alpha] - 2026-12-06
+
+**容器内的 Kafka 不再依赖宿主发布端口：自探改走容器网络地址。**
+
+### 修复（容器内 Kafka 端点）
+
+- broker 进程属于容器时，自探把**容器 netns 自身的地址**（docker bridge / pod IP）作为端点候选
+  （`source=container_netns`），再交给原有的去重 / 排序 / 握手探测。
+- 此前端点只来自宿主侧 `service_endpoint` 与 advertised listeners：`docker run` 不发布端口时
+  宿主看不到容器里的 socket，broker 永远不可达 —— 现场表现是「Kafka 识别出来了、页面恒未采」。
+- 每个集群最多展开 2 个 netns 地址，总候选仍受 `MAX_ENDPOINTS_PER_CLUSTER` 约束；
+  地址来源与数据库自探同一处（`/proc/<pid>/net/fib_trie`），不 `setns`、不起子进程。
+- 数据库不受影响：`db_source::candidate_addrs` 早已按「容器先试自己的地址」处理。
+
 ## [0.55.0-alpha] - 2026-12-06
 
 **修复 Linux 容器发布端口丢失；Kafka 采集身份与中心侧对齐。**

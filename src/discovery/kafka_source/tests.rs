@@ -18,6 +18,8 @@ struct FakeProc {
     environ: BTreeMap<u32, Vec<String>>,
     /// 路径（**已含** `/proc/<pid>/root`）→ 内容。
     files: BTreeMap<String, String>,
+    /// pid → 它 netns 里的非回环地址（容器场景）。
+    net_addrs: BTreeMap<u32, Vec<String>>,
     /// 读了哪些进程的 argv（验证粗筛有没有生效）。
     argv_reads: RefCell<Vec<u32>>,
 }
@@ -35,6 +37,10 @@ impl KafkaProc for FakeProc {
 
     fn read_file(&self, path: &str) -> Option<String> {
         self.files.get(path).cloned()
+    }
+
+    fn net_addrs(&self, pid: u32) -> Vec<String> {
+        self.net_addrs.get(&pid).cloned().unwrap_or_default()
     }
 }
 
@@ -227,19 +233,7 @@ fn a_containerised_broker_uses_the_container_name_identity() {
     process
         .attributes
         .insert("container.id".to_string(), "abc123".to_string());
-    let container = DiscoveredResource {
-        resource_id: "container:abc123".to_string(),
-        kind: "container".to_string(),
-        origin_idx: 0,
-        attributes: BTreeMap::from([
-            ("container.id".to_string(), "abc123".to_string()),
-            ("container.name".to_string(), "Wist_Kafka-1".to_string()),
-        ]),
-        discovered_at: "2026-11-05T00:00:00Z".to_string(),
-        last_seen_at: "2026-11-05T00:00:00Z".to_string(),
-        health: "healthy".to_string(),
-        source: "container".to_string(),
-    };
+    let container = container_resource("abc123", "Wist_Kafka-1");
     let resources = vec![process, container, endpoint_resource(7, "0.0.0.0", 9092)];
     let clusters = resolve(&snapshot(resources), &proc, &FakeReach::default());
     assert_eq!(clusters.len(), 1, "{clusters:?}");
@@ -248,6 +242,70 @@ fn a_containerised_broker_uses_the_container_name_identity() {
         Some("kafka:container-wist-kafka-1"),
         "容器名要和网关同一套 sanitize"
     );
+}
+
+/// 容器里**不发布端口**的 broker：宿主侧看不到任何 socket，唯一能连上的是它自己
+/// netns 的地址（docker bridge / pod IP）。缺这一步，现场表现是「broker 在跑、关键服务
+/// 识别出来了、页面永远未采」。
+#[test]
+fn a_containerised_broker_reaches_its_netns_address_without_a_published_port() {
+    let mut proc = FakeProc::default();
+    proc.argv.insert(
+        7,
+        args(&[
+            "java",
+            "kafka.Kafka",
+            "/opt/bitnami/kafka/config/server.properties",
+        ]),
+    );
+    proc.environ.insert(
+        7,
+        args(&[
+            "KAFKA_CFG_LISTENERS=PLAINTEXT://:9092",
+            "KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092",
+        ]),
+    );
+    proc.net_addrs.insert(7, args(&["172.18.0.3"]));
+
+    let mut process = process_resource(7, "java");
+    process
+        .attributes
+        .insert("container.id".to_string(), "abc123".to_string());
+    let clusters = resolve(
+        &snapshot(vec![process, container_resource("abc123", "Wist_Kafka-1")]),
+        &proc,
+        &FakeReach::default(),
+    );
+
+    assert_eq!(clusters.len(), 1, "{clusters:?}");
+    let netns = clusters[0]
+        .endpoints
+        .iter()
+        .find(|endpoint| endpoint.source == "container_netns")
+        .expect("容器地址必须成为候选端点");
+    assert_eq!(netns.addr, "172.18.0.3:9092");
+    assert!(netns.reachable && netns.kafka_api, "容器网络里握手成功");
+    assert_eq!(
+        clusters[0].local_ref.as_deref(),
+        Some("kafka:container-wist-kafka-1"),
+        "没有宿主端口时身份仍是容器名"
+    );
+}
+
+fn container_resource(id: &str, name: &str) -> DiscoveredResource {
+    DiscoveredResource {
+        resource_id: format!("container:{id}"),
+        kind: "container".to_string(),
+        origin_idx: 0,
+        attributes: BTreeMap::from([
+            ("container.id".to_string(), id.to_string()),
+            ("container.name".to_string(), name.to_string()),
+        ]),
+        discovered_at: "2026-11-05T00:00:00Z".to_string(),
+        last_seen_at: "2026-11-05T00:00:00Z".to_string(),
+        health: "healthy".to_string(),
+        source: "container".to_string(),
+    }
 }
 
 #[test]

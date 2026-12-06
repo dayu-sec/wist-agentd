@@ -37,6 +37,8 @@ use wist_contracts::discovery::DiscoverySnapshot;
 const MAX_INSPECTED_PROCESSES: usize = 8;
 /// 单个集群最多保留多少条端点假设。
 const MAX_ENDPOINTS_PER_CLUSTER: usize = 6;
+/// 单个集群最多用几个容器 netns 地址展开端点（一台机上一个 netns 通常只有一个）。
+const MAX_NET_ADDRS_PER_CLUSTER: usize = 2;
 /// `cmdline` / `environ` 的读取上限。
 ///
 /// **不能是 4 KiB**：Java broker 的 cmdline 里 classpath 就常有 6–30 KiB，
@@ -212,6 +214,13 @@ trait KafkaProc {
     fn nul_list(&self, pid: u32, file: ProcFile) -> Vec<String>;
     /// 读一个文件；`path` 已含 `/proc/<pid>/root` 前缀。
     fn read_file(&self, path: &str) -> Option<String>;
+    /// 该进程 **netns** 里的非回环地址（Linux `/proc/<pid>/net/fib_trie`）。
+    ///
+    /// 只有容器场景用得到：宿主进程的地址由 `service_endpoint` 资源提供，
+    /// 而容器里的 broker 不发布端口时宿主侧看不到任何 socket。
+    fn net_addrs(&self, _pid: u32) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 struct ObservedProcess {
@@ -253,16 +262,22 @@ fn resolve(
             .unwrap_or_default();
         let local_ref = local_ref_of(&process, &bind_ports, &containers);
 
-        let Some(cluster) = cluster_from_evidence(&process, &argv, &environ, proc, &ports) else {
+        let Some(mut cluster) = cluster_from_evidence(&process, &argv, &environ, proc, &ports)
+        else {
             continue;
         };
+        // 容器里的 broker 往往**没有任何宿主侧监听端口**（不 `-p` 时宿主看不到它的 socket）：
+        // 唯一能连上的地址是它自己 netns 的地址（docker bridge / pod IP）。
+        // 不加这一步，“只在容器内网”的 Kafka 永远采不到（页面恒「未采」）。
+        if process.container_id.is_some() {
+            push_container_endpoints(&mut cluster, &proc.net_addrs(process.pid));
+        }
         out.push(finalize(cluster, source_ref, local_ref, bind_ports, reach));
     }
     out
 }
 
-/// 把证据整理成一条候选（**还没探测端点**）。
-/// 一条端点假设（还没探测）。
+/// 把一份候选里的监听器展开成端点假设（**还没探测**）。
 struct RawEndpoint {
     addr: String,
     source: &'static str,
@@ -348,6 +363,22 @@ fn cluster_from_evidence(
         detail: "只看到 Kafka 进程的监听端口（配置文件不可读），协议未知".to_string(),
         confidence: 30,
     })
+}
+
+/// 容器 netns 地址 × 每个监听器端口 → 端点假设。
+///
+/// 去重 / 排序 / 探测都在 [`finalize`] 里做（按 addr 去重，按可达性排序），
+/// 这里只管把「容器里那个端口」变成一条可试的候选。
+fn push_container_endpoints(cluster: &mut RawCluster, addrs: &[String]) {
+    for addr in addrs.iter().take(MAX_NET_ADDRS_PER_CLUSTER) {
+        for listener in &cluster.listeners {
+            cluster.endpoints.push(RawEndpoint {
+                addr: format!("{addr}:{}", listener.port),
+                source: "container_netns",
+                protocol: Some(listener.protocol.clone()),
+            });
+        }
+    }
 }
 
 fn finalize(
@@ -971,6 +1002,22 @@ impl KafkaProc for RealProc {
             return None;
         }
         String::from_utf8(raw).ok()
+    }
+
+    fn net_addrs(&self, pid: u32) -> Vec<String> {
+        // 与 `db_source::RealProc::net_addrs` 同一个来源：fib_trie 是内核导出的本地地址表，
+        // 读一行文本就够，不用 setns / 起子进程。
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string(format!("/proc/{pid}/net/fib_trie"))
+                .map(|text| super::db_source::local_addrs_in_fib(&text))
+                .unwrap_or_default()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            Vec::new()
+        }
     }
 }
 
