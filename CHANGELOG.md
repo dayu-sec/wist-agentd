@@ -3,6 +3,26 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.57.0-alpha] - 2026-12-06
+
+**主机多报一个硬件 UUID：克隆镜像里 `machine-id` 撞车时，中心侧还能把它们拆开。**
+
+### 新增（`host.hardware_uuid`）
+
+- 发现快照的 host 资源新增 `host.hardware_uuid`：Linux 读 `/sys/class/dmi/id/product_uuid`，
+  macOS 走 `ioreg -rd1 -c IOPlatformExpertDevice` 取 `IOPlatformUUID`。
+  它由固件 / 虚拟化平台分配，**镜像克隆不会复用**；`/etc/machine-id` 会。
+- 上报前统一归一化：小写 + `8-4-4-4-12`（裸 32 位十六进制也转成带连字符的写法），
+  占位符（全 0 / 全 F / `03000200-0400-0500-0006-000700080009` 这类 OEM 默认值）
+  与 `Not Settable` 之类文本一律丢弃。
+- 取不到就**不写这个键**：缺键比空串好，空串会被下游当成「已知为空」。
+- **`host.id` 的生成规则没动**（仍是 machine-id）：主机 ID 一旦随身份证据变化，
+  历史主机行会整体换 ID，进程 / 软件 / 容器全断关联。它只当附加属性 + 归并证据。
+- 只走发现快照（属性 map，加键不动契约），**不进** `HostProfile`（注册 / 状态报文是
+  网关侧 `deny_unknown_fields` 的契约，加字段要跨仓改并遵守「网关先发」的升级顺序）。
+- 中心侧配套：`wist-atlas` 0.9.12 起按 `cloud_instance_id → hardware_uuid → machine_id`
+  的顺序归并主机。本版单独升级不改变任何现有行为（多报一个属性而已）。
+
 ## [0.56.0-alpha] - 2026-12-06
 
 **容器内的 Kafka 不再依赖宿主发布端口：自探改走容器网络地址。**

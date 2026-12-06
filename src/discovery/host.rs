@@ -43,6 +43,19 @@ impl DiscoveryProbe for HostDiscoveryProbe {
             ("host.name".to_string(), host_name.clone()),
         ]);
         attributes.extend(platform_attributes());
+        // 硬件身份：与 `host.id`（machine-id）互补。machine-id 在系统安装时生成，
+        // 镜像克隆会原样复制；`product_uuid` 由固件 / 虚拟化平台烧写，克隆出来的每台机
+        // 各有各的值。中心侧按 `cloud_instance_id` → `host.hardware_uuid` → `machine_id`
+        // 归并主机，靠它把共用 machine-id 的克隆机拆开。
+        //
+        // 只走**发现快照**这条路（属性 map，加键不动契约），**不**写进 `HostProfile`
+        // （注册 / 状态心跳）：那是 gateway 侧 `deny_unknown_fields` 的报文，加字段要跨仓改
+        // `wist-api` 契约并遵守「网关先发」的升级顺序，而 atlas 归并用不到它。
+        //
+        // 拿不到就**不写**这个键（缺键比空串好）。
+        if let Some(hardware_uuid) = hardware_uuid_from_known_locations() {
+            attributes.insert("host.hardware_uuid".to_string(), hardware_uuid);
+        }
         // 云实例身份：两个来源（agentd / 云 API）的唯一确定性关联键。
         // 不在云上时 `probe()` 返回 None，这里就**什么都不写**（缺键比空串好）。
         // 注意这是**同步阻塞**调用（跑在本 tick 线程上）：总预算 ≤ `PROBE_BUDGET`（400ms），
@@ -118,6 +131,101 @@ fn platform_attributes() -> BTreeMap<String, String> {
     attributes.insert("host.arch".to_string(), std::env::consts::ARCH.to_string());
 
     attributes
+}
+
+/// 硬件 / 固件层的机器 UUID：Linux 的 SMBIOS `product_uuid`、macOS 的 `IOPlatformUUID`。
+///
+/// 和 [`default_host_id`] 用的 `/etc/machine-id` 是**两回事**：
+///
+/// - `machine-id` 在系统安装时生成，**镜像克隆会原样复制** —— 现场三台机共用
+///   同一个值，中心侧就把它们并成了一台（表现：装了 agentd 却显示「无 Agent」）。
+/// - `product_uuid` 由固件 / 虚拟化平台分配，克隆出来的每台机不同。
+///
+/// 它**不参与** `host.id` 的生成：主机 ID 一旦随身份证据变化，历史主机行会整体换 ID，
+/// 进程 / 软件 / 容器全断关联。这里只作为附加属性上报，由中心侧当归并证据用。
+///
+/// 取不到的值不写：缺键比空串好，空串会被下游当成「已知为空」。
+fn hardware_uuid_from_known_locations() -> Option<String> {
+    if let Some(uuid) = sanitize_hardware_uuid(
+        fs::read_to_string("/sys/class/dmi/id/product_uuid")
+            .ok()
+            .as_deref(),
+    ) {
+        return Some(uuid);
+    }
+    // macOS 没有 sysfs，走系统自带的只读查询 `ioreg`（一次调用 ~30ms）。
+    ioreg_platform_uuid()
+}
+
+/// OEM / 云镜像的**出厂默认** UUID：这些值每台机器都一样，当成身份就等于再造一个
+/// machine-id 撞车问题，所以命中就不上报。
+const HARDWARE_UUID_PLACEHOLDERS: [&str; 2] = [
+    "03000200-0400-0500-0006-000700080009",
+    "00020003-0004-0005-0006-000700080009",
+];
+
+/// 归一化 + 校验一个硬件 UUID：统一小写、统一成 `8-4-4-4-12`，挡掉占位符与非 UUID 文本。
+///
+/// 为什么要统一：macOS 的 `IOPlatformUUID` 是大写、Linux 的 `product_uuid` 通常是小写，
+/// 有的固件干脆不带连字符；中心侧按字符串比较，写法不一致会被判成「同一台机有两个身份」，
+/// 结果就是一台机拆成两行。
+fn sanitize_hardware_uuid(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim().to_ascii_lowercase();
+    let hex: String = raw.chars().filter(|c| *c != '-').collect();
+    // 只接受十六进制 UUID：SMBIOS 没烧写时会出现 `Not Settable` /
+    // `To Be Filled By O.E.M.` 这类文本，那不是身份。
+    if hex.len() < 16 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    // 全 0 / 全 F 是「没有分配」的两种写法。
+    if hex.chars().all(|c| c == '0') || hex.chars().all(|c| c == 'f') {
+        return None;
+    }
+    // 标准 UUID（32 个十六进制位）统一成带连字符的写法；短值不知道如何分组，保持原样。
+    let value = if hex.len() == 32 {
+        format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        )
+    } else {
+        raw
+    };
+    if HARDWARE_UUID_PLACEHOLDERS.contains(&value.as_str()) {
+        return None;
+    }
+    Some(value)
+}
+
+#[cfg(target_os = "macos")]
+fn ioreg_platform_uuid() -> Option<String> {
+    let output = std::process::Command::new("ioreg")
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_platform_uuid(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ioreg_platform_uuid() -> Option<String> {
+    None
+}
+
+/// 从 `ioreg` 输出里取 `"IOPlatformUUID" = "...."` 的值。
+fn parse_platform_uuid(ioreg_dump: &str) -> Option<String> {
+    ioreg_dump.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        if !key.contains("IOPlatformUUID") {
+            return None;
+        }
+        sanitize_hardware_uuid(Some(value.trim().trim_matches('"')))
+    })
 }
 
 fn os_product_name() -> Option<String> {
@@ -212,7 +320,11 @@ fn machine_id_from_known_locations() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_host_name, host_name_from_sources, platform_attributes};
+    use super::{
+        HostDiscoveryProbe, default_host_name, host_name_from_sources, parse_platform_uuid,
+        platform_attributes, sanitize_hardware_uuid,
+    };
+    use crate::discovery::DiscoveryProbe;
 
     #[test]
     fn platform_attributes_always_carry_a_machine_readable_os_type() {
@@ -313,5 +425,78 @@ mod tests {
     #[test]
     fn default_host_name_is_never_empty() {
         assert!(!default_host_name().is_empty());
+    }
+
+    #[test]
+    fn hardware_uuid_is_normalized_to_lowercase() {
+        // macOS 报大写、Linux 报小写；归一化后才是同一个取值，
+        // 否则中心侧按字符串比较会判成两台机。
+        assert_eq!(
+            sanitize_hardware_uuid(Some(" 99917EA5-16DC-48B4-8D18-BF3B4DBB3FD1\n")).as_deref(),
+            Some("99917ea5-16dc-48b4-8d18-bf3b4dbb3fd1")
+        );
+    }
+
+    #[test]
+    fn a_bare_hex_hardware_uuid_gets_the_dashed_shape() {
+        // 有些固件报不带连字符的 32 位十六进制；两种写法必须落到同一个值。
+        assert_eq!(
+            sanitize_hardware_uuid(Some("99917EA516DC48B48D18BF3B4DBB3FD1")).as_deref(),
+            Some("99917ea5-16dc-48b4-8d18-bf3b4dbb3fd1")
+        );
+        // 裸写法也要能认成占位符。
+        assert_eq!(
+            sanitize_hardware_uuid(Some("03000200040005000006000700080009")),
+            None
+        );
+    }
+
+    #[test]
+    fn placeholder_hardware_uuids_are_dropped() {
+        // 这些都是「固件没烧写」时的默认值：每台机都一样，拿去当身份就会重演
+        // machine-id 撞车。
+        for raw in [
+            "00000000-0000-0000-0000-000000000000",
+            "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
+            "03000200-0400-0500-0006-000700080009",
+            "00020003-0004-0005-0006-000700080009",
+        ] {
+            assert_eq!(sanitize_hardware_uuid(Some(raw)), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn non_uuid_text_is_not_a_hardware_uuid() {
+        for raw in ["", "   ", "Not Settable", "To Be Filled By O.E.M.", "12345"] {
+            assert_eq!(sanitize_hardware_uuid(Some(raw)), None, "{raw}");
+        }
+        assert_eq!(sanitize_hardware_uuid(None), None);
+    }
+
+    #[test]
+    fn ioreg_output_yields_the_platform_uuid() {
+        let dump = "\n+-o Root  <class IORegistryEntry, id 0x100000100, retain 15>\n  {\n    \"IOPlatformSerialNumber\" = \"C02XXXXXXX\"\n    \"IOPlatformUUID\" = \"99917EA5-16DC-48B4-8D18-BF3B4DBB3FD1\"\n  }\n";
+        assert_eq!(
+            parse_platform_uuid(dump).as_deref(),
+            Some("99917ea5-16dc-48b4-8d18-bf3b4dbb3fd1")
+        );
+        assert_eq!(parse_platform_uuid("nothing here"), None);
+    }
+
+    #[test]
+    fn missing_hardware_uuid_does_not_break_the_probe() {
+        // 拿不到就**不写**这个键：缺键比空串好，探针也不能因此失败。
+        let output = HostDiscoveryProbe
+            .refresh(std::time::SystemTime::now())
+            .expect("host probe must not depend on the hardware uuid");
+        let host = output
+            .resources
+            .iter()
+            .find(|resource| resource.kind == "host")
+            .expect("host resource");
+        if let Some(value) = host.attributes.get("host.hardware_uuid") {
+            assert!(!value.trim().is_empty(), "空串会被下游当成「已知为空」");
+            assert_eq!(value, &value.to_ascii_lowercase(), "上报值必须已归一化");
+        }
     }
 }
