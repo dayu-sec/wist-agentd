@@ -377,13 +377,6 @@ fn resolve_container_identity(
     })
 }
 
-/// 目录名安全化：与网关/中心同一份实现（`wist_contracts::credential`）。
-///
-/// 保留这个薄封装是因为 `kafka_source` 的 `local_ref_of` 也用它；两处必须逐字一致。
-pub(crate) fn sanitize_key(raw: &str) -> String {
-    wist_contracts::credential::sanitize_credential_key(raw)
-}
-
 /// 进程视角的文件路径。
 ///
 /// Linux 走 `/proc/<pid>/root`：容器里运行时读到的是**容器内**的 `/etc/my.cnf`。
@@ -978,14 +971,6 @@ mod tests {
             credential_key(InstanceScope::Container, 3306, Some(id), Some(&named_by_id)),
             Some(format!("container-{id}"))
         );
-    }
-
-    #[test]
-    fn sanitize_key_makes_a_directory_safe_name() {
-        assert_eq!(sanitize_key("pod-prod-mysql-0"), "pod-prod-mysql-0");
-        assert_eq!(sanitize_key("pod-Prod_MySQL.0"), "pod-prod-mysql-0");
-        assert_eq!(sanitize_key("---"), "unknown", "空 key 会退化成凭据根目录");
-        assert_eq!(sanitize_key(""), "unknown");
     }
 
     #[test]

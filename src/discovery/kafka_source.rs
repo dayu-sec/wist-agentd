@@ -430,12 +430,15 @@ fn finalize(
 
 /// 本机 broker 的中心侧身份。
 ///
-/// 与网关 `collection_request::container_credential_key` / `target_refs_of` 同口径：
-/// - 容器：`kafka:container-<容器名>`（没有名字时才退回容器 ID）；
+/// **走与数据库 / 网关同一个解析器**（`db_source::credential_key`）：
+/// - k8s pod：`kafka:pod-<namespace>-<pod>`；
+/// - 其它容器：`kafka:container-<容器名>`（名字拿不到才退到容器 ID）；
 /// - 宿主：`kafka:127.0.0.1:<最小 bind 端口>` —— 网关对每个宿主侧端点都同时给
 ///   回环与绑定 IP 两个 ref，回环那一条在任何绑定地址下都存在。
 ///
-/// **必须两边同步**：名字对不上时表现是「库/队列在采，但页面永远未采」，不报错。
+/// 以前这里自己拼 `container-<容器名>`：普通 docker 能用，**k8s 上必错** —— 网关看到
+/// `k8s=` 证据后优先算 `pod-<ns>-<pod>`，两边永远不相等。现场表现是「采集面是绿的、
+/// 实例永远未采·待下发」，不报错、也不丢指标，只是页面认不出这个实例。
 fn local_ref_of(
     process: &ObservedProcess,
     bind_ports: &[u16],
@@ -447,13 +450,13 @@ fn local_ref_of(
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
-        let name = containers
-            .get(container_id)
-            .and_then(|identity| identity.name.as_deref())
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(container_id);
-        let key = super::db_source::sanitize_key(&format!("container-{name}"));
+        // 端口只在 Host scope 参与推导；容器 scope 用不到，传最小 bind 端口即可。
+        let key = super::db_source::credential_key(
+            super::db_source::InstanceScope::Container,
+            bind_ports.iter().copied().min().unwrap_or(0),
+            Some(container_id),
+            containers.get(container_id),
+        )?;
         return Some(format!("kafka:{key}"));
     }
     let port = bind_ports.iter().copied().min()?;

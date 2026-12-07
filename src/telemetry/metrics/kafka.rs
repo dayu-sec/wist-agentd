@@ -2081,6 +2081,26 @@ mod tests {
         assert_eq!(configs[0].group_interval, Duration::from_secs(60));
     }
 
+    /// 自探给出的实例身份必须**真的进到采集配置**：否则样本仍按资源身份
+    /// （`kafka:<cluster>:<broker>`）上报，网关按 `target_ref` join 不回来 ——
+    /// 页面就是「面级采集正常、实例永远未采·待下发」。
+    ///
+    /// 这里用 k8s 的 pod 身份，因为它是这条链路最容易断的形状（容器名口径与 pod 口径不同）。
+    #[test]
+    fn the_discovered_pod_identity_reaches_the_probe_config() {
+        let mut cluster = discovered(&[("127.0.0.1:9092", "loopback", "PLAINTEXT", true)]);
+        cluster.local_ref = Some("kafka:pod-default-kafka-controller-0".to_string());
+
+        let configs = targets_from_clusters(vec![cluster], &target_settings());
+        let local = configs[0]
+            .local
+            .as_ref()
+            .expect("自探给了身份，采集配置就必须带上它");
+        assert_eq!(local.target_ref, "kafka:pod-default-kafka-controller-0");
+        assert_eq!(local.broker_id, Some(0));
+        assert_eq!(local.ports, vec![9092]);
+    }
+
     #[test]
     fn sasl_endpoints_get_the_conventional_credentials() {
         let configs = targets_from_clusters(

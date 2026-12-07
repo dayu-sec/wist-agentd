@@ -292,15 +292,96 @@ fn a_containerised_broker_reaches_its_netns_address_without_a_published_port() {
     );
 }
 
+/// k8s 里的 broker：身份必须是 `pod-<ns>-<pod>`。
+///
+/// 网关看到实例上的 `k8s=` 证据后优先算 pod 身份，agentd 只报 `container-<名字>` 的话
+/// 两边永远不相等 —— 现场表现是「采集面采集正常，实例永远未采·待下发」。
+#[test]
+fn a_k8s_broker_uses_the_pod_identity() {
+    let mut proc = FakeProc::default();
+    proc.argv.insert(
+        7,
+        args(&["java", "kafka.Kafka", "/opt/kafka/config/server.properties"]),
+    );
+    proc.environ.insert(
+        7,
+        args(&[
+            "KAFKA_CFG_LISTENERS=PLAINTEXT://:9092",
+            "KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092",
+        ]),
+    );
+    let mut process = process_resource(7, "java");
+    process
+        .attributes
+        .insert("container.id".to_string(), "4a1ba3e371b7".to_string());
+    let container = container_resource_with(
+        "4a1ba3e371b7",
+        "kafka",
+        &[
+            ("k8s.namespace.name", "default"),
+            ("k8s.pod.name", "kafka-controller-0"),
+        ],
+    );
+    let resources = vec![process, container, endpoint_resource(7, "0.0.0.0", 9092)];
+    let clusters = resolve(&snapshot(resources), &proc, &FakeReach::default());
+    assert_eq!(clusters.len(), 1, "{clusters:?}");
+    assert_eq!(
+        clusters[0].local_ref.as_deref(),
+        Some("kafka:pod-default-kafka-controller-0"),
+        "k8s 上必须用 pod 身份，否则网关按 target_ref join 不上实例"
+    );
+}
+
+/// 半截的 k8s 身份（只有 namespace、没有 pod）不算 pod 身份。
+///
+/// `resolve_credential_key` 要求 namespace 与 pod **齐备**；网关的 `pod_of` 也是这么判的。
+/// 两边都半截时才退回容器名 —— 不能一边算 `pod-default-`、另一边算 `container-kafka`。
+#[test]
+fn a_half_k8s_identity_falls_back_to_the_container_name() {
+    let mut proc = FakeProc::default();
+    proc.argv.insert(
+        7,
+        args(&["java", "kafka.Kafka", "/opt/kafka/config/server.properties"]),
+    );
+    proc.environ.insert(
+        7,
+        args(&[
+            "KAFKA_CFG_LISTENERS=PLAINTEXT://:9092",
+            "KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092",
+        ]),
+    );
+    let mut process = process_resource(7, "java");
+    process
+        .attributes
+        .insert("container.id".to_string(), "abc123".to_string());
+    let container =
+        container_resource_with("abc123", "kafka", &[("k8s.namespace.name", "default")]);
+    let resources = vec![process, container, endpoint_resource(7, "0.0.0.0", 9092)];
+    let clusters = resolve(&snapshot(resources), &proc, &FakeReach::default());
+    assert_eq!(
+        clusters[0].local_ref.as_deref(),
+        Some("kafka:container-kafka"),
+        "半截归属不能算 pod 身份"
+    );
+}
+
 fn container_resource(id: &str, name: &str) -> DiscoveredResource {
+    container_resource_with(id, name, &[])
+}
+
+fn container_resource_with(id: &str, name: &str, extra: &[(&str, &str)]) -> DiscoveredResource {
+    let mut attributes = BTreeMap::from([
+        ("container.id".to_string(), id.to_string()),
+        ("container.name".to_string(), name.to_string()),
+    ]);
+    for (key, value) in extra {
+        attributes.insert((*key).to_string(), (*value).to_string());
+    }
     DiscoveredResource {
         resource_id: format!("container:{id}"),
         kind: "container".to_string(),
         origin_idx: 0,
-        attributes: BTreeMap::from([
-            ("container.id".to_string(), id.to_string()),
-            ("container.name".to_string(), name.to_string()),
-        ]),
+        attributes,
         discovered_at: "2026-11-05T00:00:00Z".to_string(),
         last_seen_at: "2026-11-05T00:00:00Z".to_string(),
         health: "healthy".to_string(),
