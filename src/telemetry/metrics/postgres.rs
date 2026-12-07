@@ -200,9 +200,26 @@ const XACT_SQL: &str = "SELECT COALESCE(max(EXTRACT(EPOCH FROM now() - xact_star
 const WAIT_SQL: &str = "SELECT wait_event_type, count(*) AS count FROM pg_stat_activity \
      WHERE backend_type = 'client backend' AND wait_event_type IS NOT NULL \
      GROUP BY 1 ORDER BY 2 DESC LIMIT 20";
+/// PG17+：`checkpoints_req` 拆到 `pg_stat_checkpointer`（`num_requested`），
+/// 「后端自己写的 buffer 数」从 `pg_stat_bgwriter.buffers_backend` 挪到
+/// `pg_stat_io`（client backend / relation / normal 的 `writes`）。
+/// 列名仍别名为老名字，映射与单测不用跟着版本分叉。
+const CHECKPOINTER_SQL: &str = "SELECT \
+     (SELECT num_requested FROM pg_stat_checkpointer) AS checkpoints_req, \
+     COALESCE((SELECT sum(writes) FROM pg_stat_io \
+       WHERE backend_type = 'client backend' AND object = 'relation' \
+         AND context = 'normal'), 0)::bigint AS buffers_backend";
+/// PG16 及以前：两个都在 `pg_stat_bgwriter`。
 const BGWRITER_SQL: &str = "SELECT checkpoints_req, buffers_backend FROM pg_stat_bgwriter";
 const WAL_SQL: &str = "SELECT wal_bytes::bigint AS wal_bytes, wal_buffers_full FROM pg_stat_wal";
-/// PG16 `pg_stat_io`：按进程类型汇总成字节（`op_bytes` 是块大小）。
+/// PG17+：`pg_stat_io` 直接给字节列（`op_bytes` 在 18 已被移除）。
+/// `evictions` 在 17+ 只有次数、没有字节口径，所以这里不出 `evict_bytes`。
+const IO_BYTES_SQL: &str = "SELECT backend_type, \
+     COALESCE(sum(read_bytes), 0)::bigint AS read_bytes, \
+     COALESCE(sum(write_bytes), 0)::bigint AS write_bytes, \
+     COALESCE(sum(extend_bytes), 0)::bigint AS extend_bytes \
+     FROM pg_stat_io GROUP BY backend_type";
+/// PG16：只有块计数 + `op_bytes`（块大小）。
 const IO_SQL: &str = "SELECT backend_type, \
      COALESCE(sum(reads * op_bytes), 0)::bigint AS read_bytes, \
      COALESCE(sum(writes * op_bytes), 0)::bigint AS write_bytes, \
@@ -465,10 +482,10 @@ async fn collect_diagnostics(
 
     // 5) checkpoint / WAL
     if let Some(row) = first_row(
-        optional_rows(
+        optional_rows_any(
             transport,
-            BGWRITER_SQL,
-            "检查点（pg_stat_bgwriter）",
+            &[CHECKPOINTER_SQL, BGWRITER_SQL],
+            "检查点（pg_stat_checkpointer / pg_stat_bgwriter）",
             warnings,
         )
         .await,
@@ -493,8 +510,15 @@ async fn collect_diagnostics(
         int_fact(facts, &row, "wal_buffers_full", "pg.wal.buffers_full.total");
     }
 
-    // 6) IO 按进程类型（PG16 `pg_stat_io`）
-    for row in optional_rows(transport, IO_SQL, "IO（pg_stat_io）", warnings).await {
+    // 6) IO 按进程类型（PG16 块计数×块大小；PG17+ 直接给字节）
+    for row in optional_rows_any(
+        transport,
+        &[IO_BYTES_SQL, IO_SQL],
+        "IO（pg_stat_io）",
+        warnings,
+    )
+    .await
+    {
         let Some(backend) = row.get("backend_type") else {
             continue;
         };
@@ -598,6 +622,32 @@ async fn optional_rows(
 
 fn int_of(row: &Row, column: &str) -> Option<i64> {
     row.get(column)?.trim().parse().ok()
+}
+
+/// 同一指标在**不同大版本**上换了表 / 列名时的取数：按顺序试，第一个能跑的就用。
+///
+/// 全部失败才记一条 warning，且把**每条**错误都带上 —— 只留最后一条会让告警指向错方向
+/// （PG 18 上「`checkpoints_req` 不存在」比「关系不存在」难读得多，而真正要改的是前者）。
+async fn optional_rows_any(
+    transport: &mut dyn SqlTransport,
+    sqls: &[&'static str],
+    label: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<Row> {
+    let mut errors = Vec::new();
+    for sql in sqls {
+        match transport.query(sql).await {
+            Ok(rows) => return rows,
+            Err(err) => errors.push(err),
+        }
+    }
+    if !errors.is_empty() {
+        warnings.push(format!(
+            "{label} 不可读：{}（相关指标本轮缺失）",
+            errors.join("；")
+        ));
+    }
+    Vec::new()
 }
 
 /// `pg_stat_activity.state` → 闭集（值里有空格/括号，不适合直接做 label）。
@@ -964,6 +1014,11 @@ mod tests {
                 Ok(vec![row(&[("wait_event_type", "Lock"), ("count", "1")])]),
             )
             .with(
+                // PG16 及以前：没有 `pg_stat_checkpointer`，也没有字节列。
+                CHECKPOINTER_SQL,
+                Err("relation pg_stat_checkpointer does not exist".to_string()),
+            )
+            .with(
                 BGWRITER_SQL,
                 Ok(vec![row(&[
                     ("checkpoints_req", "5"),
@@ -976,6 +1031,11 @@ mod tests {
                     ("wal_bytes", "1000"),
                     ("wal_buffers_full", "3"),
                 ])]),
+            )
+            .with(
+                // PG16：只有块计数×`op_bytes`。
+                IO_BYTES_SQL,
+                Err("column read_bytes does not exist".to_string()),
             )
             .with(
                 IO_SQL,
@@ -1074,6 +1134,71 @@ mod tests {
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
     }
 
+    /// PG17+ 的分支：`checkpoints_req` 在 `pg_stat_checkpointer`，IO 直接给字节列。
+    ///
+    /// 现场（PG 18.3）旧 SQL 报 `column "checkpoints_req" does not exist` 与
+    /// `column "op_bytes" does not exist` —— 检查点与 IO 两组指标整组缺失。
+    #[tokio::test]
+    async fn pg17_checkpoint_and_io_sources_win_when_they_exist() {
+        let (server, activity) = primary();
+        let mut transport = Fake::default()
+            .with(SERVER_SQL, server)
+            .with(ACTIVITY_SQL, activity)
+            .with(DATABASE_SQL, database())
+            .with(
+                CHECKPOINTER_SQL,
+                Ok(vec![row(&[
+                    ("checkpoints_req", "7"),
+                    ("buffers_backend", "9"),
+                ])]),
+            )
+            .with(
+                IO_BYTES_SQL,
+                Ok(vec![row(&[
+                    ("backend_type", "client backend"),
+                    ("read_bytes", "4096"),
+                    ("write_bytes", "0"),
+                    ("extend_bytes", "2048"),
+                ])]),
+            );
+
+        let result = collect_with(&mut transport, &config()).await;
+
+        assert_eq!(
+            fact_value(&result, "pg.checkpoint.requested.total"),
+            Some("7")
+        );
+        assert_eq!(
+            fact_value(&result, "pg.checkpoint.buffers_backend.total"),
+            Some("9")
+        );
+        assert_eq!(
+            labeled_value(
+                &result,
+                "pg.io.bytes.total",
+                &[("op", "read"), ("backend", "client backend")]
+            ),
+            Some("4096")
+        );
+        assert_eq!(
+            labeled_value(
+                &result,
+                "pg.io.bytes.total",
+                &[("op", "extend"), ("backend", "client backend")]
+            ),
+            Some("2048")
+        );
+        // 17+ 的 `evictions` 只有次数、没有字节口径：不能编一个 0 出来。
+        assert_eq!(
+            labeled_value(
+                &result,
+                "pg.io.bytes.total",
+                &[("op", "evict"), ("backend", "client backend")]
+            ),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn diagnostics_failures_only_drop_their_own_facts() {
         let (server, activity) = primary();
@@ -1086,8 +1211,10 @@ mod tests {
             .with(LOCK_SQL, denied())
             .with(XACT_SQL, denied())
             .with(WAIT_SQL, denied())
+            .with(CHECKPOINTER_SQL, denied())
             .with(BGWRITER_SQL, denied())
             .with(WAL_SQL, denied())
+            .with(IO_BYTES_SQL, denied())
             .with(IO_SQL, denied())
             .with(DEAD_TUPLE_SQL, denied())
             .with(XID_SQL, denied())

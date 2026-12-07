@@ -231,13 +231,22 @@ const REPLICA_SQL: [&str; 2] = ["SHOW REPLICA STATUS", "SHOW SLAVE STATUS"];
 /// 最久事务：`information_schema.innodb_trx`（TiDB / 无权限时静默跳过）。
 const XACT_SQL: &str = "SELECT COALESCE(MAX(TIMESTAMPDIFF(SECOND, trx_started, NOW())), 0) AS longest \
      FROM information_schema.innodb_trx";
-/// 锁等待：MySQL 8 用 `performance_schema`，5.7 用 `information_schema`。
-/// 按**事务**去重：一个事务可能同时等多个行锁，`COUNT(*)` 会把它数成多个会话。
+/// 锁等待：数「正在等锁的事务」。
+///
+/// 首选 `information_schema.innodb_trx`（`trx_state = 'LOCK WAIT'`）：
+///
+/// - 每个被阻塞的事务只有一行，**本身已按事务去重**（一个事务等多个行锁也只算一个）；
+/// - 只需要采集账号已有的 `PROCESS` 权限；
+/// - 5.7 / 8.0 / MariaDB 同名表都在。
+///
+/// 次选 `performance_schema.data_lock_waits`：粒度更细，但需要额外的
+/// `SELECT` 授权 —— 只给了 `PROCESS, REPLICATION CLIENT` 的机器会 1142，
+/// 而不是「表不存在」。所以它不能当首选：否则每台机器都得重新投放一次才能拿到锁等待指标。
 const LOCK_SQL: [&str; 2] = [
+    "SELECT COUNT(*) AS blocked FROM information_schema.innodb_trx \
+     WHERE trx_state = 'LOCK WAIT'",
     "SELECT COUNT(DISTINCT REQUESTING_ENGINE_TRANSACTION_ID) AS blocked \
      FROM performance_schema.data_lock_waits",
-    "SELECT COUNT(DISTINCT requesting_trx_id) AS blocked \
-     FROM information_schema.innodb_lock_waits",
 ];
 
 /// 采集一轮（传输可注入）。
@@ -416,7 +425,8 @@ async fn collect_diagnostics(transport: &mut dyn SqlTransport, facts: &mut Facts
             .push(format!("长事务视图不可读（TiDB / 旧版本 / 无权限）：{err}")),
     }
 
-    let mut lock_error = None;
+    let mut lock_errors: Vec<String> = Vec::new();
+    let mut blocked_read = false;
     for sql in LOCK_SQL {
         match transport.query(sql).await {
             Ok(rows) => {
@@ -425,16 +435,19 @@ async fn collect_diagnostics(transport: &mut dyn SqlTransport, facts: &mut Facts
                         .and_then(|raw| raw.trim().parse::<i64>().ok())
                 }) {
                     facts.push("mysql.locks.blocked_sessions", &value.to_string());
+                    blocked_read = true;
                 }
-                lock_error = None;
                 break;
             }
-            Err(err) => lock_error = Some(err),
+            Err(err) => lock_errors.push(err),
         }
     }
-    if let Some(err) = lock_error {
+    // 把**每条**失败原因都带上：只留最后一条会让告警指向错误的方向
+    // （现场就是拿 8.0 已删除的 `innodb_lock_waits`「表不存在」盖住了真正的「没有 SELECT 权限」）。
+    if !blocked_read && !lock_errors.is_empty() {
         facts.warnings.push(format!(
-            "锁等待视图不可读（performance_schema 未开启 / 无权限 / TiDB）：{err}"
+            "锁等待视图不可读（TiDB / 无权限）：{}",
+            lock_errors.join("；")
         ));
     }
 }
@@ -921,6 +934,57 @@ mod tests {
             "{:?}",
             result.warnings
         );
+    }
+
+    /// 锁等待的首选查询只能用到采集账号**已有的**权限。
+    ///
+    /// `performance_schema.data_lock_waits` 需要额外的 `SELECT` 授权；只给了
+    /// `PROCESS, REPLICATION CLIENT` 的机器会 1142（不是「表不存在」）。把它当首选
+    /// 就等于要求每台存量机器重新投放一次凭据，才能拿到锁等待指标。
+    #[test]
+    fn the_lock_wait_probe_needs_no_extra_grant() {
+        assert!(
+            LOCK_SQL[0].contains("information_schema.innodb_trx"),
+            "{}",
+            LOCK_SQL[0]
+        );
+        assert!(
+            !LOCK_SQL[0].contains("performance_schema"),
+            "{}",
+            LOCK_SQL[0]
+        );
+        // 8.0 已经删掉了 `information_schema.innodb_lock_waits`，不能再当兜底。
+        assert!(
+            !LOCK_SQL.iter().any(|sql| sql.contains("innodb_lock_waits")),
+            "8.0 上不存在的视图不能当兜底"
+        );
+    }
+
+    /// 两条都失败时，告警要把**两条**原因都带上。
+    ///
+    /// 只留最后一条会指向错方向：现场就是拿 8.0 已删除视图的「表不存在」盖住了
+    /// 真正的「没有 SELECT 权限」。
+    #[tokio::test]
+    async fn a_lock_wait_warning_keeps_every_reason() {
+        let mut transport = Fake::default()
+            .with(STATUS_SQL, healthy_status())
+            .with(VARIABLES_SQL, healthy_variables())
+            .with(XACT_SQL, Ok(vec![row(&[("longest", "1")])]))
+            .with(LOCK_SQL[0], Err("1142 denied on innodb_trx".to_string()))
+            .with(
+                LOCK_SQL[1],
+                Err("1142 denied on data_lock_waits".to_string()),
+            );
+
+        let result = collect_with(&mut transport, &config()).await;
+
+        let warning = result
+            .warnings
+            .iter()
+            .find(|w| w.contains("锁等待"))
+            .expect("应当有锁等待告警");
+        assert!(warning.contains("innodb_trx"), "{warning}");
+        assert!(warning.contains("data_lock_waits"), "{warning}");
     }
 
     #[tokio::test]
