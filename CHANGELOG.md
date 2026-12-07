@@ -3,6 +3,24 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.58.1-alpha] - 2026-12-07
+
+**MySQL 自探终于是真的在探了（以前永远 0 候选）。**
+
+### 修复（MySQL 问候包判定读错了字节）
+
+- `mysql_greeting` 把**包长低字节**当成了 `protocol_version`：问候包是
+  `长度(3) + 序号(1) + payload`，`protocol_version = 0x0a` 在 payload 的首字节，也就是整个报文
+  的第 5 个字节。真实服务端的包长远大于 10（现场 `bitnami/mysql:8.0` 是 `0x4a`），所以**所有
+  真实 MySQL 都被判成「不是 MySQL」**。
+- 现场表现：`probe mysql --list` 恒为 `candidates=0`、每轮
+  `event=MysqlProbeNoEndpoint`、页面「已授权但永远未采」，且申请采集会在 apply 阶段报
+  `本机自探没有 container-<名字>`（agentd 的可执行目标只能来自本机自探）。
+- 改为读满 5 字节后判 payload 首字节；仍能区分 3306（经典协议 `0x0a`）与 33060（X 协议
+  的消息类型 `0x00`），原来「TCP 能连不等于能用 SQL 采」的意图不变。
+- 新增三条用例：真实问候包要认、X 协议（且包长低字节恰好是 `0x0a`，旧实现会误接）要拒、
+  连上什么都不发也要拒。
+
 ## [0.58.0-alpha] - 2026-12-07
 
 **一套身份、一套发现、一套验签：不再需要在上万台机器上改配置。**
