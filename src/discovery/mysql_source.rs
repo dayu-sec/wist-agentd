@@ -32,7 +32,9 @@ use super::db_source::{
     credential_key, processes, rooted, tcp_probe,
 };
 
-/// MySQL 经典协议的问候包第一字节（`protocol_version`）。
+/// MySQL 经典协议问候包的头部：3 字节 payload 长度 + 1 字节包序号 + 1 字节 `protocol_version`。
+const GREETING_HEADER_LEN: usize = 5;
+/// MySQL 经典协议的问候包 `protocol_version`（payload 的第 0 字节）。
 const PROTOCOL_10: u8 = 0x0a;
 /// 一次解析最多看多少个进程（数据库机器上进程很多，不必全扫）。
 const MAX_INSPECTED_PROCESSES: usize = 8;
@@ -84,8 +86,21 @@ impl Handshake for TcpHandshake {
     fn mysql_greeting(&self, addr: &str) -> bool {
         tcp_probe(addr, |stream| {
             use std::io::Read;
-            let mut first = [0u8; 1];
-            matches!(stream.read(&mut first), Ok(1)) && first[0] == PROTOCOL_10
+            // 问候包是 `长度(3) + 序号(1) + payload`，`protocol_version` 是 **payload 的第 0 字节**
+            // —— 也就是整个报文的第 5 个字节。只读第 1 个字节等于拿「包长低字节」去比 10；
+            // 真实服务端的问候包长度远大于 10（bitnami/mysql:8.0 是 0x4a），所以永远匹配不上，
+            // 现场表现就是 `probe mysql --list` 恒为 0 候选、mysql 指标永远采不到。
+            //
+            // 这个判定仍能把 3306（经典协议）与 33060（X 协议）分开：X 协议的 payload 首字节是
+            // 消息类型 `0x00`，不是 `0x0a`。
+            let mut header = [0u8; GREETING_HEADER_LEN];
+            if !matches!(stream.read_exact(&mut header), Ok(())) {
+                return false;
+            }
+            let payload_len = usize::from(header[0])
+                | (usize::from(header[1]) << 8)
+                | (usize::from(header[2]) << 16);
+            payload_len >= GREETING_HEADER_LEN && header[GREETING_HEADER_LEN - 1] == PROTOCOL_10
         })
     }
 }
@@ -470,6 +485,48 @@ mod tests {
             .iter()
             .any(|path| path.starts_with("/opt/homebrew/") || path == "/usr/local/etc/my.cnf");
         assert_eq!(has_homebrew, cfg!(target_os = "macos"));
+    }
+
+    /// 起一个只发一段字节就断的本地 TCP 服务，返回 `host:port`。
+    fn greeting_server(bytes: &'static [u8]) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::Write;
+                let _ = stream.write_all(bytes);
+            }
+        });
+        addr
+    }
+
+    /// 现场证据：12 上 `bitnami/mysql:8.0` 的问候包是 `4a 00 00 00 0a 38 …`。
+    ///
+    /// `0x0a` 在第 5 个字节（payload 首字节），第 1 个字节是包长低字节。旧实现只看第 1 个字节，
+    /// 于是所有真实 MySQL 都被判成「不是 MySQL」，`probe mysql --list` 恒为 0 候选。
+    #[test]
+    fn a_real_classic_mysql_greeting_is_recognised() {
+        let addr = greeting_server(&[0x4a, 0x00, 0x00, 0x00, 0x0a, 0x38, 0x2e, 0x30, 0x2e, 0x34]);
+        assert!(
+            TcpHandshake.mysql_greeting(&addr),
+            "`protocol_version` 在 payload 首字节，不能拿包长低字节当协议版本"
+        );
+    }
+
+    /// 33060 的 X 协议：payload 首字节是消息类型 `0x00`。
+    ///
+    /// 注意这个包的**包长低字节正好是 `0x0a`** —— 旧实现会把它当成经典协议（就错在这一步）。
+    #[test]
+    fn an_x_protocol_greeting_is_not_classic_mysql() {
+        let addr = greeting_server(&[0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert!(!TcpHandshake.mysql_greeting(&addr));
+    }
+
+    /// 握手是硬要求：连得上但什么都没发（或发的不是 MySQL）不算候选。
+    #[test]
+    fn a_silent_endpoint_is_not_a_mysql_candidate() {
+        let addr = greeting_server(&[]);
+        assert!(!TcpHandshake.mysql_greeting(&addr));
     }
 
     #[derive(Default)]
