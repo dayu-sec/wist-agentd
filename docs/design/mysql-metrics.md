@@ -65,10 +65,12 @@ CA  ：/etc/wist-agentd/secrets/mysql/<key>/ca.pem      （可选）
 | host（systemd / 裸二进制） | `127.0.0.1` | `port-<port>` | `port-3306` |
 | k8s pod（非 hostNetwork） | pod IP | `pod-<namespace>-<pod>` | `pod-prod-mysql-0` |
 | docker / docker-compose（发布了端口） | `127.0.0.1` | `container-<name>` | `container-compose-mysql-1` |
-| 容器但拿不到身份 | 容器 IP | `addr-<ip>-<port>` | `addr-172-18-0-7-3306` |
+| 容器但拿不到身份 | 容器 IP | `container-<容器ID>`（降级） | `container-36fa4403e4b0` |
 
 - key 里的名字是**运维在投放凭据之前就能知道**的东西（端口 / pod 名 / 容器名）；
 - 容器不能用端口做 key：一个节点上多个 pod 都是 3306，会互相覆盖；
+- 容器名也拿不到时退到容器 ID（会打 `DbCredentialIdentityDegraded` 告警）：容器重建会换 ID，
+  届时要重新投放凭据。推不出任何身份的目标直接跳过，不再编 `addr-<ip>-<port>`；
 - `wist-agentd doctor` 的 `discovery.mysql` 会直接列出「发现的实例 + 它期望的凭据文件路径」，
   照着放即可，不用猜；
 - 有 `ca.pem` ⇒ `ssl_mode=VerifyCa`；没有 ⇒ `Preferred`（支持加密就加密、否则明文）。

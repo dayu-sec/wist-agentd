@@ -582,7 +582,15 @@ fn daemon_run_once_processes_granted_log_work() {
         assert!(!container_outcome.runtime_facts.is_empty());
     } else {
         assert_eq!(container_outcome.status, "idle");
-        assert!(container_outcome.last_error.is_none());
+        // 没有容器目标时**不该**是采集失败。但「容器运行时看不见」（socket 在、
+        // 但连不上：Docker Desktop 没起 / 权限不够）是**记账信号**，会挂在 `last_error` 上 ——
+        // 开发机装着 Docker 就会走到这里，不能因此当成采集失败。
+        if let Some(error) = container_outcome.last_error.as_deref() {
+            assert!(
+                error.contains("容器运行时看不见"),
+                "无目标时只允许「看不见运行时」这一种解释：{error}"
+            );
+        }
         assert!(container_outcome.runtime_facts.is_empty());
     }
     assert!(
@@ -607,7 +615,7 @@ fn daemon_run_once_processes_granted_log_work() {
 
 #[cfg(unix)]
 #[test]
-fn daemon_run_once_can_enable_high_cardinality_discovery_explicitly() {
+fn daemon_run_once_schedules_explicitly_enabled_discovery_probes() {
     let root = temp_dir("daemon-explicit-discovery");
     let run_dir = root.join("run");
     let state_dir = root.join("state");
@@ -615,18 +623,12 @@ fn daemon_run_once_can_enable_high_cardinality_discovery_explicitly() {
     bootstrap::initialize(&root, &run_dir, &state_dir, &log_dir).expect("bootstrap");
 
     // 本用例只盯发现：不派日志工作，也不在配置里写已废弃的 `file_inputs`。
+    // 发现探针恒开、无开关：这里只剩上送旋钮要注意（这些用例不该往外发 HTTP，
+    // 日志源 / Kafka 候选解析也随快照一起关掉 —— 它们只看快照，没有再单独开关）
     let mut config = standalone_config(&root);
     config.discovery = DiscoverySection {
-        host_enabled: true,
-        network_enabled: true,
-        endpoint_enabled: true,
-        process_enabled: true,
-        container_enabled: true,
         snapshot_uplink_enabled: false,
         snapshot_uplink_interval_seconds: 300,
-        // 这些用例不该往外发 HTTP：日志源 / Kafka 候选解析与上报一并关掉。
-        source_resolve: false,
-        kafka_discovery: false,
     };
 
     let snapshot = daemon::run_once(&daemon::DaemonLoop {

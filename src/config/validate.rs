@@ -41,31 +41,18 @@ pub fn validate_config(contract: &AgentConfig) -> Result<(), ValidationError> {
     if contract.execution.default_stderr_limit_bytes == 0 {
         return Err(ValidationError::new("invalid_stderr_limit"));
     }
-    if !contract.discovery.host_enabled
-        && !contract.discovery.network_enabled
-        && !contract.discovery.endpoint_enabled
-        && !contract.discovery.process_enabled
-        && !contract.discovery.container_enabled
-    {
-        return Err(ValidationError::new("missing_discovery_probe"));
-    }
 
     validate_logs_section(&contract.telemetry.logs)?;
     validate_kafka_section(&contract.kafka)?;
-    // `[attestation]`：强制开了却没有可用的信任锚，就是「所有 R2/R3 都会被拒」。
-    // 启动期就拒，比等到第一份计划到达才报 `unknown_signing_key` 好。
-    if contract.attestation.enforced {
-        if contract.attestation.trusted_keys.is_empty() {
-            return Err(ValidationError::new("missing_attestation_trusted_keys"));
-        }
-        for key in &contract.attestation.trusted_keys {
-            require_non_empty(&key.key_id, "missing_attestation_key_id")?;
-            // 信任锚不允许随配置目录漂移：相对路径会让「当前目录」变成信任边界的一部分。
-            if !std::path::Path::new(&key.public_key_pem_file).is_absolute() {
-                return Err(ValidationError::new(
-                    "attestation_key_path_must_be_absolute",
-                ));
-            }
+    // `[attestation]`：验签强制，但**空表是合法的** —— 锚可以从
+    // `<config-dir>/attestation/keys/` 异步同步而来。这里只校验「显式钉死的那几把」的形状。
+    for key in &contract.attestation.trusted_keys {
+        require_non_empty(&key.key_id, "missing_attestation_key_id")?;
+        // 信任锚不允许随配置目录漂移：相对路径会让「当前目录」变成信任边界的一部分。
+        if !std::path::Path::new(&key.public_key_pem_file).is_absolute() {
+            return Err(ValidationError::new(
+                "attestation_key_path_must_be_absolute",
+            ));
         }
     }
     // `[metrics.labels]` **不再校验**：它已废弃、不再生效（选择类 label 由网关下发）。
@@ -285,10 +272,14 @@ mod tests {
     }
 
     #[test]
-    fn enforced_attestation_requires_a_trust_anchor() {
+    fn config_pinned_attestation_keys_must_be_named() {
         let mut config = base_config();
-        config.attestation.enforced = true;
-        assert_code(validate_config(&config), "missing_attestation_trusted_keys");
+        config.attestation.trusted_keys =
+            vec![crate::config::agent_config::AttestationKeySection {
+                key_id: String::new(),
+                public_key_pem_file: "/etc/wist-agentd/gw.pub".to_string(),
+            }];
+        assert_code(validate_config(&config), "missing_attestation_key_id");
 
         config.attestation.trusted_keys =
             vec![crate::config::agent_config::AttestationKeySection {
@@ -299,16 +290,8 @@ mod tests {
     }
 
     #[test]
-    fn attestation_keys_must_be_named_and_absolute() {
+    fn attestation_key_paths_must_be_absolute() {
         let mut config = base_config();
-        config.attestation.enforced = true;
-        config.attestation.trusted_keys =
-            vec![crate::config::agent_config::AttestationKeySection {
-                key_id: String::new(),
-                public_key_pem_file: "/etc/wist-agentd/gw.pub".to_string(),
-            }];
-        assert_code(validate_config(&config), "missing_attestation_key_id");
-
         config.attestation.trusted_keys =
             vec![crate::config::agent_config::AttestationKeySection {
                 key_id: "gw-plan-k1".to_string(),
@@ -320,13 +303,13 @@ mod tests {
         );
     }
 
-    /// 灰度：开关关着时可以不配钥匙（只记录不拦），不能因此把配置拒掉。
+    /// 空 `trusted_keys` 不是错误：锚可以从 `<config-dir>/attestation/keys/` 异步同步而来。
+    /// 「一把锚都没有」是**运行时**问题（doctor / 拒绝时提示），不是配置错误。
     #[test]
-    fn observed_mode_does_not_require_a_trust_anchor() {
+    fn empty_trusted_keys_is_valid_because_anchors_can_be_synced() {
         let mut config = base_config();
-        config.attestation.enforced = false;
         config.attestation.trusted_keys.clear();
-        validate_config(&config).expect("observe mode may have no key");
+        validate_config(&config).expect("synced anchors may arrive later");
     }
 
     /// `[metrics.labels]` 已废弃：**解析**要留着（旧 toml 必须还能启动），但**不再校验、
@@ -417,48 +400,14 @@ mod tests {
     }
 
     #[test]
-    fn config_with_all_discovery_probes_disabled_is_rejected() {
+    fn a_discovery_section_with_only_snapshot_knobs_is_valid() {
+        // 发现探针恒开，没有「全关」这种配置了：`[discovery]` 里只剩上送旋钮。
         let mut config = base_config();
         config.discovery = DiscoverySection {
-            host_enabled: false,
-            network_enabled: false,
-            endpoint_enabled: false,
-            process_enabled: false,
-            container_enabled: false,
             snapshot_uplink_enabled: false,
             snapshot_uplink_interval_seconds: 300,
-            source_resolve: true,
-            kafka_discovery: true,
         };
-        assert_code(validate_config(&config), "missing_discovery_probe");
-    }
-
-    #[test]
-    fn any_single_discovery_probe_is_enough() {
-        let enable: &[fn(&mut DiscoverySection)] = &[
-            |d| d.host_enabled = true,
-            |d| d.network_enabled = true,
-            |d| d.endpoint_enabled = true,
-            |d| d.process_enabled = true,
-            |d| d.container_enabled = true,
-        ];
-        for &set_enabled in enable {
-            let mut discovery = DiscoverySection {
-                host_enabled: false,
-                network_enabled: false,
-                endpoint_enabled: false,
-                process_enabled: false,
-                container_enabled: false,
-                snapshot_uplink_enabled: false,
-                snapshot_uplink_interval_seconds: 300,
-                source_resolve: true,
-                kafka_discovery: true,
-            };
-            set_enabled(&mut discovery);
-            let mut config = base_config();
-            config.discovery = discovery;
-            validate_config(&config).expect("one enabled probe is enough");
-        }
+        validate_config(&config).expect("只有上送旋钮的 [discovery] 是合法配置");
     }
 
     #[test]

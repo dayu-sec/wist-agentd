@@ -72,7 +72,7 @@ pub fn load_from_path(config_path: &Path) -> Result<AgentConfig, ConfigError> {
         ConfigReason::Io,
         format!("read config {}", config_path.display()),
     )?;
-    let text = migrate_legacy_container_flag(config_path, &text)?;
+    let text = strip_obsolete_switches(config_path, &text);
     let raw = toml::from_str::<toml::Value>(&text)
         .source_raw_err(ConfigReason::ParseToml, "parse config")?;
     let mut parsed = toml::from_str::<AgentConfig>(&text)
@@ -86,82 +86,124 @@ pub fn load_from_path(config_path: &Path) -> Result<AgentConfig, ConfigError> {
     Ok(path_resolved)
 }
 
-/// 0.9.10 及更早版本生成的配置模板把 `container_enabled` 写成了 `false`（当时定位是
-/// 「高基数发现，按需打开」）。现在默认改开，而那些配置文件已经落盘落地 ——
-/// 光改默认值对它们不生效，所以在这里做一次**一次性**改写。
+/// 已废弃的**行为开关**：它们都不是“调优”，而是“要不要工作”。
 ///
-/// 只动**仍然带着旧模板那行注释**的配置：说明没人动过这一块。
-/// 手写过 `container_enabled = false` 但没保留注释的配置一律不碰 —— 那是明确的选择。
-const LEGACY_CONTAINER_COMMENT: &str =
-    "# container 属于更高基数发现，只有启用对应场景时再显式打开。";
-const LEGACY_CONTAINER_LINE: &str = "container_enabled = false";
-const REPLACEMENT_CONTAINER_COMMENT: &str =
-    "# container 默认开：Linux 上容器是最基本的资产层。确实不需要的部署显式写 false。";
-const REPLACEMENT_CONTAINER_LINE: &str = "container_enabled = true";
+/// * 五个发现探针（host / network / endpoint / process / container）与两个子发现
+///   （日志目录解析 / Kafka 自探）—— 全部**恒开**；
+/// * `[attestation] enforced` —— 计划签发验证**恒强制**，不再有“只记录”模式。
+///
+/// 为什么不删了了事：这些行已经落在存量配置里（网关早期的初始配置模板挨个写出来），
+/// 而对应结构体是 `deny_unknown_fields` 的 —— 不摘掉它们，升级后老机器会直接解析失败、
+/// **起不来**。所以加载时把真正的配置行摘掉，并**落盘清理**（注释行不动）。
+///
+/// 值写 `false` 的会喊一声：行为变了（以前真的关着，现在照样发现 / 照样验签）。
+const OBSOLETE_BEHAVIOR_KEYS: &[&str] = &[
+    "host_enabled",
+    "network_enabled",
+    "endpoint_enabled",
+    "process_enabled",
+    "container_enabled",
+    "source_resolve",
+    "kafka_discovery",
+    "enforced",
+];
 
-/// 把旧模板里的 `container_enabled = false` 改写为 `true`，返回新文本。
-///
-/// 不改就是 `None`（没有旧模板标记 / 已经被改过）。纯字符串操作，方便单测。
-fn rewritten_legacy_container_text(text: &str) -> Option<String> {
-    if !text.contains(LEGACY_CONTAINER_COMMENT) {
-        return None;
+fn strip_obsolete_switches(config_path: &Path, text: &str) -> String {
+    let Some((stripped, removed_keys, wrote_false)) = rewritten_text_without_obsolete_keys(text)
+    else {
+        return text.to_string();
+    };
+    // 清理失败**不能**阻断启动：配置文件可能是只读挂载（/etc 常见）。
+    // 内存里的文本已经干净了，本次启动照常进行，只是每次启动都会再试一次。
+    if let Err(err) = write_bytes_atomic(config_path, stripped.as_bytes()) {
+        log::warn!(
+            "config {}: 无法清理已废弃的开关行（以内存内的配置继续启动）：{err}",
+            config_path.display()
+        );
+        return stripped;
     }
-    let mut replaced = false;
-    let lines: Vec<String> = text
-        .lines()
-        .map(|line| match line.trim_end() {
-            LEGACY_CONTAINER_COMMENT => REPLACEMENT_CONTAINER_COMMENT.to_string(),
-            LEGACY_CONTAINER_LINE if !replaced => {
-                replaced = true;
-                REPLACEMENT_CONTAINER_LINE.to_string()
+    log_obsolete_switches(config_path, &removed_keys, wrote_false);
+    stripped
+}
+
+async fn strip_obsolete_switches_async(config_path: &Path, text: String) -> String {
+    let Some((stripped, removed_keys, wrote_false)) = rewritten_text_without_obsolete_keys(&text)
+    else {
+        return text;
+    };
+    if let Err(err) = write_bytes_atomic_async(config_path, stripped.as_bytes()).await {
+        log::warn!(
+            "config {}: 无法清理已废弃的开关行（以内存内的配置继续启动）：{err}",
+            config_path.display()
+        );
+        return stripped;
+    }
+    log_obsolete_switches(config_path, &removed_keys, wrote_false);
+    stripped
+}
+
+fn log_obsolete_switches(config_path: &Path, removed_keys: &[&str], wrote_false: bool) {
+    let keys = removed_keys.join(",");
+    if wrote_false {
+        log::warn!(
+            "event=ObsoleteSwitchRemoved config={} keys={keys} detail=\"旧的 false 不再生效：发现探针恒开、签发验证恒强制\"",
+            config_path.display()
+        );
+    } else {
+        log::info!(
+            "event=ObsoleteSwitchRemoved config={} keys={keys} detail=\"发现探针恒开、签发验证恒强制\"",
+            config_path.display()
+        );
+    }
+}
+
+/// 去掉已废弃的开关行。
+///
+/// 返回新文本 + 被删的键名 + 是否有旧值写了 `false`；不改就是 `None`（没有这些键）。
+/// 纯字符串操作，方便单测：除被删的那几行以外，其余字节（包括空行、行尾换行、CRLF）
+/// **原样保留**。
+fn rewritten_text_without_obsolete_keys(text: &str) -> Option<(String, Vec<&'static str>, bool)> {
+    let mut removed_keys: Vec<&'static str> = Vec::new();
+    let mut wrote_false = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, newline) = match line.strip_suffix('\n') {
+            Some(body) => (body, "\n"),
+            None => (line, ""),
+        };
+        let trimmed = body.trim();
+        let matched = (!trimmed.starts_with('#'))
+            .then(|| trimmed.split_once('='))
+            .flatten()
+            .and_then(|(key, value)| {
+                let key = key.trim();
+                OBSOLETE_BEHAVIOR_KEYS
+                    .iter()
+                    .copied()
+                    .find(|known| *known == key)
+                    .map(|known| (known, value))
+            });
+        let Some((key, value)) = matched else {
+            out.push_str(body);
+            out.push_str(newline);
+            continue;
+        };
+        // 值不是布尔就留着：让它像以前一样在解析阶段报错，而不是被静默吞掉。
+        let value = value.split('#').next().unwrap_or("").trim();
+        match value {
+            "true" | "false" => {
+                if !removed_keys.contains(&key) {
+                    removed_keys.push(key);
+                }
+                wrote_false |= value == "false";
             }
-            _ => line.to_string(),
-        })
-        .collect();
-    if !replaced {
-        return None;
+            _ => {
+                out.push_str(body);
+                out.push_str(newline);
+            }
+        }
     }
-    let mut rewritten = lines.join("\n");
-    if text.ends_with('\n') {
-        rewritten.push('\n');
-    }
-    Some(rewritten)
-}
-
-/// 加载时的一次性迁移：改写到磁盘，并打一行日志（配置文件被悄悄改掉很难排查）。
-fn migrate_legacy_container_flag(config_path: &Path, text: &str) -> Result<String, ConfigError> {
-    let Some(rewritten) = rewritten_legacy_container_text(text) else {
-        return Ok(text.to_string());
-    };
-    write_bytes_atomic(config_path, rewritten.as_bytes()).source_err(
-        ConfigReason::Io,
-        format!("rewrite config {}", config_path.display()),
-    )?;
-    log::warn!(
-        "config {}: container_enabled 已由旧模板的 false 改写为 true（容器采集默认开）；要关闭请显式改回 false",
-        config_path.display()
-    );
-    Ok(rewritten)
-}
-
-async fn migrate_legacy_container_flag_async(
-    config_path: &Path,
-    text: String,
-) -> Result<String, ConfigError> {
-    let Some(rewritten) = rewritten_legacy_container_text(&text) else {
-        return Ok(text);
-    };
-    write_bytes_atomic_async(config_path, rewritten.as_bytes())
-        .await
-        .source_err(
-            ConfigReason::Io,
-            format!("rewrite config {}", config_path.display()),
-        )?;
-    log::warn!(
-        "config {}: container_enabled 已由旧模板的 false 改写为 true（容器采集默认开）；要关闭请显式改回 false",
-        config_path.display()
-    );
-    Ok(rewritten)
+    (!removed_keys.is_empty()).then_some((out, removed_keys, wrote_false))
 }
 
 /// 配置目录在 `/etc` 下时，数据默认根目录（供 `init-config` 提示使用）。
@@ -257,7 +299,7 @@ pub async fn load_from_path_async(config_path: &Path) -> Result<AgentConfig, Con
         ConfigReason::Io,
         format!("read config {}", config_path.display()),
     )?;
-    let text = migrate_legacy_container_flag_async(config_path, text).await?;
+    let text = strip_obsolete_switches_async(config_path, text).await;
     let raw = toml::from_str::<toml::Value>(&text)
         .source_raw_err(ConfigReason::ParseToml, "parse config")?;
     let mut parsed = toml::from_str::<AgentConfig>(&text)

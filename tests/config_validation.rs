@@ -122,7 +122,8 @@ fn config_with_more_than_one_running_action_is_rejected() {
 }
 
 #[test]
-fn config_with_all_discovery_probes_disabled_is_rejected() {
+fn config_with_only_snapshot_knobs_in_discovery_is_valid() {
+    // 发现探针恒开，没有「全关」这种配置了：`[discovery]` 里只剩上送旋钮。
     let mut fixture = AgentConfig::new(
         AgentSection {
             agent_id: Some("agent-001".to_string()),
@@ -154,19 +155,11 @@ fn config_with_all_discovery_probes_disabled_is_rejected() {
         },
     );
     fixture.discovery = DiscoverySection {
-        host_enabled: false,
-        network_enabled: false,
-        endpoint_enabled: false,
-        process_enabled: false,
-        container_enabled: false,
         snapshot_uplink_enabled: false,
         snapshot_uplink_interval_seconds: 300,
-        source_resolve: false,
-        kafka_discovery: false,
     };
 
-    let err = validate_config(&fixture).expect_err("config should be rejected");
-    assert_eq!(err.code, "missing_discovery_probe");
+    validate_config(&fixture).expect("只有上送旋钮的 [discovery] 是合法配置");
 }
 
 #[test]

@@ -73,8 +73,8 @@ verify_digest(&bytes, &request.package_sha256)?;
 | 读取时机 | **每次 review 重新扫描**（与现有「公钥每次 review 重读」一致）；不缓存、不重启 |
 | 文件上限 | 单文件 8 KiB（与现有公钥读取上限一致） |
 | 权限 | 目录 root 拥有，文件 `0644`（公钥是公开信息）；不允 other-write |
-| 空目录 + `enforced = true` | **仍然 fail-closed**：R2/R3 全拒（`unknown_signing_key`），与「空 `trusted_keys`」同语义 |
-| 无 `[attestation]` 段但目录有文件 | 采用这些锚，`enforced` 取默认 `false`（**advisory**：验但不拦） |
+| 空目录 + 无 `trusted_keys` | **fail-closed**：R2/R3 全拒（`unknown_signing_key`），doctor 会报 `attestation.anchors` |
+| 无 `[attestation]` 段但目录有文件 | 采用这些锚，正常验签（验签**恒强制**，没有 advisory 模式） |
 
 **为什么值得改**：现在增删 `trusted_keys` 条目要**重启**，这是 40 台上最大的操作负担；
 目录化之后「放一个文件 = 钉一把钥匙」，不重启、天然支持新旧并存，且 `ls` 就是「这台机器信谁」。
@@ -99,8 +99,8 @@ verify_digest(&bytes, &request.package_sha256)?;
 | **存量 40 台（首次铺）** | **升级命令搭车** | 否（目录默认路径已可用） |
 | 日常轮换 / 补漏 / 掉队机器 | 目录 + 同步（`anchor_sync` 命令或现有 CM） | 否 |
 
-> 注意：只有「翻 `enforced = true`」这一步必须改 TOML 并重启 —— 它是本地策略开关，
-> **刻意不交给控制面**（§5.2）。
+> 注意：**不再有「翻 `enforced`」这一步**（2026-12 起验签恒强制，`enforced` 已从契约里删除）。
+> 灰度改为「先不派 R2 计划 / 只打金丝雀站点」，锚到位后行为自然正确。
 
 ### 4.1 升级搭车（首次铺 40 台的主通道）
 
@@ -130,7 +130,7 @@ verify_digest(&bytes, &request.package_sha256)?;
 
 1. **锚失败不阻断升级**。写失败记进结果 `detail`（`anchors: [{key_id, status, reason}]`），
    升级本身照常完成。否则一次锚写失败会让整台机器的 agentd 回滚，代价完全不成比例。
-2. **升级不带 `enforced`**。它决定「拦不拦」，是本机安全阀，必须人工/CM 决定。
+2. **升级不涉及验签开关**。`enforced` 已废弃：锚到位后验签恒生效，不用改 TOML。
 3. **`key_id` 严格校验**（`[A-Za-z0-9._-]{1,64}`），落盘前 `canonicalize` 断言仍在锚目录内。
 4. **原子写**：临时名 + `rename`；`0644`。
 5. **幂等 + 轮换可辨**：同 `key_id` 同内容 → `skipped`；同 `key_id` 不同内容 → 覆盖并标 `rotated`。
@@ -183,11 +183,18 @@ agentd：校验形状 → 算指纹 → 与 `expect_fingerprint` 比对 → 原�
 
 所以分工是：**首次铺走升级搭车；之后走目录 + 同步（§4.3）或已有 CM**。
 
-### 5.2 `enforced` 为什么不能远程翻
+### 5.2 `enforced` 已删除（2026-12 决策变更）
 
-`enforced = true` 是「拦不拦」的开关，也是出事时的第一处置动作（`plan-attestation.md` §6）。
-让它可被远程改，等于把安全阀的钥匙放在被 guard 的那一侧。它的变更路径只有：
-本地编辑 + 重启，或运维 CM。
+曾经的结论是「`enforced` 是本机安全阀，必须人工翻」。实际现场推翻了它：
+
+- 开关默认 `false` 时，验签失败只记录 —— 这就是**静默降级**，锚没铺对也看不出来；
+- 上万台机器不可能逐个改 `agentd.toml` 去翻它；
+- 而“开一个能关掉授权的开关”本身就是风险面。
+
+所以现在：**验签恒强制**，`[attestation] enforced` 从契约里删除（存量配置加载时摘行并清理）。
+灰度改为「先不派 R2 计划」或「只打金丝雀站点」，不是关验证。
+“一把锚都没有”从「配置错误」变为「运行时状态」：由 doctor 的 `attestation.anchors`
+和计划被拒时的 `unknown_signing_key`（列出本机可信 key_id）报出来。
 
 ## 6. 明确不做：运行时向网关拉取公钥
 
@@ -207,8 +214,8 @@ agentd：校验形状 → 算指纹 → 与 `expect_fingerprint` 比对 → 原�
 
 ## 7. 边界
 
-- **本机 root**：可以改锚目录、改 `enforced`、绕过 agentd 直接删文件。本机制不防本地 root
-  （与 `plan-attestation.md` §8.1 一致）。
+- **本机 root**：可以改锚目录、绕过 agentd 直接删文件。本机制不防本地 root
+  （与 `plan-attestation.md` §8.1 一致）；验签强制也无法被本地开关关掉。
 - **网关被控（当前阶段）**：网关能推 root 升级包（§2.1），所以它本来就能做任何事。
   pin 的现实收益是拆开「能塞命令 ≠ 能签发」，以及为 §8 的迁移留路。
 - **签发方归属（§7 的终局）**：锚钉的永远是「**站点签署钥匙**」的公钥。这把钥匙最终应该落在
@@ -222,11 +229,11 @@ agentd：校验形状 → 算指纹 → 与 `expect_fingerprint` 比对 → 原�
 
 ```
 ① agentd：锚目录化（§3）+ 升级器支持 anchors（§4.1）→ 发版
-② 用 rollout 滚 40 台：锚搭车落地，enforced 保持 false（advisory）
-③ 网关登记审批公钥 + 打开外部签发（若是旧的自签形态：配 [plan_signing]）
+② 用 rollout 滚 40 台：锚搭车落地（验签已恒强制，无需翻开关）
+③ 网关登记审批公钥 + 打开外部签发（若是旧的自签形态：配 [plan_signing] 并把其公钥
+   也登记为审批公钥，否则 agentd 不认这把钥匙）
 ④ 金丝雀验一条 R2 → 结果 detail 看「attestation 已验签」
-⑤ 分环把 enforced 改成 true（本地/CM，写一行 + 重启）
-⑥ 之后轮换只放文件，不发版、不重启
+⑤ 之后轮换只放文件，不发版、不重启
 ```
 
 ### 8.1 版本闸（先查再铺）

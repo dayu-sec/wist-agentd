@@ -43,7 +43,7 @@ const MAX_FACTS: usize = 64;
 /// - host：`port-3306`
 /// - k8s：`pod-<namespace>-<pod>`
 /// - docker / compose：`container-<name>`
-/// - 容器身份拿不到：`addr-<ip>-<port>`
+/// - 容器名拿不到：`container-<id>`（降级；容器重建换 ID，要重新投放）
 ///
 /// 为什么容器不能用端口：一个节点上多个 pod 都是 3306，用端口会互相覆盖凭据；
 /// 而名字（pod / 容器名）是运维**在投放凭据之前就能知道**的东西。

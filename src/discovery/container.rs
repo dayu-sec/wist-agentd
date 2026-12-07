@@ -617,6 +617,19 @@ fn docker_ports_from_bindings(
 /// （拿不到就留空，不拿容器名猜）。
 const DOCKER_CONTAINERS_ROOT: &str = "/var/lib/docker/containers";
 
+/// 按容器 ID 直接读 Docker 元数据里的名字。
+///
+/// 给「容器探针没开 / 没覆盖到」的调用方用：名字是凭据身份的稳定口径，不能因为一个
+/// 可选探针被关掉就退化（现场就是这么变成「审批用容器 ID、自探用地址」的）。
+/// k8s / containerd 不走这条（没有 docker 目录），由调用方用 annotations 兜。
+pub(crate) fn docker_container_name(container_id: &str) -> Option<String> {
+    let container_id = container_id.trim();
+    if container_id.is_empty() {
+        return None;
+    }
+    docker_container_metadata_in(Path::new(DOCKER_CONTAINERS_ROOT), container_id).name
+}
+
 /// 从 `<data-root>/containers/<id>/config.v2.json` 的 `Config.Image` 取镜像引用。
 ///
 /// 单独抽成“根目录可传”的形态，是为了能单测解析与缺失/损坏文件的行为 —— 否则这段

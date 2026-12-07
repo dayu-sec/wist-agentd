@@ -44,8 +44,41 @@ static LAST_CPU_RATIO: Mutex<Option<f64>> = Mutex::new(None);
 static ADMIN_LATENCY_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// 已生效的发现策略版本；`i64::MIN` 表示还没收到过策略。
 static POLICY_VERSION: AtomicI64 = AtomicI64::new(i64::MIN);
-/// 指标上送失败累计（每批 +1）。
-static UPLINK_FAILURES: AtomicU64 = AtomicU64::new(0);
+/// 指标上送失败计数（每轮**中断** +1，不是每个失败批次 +1）。
+///
+/// 一次网关 / 数据面重启会让我们每 15s 重试一次，而那些重试**是同一个故障**。
+/// 按批次计数会把一次中断放大成十几条（页面「近 1 小时失败 N 次」因此虚高），
+/// 所以只在一轮中断的**第一次**失败时计数，成功上送后再开启下一轮。
+static UPLINK_FAILURES: Mutex<UplinkFailures> = Mutex::new(UplinkFailures {
+    total: 0,
+    outage_open: false,
+});
+
+/// 失败计数的状态机：同一轮中断只计一次。
+///
+/// 单拿一个结构体（而不是两个原子）是因为两个字段必须一起变（“计数 +1”与“开启一轮”
+/// 本来就是一个动作），拆开就会出现“已计数但没开轮”的中间态。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct UplinkFailures {
+    total: u64,
+    outage_open: bool,
+}
+
+impl UplinkFailures {
+    /// 记一次失败；返回是否新开启一轮中断。
+    fn failure(&mut self) -> bool {
+        if self.outage_open {
+            return false;
+        }
+        self.outage_open = true;
+        self.total += 1;
+        true
+    }
+
+    fn success(&mut self) {
+        self.outage_open = false;
+    }
+}
 
 /// 一次自观测读数；`None` 字段表示本批次拿不到可信值（不发该序列）。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -68,9 +101,21 @@ pub(crate) fn record_policy_version(version: i64) {
     POLICY_VERSION.store(version, Ordering::Relaxed);
 }
 
-/// 记录一次指标上送失败（每批一次）。
-pub(crate) fn record_uplink_failure() {
-    UPLINK_FAILURES.fetch_add(1, Ordering::Relaxed);
+/// 记录一次指标上送失败。**同一轮中断只计一次**；返回值表示这是否是新的一轮
+/// （调用方据此决定打 WARN 还是 DEBUG —— 一次中断不该刷十几条 WARN）。
+pub(crate) fn record_uplink_failure() -> bool {
+    UPLINK_FAILURES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .failure()
+}
+
+/// 一次成功上送：关闭当前中断轮次，下次失败重新计数。
+pub(crate) fn record_uplink_success() {
+    UPLINK_FAILURES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .success();
 }
 
 /// 读出当前自观测值；CPU 占用率用与上次调用之间的差分计算。
@@ -81,7 +126,10 @@ pub(crate) fn snapshot() -> SelfObservation {
         memory_bytes: current_memory_bytes(),
         admin_latency_seconds: admin_latency_seconds(),
         discovery_policy_version: discovery_policy_version(),
-        uplink_metrics_failed_total: UPLINK_FAILURES.load(Ordering::Relaxed),
+        uplink_metrics_failed_total: UPLINK_FAILURES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .total,
     }
 }
 
@@ -366,14 +414,91 @@ mod tests {
     }
 
     #[test]
-    fn failure_counter_only_moves_forward() {
-        let before = snapshot().uplink_metrics_failed_total;
-        record_uplink_failure();
-        record_uplink_failure();
-        let after = snapshot().uplink_metrics_failed_total;
-        assert!(
-            after >= before + 2,
-            "counter must accumulate: {before} -> {after}"
+    fn one_outage_counted_once_no_matter_how_many_retries() {
+        let mut failures = UplinkFailures::default();
+        // 一次 2 分钟的重启：15s 一次退避重试 ≈ 8 次失败，只应记 1。
+        assert!(failures.failure(), "首条失败 = 新的一轮中断");
+        for _ in 0..7 {
+            assert!(!failures.failure(), "同一轮里的重试不计数");
+        }
+        assert_eq!(failures.total, 1);
+    }
+
+    #[test]
+    fn recovery_reopens_the_counter() {
+        let mut failures = UplinkFailures::default();
+        failures.failure();
+        failures.success();
+        assert!(failures.failure(), "恢复后再断 = 新的一轮");
+        assert_eq!(failures.total, 2);
+    }
+
+    /// 交替的失败 / 恢复：每一段失败各算一轮，连续失败不重复算。
+    #[test]
+    fn alternating_failures_and_successes_count_each_outage() {
+        let mut failures = UplinkFailures::default();
+        // F F S F S S F F → 3 轮。
+        let seq = [true, true, false, true, false, false, true, true];
+        let opened: Vec<bool> = seq
+            .into_iter()
+            .map(|failed| {
+                if failed {
+                    failures.failure()
+                } else {
+                    failures.success();
+                    false
+                }
+            })
+            .collect();
+        assert_eq!(
+            opened,
+            vec![true, false, false, true, false, false, true, false]
         );
+        assert_eq!(failures.total, 3);
+    }
+
+    /// 计数器只增不减：一轮接一轮。
+    #[test]
+    fn the_counter_never_goes_backwards() {
+        let mut failures = UplinkFailures::default();
+        let mut last = 0;
+        for round in 0..5 {
+            failures.failure();
+            failures.success();
+            assert!(failures.total >= last, "第 {round} 轮计数回退了");
+            last = failures.total;
+        }
+        assert_eq!(failures.total, 5);
+    }
+
+    /// 全局入口（`record_*` + `snapshot`）也要过一遍：纯结构体测不到锁与转换。
+    ///
+    /// 用一把测试锁串行化，避开与其它用例并行抢同一份全局状态。
+    #[test]
+    fn global_counter_round_trips_through_the_public_entry_points() {
+        static GLOBAL_COUNTER_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = GLOBAL_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
+        record_uplink_success(); // 从干净的一轮开始
+        let before = snapshot().uplink_metrics_failed_total;
+
+        assert!(record_uplink_failure(), "首条失败 = 新的一轮");
+        assert!(!record_uplink_failure(), "同轮重试不重复计");
+        assert_eq!(snapshot().uplink_metrics_failed_total, before + 1);
+
+        record_uplink_success();
+        assert!(record_uplink_failure(), "恢复后再断 = 新的一轮");
+        assert_eq!(snapshot().uplink_metrics_failed_total, before + 2);
+
+        record_uplink_success();
+    }
+
+    #[test]
+    fn success_without_a_failure_is_a_no_op() {
+        let mut failures = UplinkFailures::default();
+        failures.success();
+        assert_eq!(failures, UplinkFailures::default());
     }
 }

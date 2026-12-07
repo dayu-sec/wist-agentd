@@ -25,8 +25,7 @@
 //! 5. `wist-probe` 已存在时默认**拒绝**（不静默接管同名账号）；只有计划显式带
 //!    `rotate_existing`（网关在该实例此前签发过开通计划时才会置）才轮换密码；
 //! 6. 两个 op 都是 R1 / R2，`db.provision.apply` 走既有审批（attestation）链路；
-//!    agentd 对 `db.provision.apply` 还**强制要求**可信签发证明（不受 `[attestation]
-//!    enforced` 开关影响）。
+//!    agentd 对 `db.provision.apply` 还**强制要求**可信签发证明（验签已全局强制，没有开关）。
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -233,7 +232,7 @@ fn select_target(
                 return Err(OpError::new(
                     codes::UNSUPPORTED_TARGET,
                     format!(
-                        "{credential_key} 不是本机 docker 容器身份（k8s pod / addr- 形态暂不支持本机开通）"
+                        "{credential_key} 不是本机 docker 容器身份（k8s pod / 宿主端口形态暂不支持本机开通）"
                     ),
                 ));
             };
@@ -898,8 +897,8 @@ mod tests {
     }
 
     #[test]
-    fn pod_and_addr_keys_are_not_silently_mapped_to_docker() {
-        for key in ["pod-prod-pg-0", "addr-172-18-0-2-5432"] {
+    fn pod_and_non_container_keys_are_not_silently_mapped_to_docker() {
+        for key in ["pod-prod-pg-0", "port-5432"] {
             let err = select_target(Engine::Postgres, key, vec![container_entry(key, 5432)])
                 .expect_err("must reject");
             assert_eq!(err.code, codes::UNSUPPORTED_TARGET);

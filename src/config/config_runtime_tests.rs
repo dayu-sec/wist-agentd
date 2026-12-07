@@ -4,8 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::support::{apply_path_defaults, default_paths_for, is_system_config_dir};
 use super::{
-    default_config_template, ensure_default_config, load_from_path, load_or_init,
-    resolve_config_path,
+    ConfigReason, default_config_template, ensure_default_config, load_from_path, load_or_init,
+    resolve_config_path, rewritten_text_without_obsolete_keys,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -80,7 +80,20 @@ fn default_config_template_does_not_teach_local_file_inputs() {
     assert!(template.contains("[telemetry.logs]"));
     assert!(template.contains("[telemetry.logs.output]"));
     assert!(template.contains("[discovery]"));
-    assert!(template.contains("process_enabled = true"));
+    assert!(template.contains("snapshot_uplink_enabled = true"));
+    // 发现探针恒开：模板里**不再**出现任何开关（写了也会在加载时被摘掉）。
+    for key in [
+        "host_enabled",
+        "network_enabled",
+        "endpoint_enabled",
+        "process_enabled",
+        "container_enabled",
+        "source_resolve",
+        "kafka_discovery",
+        "enforced",
+    ] {
+        assert!(!template.contains(key), "模板不应再写已废弃的开关：{key}");
+    }
     // 采集面由网关派活下发，模板不再教人手工配源（0.18.5 起 `file_inputs` 已废弃）：
     // 模板里再留示例，等于把人往“逐台手配”的错路上引。
     assert!(
@@ -311,14 +324,9 @@ path = "log/out.ndjson"
     assert_eq!(config.execution.cancel_grace_ms, 5_000);
     assert!(config.agent.instance_name.is_none());
     assert_eq!(config.telemetry.logs.output.kind, "file");
-    assert!(config.discovery.host_enabled);
-    assert!(config.discovery.network_enabled);
-    assert!(config.discovery.endpoint_enabled);
-    assert!(config.discovery.process_enabled);
-    assert!(
-        config.discovery.container_enabled,
-        "容器采集默认开；要关必须显式写 false"
-    );
+    // 发现探针恒开，没有开关可断言：只剩上送旋钮的默认值。
+    assert!(config.discovery.snapshot_uplink_enabled);
+    assert_eq!(config.discovery.snapshot_uplink_interval_seconds, 3600);
 }
 
 #[test]
@@ -414,8 +422,10 @@ state_dir = "custom-state"
 }
 
 #[test]
-fn load_from_path_accepts_explicit_high_cardinality_discovery() {
-    let root = temp_dir("explicit-discovery");
+fn a_legacy_discovery_section_with_every_switch_still_loads() {
+    // 现场存量配置的形状：五个探针 + 两个子发现全写出来（且可能有 false）。
+    // 现在它们恒开：必须能加载，并且落盘清理后仍然是一份合法配置。
+    let root = temp_dir("legacy-discovery-section");
     let config_path = root.join("agentd.toml");
     fs::write(
         &config_path,
@@ -426,8 +436,10 @@ schema_version = "v1"
 host_enabled = true
 network_enabled = true
 endpoint_enabled = true
-process_enabled = true
-container_enabled = true
+process_enabled = false
+container_enabled = false
+source_resolve = true
+kafka_discovery = true
 
 [telemetry.logs]
 spool_dir = "state/spool/logs"
@@ -439,16 +451,14 @@ path = "log/out.ndjson"
     .expect("write config");
 
     let config = load_from_path(&config_path).expect("load config");
-
-    assert!(config.discovery.host_enabled);
-    assert!(config.discovery.network_enabled);
-    assert!(config.discovery.endpoint_enabled);
-    assert!(config.discovery.process_enabled);
-    assert!(config.discovery.container_enabled);
+    assert!(config.discovery.snapshot_uplink_enabled);
+    assert_eq!(config.telemetry.logs.output.kind, "file");
 }
 
 #[test]
-fn load_from_path_rejects_all_discovery_probes_disabled() {
+fn load_from_path_strips_switches_from_an_all_disabled_legacy_discovery_section() {
+    // 老配置里「把所有探针都关掉」曾经是直接报错（missing_discovery_probe）。
+    // 现在这些开关恒开：加载器摘掉它们后，这就是一份普通合法配置。
     let root = temp_dir("no-discovery-probes");
     let config_path = root.join("agentd.toml");
     fs::write(
@@ -461,13 +471,14 @@ host_enabled = false
 network_enabled = false
 endpoint_enabled = false
 process_enabled = false
-container_enabled = false
 "#,
     )
     .expect("write config");
 
-    let err = load_from_path(&config_path).expect_err("missing discovery probe");
-    assert!(err.to_string().contains("missing_discovery_probe"));
+    let config = load_from_path(&config_path).expect("obsolete switches must not block startup");
+    assert!(config.discovery.snapshot_uplink_enabled);
+    let cleaned = fs::read_to_string(&config_path).expect("read config");
+    assert!(!cleaned.contains("host_enabled"), "{cleaned}");
 }
 
 #[test]
@@ -620,62 +631,186 @@ file_inputs_file = "tasks/missing.toml"
     );
 }
 
-// ── 旧模板的 container_enabled 一次性迁移 ──────────────────
+#[test]
+fn stripping_a_config_without_obsolete_keys_is_a_no_op() {
+    assert!(
+        rewritten_text_without_obsolete_keys("schema_version = \"v1\"\n").is_none(),
+        "没有废弃键时不应改写文件"
+    );
+}
 
-fn legacy_template_config(root: &Path) -> PathBuf {
+/// 纯函数：删行以外**逐字节**保留（含 CRLF、空行、段头）。
+#[test]
+fn stripping_keeps_everything_else_byte_for_byte() {
+    let text = "schema_version = \"v1\"\r\n\r\n[discovery]\r\nprocess_enabled = false\r\nsnapshot_uplink_interval_seconds = 300\r\n\r\n[attestation]\r\nenforced = false\r\ntrusted_keys = []\r\n";
+    let (stripped, removed, wrote_false) =
+        rewritten_text_without_obsolete_keys(text).expect("strip");
+    assert_eq!(removed, vec!["process_enabled", "enforced"]);
+    assert!(wrote_false, "两个旧值都是 false");
+    assert_eq!(
+        stripped,
+        "schema_version = \"v1\"\r\n\r\n[discovery]\r\nsnapshot_uplink_interval_seconds = 300\r\n\r\n[attestation]\r\ntrusted_keys = []\r\n"
+    );
+}
+
+/// 值不是布尔就不摘：让它像以前一样在解析阶段报错，不静默吞掉坏配置。
+#[test]
+fn a_non_boolean_enforced_value_still_fails_loudly() {
+    let root = temp_dir("non-bool-enforced");
     let path = root.join("agentd.toml");
-    let text = r#"schema_version = "v1"
+    fs::write(
+        &path,
+        "schema_version = \"v1\"\n\n[attestation]\nenforced = 1\n",
+    )
+    .expect("write config");
+
+    let err = load_from_path(&path).expect_err("non-boolean switch must not be swallowed");
+    assert_eq!(err.reason(), &ConfigReason::ParseToml);
+    assert!(
+        fs::read_to_string(&path)
+            .expect("read config")
+            .contains("enforced = 1"),
+        "非布尔值不应被摘掉"
+    );
+}
+
+/// 配置文件（或它所在目录）不可写时，清理失败**不能**阻断启动。
+#[cfg(unix)]
+#[test]
+fn an_unwritable_config_dir_does_not_block_startup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("readonly-config-dir");
+    let path = root.join("agentd.toml");
+    fs::write(
+        &path,
+        "schema_version = \"v1\"\n\n[discovery]\nprocess_enabled = false\n",
+    )
+    .expect("write config");
+
+    let mut perms = fs::metadata(&root).expect("dir metadata").permissions();
+    perms.set_mode(0o500);
+    fs::set_permissions(&root, perms.clone()).expect("make dir read-only");
+
+    let result = load_from_path(&path);
+
+    // 先恢复目录权限，再断言/清理（失败时 yaml 也要能删掉临时目录）。
+    perms.set_mode(0o700);
+    fs::set_permissions(&root, perms).expect("restore dir perms");
+
+    let config = result.expect("只读配置目录不能阻断启动");
+    assert!(config.discovery.snapshot_uplink_enabled);
+    // 清理失败时文件保持原样（下次启动再试）—— 不要求一定被摘掉。
+    let text = fs::read_to_string(&path).expect("read config");
+    assert!(text.contains("schema_version"));
+}
+#[test]
+fn every_example_config_parses_with_the_current_schema() {
+    // 示例配置也是契约的一部分：删字段时最容易漏掉它们（`examples/e2e-agentd.toml`
+    // 就曾带着已删除的 `[attestation] enforced`）。这里按结构体解一遍，不加环境解析。
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut parsed = 0usize;
+    for entry in fs::read_dir(&dir).expect("read examples dir") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).expect("read example");
+        toml::from_str::<crate::config::agent_config::AgentConfig>(&text)
+            .unwrap_or_else(|err| panic!("{} 与当前配置契约不一致：{err}", path.display()));
+        parsed += 1;
+    }
+    assert!(parsed > 0, "examples/ 下应该至少有一份 TOML 样例");
+}
+
+// ── 已废弃的行为开关：五个探针 + 两个子发现 + 签发强制 ──
+//
+// 存量配置里还带着这些行（网关早期初始模板挨个写出来，其中 container_enabled / source_resolve /
+// kafka_discovery / enforced 还可能是 false）。结构体是 `deny_unknown_fields` 的 ——
+// 不摘掉它们，升级后老机器会直接解析失败、起不来。所以加载时摘行并清理落盘；
+// 清理失败（只读挂载）也不能阻断启动。
+
+#[test]
+fn obsolete_discovery_switches_are_removed_and_the_file_cleaned_up() {
+    let root = temp_dir("obsolete-discovery-switches");
+    let path = root.join("agentd.toml");
+    fs::write(
+        &path,
+        r#"schema_version = "v1"
 
 [discovery]
-# 默认保留 host + network + endpoint + process discovery，便于本地 metrics / action target 建模。
-# container 属于更高基数发现，只有启用对应场景时再显式打开。
 host_enabled = true
 network_enabled = true
 endpoint_enabled = true
-process_enabled = true
+process_enabled = false
 container_enabled = false
-"#;
-    fs::write(&path, text).expect("write config");
-    path
-}
+source_resolve = false
+kafka_discovery = false
+snapshot_uplink_enabled = true
+snapshot_uplink_interval_seconds = 300
 
-#[test]
-fn a_legacy_template_config_gets_containers_enabled_on_load() {
-    // 旧版本生成的配置把 container_enabled 写死成 false；只改 serde 默认值对它不生效，
-    // 所以加载时要做一次改写 —— 这是「升级自动打开」的实际落点。
-    let root = temp_dir("legacy-container-migrate");
-    let path = legacy_template_config(&root);
+[attestation]
+enforced = false
+"#,
+    )
+    .expect("write config");
 
     let config = load_from_path(&path).expect("load config");
-    assert!(config.discovery.container_enabled);
+    // 行为：探针恒开、验签恒强制，不再有字段可读；保留的旋钮仍在。
+    assert!(config.discovery.snapshot_uplink_enabled);
+    assert_eq!(config.discovery.snapshot_uplink_interval_seconds, 300);
 
-    // 文件要真的被改写：否则每次启动都会重复迁移，管理员也看不到实际生效的配置。
-    let rewritten = fs::read_to_string(&path).expect("read config");
-    assert!(rewritten.contains("container_enabled = true"));
-    assert!(!rewritten.contains("container_enabled = false"));
-    assert!(!rewritten.contains("只有启用对应场景时再显式打开"));
+    let cleaned = fs::read_to_string(&path).expect("read config");
+    for key in [
+        "host_enabled",
+        "network_enabled",
+        "endpoint_enabled",
+        "process_enabled",
+        "container_enabled",
+        "source_resolve",
+        "kafka_discovery",
+        "enforced",
+    ] {
+        assert!(!cleaned.contains(key), "{key} 应被摘掉：{cleaned}");
+    }
+    // 保留的旋钮不动，段头也不删（它还是有效的配置段）。
+    assert!(cleaned.contains("[discovery]"));
+    assert!(cleaned.contains("snapshot_uplink_enabled = true"));
+    assert!(cleaned.contains("snapshot_uplink_interval_seconds = 300"));
 
-    // 再加载一次不应该再改（幂等）。
-    let again = load_from_path(&path).expect("reload config");
-    assert!(again.discovery.container_enabled);
-    assert_eq!(fs::read_to_string(&path).expect("read config"), rewritten);
+    // 幂等：再加载一次不应该再改文件。
+    load_from_path(&path).expect("reload config");
+    assert_eq!(fs::read_to_string(&path).expect("read config"), cleaned);
 }
 
 #[test]
-fn a_hand_written_false_is_left_alone() {
-    // 没有旧模板那行注释 = 人写的。显式关掉容器是明确的选择，迁移不能覆盖它。
-    let root = temp_dir("legacy-container-explicit");
+fn a_commented_discovery_switch_is_left_alone() {
+    // 注释里的示例不能动：那只是文档，不是配置。
+    let root = temp_dir("commented-discovery-switch");
     let path = root.join("agentd.toml");
     let text = r#"schema_version = "v1"
 
 [discovery]
-host_enabled = true
-container_enabled = false
+# process_enabled = false
+snapshot_uplink_interval_seconds = 300
 "#;
     fs::write(&path, text).expect("write config");
 
-    let config = load_from_path(&path).expect("load config");
-    assert!(!config.discovery.container_enabled);
+    load_from_path(&path).expect("load config");
+    assert_eq!(fs::read_to_string(&path).expect("read config"), text);
+}
+
+#[test]
+fn a_malformed_discovery_switch_still_fails_loudly() {
+    // 值不是布尔时不要静默吞掉：不像合法键那样被摘掉，而是像以前一样在解析阶段报错。
+    let root = temp_dir("malformed-discovery-switch");
+    let path = root.join("agentd.toml");
+    let text = "schema_version = \"v1\"\n\n[discovery]\nprocess_enabled = \"maybe\"\n";
+    fs::write(&path, text).expect("write config");
+
+    let err = load_from_path(&path).expect_err("malformed flag must not be ignored");
+    assert_eq!(err.reason(), &ConfigReason::ParseToml);
+    // 行还在：没被当成合法键摘掉（否则会变成静默忽略一个残缺配置）。
     assert_eq!(fs::read_to_string(&path).expect("read config"), text);
 }
 

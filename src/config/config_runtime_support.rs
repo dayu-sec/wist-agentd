@@ -31,23 +31,15 @@ kind = "file"
 # path = "/var/lib/wist-agentd/data/wist-records.ndjson"
 
 [discovery]
-# 默认保留 host + network + endpoint + process + container discovery。
-# container 默认开：Linux 上容器是最基本的资产层。确实不需要的部署显式写 false。
-host_enabled = true
-network_enabled = true
-endpoint_enabled = true
-process_enabled = true
-container_enabled = true
+# 发现探针（host / network / endpoint / process / container）**恒开、无开关**：
+# 发现是产品本体，不需要部署方决定「要不要发现」。
+# 这里只剩上送（egress）与周期的调优旋钮。
 # 原文发现快照（DSNAP 帧）上送：送到数据面，由中心侧资产目录（wist-atlas）消费。
 # 默认开、1 小时一帧（一台 100 资源的机器约 100 KB/帧 ≈ 2.7 MB/天）。
 # 按机器调整：资产变化快的关键主机 300~900，容器/进程密集的机器 1800~3600。
 # 低于 60s 会被夹到 60s；不需要资产清单就写 false。
 snapshot_uplink_enabled = true
 snapshot_uplink_interval_seconds = 3600
-# 本机解析服务的日志目录（PostgreSQL / MySQL / Redis / MongoDB）。
-# 解析结果作为**候选**上报网关，采不采仍由网关判定（roots + 人工覆盖优先）。
-# 只读 `/proc/<pid>/{cmdline,environ,fd}`（有上限），不遍历文件系统。
-source_resolve = true
 # 注：L3（在非标准目录下“找”日志目录）**不在本文件配**。它的搜索范围由
 # 知识库 `[[units]] search_roots` ∩ 网关 `[collection] allowed_source_roots` 决定，
 # 经控制面下发；拿不到就不搜索。改这里不会放宽它。

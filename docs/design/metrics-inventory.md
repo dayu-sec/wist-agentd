@@ -163,7 +163,7 @@ label 基数不可控）、容量由存储系统管理，不是宿主机文件�
 | `agent_cpu_cores` | gauge_i64 | 1 | — | 逻辑核数（把单核口径换算成整机占比的分母） |
 | `agent_admin_latency_seconds` | gauge_f64 | s | — | 最近一次成功的管理面交互耗时 |
 | `agent_discovery_policy_version` | gauge_i64 | 1 | — | 已生效的发现策略版本（阶标，不进趋势） |
-| `agent_uplink_metrics_failed_total` | counter_i64 | 1 | — | 指标上送失败累计（进程生命周期内） |
+| `agent_uplink_metrics_failed_total` | counter_i64 | 1 | — | 指标上送失败累计（每轮中断 +1，进程生命周期内） |
 | `agent_collect_targets` | gauge_i64 | 1 | `target_kind`,`outcome` | 每批按目标类型 × 结果的目标数（`dropped` 也记账） |
 
 `agent_*` 的 `instance` 与主机指标一致（host resource id），可直接与 `system_host_info` 关联。

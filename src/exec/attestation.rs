@@ -353,7 +353,6 @@ mod tests {
     #[test]
     fn trusted_keys_refuse_empty_and_relative_paths() {
         let section = AttestationSection {
-            enforced: true,
             trusted_keys: vec![crate::config::agent_config::AttestationKeySection {
                 key_id: " ".to_string(),
                 public_key_pem_file: "/tmp/x.pem".to_string(),
@@ -366,7 +365,6 @@ mod tests {
         );
 
         let section = AttestationSection {
-            enforced: true,
             trusted_keys: vec![crate::config::agent_config::AttestationKeySection {
                 key_id: "k1".to_string(),
                 public_key_pem_file: "relative.pem".to_string(),
@@ -394,7 +392,6 @@ mod tests {
         std::fs::write(&path, vec![b'A'; MAX_PUBLIC_KEY_PEM_BYTES as usize + 1]).expect("write");
 
         let section = AttestationSection {
-            enforced: true,
             trusted_keys: vec![crate::config::agent_config::AttestationKeySection {
                 key_id: "k1".to_string(),
                 public_key_pem_file: path.display().to_string(),
@@ -418,7 +415,6 @@ mod tests {
         std::fs::write(&path, pem).expect("write");
 
         let section = AttestationSection {
-            enforced: true,
             trusted_keys: vec![crate::config::agent_config::AttestationKeySection {
                 key_id: "k1".to_string(),
                 public_key_pem_file: path.display().to_string(),
@@ -474,7 +470,6 @@ mod tests {
         let pinned = dir.join("pinned.pem");
         std::fs::write(&pinned, ed25519_public_key_pem(&[9u8; 32])).expect("write");
         let section = AttestationSection {
-            enforced: false,
             trusted_keys: vec![crate::config::agent_config::AttestationKeySection {
                 key_id: "k1".to_string(),
                 public_key_pem_file: pinned.display().to_string(),

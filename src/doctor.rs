@@ -323,10 +323,11 @@ async fn diagnose(config_root: &Path, offline: bool) -> Report {
     checks.extend(service_checks(config_root, &config));
     checks.extend(exporter_tool_checks(&config));
     checks.push(log_source_check(&config));
-    checks.push(kafka_discovery_check(&config));
-    checks.push(mysql_discovery_check(&config));
-    checks.push(pg_discovery_check(&config));
-    checks.push(doris_discovery_check(&config));
+    checks.push(kafka_discovery_check());
+    checks.push(attestation_anchor_check(&config, config_root));
+    checks.push(mysql_discovery_check());
+    checks.push(pg_discovery_check());
+    checks.push(doris_discovery_check());
     checks.push(flows_check(&config));
 
     if offline {
@@ -935,31 +936,12 @@ fn binary_checks() -> Vec<Check> {
 ///
 /// 为什么读状态而不是自己 `stat`：需求是「缺件被记录」，而记录点就在采集路径上
 /// （`process_exporters` 跑前预检）；diagnose 只做**呈现**，不另造一份判据。
-/// 日志目录解析：开关 + **现场跑一次**（与守护进程同一个 `resolve`）。
+/// 日志目录解析：**现场跑一次**（与守护进程同一个 `resolve`）。
 ///
 /// 为什么要在诊断里现场跑：现场问的第一个问题就是「我明明配了 `-D`，为什么页面上没变」。
 /// 只靠事后翻日志要等人登录主机；这里直接把「看到了几个实例、定位到几个」摆出来 ——
 /// 而且它与守护进程走同一条解析路径，不存在「工具说找到了、进程没上报」。
 fn log_source_check(config: &AgentConfig) -> Check {
-    if !config.discovery.source_resolve {
-        return Check::warn(
-            "discovery.log_sources",
-            "日志目录解析已关闭",
-            "source_resolve = false；网关收不到任何解析出来的目录",
-        )
-        .hint(
-            "要自动定位数据库（PostgreSQL / MySQL / Redis / MongoDB）的日志目录就在 [discovery] 写 `source_resolve = true`（默认开）",
-        );
-    }
-    if !config.discovery.process_enabled {
-        return Check::warn(
-            "discovery.log_sources",
-            "解析开着，但进程发现是关的",
-            "process_enabled = false；解析靠进程证据（argv / environ），关着时必然什么也找不到",
-        )
-        .hint("把 [discovery] 的 `process_enabled` 打开，或直接依赖采集目录里的标准路径");
-    }
-
     let policy =
         crate::control::source_search_policy::load(std::path::Path::new(&config.paths.state_dir));
     let sources = crate::discovery::log_source::resolve_live(&policy);
@@ -1029,23 +1011,7 @@ fn log_source_check(config: &AgentConfig) -> Check {
 ///
 /// 与守护进程走**同一条**解析路径（[`crate::discovery::kafka_source::resolve_live`]），
 /// 所以不会出现「工具说发现了、进程没上报」。
-fn kafka_discovery_check(config: &AgentConfig) -> Check {
-    if !config.discovery.kafka_discovery {
-        return Check::ok(
-            "discovery.kafka",
-            "Kafka 自探已关闭",
-            "kafka_discovery = false；端点只来自自探，关着就采集不到",
-        );
-    }
-    if !config.discovery.process_enabled {
-        return Check::warn(
-            "discovery.kafka",
-            "自探开着，但进程发现是关的",
-            "process_enabled = false；自探靠进程证据，关着时必然什么都找不到",
-        )
-        .hint("把 [discovery] 的 `process_enabled` 打开");
-    }
-
+fn kafka_discovery_check() -> Check {
     let clusters = crate::discovery::kafka_source::resolve_live();
     if clusters.is_empty() {
         return Check::ok(
@@ -1087,21 +1053,57 @@ fn kafka_discovery_check(config: &AgentConfig) -> Check {
     )
 }
 
+/// 计划签发信任锚：强制验签下「一把锚都没有」= 所有 R2/R3 都会被拒。
+///
+/// 锚可以是配置里显式钉死的，也可以是网关登记后自动同步到
+/// `<config-dir>/attestation/keys/` 的。两边都空时，没有任何计划能被验过 ——
+/// 这种状态不报错很安静（只有计划到达时才会冒 `unknown_signing_key`），所以要在诊断里喊出来。
+fn attestation_anchor_check(config: &AgentConfig, config_root: &Path) -> Check {
+    if !config.control_plane.enabled {
+        return Check::ok(
+            "attestation.anchors",
+            "standalone 模式：没有远程计划要验",
+            "R2/R3 计划只来自控制面",
+        );
+    }
+    let dir = crate::control::attestation_keys::keys_dir(config_root);
+    match crate::exec::attestation::TrustedKeys::from_section_with_dir(
+        &config.attestation,
+        Some(&dir),
+    ) {
+        Ok(keys) if keys.is_empty() => Check::warn(
+            "attestation.anchors",
+            "没有任何信任锚：所有 R2/R3 计划都会被拒",
+            format!(
+                "`[attestation] trusted_keys` 为空，且 {} 下没有同步下来的钥匙；计划会以 unknown_signing_key 被拒",
+                dir.display()
+            ),
+        )
+        .hint(
+            "在网关登记审批公钥（/api/v1/admin/approver-keys）后 agentd 会自动落盘；或在本机 `[attestation]` 显式钉死",
+        ),
+        Ok(keys) => {
+            let ids: Vec<&str> = keys.key_ids().into_iter().collect();
+            Check::ok(
+                "attestation.anchors",
+                format!("已加载 {} 把信任锚", ids.len()),
+                ids.join(", "),
+            )
+        }
+        Err(failure) => Check::warn(
+            "attestation.anchors",
+            "信任锚读不出来：所有 R2/R3 计划都会被拒",
+            format!("{}: {}", failure.code, failure.detail),
+        ),
+    }
+}
+
 /// MySQL / TiDB 自探：本机（含 docker / pod）到底有没有实例、握手通没通，
 /// 以及**凭据该放哪个文件** —— 最后这句是运维真正需要的。
 ///
 /// 与守护进程走同一条解析路径（[`crate::discovery::mysql_source::resolve_live`]），
 /// 所以不会出现「工具说发现了、进程没采」。
-fn mysql_discovery_check(config: &AgentConfig) -> Check {
-    if !config.discovery.process_enabled {
-        return Check::warn(
-            "discovery.mysql",
-            "自探开着，但进程发现是关的",
-            "process_enabled = false；自探靠进程证据，关着时必然什么都找不到",
-        )
-        .hint("把 [discovery] 的 `process_enabled` 打开");
-    }
-
+fn mysql_discovery_check() -> Check {
     let instances = crate::discovery::mysql_source::resolve_live();
     if instances.is_empty() {
         return Check::ok(
@@ -1133,16 +1135,7 @@ fn mysql_discovery_check(config: &AgentConfig) -> Check {
 }
 
 /// PostgreSQL 自探（与 MySQL 同一套口径）。
-fn pg_discovery_check(config: &AgentConfig) -> Check {
-    if !config.discovery.process_enabled {
-        return Check::warn(
-            "discovery.postgres",
-            "自探开着，但进程发现是关的",
-            "process_enabled = false；自探靠进程证据",
-        )
-        .hint("把 [discovery] 的 `process_enabled` 打开");
-    }
-
+fn pg_discovery_check() -> Check {
     let instances = crate::discovery::pg_source::resolve_live();
     if instances.is_empty() {
         return Check::ok(
@@ -1176,16 +1169,7 @@ fn pg_discovery_check(config: &AgentConfig) -> Check {
 }
 
 /// Doris FE 自探（只有 FE 能跑 `SHOW BACKENDS`）。
-fn doris_discovery_check(config: &AgentConfig) -> Check {
-    if !config.discovery.process_enabled {
-        return Check::warn(
-            "discovery.doris",
-            "自探开着，但进程发现是关的",
-            "process_enabled = false；自探靠进程证据",
-        )
-        .hint("把 [discovery] 的 `process_enabled` 打开");
-    }
-
+fn doris_discovery_check() -> Check {
     let fes = crate::discovery::doris_source::resolve_live();
     if fes.is_empty() {
         return Check::ok(
@@ -3190,6 +3174,23 @@ mod tests {
             .expect("default config template parses")
     }
 
+    /// 生成一个结构合法的 Ed25519 SPKI PEM（内容无关紧要：这里只验解析与加载）。
+    fn spki_pem(public: &[u8; 32]) -> String {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        const PREFIX: [u8; 12] = [
+            0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        let mut der = PREFIX.to_vec();
+        der.extend_from_slice(public);
+        let encoded = STANDARD.encode(&der);
+        let mut wrapped = String::new();
+        for chunk in encoded.as_bytes().chunks(64) {
+            wrapped.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+            wrapped.push('\n');
+        }
+        format!("-----BEGIN PUBLIC KEY-----\n{wrapped}-----END PUBLIC KEY-----\n")
+    }
+
     /// 距现在 `seconds` 秒的 RFC3339 时刻（负数为过去）。
     fn rfc3339_in(seconds: i64) -> String {
         (time::OffsetDateTime::now_utc() + time::Duration::seconds(seconds))
@@ -3467,53 +3468,89 @@ mod tests {
     }
 
     #[test]
-    fn log_source_check_reports_a_disabled_switch() {
-        let mut config = template_config();
-        config.discovery.source_resolve = false;
-
-        let check = log_source_check(&config);
-        assert_eq!(check.id, "discovery.log_sources");
-        assert_eq!(check.status, Status::Warn);
+    fn kafka_discovery_check_reports_a_live_scan() {
+        // 自探恒开（没有开关）：只在现场实际扫一次，给出一个结论即可。
+        let check = kafka_discovery_check();
+        assert_eq!(check.id, "discovery.kafka");
         assert!(
-            check
-                .hint
-                .as_deref()
-                .unwrap_or_default()
-                .contains("source_resolve = true"),
-            "要告诉运维怎么打开：{check:?}"
-        );
-    }
-
-    #[test]
-    fn log_source_check_says_it_needs_process_discovery() {
-        // 解析靠进程证据：进程发现关着时，开关开着也什么都不会发生。
-        let mut config = template_config();
-        config.discovery.source_resolve = true;
-        config.discovery.process_enabled = false;
-
-        let check = log_source_check(&config);
-        assert_eq!(check.status, Status::Warn);
-        assert!(
-            check.detail.contains("process_enabled = false"),
+            matches!(check.status, Status::Ok | Status::Warn),
             "{check:?}"
         );
     }
 
     #[test]
-    fn kafka_discovery_check_reports_the_two_gates() {
-        let mut config = template_config();
-        config.discovery.kafka_discovery = false;
-        let check = kafka_discovery_check(&config);
-        assert_eq!(check.id, "discovery.kafka");
-        assert_eq!(check.status, Status::Ok, "关掉不是故障");
-        assert!(check.detail.contains("kafka_discovery = false"));
+    fn attestation_anchor_check_warns_when_nothing_is_pinned() {
+        let root = std::env::temp_dir().join(format!(
+            "doctor-attestation-anchors-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("create root");
 
-        // 开关开着但进程发现关掉：自探一定什么都看不到，要明说。
-        config.discovery.kafka_discovery = true;
-        config.discovery.process_enabled = false;
-        let check = kafka_discovery_check(&config);
-        assert_eq!(check.status, Status::Warn);
-        assert!(check.detail.contains("process_enabled = false"));
+        let mut config = template_config();
+        config.control_plane.enabled = true;
+        let check = attestation_anchor_check(&config, &root);
+        assert_eq!(check.id, "attestation.anchors");
+        assert_eq!(check.status, Status::Warn, "{check:?}");
+        assert!(check.detail.contains("unknown_signing_key"), "{check:?}");
+
+        // standalone 没有远程计划要验：不是问题。
+        config.control_plane.enabled = false;
+        let check = attestation_anchor_check(&config, &root);
+        assert_eq!(check.status, Status::Ok, "{check:?}");
+    }
+
+    /// 同步目录里有一把钥匙就够了（这是常规形态：网关登记后自动落盘）。
+    #[test]
+    fn attestation_anchor_check_accepts_a_synced_key() {
+        let root = std::env::temp_dir().join(format!(
+            "doctor-attestation-synced-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let dir = crate::control::attestation_keys::keys_dir(&root);
+        std::fs::create_dir_all(&dir).expect("create keys dir");
+        std::fs::write(dir.join("k1.pem"), spki_pem(&[7u8; 32])).expect("write key");
+
+        let mut config = template_config();
+        config.control_plane.enabled = true;
+        let check = attestation_anchor_check(&config, &root);
+        assert_eq!(check.status, Status::Ok, "{check:?}");
+        assert!(check.detail.contains("k1"), "{check:?}");
+    }
+
+    /// 显式钉死的锚文件读不出来 → fail-closed，不能报「已加载」。
+    #[test]
+    fn attestation_anchor_check_reports_an_unreadable_pinned_key() {
+        let root = std::env::temp_dir().join(format!(
+            "doctor-attestation-unreadable-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("create root");
+
+        let mut config = template_config();
+        config.control_plane.enabled = true;
+        config.attestation.trusted_keys =
+            vec![crate::config::agent_config::AttestationKeySection {
+                key_id: "k1".to_string(),
+                public_key_pem_file: root.join("missing.pem").display().to_string(),
+            }];
+        let check = attestation_anchor_check(&config, &root);
+        assert_eq!(check.status, Status::Warn, "{check:?}");
+        assert!(
+            check.detail.contains("missing.pem"),
+            "失败详情要指明是哪把锚：{check:?}"
+        );
     }
 
     #[test]

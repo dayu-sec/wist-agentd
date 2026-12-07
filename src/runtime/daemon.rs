@@ -1662,7 +1662,7 @@ async fn handle_command_queue_with_keys(
                 };
                 let (outcome, detail) = match review_outcome {
                     Ok(review) => {
-                        // 签发证明的结论必须留痕：enforced=false 时它不拦，但必须看得见。
+                        // 签发证明的结论必须留痕：验签强制，被拒的会直接走下面的失败分支。
                         let attestation_note = review
                             .attestation
                             .summary()
@@ -2208,7 +2208,7 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
         loop_ctx.config.control_plane.endpoint.clone(),
     );
     // 运行时**跨 tick 活着**：观测频率的调度记忆就在它里面（内存态，不落盘）。
-    let mut discovery_runtime = DiscoveryRuntime::new(discovery_probes(loop_ctx.config));
+    let mut discovery_runtime = DiscoveryRuntime::new(discovery_probes());
     // Kafka 采集不再由本机配置决定：授权来自采集面（`collect_metrics` + `KafkaCluster/auto`），
     // 端点来自本机自探。`[kafka]` 里只剩调优旋钮与兼容字段。
     //
@@ -3203,14 +3203,24 @@ async fn run_once_with_failure_cache(
                     {
                         // 成功也记一行：否则“指标到底发没发”只能靠间接迹象去猜，
                         // 而运维问的第一个问题往往是这个（尤其是刚授权完）。
-                        Ok(()) => log::info!(
-                            "event=MetricsUplinkSent agent_id={agent_id} targets={}",
-                            snapshot.total_targets
-                        ),
+                        Ok(()) => {
+                            self_obs::record_uplink_success();
+                            log::info!(
+                                "event=MetricsUplinkSent agent_id={agent_id} targets={}",
+                                snapshot.total_targets
+                            )
+                        }
                         Err(err) => {
                             // 至多一次：本批丢弃，下个周期重采；失败必须可观测。
-                            self_obs::record_uplink_failure();
-                            log::warn!("wist-agentd metrics uplink failed: {err}")
+                            //
+                            // 但**一轮中断只计一次**（`record_uplink_failure` 返回是否新的一轮）：
+                            // 网关 / 数据面重启时每 15s 重试一次，按批次计数会把一次中断
+                            // 放大成十几条，页面「近 1 小时失败 N 次」因此虚高。
+                            if self_obs::record_uplink_failure() {
+                                log::warn!("wist-agentd metrics uplink failed: {err}")
+                            } else {
+                                log::debug!("wist-agentd metrics uplink still failing: {err}")
+                            }
                         }
                     }
                 }
@@ -4272,24 +4282,19 @@ async fn refresh_discovery_snapshot(
     (health, fact_summary)
 }
 
-fn discovery_probes(config: &AgentConfig) -> Vec<Box<dyn DiscoveryProbe + Send + Sync>> {
-    let mut probes: Vec<Box<dyn DiscoveryProbe + Send + Sync>> = Vec::new();
-    if config.discovery.host_enabled {
-        probes.push(Box::new(HostDiscoveryProbe));
-    }
-    if config.discovery.network_enabled {
-        probes.push(Box::new(NetworkDiscoveryProbe));
-    }
-    if config.discovery.endpoint_enabled {
-        probes.push(Box::new(EndpointDiscoveryProbe));
-    }
-    if config.discovery.process_enabled {
-        probes.push(Box::new(ProcessDiscoveryProbe));
-    }
-    if config.discovery.container_enabled {
-        probes.push(Box::new(ContainerDiscoveryProbe));
-    }
-    probes
+/// 五个发现探针**恒开**：发现是产品本体，「要不要发现」不该由部署方决定。
+///
+/// 之前在 `[discovery]` 里放了 `host/network/endpoint/process/container_enabled`，
+/// 结果就是「默认关着 → 页面什么都没有」以及「关了容器发现 → 凭据身份退成容器 ID」。
+/// 现在只剩下上送（egress）与周期的调优旋钮。
+fn discovery_probes() -> Vec<Box<dyn DiscoveryProbe + Send + Sync>> {
+    vec![
+        Box::new(HostDiscoveryProbe),
+        Box::new(NetworkDiscoveryProbe),
+        Box::new(EndpointDiscoveryProbe),
+        Box::new(ProcessDiscoveryProbe),
+        Box::new(ContainerDiscoveryProbe),
+    ]
 }
 
 fn build_probe_health(
@@ -4432,7 +4437,7 @@ async fn run_once_with_work_async(
     work: &AppliedWorkGrant,
 ) -> RuntimeResult<RuntimeHealthSnapshot> {
     // 一次性路径：运行时只活这一次，所以每个探针都是“没过” → 全量刷新（与旧语义一致）。
-    let mut discovery_runtime = DiscoveryRuntime::new(discovery_probes(loop_ctx.config));
+    let mut discovery_runtime = DiscoveryRuntime::new(discovery_probes());
     // 只跑一轮，所以“到没到周期”没有意义：授权允许就发。
     let send_metrics = work.metrics_interval().is_some();
     // 一次性路径不拉 grant：按「未下发」处理，输出完全由本机配置决定。
@@ -4773,7 +4778,7 @@ mod tests {
             upgrader_bin: ::std::path::Path::new(""),
             config_dir: ::std::path::Path::new(""),
         };
-        let mut discovery_runtime = DiscoveryRuntime::new(discovery_probes(&config));
+        let mut discovery_runtime = DiscoveryRuntime::new(discovery_probes());
         let mut telemetry_failures = BTreeSet::new();
         let mut metrics_failures = BTreeSet::new();
         let mut paused = BTreeSet::from(["app".to_string()]);
@@ -5809,7 +5814,7 @@ mod tests {
             upgrader_bin: ::std::path::Path::new(""),
             config_dir: ::std::path::Path::new(""),
         };
-        let mut discovery_runtime = DiscoveryRuntime::new(discovery_probes(&config));
+        let mut discovery_runtime = DiscoveryRuntime::new(discovery_probes());
         run_once_with_failure_cache(
             &loop_ctx,
             None,
@@ -5861,7 +5866,7 @@ mod tests {
             upgrader_bin: ::std::path::Path::new(""),
             config_dir: ::std::path::Path::new(""),
         };
-        let mut discovery_runtime = DiscoveryRuntime::new(discovery_probes(&config));
+        let mut discovery_runtime = DiscoveryRuntime::new(discovery_probes());
         run_once_with_failure_cache(
             &loop_ctx,
             None,
@@ -7364,7 +7369,7 @@ mod tests {
             upgrader_bin: ::std::path::Path::new(""),
             config_dir: ::std::path::Path::new(""),
         };
-        let mut discovery_runtime = DiscoveryRuntime::new(discovery_probes(&config));
+        let mut discovery_runtime = DiscoveryRuntime::new(discovery_probes());
         let mut attempt = FactReportAttempt::default();
         run_once_with_failure_cache(
             &loop_ctx,

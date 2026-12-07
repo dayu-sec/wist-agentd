@@ -241,26 +241,15 @@ impl Default for PgSection {
     }
 }
 
+/// 发现相关的**运行参数**。
+///
+/// 五个探针（host / network / endpoint / process / container）**恒开、无开关**：
+/// 发现是产品本体 —— 「要不要发现」不该由部署方决定。这里只剩上送（egress）
+/// 与周期的调优旋钮。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]
 #[jumo(kind = "struct", domain = "Discovery", module = "Discovery.Config")]
 #[serde(deny_unknown_fields)]
 pub struct DiscoverySection {
-    #[serde(default = "default_discovery_host_enabled")]
-    pub host_enabled: bool,
-    #[serde(default = "default_discovery_network_enabled")]
-    pub network_enabled: bool,
-    #[serde(default = "default_discovery_endpoint_enabled")]
-    pub endpoint_enabled: bool,
-    #[serde(default)]
-    pub process_enabled: bool,
-    /// 是否采集容器（运行时 task 目录 + `/proc/<pid>/cgroup` 归属）。
-    ///
-    /// 默认**开**：Linux 上容器是最基本的资产层，「默认关」等于能力藏着。
-    /// 0.9.10 及以前默认关，升级后会打开（旧模板生成且未动过的配置会被一次改写，
-    /// 见 `config_runtime::migrate_legacy_container_flag`）。
-    /// 确实不需要的部署显式写 `container_enabled = false`。
-    #[serde(default = "default_discovery_container_enabled")]
-    pub container_enabled: bool,
     /// 是否把完整发现快照作为 `DSNAP:` 帧上送数据面（消费者是中心侧资产目录）。
     ///
     /// 默认**开**：资产清单（进程 / 端口 / 容器明细）只有原文快照里有，关掉等于中心看不到资产。
@@ -274,33 +263,13 @@ pub struct DiscoverySection {
     /// 容器/进程密集的机器 1800~3600。改完重启守护进程生效。
     #[serde(default = "default_discovery_snapshot_uplink_interval_seconds")]
     pub snapshot_uplink_interval_seconds: u64,
-    /// 是否在**本机解析服务的日志目录**（PostgreSQL / MySQL / Redis / MongoDB），作为候选上报给网关。
-    ///
-    /// 默认**开**：只读发现快照 + `/proc/<pid>/{cmdline,environ,fd}`（有上限），
-    /// 常数成本、不遍历文件系统。关掉只是不报，不影响其它采集。
-    #[serde(default = "default_discovery_source_resolve_enabled")]
-    pub source_resolve: bool,
-    /// 是否自探本机的 **Kafka broker**（只发现、只上报候选，不下发采集任务）。
-    ///
-    /// 默认**开**：读到的是 broker 自己的 `server.properties`（只读白名单键，密码类键一律不碰）
-    /// 或容器里的 `KAFKA_CFG_*`，再加一次有界可达性探测（≤6 端点 × 300ms）。
-    /// 关掉 = 不自动发现（也就不会有可用的端点/协议：端点只来自自探）。
-    #[serde(default = "default_discovery_kafka_discovery_enabled")]
-    pub kafka_discovery: bool,
 }
 
 impl Default for DiscoverySection {
     fn default() -> Self {
         Self {
-            host_enabled: default_discovery_host_enabled(),
-            network_enabled: default_discovery_network_enabled(),
-            endpoint_enabled: default_discovery_endpoint_enabled(),
-            process_enabled: true,
-            container_enabled: default_discovery_container_enabled(),
             snapshot_uplink_enabled: default_discovery_snapshot_uplink_enabled(),
             snapshot_uplink_interval_seconds: default_discovery_snapshot_uplink_interval_seconds(),
-            source_resolve: default_discovery_source_resolve_enabled(),
-            kafka_discovery: default_discovery_kafka_discovery_enabled(),
         }
     }
 }
@@ -393,21 +362,24 @@ impl Default for ExecutionSection {
 
 /// 计划签发证明的本地策略（`[attestation]`）。
 ///
-/// 两个字段各自独立：`enforced` 决定「验不过时拦不拦」，`trusted_keys` 决定「信谁」。
-/// 灰度靠翻开关，不需要发版 —— 这是刻意的：出问题时第一个动作应该是把开关关掉，
-/// 而不是回滚整台机器的 agentd。
+/// **验签强制，没有开关**：R2/R3 计划（以及无条件强制的 `db.provision.apply`）必须带
+/// 可信签发证明，验不过就拒绝执行。理由：验证失败只在“仅记录”模式下就是**静默降级**；
+/// 而灰度不能靠逐台翻一个关掉授权的开关，那开关本身也是个风险面。
 ///
-/// **被控主机 root 挡不住**：拿到 root 的人可以改这个开关、换公钥、甚至绕过 agentd 直接
-/// 删文件。本段的语义是「在 agentd 正常运行时，计划必须由持有私钥的那一方签发」，
+/// 这里只剩「信谁」：运维可以在配置里**显式钉死**公钥（优先），否则用网关登记后
+/// 自动同步到 `<config-dir>/attestation/keys/` 的锚。
+///
+/// **被控主机 root 挡不住**：拿到 root 的人可以换公钥、甚至绕过 agentd 直接删文件。
+/// 本段的语义是「在 agentd 正常运行时，计划必须由持有私钥的那一方签发」，
 /// 它不是对抗本机 root 的机制。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]
 #[jumo(kind = "struct", domain = "Discovery", module = "Discovery.Config")]
 #[serde(deny_unknown_fields)]
 pub struct AttestationSection {
-    /// `true` = R2/R3 计划**没有可信签发证明就拒绝执行**；`false` = 只记录不拦。
-    #[serde(default)]
-    pub enforced: bool,
-    /// 信任锚。空表 + `enforced = true` ⇒ 所有 R2/R3 计划都会被拒（`unknown_signing_key`）。
+    /// 信任锚（显式钉死，**优先于**网关自动下发的同名 key）。
+    ///
+    /// 空表不报错：锚可以从 `<config-dir>/attestation/keys/` 异步同步而来。
+    /// 两边都没有 ⇒ 所有 R2/R3 计划会被拒（`unknown_signing_key`），doctor 会报出来。
     #[serde(default)]
     pub trusted_keys: Vec<AttestationKeySection>,
 }
@@ -852,36 +824,12 @@ fn default_startup_position() -> String {
     "tail".to_string()
 }
 
-fn default_discovery_host_enabled() -> bool {
-    true
-}
-
-fn default_discovery_network_enabled() -> bool {
-    true
-}
-
-fn default_discovery_endpoint_enabled() -> bool {
-    true
-}
-
-fn default_discovery_container_enabled() -> bool {
-    true
-}
-
 fn default_discovery_snapshot_uplink_enabled() -> bool {
     true
 }
 
 fn default_discovery_snapshot_uplink_interval_seconds() -> u64 {
     3600
-}
-
-fn default_discovery_source_resolve_enabled() -> bool {
-    true
-}
-
-fn default_discovery_kafka_discovery_enabled() -> bool {
-    true
 }
 
 fn default_kafka_interval_ms() -> u64 {
@@ -1010,54 +958,36 @@ mod tests {
     }
 
     #[test]
-    fn a_discovery_section_omitted_whole_defaults_process_on_but_an_inline_omission_defaults_it_off()
-     {
-        // 这是**有意**的、也是文档写明的两套默认（见 wist-agentd
-        // docs/design/agent-config-schema.md §8）：
-        //   * 整段 `[discovery]` 不写 → DiscoverySection::default() → process = true；
-        //   * 写了 `[discovery]` 但段内省略 process_enabled → serde 逐字段默认 → false。
-        // 极易在重构默认值时被「顺手统一」掉，所以在这里钉死两侧。
-        assert!(DiscoverySection::default().process_enabled);
-        assert!(DiscoverySection::default().host_enabled);
-
-        let inline: DiscoverySection = serde_json::from_str("{}").expect("decode");
-        assert!(
-            !inline.process_enabled,
-            "段内省略 process_enabled 必须是 false"
-        );
-        assert!(inline.host_enabled, "段内省略 host_enabled 仍是 true");
-
-        // 整段缺省：走 Default，process 为 true。
-        let whole_missing: AgentConfig =
-            serde_json::from_str(r#"{"schema_version":"v1"}"#).expect("decode");
-        assert!(whole_missing.discovery.process_enabled);
-
-        // 段存在但为空：走 serde 逐字段默认，process 为 false。
-        let empty_section: AgentConfig =
-            serde_json::from_str(r#"{"schema_version":"v1","discovery":{}}"#).expect("decode");
-        assert!(!empty_section.discovery.process_enabled);
+    fn every_discovery_probe_is_always_on() {
+        // 发现是产品本体：五个探针（host / network / endpoint / process / container）
+        // 不再有开关。这里钉死两件事：
+        //   * 结构体上确实没有这些键（写了就是未知字段）；
+        //   * 加载器会先摘掉存量配置里的旧开关行（见 `config_runtime`）。
+        for key in [
+            "host_enabled",
+            "network_enabled",
+            "endpoint_enabled",
+            "process_enabled",
+            "container_enabled",
+            "source_resolve",
+            "kafka_discovery",
+        ] {
+            let err = serde_json::from_str::<DiscoverySection>(&format!(r#"{{"{key}":false}}"#))
+                .expect_err("发现开关已从契约里移除");
+            assert!(err.to_string().contains(key), "{key}: {err}");
+        }
     }
 
     #[test]
-    fn discovery_container_defaults_on_at_both_levels() {
-        // 整段缺省（走 Default）与「段在、字段缺省」两档都必须默认开：
-        // 升级后没有写这一行的配置要能自动开始采集容器。
-        assert!(DiscoverySection::default().container_enabled);
+    fn the_attestation_enforced_switch_is_gone_from_the_typed_schema() {
+        // 验签恒强制；存量配置里的 `enforced = …` 由 `config_runtime` 加载时摘掉。
+        let err = serde_json::from_str::<AttestationSection>(r#"{"enforced":false}"#)
+            .expect_err("enforced 已从契约里移除");
+        assert!(err.to_string().contains("enforced"), "{err}");
 
-        let inline: DiscoverySection = serde_json::from_str("{}").expect("decode");
-        assert!(inline.container_enabled);
-
-        let whole_missing: AgentConfig =
-            serde_json::from_str(r#"{"schema_version":"v1"}"#).expect("decode");
-        assert!(whole_missing.discovery.container_enabled);
-    }
-
-    #[test]
-    fn an_explicit_container_flag_still_wins() {
-        // 默认开了，但显式写 false 的部署不能被悄悄改回来（迁移只改旧模板那一行）。
-        let inline: DiscoverySection =
-            serde_json::from_str(r#"{"container_enabled":false}"#).expect("decode");
-        assert!(!inline.container_enabled);
+        // 只剩「信谁」：空表合法（锚可以异步同步）。
+        let section: AttestationSection = serde_json::from_str("{}").expect("decode");
+        assert!(section.trusted_keys.is_empty());
     }
 
     #[test]

@@ -87,7 +87,7 @@ P0 只回答「活着 / 大概多少」；P1 回答「为什么慢 / 会不会�
 CA  ：/etc/wist-agentd/secrets/postgres/<key>/ca.pem      （可选）
 ```
 
-`<key>` 与 MySQL 同一套（`port-5432` / `pod-<ns>-<pg>` / `container-<name>` / `addr-<ip>-<port>`）。
+`<key>` 与 MySQL 同一套（`port-5432` / `pod-<ns>-<pg>` / `container-<name>`；容器名拿不到退 `container-<id>`）。
 
 只读账号与 `pg_hba.conf`：
 

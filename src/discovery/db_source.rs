@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+use wist_contracts::credential::{CredentialIdentity, resolve_credential_key};
 use wist_contracts::discovery::DiscoverySnapshot;
 
 /// 单次 TCP 握手超时（自探在采集启动前跑，一个实例通常只有一两个候选）。
@@ -279,14 +280,22 @@ pub(crate) fn container_targets(
             Some(name) => format!("container:{name}"),
             None => format!("port:{}", port.port),
         };
+        let Some(credential_key) = credential_key(
+            InstanceScope::Container,
+            port.port,
+            Some(&port.container_id),
+            Some(&identity),
+        ) else {
+            log::warn!(
+                "event=DbTargetSkipped engine=container_image port={} container_id={} detail=\"拿不到容器名也拿不到容器 ID，推不出凭据身份\"",
+                port.port,
+                port.container_id
+            );
+            continue;
+        };
         out.push(ContainerDbTarget {
             source_ref,
-            credential_key: credential_key(
-                InstanceScope::Container,
-                &port.host,
-                port.port,
-                Some(&identity),
-            ),
+            credential_key,
             host: port.host,
             port: port.port,
             image: port.image,
@@ -295,51 +304,84 @@ pub(crate) fn container_targets(
     out
 }
 
-/// 凭据目录名。
+/// 凭据目录名（与网关同一份规则，见 `wist_contracts::credential`）。
 ///
-/// host 用端口（一个 host 上一个 3306）；容器必须用**名字**：一个节点上多个 pod 都是
-/// 3306，用端口会互相覆盖凭据 —— 而名字是运维**投放凭据之前就能知道**的东西。
+/// host 用端口（一个 host 上一个 3306）；容器优先**名字**（部署者固定，重建不变），
+/// 名字拿不到才退到容器 ID（打一条降级警告）；两者都没有返回 `None` —— 调用方应当
+/// 跳过这个目标，而不是编一个永远匹配不上的 key（`addr-<ip>-<port>` 之前就是这么错的：
+/// IP 会变，而且网关的 key 空间里没有这种形状）。
 pub(crate) fn credential_key(
     scope: InstanceScope,
-    host: &str,
     port: u16,
+    container_id: Option<&str>,
     container: Option<&ContainerIdentity>,
-) -> String {
-    if scope == InstanceScope::Host {
-        return format!("port-{port}");
+) -> Option<String> {
+    let resolved = match scope {
+        InstanceScope::Host => resolve_credential_key(&CredentialIdentity {
+            host_port: Some(port),
+            ..Default::default()
+        }),
+        InstanceScope::Container => {
+            let id = container_id.map(str::trim).filter(|id| !id.is_empty());
+            let known = match id {
+                Some(id) => resolve_container_identity(id, container),
+                None => container.cloned(),
+            };
+            // 注意：`known` 是本次调用里的临时值，推出来的 key 必须马上拿走（owned），
+            // 不能把借用它的 `CredentialIdentity` 带出这个作用域。
+            resolve_credential_key(&CredentialIdentity {
+                k8s_namespace: known
+                    .as_ref()
+                    .and_then(|item| item.k8s_namespace.as_deref()),
+                k8s_pod: known.as_ref().and_then(|item| item.k8s_pod.as_deref()),
+                container_name: known.as_ref().and_then(|item| item.name.as_deref()),
+                container_id: id,
+                host_port: None,
+            })
+        }
+    }?;
+    if resolved.source.is_degraded() {
+        log::warn!(
+            "event=DbCredentialIdentityDegraded source={} container_id={} port={port} key={} detail=\"拿不到容器名，凭据身份退到容器 ID；容器重建后 ID 会变，届时需要重新投放凭据\"",
+            resolved.source.as_str(),
+            container_id.unwrap_or(""),
+            resolved.key
+        );
     }
-    let Some(container) = container else {
-        return sanitize_key(&format!("addr-{host}-{port}"));
-    };
-    if let (Some(namespace), Some(pod)) = (&container.k8s_namespace, &container.k8s_pod) {
-        return sanitize_key(&format!("pod-{namespace}-{pod}"));
-    }
-    match &container.name {
-        Some(name) if !name.is_empty() => sanitize_key(&format!("container-{name}")),
-        _ => sanitize_key(&format!("addr-{host}-{port}")),
-    }
+    Some(resolved.key)
 }
 
-/// 目录名安全化：小写、只留 `[a-z0-9-]`、不重复连字符。
+/// 容器身份：先用快照里的容器资源；拿不到（容器探针没开 / 没覆盖到）再按容器 ID
+/// 直接读 Docker 元数据里的名字。
+///
+/// 名字是凭据身份的稳定口径，**不能**因为一个可选探针被关掉就退化 —— 现场就是这么变成
+/// 「审批用容器 ID、自探用地址，两边永远对不上」的。
+fn resolve_container_identity(
+    container_id: &str,
+    from_snapshot: Option<&ContainerIdentity>,
+) -> Option<ContainerIdentity> {
+    // 快照里的 `container.name` 在拿不到真名时会回落成容器 ID（见
+    // `discovery::container`）：那种「名字」不算名字，否则降级告警永远不会发。
+    let usable = |identity: &&ContainerIdentity| {
+        identity.name.as_deref().is_some_and(|name| {
+            let name = name.trim();
+            !name.is_empty() && name != container_id
+        }) || (identity.k8s_namespace.is_some() && identity.k8s_pod.is_some())
+    };
+    if let Some(identity) = from_snapshot.filter(usable) {
+        return Some(identity.clone());
+    }
+    crate::discovery::container::docker_container_name(container_id).map(|name| ContainerIdentity {
+        name: Some(name),
+        ..Default::default()
+    })
+}
+
+/// 目录名安全化：与网关/中心同一份实现（`wist_contracts::credential`）。
+///
+/// 保留这个薄封装是因为 `kafka_source` 的 `local_ref_of` 也用它；两处必须逐字一致。
 pub(crate) fn sanitize_key(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut last_dash = true;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if !last_dash {
-            out.push('-');
-            last_dash = true;
-        }
-    }
-    let out = out.trim_end_matches('-').to_string();
-    // 空 key 会让凭据路径退化成根目录（`secrets/mysql/password`），必须兜住。
-    if out.is_empty() {
-        "unknown".to_string()
-    } else {
-        out
-    }
+    wist_contracts::credential::sanitize_credential_key(raw)
 }
 
 /// 进程视角的文件路径。
@@ -875,12 +917,12 @@ mod tests {
             name: Some("mysql".to_string()),
         };
         assert_eq!(
-            credential_key(InstanceScope::Host, "127.0.0.1", 3306, Some(&k8s)),
-            "port-3306"
+            credential_key(InstanceScope::Host, 3306, None, Some(&k8s)),
+            Some("port-3306".to_string())
         );
         assert_eq!(
-            credential_key(InstanceScope::Container, "10.0.0.5", 3306, Some(&k8s)),
-            "pod-prod-mysql-0"
+            credential_key(InstanceScope::Container, 3306, Some("abc123"), Some(&k8s)),
+            Some("pod-prod-mysql-0".to_string())
         );
 
         let docker = ContainerIdentity {
@@ -888,12 +930,53 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            credential_key(InstanceScope::Container, "172.17.0.2", 3306, Some(&docker)),
-            "container-compose-mysql-1"
+            credential_key(
+                InstanceScope::Container,
+                3306,
+                Some("def456"),
+                Some(&docker)
+            ),
+            Some("container-compose-mysql-1".to_string())
         );
+        // 快照里没有容器身份（容器探针没开）时退到容器 ID，**不再**编 `addr-<ip>-<port>`。
         assert_eq!(
-            credential_key(InstanceScope::Container, "172.18.0.7", 3306, None),
-            "addr-172-18-0-7-3306"
+            credential_key(InstanceScope::Container, 3306, Some("def456"), None),
+            Some("container-def456".to_string())
+        );
+        // 连容器 ID 都没有：返回 None（调用方跳过目标并告警），绝不编地址 key。
+        assert_eq!(
+            credential_key(InstanceScope::Container, 3306, None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_just_the_container_id_is_not_a_name() {
+        // 容器探针拿不到真名时会把名字回落成容器 ID（见 `discovery::container`）。
+        // 那种「名字」不能当成名字，否则降级告警永远不发、重建容器后的孤儿凭据也没人知道。
+        let id = "not-a-round-trip-id";
+        let named_by_id = ContainerIdentity {
+            name: Some(id.to_string()),
+            ..Default::default()
+        };
+        assert!(
+            resolve_container_identity(id, Some(&named_by_id)).is_none(),
+            "名字等于 ID 时应当当成拿不到名字"
+        );
+
+        let real = ContainerIdentity {
+            name: Some("compose-mysql-1".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_container_identity(id, Some(&real)).and_then(|identity| identity.name),
+            Some("compose-mysql-1".to_string())
+        );
+
+        // 不管走哪条路，推出来的目录名必须一致（写错一个字符就是「读不到密码文件」）。
+        assert_eq!(
+            credential_key(InstanceScope::Container, 3306, Some(id), Some(&named_by_id)),
+            Some(format!("container-{id}"))
         );
     }
 
@@ -1142,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn a_nameless_container_falls_back_to_its_address_key() {
+    fn a_nameless_container_falls_back_to_its_container_id() {
         let snapshot = snapshot_with(vec![container_port_fixture(
             "c1",
             "",
@@ -1157,8 +1240,8 @@ mod tests {
             "没名字时审计口径退回端口"
         );
         assert_eq!(
-            targets[0].credential_key, "addr-127-0-0-1-55999",
-            "没名字时凭据用地址（与 Linux 容器侧同一回退）"
+            targets[0].credential_key, "container-c1",
+            "没名字时退到容器 ID（降级），再也不会编 addr-<ip>-<port>"
         );
     }
 

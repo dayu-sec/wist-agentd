@@ -3,6 +3,46 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.58.0-alpha] - 2026-12-07
+
+**一套身份、一套发现、一套验签：不再需要在上万台机器上改配置。**
+
+### 修复（数据库凭据身份与网关对齐）
+
+- 凭据目录名改由 `wist_contracts::credential::resolve_credential_key` 唯一决定，与网关
+  （审批计划 / 观测 join）**同一份实现**：k8s `pod-<ns>-<pod>` → 容器名
+  `container-<name>` → 容器 ID `container-<id>`（降级）→ 宿主 `port-<port>`。
+  现场「已授权但读不到密码文件」+「采集中却永远未采」就是两边各算一套造成的。
+- 容器名与「容器探针开没开」解耦：快照里没有容器身份时，按容器 ID 直接读
+  `<data-root>/containers/<id>/config.v2.json`；仍拿不到才退容器 ID，并打
+  `event=DbCredentialIdentityDegraded`（重建容器会换 ID，需重新投放）。
+- **删除** `addr-<ip>-<port>` 兜底：IP 会变，且网关的 key 空间里没有这种形状。
+  推不出身份的目标现在跳过并打 `event=DbTargetSkipped`。
+- 关键服务证据新增 `k8s=<ns>/<pod>`（由 contracts 提取），网关据此算出的 key 与 agentd 一致。
+
+### 变更（发现探针恒开，删除 7 个配置开关）
+
+- `[discovery]` 不再有 `host/network/endpoint/process/container_enabled`、
+  `source_resolve`、`kafka_discovery`：发现是产品本体，不该由部署方决定，
+  也不该在成千上万台机器上逐台翻。
+- `[discovery]` 只剩上送与周期：`snapshot_uplink_enabled` / `snapshot_uplink_interval_seconds`
+  （两者本来就能被控制面策略覆盖）。
+- 存量配置加载时**摘行并落盘清理**（注释行不动、其余字节原样保留，含 CRLF）；
+  只读挂载清理失败不阻断启动；旧值 `false` 打 `event=ObsoleteSwitchRemoved`。
+- 删除 `missing_discovery_probe` 校验（「全关」已不可能）。
+
+### 变更（计划签发验签恒强制）
+
+- 删除 `[attestation] enforced`：R2/R3 计划没有可信签发证明就拒绝，签名坏了就拒绝。
+  「只记录不拦」等于把验签失败变成静默降级，而且没法在机队上批量翻。
+- `db.provision.apply` 的 op 级强制保留（现在与全局强制一致，作为策略不再放松的保险）。
+- `doctor` 新增 `attestation.anchors`：托管模式下「一把锚都没有」明确告警（所有 R2/R3 会被拒）。
+
+### 兼容性
+
+- 旧配置（含上述 8 个键）可直接升级：加载时自动摘除并清理；`true` 行为不变。
+- `[discovery]` / `[attestation]` 段缺省仍走默认值；standalone 只是不上报，探针照跑。
+
 ## [0.57.0-alpha] - 2026-12-06
 
 **主机多报一个硬件 UUID：克隆镜像里 `machine-id` 撞车时，中心侧还能把它们拆开。**

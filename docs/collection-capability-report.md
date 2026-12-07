@@ -317,4 +317,4 @@ wist-agentd probe kafka --addr <host:port> --password-file <path> \
 | Doris | `/etc/wist-agentd/secrets/doris/<key>/` | `wist-probe` | `password`、可选 `ca.pem` |
 | Kafka | `/etc/wist-agentd/secrets/kafka/` | 固定 `wist-probe` | `probe`、可选 `ca.pem`（单实例域，无 `<key>`）|
 
-`<key>` 规则：宿主机 `port-<port>`；容器 `container-<name>`；K8s `pod-<namespace>-<pod>`；其余回落 `addr-<host>-<port>`。
+`<key>` 规则（唯一一份实现：`wist_contracts::credential::resolve_credential_key`）：K8s `pod-<namespace>-<pod>`；容器 `container-<name>`；容器名拿不到退 `container-<id>`（降级，重建容器后会变）；宿主机 `port-<port>`。都推不出来的目标会跳过并告警 —— 不再编 `addr-<host>-<port>`（IP 会变，且中心侧没有这种形状的 key）。

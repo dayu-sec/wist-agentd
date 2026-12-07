@@ -742,8 +742,11 @@ impl FlowRuntime {
             }
             Err(err) => {
                 // 至多一次：本批丢弃，不重发（重发会破坏「一个幂等键一条记录」）。
+                //
+                // **不计入指标上送失败计数器**：那条序列是 `agent_uplink_metrics_failed_total`，
+                // 页面把它读作「指标帧上送失败」。流量帧失败有自己的 `uplink_failures` 计数
+                // 与采集失败原因，两件事不能挤进同一个数字。
                 self.counters.uplink_failures = self.counters.uplink_failures.saturating_add(1);
-                crate::telemetry::metrics::self_obs::record_uplink_failure();
                 log::warn!("wist-agentd flow uplink failed: {err}");
                 report.failures.push(FlowFailure {
                     kind: collection_reason_kind::RUN_FAILED,

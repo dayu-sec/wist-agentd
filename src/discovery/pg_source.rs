@@ -154,19 +154,27 @@ fn resolve(
                 );
                 continue;
             };
+            let Some(credential_key) = credential_key(
+                scope,
+                port,
+                process.container_id.as_deref(),
+                process
+                    .container_id
+                    .as_deref()
+                    .and_then(|id| containers.get(id)),
+            ) else {
+                log::warn!(
+                    "event=DbTargetSkipped engine=postgres pid={} port={port} container_id={} detail=\"推不出凭据身份（不在宿主 netns，且拿不到容器 ID / 名字）\"",
+                    process.pid,
+                    process.container_id.as_deref().unwrap_or("")
+                );
+                continue;
+            };
             let entry = PgInstanceEntry {
                 source_ref: format!("port:{port}"),
                 host: host.clone(),
                 port,
-                credential_key: credential_key(
-                    scope,
-                    host,
-                    port,
-                    process
-                        .container_id
-                        .as_deref()
-                        .and_then(|id| containers.get(id)),
-                ),
+                credential_key,
                 scope,
                 evidence: hint.evidence.to_string(),
                 detail: hint.detail.clone(),
@@ -490,6 +498,19 @@ mod tests {
         )
     }
 
+    /// 容器里的进程：有 `container.id`，但快照里没有对应的 `container` 资源
+    /// （k8s / containerd、或者容器探针被关掉）—— 凭据身份会退到容器 ID。
+    fn container_process(pid: u32, exe: &str, container_id: &str) -> DiscoveredResource {
+        resource(
+            "process",
+            vec![
+                ("process.pid", pid.to_string()),
+                ("process.executable.name", exe.to_string()),
+                ("container.id", container_id.to_string()),
+            ],
+        )
+    }
+
     fn snapshot(resources: Vec<DiscoveredResource>) -> DiscoverySnapshot {
         let mut snapshot =
             DiscoverySnapshot::new("test".to_string(), 1, "2026-11-05T00:00:00Z".to_string());
@@ -687,13 +708,21 @@ mod tests {
         let mut resources = Vec::new();
         let mut proc = FakeProc::default();
         for backend in 1..=12u32 {
-            resources.push(process(backend, "/usr/lib/postgresql/16/bin/postgres"));
+            resources.push(container_process(
+                backend,
+                "/usr/lib/postgresql/16/bin/postgres",
+                &format!("backend-{backend}"),
+            ));
             proc.cmdlines.insert(backend, backend_argv.clone());
             proc.listen.insert(backend, vec![5432]);
             proc.addrs
                 .insert(backend, vec!["10.244.154.232".to_string()]);
         }
-        resources.push(process(999, "/usr/lib/postgresql/16/bin/postgres"));
+        resources.push(container_process(
+            999,
+            "/usr/lib/postgresql/16/bin/postgres",
+            "postmaster",
+        ));
         proc.cmdlines.insert(
             999,
             vec![
@@ -775,7 +804,11 @@ mod tests {
         let mut accept = Vec::new();
         for index in 0..20u32 {
             let pid = 1000 + index;
-            resources.push(process(pid, "/usr/lib/postgresql/16/bin/postgres"));
+            resources.push(container_process(
+                pid,
+                "/usr/lib/postgresql/16/bin/postgres",
+                &format!("pg-{pid}"),
+            ));
             proc.listen.insert(pid, vec![5432]);
             let addr = format!("10.244.0.{}", index + 1);
             proc.addrs.insert(pid, vec![addr.clone()]);

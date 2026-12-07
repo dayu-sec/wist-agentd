@@ -12,6 +12,21 @@
 - execution 限制
 - logs inputs
 
+### 1.1 原则：配置文件不是舰队管理通道
+
+这个文件只承载**天生 per-host 的引导信息**：实例身份、控制面端点与信任锚、本地路径、
+以及有安全默认值的调优旋钮。
+
+**不承载任何「要不要工作」的行为开关**。理由很实在：现场有成千上万台主机，
+它们已经部署好了，没有人为一个开关去逐台改 `agentd.toml`。所以：
+
+- 需要全舰队变更的策略，一律由控制面下发（工作授权 / 上送授权 / 发现策略 / 搜目录策略 /
+  审批锚），本地只保留**引导默认值**；
+- 发现探针、日志目录解析、Kafka 自探这些「做了才有产品」的能力**恒开、无开关**
+  （历史开关见 §8 的废弃列表，加载时自动摘掉）。
+
+新增行为开关前先问一句：它将来需要在上万台机器上翻吗？需要的话，它不该在这里。
+
 相关文档：
 
 - [`log-file-input-spec.md`](./log-file-input-spec.md)
@@ -354,32 +369,33 @@ LogsOutputSection {
 
 ```text
 DiscoverySection {
-  host_enabled
-  network_enabled
-  endpoint_enabled
-  process_enabled
-  container_enabled
+  snapshot_uplink_enabled
+  snapshot_uplink_interval_seconds
 }
 ```
 
-字段说明（契约定义见 `wist-contracts-0.1.2/src/agent_config.rs:49-74`）：
+字段说明（契约定义见 `wist-contracts/src/agent_config.rs`）：
 
-- `host_enabled`：host 发现，段内省略时默认 `true`
-- `network_enabled`：network 发现，段内省略时默认 `true`
-- `endpoint_enabled`：endpoint 发现，段内省略时默认 `true`
-- `process_enabled`：process 发现，段内省略时默认 `false`
-- `container_enabled`：container 发现（运行时 task 目录 + `/proc/<pid>/cgroup` 归属），段内省略时默认 `true`
+- `snapshot_uplink_enabled`：是否把完整发现快照作为 `DSNAP:` 帧上送数据面；段内省略时默认 `true`
+- `snapshot_uplink_interval_seconds`：上送周期；默认 3600，低于 60 会被夹到 60
 
-整段 `[discovery]` 不写时走 `DiscoverySection::default()`：host / network / endpoint / process / container 均为 `true`。
+### 发现探针：恒开、无开关
 
-> `container_enabled` 自 0.9.11 起默认开。早期版本生成的配置里它被写死为 `false`：
-> 只要那份配置还带着旧模板的单行注释（说明没人动过这一段），加载时会**一次性**改写为
-> `true` 并落盘；手写 `false`（无那行注释）的配置不动 —— 那是明确的选择。
-默认模板把五个键都显式写出（`src/config/config_runtime_support.rs:33-40`）。
-五个开关不能全为 `false`，否则报 `missing_discovery_probe`（`wist-validate-0.1.2/src/config.rs:43-51`）。
+五个探针（**host / network / endpoint / process / container**）以及两个子发现
+（**日志目录解析**、**Kafka 自探**）全部恒开。发现是产品本体，「要不要发现」不该由部署方决定；
+而且关掉它们会让凭据身份、服务列表、指标目标一片空白，却**不报任何错**。
 
-> **`standalone` 下 discovery 不运行**：五个开关即使为 `true` 也不启动探针（与「不采、不缓、不发」同一口径）。
-> 配置校验仍按上面规则执行，不因运行模式改变。
+`[discovery]` 段里只剩上送（egress）与周期的调优旋钮。
+
+> 已废弃的开关：`host_enabled` / `network_enabled` / `endpoint_enabled` / `process_enabled` /
+> `container_enabled` / `source_resolve` / `kafka_discovery`。存量配置里还带着这些行
+> （网关早期的初始配置模板挨个写出来）。`DiscoverySection` 是 `deny_unknown_fields` 的，
+> 所以加载时会**把这些行摘掉并清理落盘**（注释行不动；值写 `false` 会打一条 warn 说明
+> 它不再生效）；清理失败（只读挂载）不阻断启动。
+默认模板只写两个上送旋钮（`src/config/config_runtime_support.rs`）。
+
+> **`standalone` 下 discovery 照常运行**：探针不依赖控制面，「不采、不缓、不发」限的是上报，
+> 不是发现。`[discovery]` 不再有「全关」这种状态，也就没有 `missing_discovery_probe` 校验了。
 
 ---
 

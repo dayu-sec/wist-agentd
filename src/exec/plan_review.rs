@@ -9,13 +9,14 @@
 //!    `approval_mode = required` 时必须带 `approval_ref`；
 //! 5. **签发证明**（attestation）：摘要对得上、签名验得过、审批事实自洽。
 //!
-//! 第 5 项的行为由 `[attestation] enforced` 决定：
+//! 第 5 项是**强制**的：
 //!
-//! * `enforced = true`：R2/R3 计划**没有可信证明就拒绝**；
-//! * `enforced = false`：**只记录不拦**（结果里标 `attestation_checked` 与失败原因）。
+//! * R2/R3 计划没有可信签发证明就拒绝；
+//! * `db.provision.apply`（创建 / 轮换数据库特权账号）无论风险等级都必须有证明。
 //!
-//! 为什么默认关：灰度要能「先观察、再强制」，而不是「先发版、再发现全被拒」。
-//! 但开关只影响**拦不拦**，不影响**验不验** —— 只要计划带了 attestation，就一定会验。
+//! 以前这里有一个 `[attestation] enforced` 开关（灰度期“只记录不拦”）。它被删掉了：
+//! “只记录”等于把验签失败变成**静默降级**，而且那个开关不可能在上万台机器上逐个翻。
+//! 想灰度，就先把 R2 计划停在“不派发”，而不是关掉验证。
 //!
 //! 路径白名单（`allow.paths`）不在这里判：它由需要路径的 op 在执行时逐次校验，
 //! 因为只有具体 op 才知道「这个路径是干什么用的」。
@@ -65,7 +66,8 @@ pub struct AttestationReport {
     pub verified: bool,
     /// 验不过的原因；`None` = 通过或没验。
     pub failure: Option<Rejection>,
-    /// `true` = 这次失败**导致拒绝**（`enforced = true` 且该风险等级需要证明）。
+    /// 这次失败是否**导致拒绝**（= 该风险等级 / op 要求证明；现在等于 `attestation_required`）。
+    /// 保留这个字段是为了日志口径：曾经它表示「enforced 开关是否打开」。
     pub enforced: bool,
     /// 计划声明需要证明（R2/R3）。
     ///
@@ -79,13 +81,13 @@ pub struct AttestationReport {
 }
 
 impl AttestationReport {
-    fn not_required(enforced: bool, required: bool) -> Self {
+    fn not_required() -> Self {
         Self {
             checked: false,
             verified: false,
             failure: None,
-            enforced,
-            attestation_required: required,
+            enforced: false,
+            attestation_required: false,
             approval_id: None,
             approvers: 0,
         }
@@ -94,10 +96,12 @@ impl AttestationReport {
     /// 一行可读摘要（日志 / 命令结果 `detail` 用）。`None` = 没什么要说的。
     pub fn summary(&self) -> Option<String> {
         if let Some(failure) = &self.failure {
+            // 只有低风险等级（R0/R1）的失败会走到「不拦」：它们本来就不要求证明，
+            // 计划本身已经是控制面授权的。
             let mode = if self.enforced {
                 "已拒绝"
             } else {
-                "仅记录（attestation_enforced=false）"
+                "不阻止（该风险等级不要求证明）"
             };
             return Some(format!(
                 "attestation 校验失败（{}，{mode}）：{}",
@@ -110,11 +114,6 @@ impl AttestationReport {
                 self.approval_id.as_deref().unwrap_or("?"),
                 self.approvers
             ));
-        }
-        if self.attestation_required {
-            return Some(
-                "计划需要签发证明但未携带（attestation_enforced=false，仅记录）".to_string(),
-            );
         }
         None
     }
@@ -141,11 +140,10 @@ fn requires_attestation(risk: RiskLevel) -> bool {
     policy_min_approvers(risk) > 0
 }
 
-/// 无论 `[attestation] enforced` 是否开启，**都必须**带可信签发证明的 op。
+/// **无条件**必须带可信签发证明的 op（不依赖风险等级）。
 ///
-/// 这些 op 的副作用不可撤销（在数据库里创建/轮换特权账号、落盘密码），不能把
-/// 安全性押在一个默认关闭的部署开关上：`enforced = false` 的本意是「灰度期先观察
-/// 低风险动作」，不是「允许无签名地建库账号」。
+/// 这些 op 的副作用不可撤销（在数据库里创建/轮换特权账号、落盘密码）。验签现在已全局
+/// 强制，但把这条写成 op 级硬编码仍然有价值：它不能因为将来任何策略调整而变松。
 const ATTESTATION_ALWAYS_REQUIRED_OPS: &[&str] = &[opcode::db_provision::APPLY_SPEC.id];
 
 /// 计划里是否包含「必须验签」的 op（见 [`ATTESTATION_ALWAYS_REQUIRED_OPS`]）。
@@ -239,28 +237,24 @@ pub fn review_with_keys(
     Ok(ReviewOutcome { attestation })
 }
 
-/// 第 5 项：签发证明。返回**记录**；是否拒绝由调用方按 `enforced` 决定。
+/// 第 5 项：签发证明。需要证明且验不过 → 拒绝；不需要（R0/R1）时只记录。
 fn review_attestation(
     plan: &ActionPlan,
     config: &AgentConfig,
     managed_keys_dir: Option<&Path>,
     now: OffsetDateTime,
 ) -> Result<AttestationReport, Rejection> {
-    // 「必须验签」有两类来源：风险等级（受部署开关控制）与 op 本身（**不受开关控制**）。
-    // 后者是 op 级兜底：即使运维把 `[attestation] enforced` 关掉，特权账号开通也必须
-    // 有可信签名，否则直接拒绝。
+    // 「必须验签」有两类来源：风险等级（R2/R3）与 op 本身（`db.provision.apply`）。
+    // 两者都是**硬要求**，没有部署开关。
     let hard_required = plan_requires_attestation(plan);
-    let enforced = config.attestation.enforced || hard_required;
     let needs_attestation = requires_attestation(plan.constraints.risk_level) || hard_required;
 
     let Some(attestation) = plan.attestation.as_ref() else {
-        if enforced && needs_attestation {
+        if needs_attestation {
             return Err(Rejection::new(
                 codes::ATTESTATION_MISSING,
                 if hard_required {
-                    "该计划包含创建数据库账号的操作，必须带签发证明（attestation），\
-                     且不受 [attestation] enforced 开关影响"
-                        .to_string()
+                    "该计划包含创建数据库账号的操作，必须带签发证明（attestation）".to_string()
                 } else {
                     format!(
                         "风险等级 {:?} 的计划必须带签发证明（attestation）",
@@ -269,16 +263,14 @@ fn review_attestation(
                 },
             ));
         }
-        return Ok(AttestationReport::not_required(enforced, needs_attestation));
+        return Ok(AttestationReport::not_required());
     };
 
     let approval_id = Some(attestation.approval.approval_id.clone());
     let approvers = attestation.approval.approvers.len();
     let failure = check_attestation(plan, attestation, config, managed_keys_dir, now).err();
 
-    // 只有「该拦的风险等级 + 强制开关」才真的拒绝；其余只记录。
     if let Some(failure) = &failure
-        && enforced
         && needs_attestation
     {
         return Err(failure.clone());
@@ -288,7 +280,7 @@ fn review_attestation(
         checked: true,
         verified: failure.is_none(),
         failure,
-        enforced: enforced && needs_attestation,
+        enforced: needs_attestation,
         attestation_required: needs_attestation,
         approval_id,
         approvers,
@@ -583,9 +575,8 @@ mod tests {
         format!("-----BEGIN PUBLIC KEY-----\n{wrapped}-----END PUBLIC KEY-----\n")
     }
 
-    fn enforced_config(signer: &Signer) -> AgentConfig {
+    fn pinned_config(signer: &Signer) -> AgentConfig {
         let mut config = config();
-        config.attestation.enforced = true;
         config.attestation.trusted_keys =
             vec![crate::config::agent_config::AttestationKeySection {
                 key_id: signer.key_id.clone(),
@@ -623,16 +614,6 @@ mod tests {
         plan
     }
 
-    #[test]
-    fn enforced_mode_rejects_r2_without_attestation() {
-        let signer = Signer::new("missing");
-        let config = enforced_config(&signer);
-        let mut plan = plan("2030-01-01T00:00:00Z");
-        plan.constraints.risk_level = RiskLevel::R2;
-        let err = review(&plan, &config, NOW_MS).expect_err("must reject");
-        assert_eq!(err.code, codes::ATTESTATION_MISSING);
-    }
-
     /// 把计划改成「创建数据库账号」的 op（R2，需要审批）。
     fn provision_plan() -> ActionPlan {
         let mut plan = plan("2030-01-01T00:00:00Z");
@@ -650,22 +631,19 @@ mod tests {
         plan
     }
 
-    /// 关掉 `[attestation] enforced` 也不能放行创建数据库账号：这是 op 级兜底。
+    /// 创建数据库账号的计划：`enforced` 开关已经删除，这仍然是 op 级兜底（必须验签）。
     #[test]
-    fn provisioning_is_rejected_without_attestation_even_in_observed_mode() {
-        let config = config();
-        assert!(!config.attestation.enforced);
-        let err = review(&provision_plan(), &config, NOW_MS).expect_err("must reject");
+    fn provisioning_is_rejected_without_attestation() {
+        let err = review(&provision_plan(), &config(), NOW_MS).expect_err("must reject");
         assert_eq!(err.code, codes::ATTESTATION_MISSING);
         assert!(err.detail.contains("数据库账号"), "{}", err.detail);
     }
 
-    /// observed 模式下，其它 R2 计划里签名坏了只记录；开通 op 必须真的拦。
+    /// 签名坏了同样拒——不管它是不是开通 op。
     #[test]
-    fn provisioning_with_a_bad_signature_is_rejected_even_in_observed_mode() {
-        let signer = Signer::new("provision-observed");
-        let mut config = enforced_config(&signer);
-        config.attestation.enforced = false;
+    fn provisioning_with_a_bad_signature_is_rejected() {
+        let signer = Signer::new("provision-bad-signature");
+        let config = pinned_config(&signer);
         let mut plan = attested_plan(&signer, RiskLevel::R2, &["user:alice"]);
         plan.constraints.required_capabilities =
             vec![opcode::db_provision::APPLY_SPEC.id.to_string()];
@@ -686,7 +664,7 @@ mod tests {
     #[test]
     fn provisioning_with_a_valid_attestation_passes() {
         let signer = Signer::new("provision-ok");
-        let config = enforced_config(&signer);
+        let config = pinned_config(&signer);
         let mut plan = attested_plan(&signer, RiskLevel::R2, &["user:alice"]);
         plan.constraints.required_capabilities =
             vec![opcode::db_provision::APPLY_SPEC.id.to_string()];
@@ -704,23 +682,21 @@ mod tests {
         assert!(outcome.attestation.verified);
     }
 
+    /// R2 没有签发证明：**永远拒绝**（不再有“只记录”模式）。
     #[test]
-    fn observed_mode_allows_r2_without_attestation_but_records_it() {
-        let signer = Signer::new("observed");
-        let mut config = enforced_config(&signer);
-        config.attestation.enforced = false;
+    fn r2_without_attestation_is_always_rejected() {
+        let signer = Signer::new("r2-missing");
+        let config = pinned_config(&signer);
         let mut plan = plan("2030-01-01T00:00:00Z");
         plan.constraints.risk_level = RiskLevel::R2;
-        let outcome = review(&plan, &config, NOW_MS).expect("observed only");
-        assert!(!outcome.attestation.checked);
-        assert!(outcome.attestation.attestation_required);
-        assert!(!outcome.attestation.enforced);
+        let err = review(&plan, &config, NOW_MS).expect_err("must reject");
+        assert_eq!(err.code, codes::ATTESTATION_MISSING);
     }
 
     #[test]
     fn an_attestation_stricter_than_the_plan_is_accepted() {
         let signer = Signer::new("stricter");
-        let config = enforced_config(&signer);
+        let config = pinned_config(&signer);
         // 先按 R3（2 人）签，再把计划声明改成 R2 —— 签发方比计划更严，不降低保护。
         let mut plan = attested_plan(&signer, RiskLevel::R3, &["user:alice", "user:bob"]);
         plan.constraints.risk_level = RiskLevel::R2;
@@ -737,7 +713,7 @@ mod tests {
     #[test]
     fn an_attestation_expiring_exactly_now_is_rejected() {
         let signer = Signer::new("edge-expiry");
-        let config = enforced_config(&signer);
+        let config = pinned_config(&signer);
         let mut plan = attested_plan(&signer, RiskLevel::R2, &["user:alice"]);
         let mut attestation = plan.attestation.clone().expect("attestation");
         attestation.signed_at = "2026-05-31T00:00:00Z".to_string();
@@ -752,7 +728,7 @@ mod tests {
     #[test]
     fn a_correctly_signed_r2_plan_passes() {
         let signer = Signer::new("ok");
-        let config = enforced_config(&signer);
+        let config = pinned_config(&signer);
         let plan = attested_plan(&signer, RiskLevel::R2, &["user:alice"]);
         let outcome = review(&plan, &config, NOW_MS).expect("signed plan passes");
         assert!(outcome.attestation.checked);
@@ -764,7 +740,7 @@ mod tests {
     #[test]
     fn tampering_with_the_plan_breaks_the_digest() {
         let signer = Signer::new("tamper");
-        let config = enforced_config(&signer);
+        let config = pinned_config(&signer);
         let mut plan = attested_plan(&signer, RiskLevel::R2, &["user:alice"]);
         // 改参数但保留签名：摘要对不上。
         plan.program.steps[0].args = Some(serde_json::json!({"target": "var_log"}));
@@ -775,7 +751,7 @@ mod tests {
     #[test]
     fn a_forged_signature_is_rejected() {
         let signer = Signer::new("forge");
-        let config = enforced_config(&signer);
+        let config = pinned_config(&signer);
         let mut plan = attested_plan(&signer, RiskLevel::R2, &["user:alice"]);
         if let Some(attestation) = plan.attestation.as_mut() {
             attestation.signature = "00".repeat(64);
@@ -787,7 +763,7 @@ mod tests {
     #[test]
     fn an_unknown_signing_key_is_rejected() {
         let signer = Signer::new("unknown");
-        let config = enforced_config(&signer);
+        let config = pinned_config(&signer);
         let mut plan = attested_plan(&signer, RiskLevel::R2, &["user:alice"]);
         if let Some(attestation) = plan.attestation.as_mut() {
             attestation.key_id = "some-other-key".to_string();
@@ -799,7 +775,7 @@ mod tests {
     #[test]
     fn approval_understated_risk_is_rejected() {
         let signer = Signer::new("understated");
-        let config = enforced_config(&signer);
+        let config = pinned_config(&signer);
         let mut plan = plan("2030-01-01T00:00:00Z");
         plan.constraints.risk_level = RiskLevel::R3;
         plan.constraints.approval_mode = ApprovalMode::Required;
@@ -831,7 +807,7 @@ mod tests {
     #[test]
     fn r3_needs_only_one_approver_under_the_single_approval_policy() {
         let signer = Signer::new("r3-single");
-        let config = enforced_config(&signer);
+        let config = pinned_config(&signer);
         let plan = attested_plan(&signer, RiskLevel::R3, &["user:alice"]);
         let outcome = review(&plan, &config, NOW_MS).expect("one approver is enough for R3");
         assert!(outcome.attestation.verified);
@@ -843,7 +819,7 @@ mod tests {
     #[test]
     fn r3_with_two_approvers_passes() {
         let signer = Signer::new("r3-ok");
-        let config = enforced_config(&signer);
+        let config = pinned_config(&signer);
         let plan = attested_plan(&signer, RiskLevel::R3, &["user:alice", "user:bob"]);
         let outcome = review(&plan, &config, NOW_MS).expect("two distinct approvers pass");
         assert!(outcome.attestation.verified);
@@ -853,7 +829,7 @@ mod tests {
     #[test]
     fn a_mismatched_approval_ref_is_rejected() {
         let signer = Signer::new("ref");
-        let config = enforced_config(&signer);
+        let config = pinned_config(&signer);
         let mut plan = attested_plan(&signer, RiskLevel::R2, &["user:alice"]);
         // `approval_id` 在签名范围内，改它必须重签；摘要不受影响（attestation 被排除）。
         let mut attestation = plan.attestation.clone().expect("attestation");
@@ -868,7 +844,7 @@ mod tests {
     #[test]
     fn an_attestation_without_an_approval_ref_is_rejected() {
         let signer = Signer::new("no-ref");
-        let config = enforced_config(&signer);
+        let config = pinned_config(&signer);
         let mut plan = attested_plan(&signer, RiskLevel::R2, &["user:alice"]);
         // 计划不再引用审批单：摘要变了，所以重算摘要并重签（模拟“签发方给了一份没被引用的证明”）。
         plan.constraints.approval_ref = None;
@@ -884,7 +860,7 @@ mod tests {
     #[test]
     fn an_expired_attestation_is_rejected() {
         let signer = Signer::new("expired");
-        let config = enforced_config(&signer);
+        let config = pinned_config(&signer);
         let mut plan = attested_plan(&signer, RiskLevel::R2, &["user:alice"]);
         // 形状合法（signed_at < expires_at <= plan.expires_at），只是已经过了 expires_at。
         let mut attestation = plan.attestation.clone().expect("attestation");
@@ -896,28 +872,23 @@ mod tests {
         assert_eq!(err.code, codes::ATTESTATION_EXPIRED);
     }
 
+    /// 签名坏了就拦：没有“只记录”模式。
     #[test]
-    fn observed_mode_records_but_does_not_block_a_bad_signature() {
-        let signer = Signer::new("observed-bad");
-        let mut config = enforced_config(&signer);
-        config.attestation.enforced = false;
+    fn a_bad_signature_blocks_an_r2_plan() {
+        let signer = Signer::new("bad-signature");
+        let config = pinned_config(&signer);
         let mut plan = attested_plan(&signer, RiskLevel::R2, &["user:alice"]);
         if let Some(attestation) = plan.attestation.as_mut() {
             attestation.signature = "00".repeat(64);
         }
-        let outcome = review(&plan, &config, NOW_MS).expect("observed only, not blocked");
-        assert!(outcome.attestation.checked);
-        assert!(!outcome.attestation.verified);
-        assert!(!outcome.attestation.enforced);
-        let failure = outcome.attestation.failure.expect("failure recorded");
-        assert_eq!(failure.code, codes::SIGNATURE_INVALID);
+        let err = review(&plan, &config, NOW_MS).expect_err("must reject");
+        assert_eq!(err.code, codes::SIGNATURE_INVALID);
     }
 
     #[test]
     fn an_empty_trust_store_cannot_verify_anything() {
         let signer = Signer::new("empty-store");
-        let mut config = config();
-        config.attestation.enforced = true;
+        let config = config();
         let plan = attested_plan(&signer, RiskLevel::R2, &["user:alice"]);
         let err = review(&plan, &config, NOW_MS).expect_err("must reject");
         assert_eq!(err.code, codes::UNKNOWN_SIGNING_KEY);

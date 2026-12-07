@@ -69,7 +69,7 @@
 |---|---|---|---|---|---|
 | 1 | 中心会话与注册（enrollment） | 关 | 开 | `[control_plane] enabled` | standalone 不建会话、不读 enrollment_token |
 | 2 | 远程任务（ActionPlan 接收/校验/执行） | 关 | 开 | 随 `[control_plane] enabled` + `[execution]` | standalone 不接收远程计划 |
-| 3 | 资源发现 | 关 | 开 | `[discovery] host_enabled / network_enabled / endpoint_enabled / process_enabled / container_enabled` | standalone 下各探测均关闭 |
+| 3 | 资源发现 | 开 | 开 | 恒开（五个探针 host / network / endpoint / process / container），无开关 | 不依赖控制面：standalone 也跑探针，只是不上报（`daemon_run_once_schedules_*` 用例钉住） |
 | 4 | 指标采集与上报（metrics 运行时快照） | 关 | 开 | 随 discovery（无独立开关） | 依赖发现目标 |
 | 5 | 日志采集（file inputs） | 关 | 开 | `[telemetry.logs] file_inputs` / `file_inputs_file` | standalone 下不接受采集清单生效 |
 | 6 | 标准化（记录归一 + 上送帧生成） | 关 | 开 | 随采集链路 | 无输入则不产生记录 |

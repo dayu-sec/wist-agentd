@@ -506,7 +506,8 @@ let outcomes = scheduler::collect_all(view);    // 主机三域 + Kafka（最近
 - 地址：`127.0.0.1` → 该 netns 的非回环地址（`/proc/<pid>/net/fib_trie` 的 `host LOCAL`），
   逐个握手，第一个通的为准；
 - 身份：host `port-<port>`；k8s `pod-<ns>-<pod>`；docker `container-<name>`；
-  身份拿不到 `addr-<ip>-<port>`（§12.1-5 的运行时扩展）；
+  名字拿不到退 `container-<id>`（降级 + 告警）。统一在 `wist_contracts::credential`，
+  网关与 agentd 共用同一份（之前两边各抄一套，漂移后就是「已开通但永远采不到」）；
 - 指标 `instance`：host 仍是 `<ip>:<port>`，容器改用凭据 key（pod 重建换 IP 不断档）。
 
 ### P1.2：PostgreSQL（**已完成**，2026-11-05）

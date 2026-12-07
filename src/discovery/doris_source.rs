@@ -118,19 +118,27 @@ fn resolve(
             } else {
                 "listening_port"
             };
+            let Some(credential_key) = credential_key(
+                scope,
+                port,
+                process.container_id.as_deref(),
+                process
+                    .container_id
+                    .as_deref()
+                    .and_then(|id| containers.get(id)),
+            ) else {
+                log::warn!(
+                    "event=DbTargetSkipped engine=doris pid={} port={port} container_id={} detail=\"推不出凭据身份（不在宿主 netns，且拿不到容器 ID / 名字）\"",
+                    process.pid,
+                    process.container_id.as_deref().unwrap_or("")
+                );
+                continue;
+            };
             let entry = DorisInstanceEntry {
                 source_ref: format!("port:{port}"),
                 host: host.clone(),
                 port,
-                credential_key: credential_key(
-                    scope,
-                    host,
-                    port,
-                    process
-                        .container_id
-                        .as_deref()
-                        .and_then(|id| containers.get(id)),
-                ),
+                credential_key,
                 scope,
                 evidence: evidence.to_string(),
                 detail: format!("FE 的 MySQL 协议端口 {port}"),

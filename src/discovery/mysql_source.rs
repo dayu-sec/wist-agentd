@@ -51,7 +51,8 @@ pub struct MysqlInstanceEntry {
     pub host: String,
     /// 经典协议端口（已通过握手）。
     pub port: u16,
-    /// 凭据目录名：`port-<port>` / `pod-<ns>-<pod>` / `container-<name>` / `addr-<ip>-<port>`。
+    /// 凭据目录名：`port-<port>` / `pod-<ns>-<pod>` / `container-<name>`（拿不到名字退 `container-<id>`）。
+    /// 推不出来时这个目标就不会出现在候选里（见 `credential_key` 的返回 `Option`）。
     pub credential_key: String,
     pub scope: InstanceScope,
     /// 证据层：`config` / `argv` / `listening_port`。
@@ -176,15 +177,22 @@ fn resolve(
                 );
                 continue;
             };
-            let credential_key = credential_key(
+            let Some(credential_key) = credential_key(
                 scope,
-                host,
                 port,
+                process.container_id.as_deref(),
                 process
                     .container_id
                     .as_deref()
                     .and_then(|id| containers.get(id)),
-            );
+            ) else {
+                log::warn!(
+                    "event=DbTargetSkipped engine=mysql pid={} port={port} container_id={} detail=\"推不出凭据身份（不在宿主 netns，且拿不到容器 ID / 名字）\"",
+                    process.pid,
+                    process.container_id.as_deref().unwrap_or("")
+                );
+                continue;
+            };
             let entry = MysqlInstanceEntry {
                 source_ref: format!("port:{port}"),
                 host: host.clone(),
@@ -664,8 +672,10 @@ mod tests {
         assert_eq!(found[0].credential_key, "container-compose-mysql-1");
     }
 
+    /// 快照里没有容器身份（容器探针被关掉）时退到容器 ID，并标降级；**不**再编
+    /// `addr-<ip>-<port>`（IP 会变，且网关的 key 空间里没有这种形状）。
     #[test]
-    fn a_container_without_metadata_falls_back_to_the_address_key() {
+    fn a_container_without_metadata_falls_back_to_the_container_id() {
         let snapshot = snapshot(vec![container_process(42, "mysqld", "unknown-id")]);
         let mut proc = FakeProc::default();
         proc.listen.insert(42, vec![3306]);
@@ -677,7 +687,7 @@ mod tests {
         let found = resolve(&snapshot, &proc, &handshake);
 
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].credential_key, "addr-172-18-0-7-3306");
+        assert_eq!(found[0].credential_key, "container-unknown-id");
     }
 
     #[test]

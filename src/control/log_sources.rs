@@ -50,8 +50,8 @@ struct LogSourceReportAck {
 /// 解析并上报；返回网关**接受**的条数。
 ///
 /// 返回 `Ok(0)` 的几种情况都是**正常**的，不要当故障：
-/// * 本机把 `[discovery] source_resolve` 关了；
-/// * 这一拍没有发现快照 / 快照里没有进程（探针没开）；
+///
+/// * 这一拍没有发现快照 / 快照里没有进程（首拍还没跑成）；
 /// * 旧网关回 404；
 /// * 一个候选都没有（没有在跑的服务，或它不在 v1 的服务词表里）。
 pub(crate) async fn report_log_sources(
@@ -59,9 +59,6 @@ pub(crate) async fn report_log_sources(
     snapshot: Option<&DiscoverySnapshot>,
     instance_id: &str,
 ) -> Result<usize, String> {
-    if !config.discovery.source_resolve {
-        return Ok(0);
-    }
     let Some(snapshot) = snapshot else {
         return Ok(0);
     };

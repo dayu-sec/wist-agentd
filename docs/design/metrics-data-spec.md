@@ -479,7 +479,10 @@ process_state{state="running"} 1
 ### 8.2 投递保证
 
 - **至多一次**：指标不进入持久化补偿队列。发送失败时该批次丢弃，下个周期重新采集。
-- 失败**必须**计入 `agent_uplink_metrics_failed_total`（`counter_i64`，每批 +1）。
+- 失败**必须**计入 `agent_uplink_metrics_failed_total`（`counter_i64`，每轮**中断** +1）。
+  同一轮中断里的退避重试不重复计数：一次网关 / 数据面重启会让我们每 15s 重试一次，
+  按批次计数会把一次中断放大成十几条，查询侧（网关总览）根本分不清“一次重启”与“持续故障”。
+  成功上送一次即关闭当前轮次，下次失败重新 +1。
   该计数器不持久化：进程重启后从 0 开始，查询侧按 Prometheus 重置语义（`rate` / `increase`）处理。
 - 消费方**必须**容忍时间缺口，不得把「缺一批」当作故障。
 
@@ -651,7 +654,7 @@ process_state{state="running"} 1
 | `agent_admin_latency_seconds` | gauge_f64 | s | — | 最近一次成功的管理面交互耗时 |
 | `agent_discovery_policy_version` | gauge_i64 | 1 | — | 已生效的发现策略版本 |
 | `agent_collect_targets` | gauge_i64 | 1 | `target_kind`,`outcome` | 本批次各结果的目标计数；`target_kind` ∈ {`host`,`process`,`container`}，`outcome` ∈ {`succeeded`,`failed`,`dropped`} |
-| `agent_uplink_metrics_failed_total` | counter_i64 | 1 | — | 指标上送失败累计次数（每批 +1） |
+| `agent_uplink_metrics_failed_total` | counter_i64 | 1 | — | 指标上送失败累计次数（每轮中断 +1） |
 
 规则：
 
@@ -728,7 +731,7 @@ process_state{state="running"} 1
 | 选择类取值 | 值小写、无空格；`env` ∈ 闭集；值不得编码其他维度（不含环境名、应用名）；不得含动态状态、版本、归属、IP/PID |
 | 覆盖完整性 | 每个采集域的 fact 产出集合 ⊆ 注册表 ∪ ignore 表 |
 | info 指标 | 每批 `(name, agent, instance)` 至多一条；值恒为 `1`；`host_name` / `host_ip` / `os` / `arch` / `kernel` **只**出现在 `system_host_info`，测量序列不得携带 |
-| 投递可观测 | 每批次失败必须反映在 `agent_uplink_metrics_failed_total` |
+| 投递可观测 | 每轮中断至少反映在 `agent_uplink_metrics_failed_total` 上一次 |
 
 ---
 

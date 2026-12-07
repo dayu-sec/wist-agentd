@@ -81,19 +81,19 @@ agentd 从固定路径读文件。**密码不经过平台。**
 
 ## 6. 配置
 
-只有一个逃生开关，默认开：
+**没有开关**：自探恒开（端点只来自自探，所以关掉它等于整个 Kafka 采集消失）。
 
 ```toml
-[discovery]
-kafka_discovery = true
+# 无需配置
 ```
-
-关掉 = 不自动发现（也就采不到，因为端点只来自自探）。**没有** `[kafka]` 端点/协议配置。
 
 `[kafka]` 段里只剩调优旋钮（周期 / 超时 / 组基数上限 / 阈值 / 白名单）。旧版的
 `enabled` / `bootstrap_servers` / `security_protocol` / `sasl_*` / `username` /
 `password_file` / `tls_ca_file` **能加载但不生效**（也不能把 agentd 拦在启动前）；
 启动日志会以 `event=KafkaProbeConfigIgnored` 点名哪些键被忽略 —— 否则就是一处配置两处真相。
+
+> 0.58 之前这里有一个 `[discovery] kafka_discovery` 开关：它能加载但会在加载时被摘掉
+> （发现开关已全部废弃，见 `agent-config-schema.md` §8）。
 
 ## 7. 下一步
 
