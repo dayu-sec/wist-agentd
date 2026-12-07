@@ -3,6 +3,36 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.58.2-alpha] - 2026-12-07
+
+**MySQL 8.0 / PostgreSQL 17+ 的监控视图变了：锁等待、检查点、IO 三组指标不再整组缺失。**
+
+### 修复（MySQL 锁等待指标一直采不到）
+
+- 首选查询从 `performance_schema.data_lock_waits` 改成
+  `information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT'`：
+  - 前者需要额外的 `SELECT` 授权，而自动开通只给了 `PROCESS, REPLICATION CLIENT` →
+    现场报 **1142（权限不够）**，不是「表不存在」；
+  - 后者的 `PROCESS` 权限已经够，且每行就是一个被阻塞的事务，**天然按事务去重**。
+- 删掉 `information_schema.innodb_lock_waits` 兜底：MySQL 8.0 已经删除该视图，
+  它只会回一句误导人的「表不存在」。
+- 告警现在带上**每一条**失败原因（以前只留最后一条，把真正的权限问题盖掉了）。
+
+### 修复（PostgreSQL 17+ 检查点 / IO 指标整组缺失）
+
+- 检查点：PG17 把 `checkpoints_req` 拆到 `pg_stat_checkpointer`（`num_requested`），
+  `buffers_backend` 从 `pg_stat_bgwriter` 挪到 `pg_stat_io`
+  （client backend / relation / normal 的 `writes`）。新增 PG17+ 分支，旧版本自动回落。
+- IO：PG18 移除了 `pg_stat_io.op_bytes`，改为直接给 `read_bytes` / `write_bytes` /
+  `extend_bytes`。新增字节列分支；`evictions` 在 17+ 只有次数、没有字节口径，
+  所以不再输出 `op="evict"`（不编 0）。
+- 新增 `optional_rows_any`：同一指标跨大版本换表 / 换列名时按顺序试，
+  全部失败才告警且列出所有原因。
+
+### 兼容性
+
+- 不需要重新投放凭据、不需要改数据库权限：MySQL 侧只换了读取视图。
+
 ## [0.58.1-alpha] - 2026-12-07
 
 **MySQL 自探终于是真的在探了（以前永远 0 候选）。**
