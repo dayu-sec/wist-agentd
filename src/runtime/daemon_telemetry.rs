@@ -48,6 +48,14 @@ pub(super) struct TelemetryTick {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TelemetryFailureKind {
+    /// 目标路径本机**根本没有**（发行版差异 / 未安装 / 服务未部署）。
+    ///
+    /// **不是故障**：采集目录里的来源是跨发行版的（`/var/log/messages` 只在 RHEL 系、
+    /// `/var/log/secure` 与 `/var/log/sudo.log` 同理），把它们当失败会让每台 Ubuntu
+    /// 永久带 4 个黄灯，训练运维忽略颜色。面级不算失败；**仍然作为一条原因上报**
+    /// （现场要能回答“这个面到底采了哪几个文件”）。
+    SourceAbsent,
+    /// 目标形态/路径不合法（`~`、相对路径、`**`）—— 这是**配置错误**，不是“本机没有”。
     MissingInput,
     ProcessingFailed,
     InvalidOutput,

@@ -18,6 +18,13 @@ pub(super) fn emit_telemetry_failures(failures: &[TelemetryFailure]) {
 
 pub(super) fn emit_telemetry_failure(failure: &TelemetryFailure) {
     match failure.kind {
+        // 本机没有这个路径：**正常态**（跨发行版清单 / 未安装），打 `info`。
+        // 它仍然进上报，但面级不算失败。
+        TelemetryFailureKind::SourceAbsent => log::info!(
+            "telemetry source not present input_id={} path={}",
+            failure.input_id,
+            failure.path
+        ),
         TelemetryFailureKind::MissingInput => log::error!(
             "telemetry input missing input_id={} path={}",
             failure.input_id,

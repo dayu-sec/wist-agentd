@@ -1720,33 +1720,73 @@ async fn log_inputs_check(config: &AgentConfig, grant: Option<&AgentUplinkGrant>
         );
     }
     let mut problems = Vec::new();
+    let mut absent = Vec::new();
     for (label, target) in &targets {
-        if let Err(problem) = check_log_target(target).await {
-            problems.push(format!("{label} {target}：{problem}"));
+        match check_log_target(target).await {
+            Ok(()) => {}
+            // 本机没有这个路径（发行版差异 / 未安装）：**不是故障** ——
+            // 采集目录是跳发行版的（`/var/log/secure` 只在 RHEL 系），拿它当 FAIL 会把结论打黄。
+            Err(LogTargetIssue::Absent(reason)) => {
+                absent.push(format!("{label} {target}：{reason}"));
+            }
+            Err(LogTargetIssue::Problem(problem)) => {
+                problems.push(format!("{label} {target}：{problem}"));
+            }
         }
     }
-    if problems.is_empty() {
-        let paths = targets
-            .iter()
-            .map(|(_, target)| target.as_str())
-            .collect::<Vec<_>>()
-            .join("，");
+    if !problems.is_empty() {
+        let mut detail = problems.join("；");
+        if !absent.is_empty() {
+            detail.push_str(&format!(
+                "；另有 {} 条本机不存在（不适用，不是故障）",
+                absent.len()
+            ));
+        }
+        return Check::fail(
+            "telemetry.inputs",
+            format!("{} 条采集输入有问题", problems.len()),
+            detail,
+        )
+        .hint(
+            "按上面的 path 依次查：① 权限（系统级 agentd 是 root，非 root 前台跑要加组）；\
+             ② 被采程序是否在跑 / 是否已写出文件；`work-*` 的输入来自控制面派活 ——\
+             要在管理面改单元的来源，改本机配置不会动它",
+        );
+    }
+    let paths = targets
+        .iter()
+        .map(|(_, target)| target.as_str())
+        .collect::<Vec<_>>()
+        .join("，");
+    if absent.is_empty() {
         return Check::ok(
             "telemetry.inputs",
             format!("{} 条采集输入可读", targets.len()),
             paths,
         );
     }
-    Check::fail(
+    Check::ok(
         "telemetry.inputs",
-        format!("{} 条采集输入有问题", problems.len()),
-        problems.join("；"),
+        format!(
+            "{} 条采集输入可读，{} 条本机不存在（不适用，不是故障）",
+            targets.len() - absent.len(),
+            absent.len()
+        ),
+        format!(
+            "{}\\n{}（采集目录是跳发行版的：这一条在别的系统上才有）",
+            paths,
+            absent.join("；")
+        ),
     )
-    .hint(
-        "按上面的 path 依次查：① 路径拼写；② 权限（系统级 agentd 是 root，非 root 前台跑要加组）；\
-         ③ 被采程序是否在跑 / 是否已写出文件；`work-*` 的输入来自控制面派活 ——\
-         要在管理面改单元的来源，改本机配置不会动它",
-    )
+}
+
+/// 日志目标的检查结果。
+///
+/// 分开两档是产品口径：**本机没有这个路径**（发行版差异 / 未安装）不是故障，
+/// 只是“这条来源不适用于这台机”；形态错 / 读不了才是真问题。
+enum LogTargetIssue {
+    Absent(String),
+    Problem(String),
 }
 
 /// 本机此刻该采的日志目标：**只来自已生效工作折算的采集任务**。
@@ -1774,20 +1814,24 @@ async fn log_input_targets(config: &AgentConfig) -> Vec<(String, String)> {
 }
 
 /// 单个目标能不能读（`Err` = 给人看的原因）。
-async fn check_log_target(target: &str) -> Result<(), String> {
+async fn check_log_target(target: &str) -> Result<(), LogTargetIssue> {
     // 形态先过一道：`**` / `~` / 相对路径在运行时会被报成“不可执行”，这里提前说同一句话。
     if !wist_contracts::work::is_executable_source("FileGlob", target) {
-        return Err("目标形态不支持（要绝对路径；`**` 与 `~` 都不支持）".to_string());
+        return Err(LogTargetIssue::Problem(
+            "目标形态不支持（要绝对路径；`**` 与 `~` 都不支持）".to_string(),
+        ));
     }
     if wist_contracts::work::has_glob_meta(target) {
         let base = glob_base_dir(target);
         return match tokio::fs::read_dir(&base).await {
             Ok(_) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Err(format!(
-                "目录 {} 不存在（还没写出文件？匹配为空本身不是错）",
-                base.display()
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Err(LogTargetIssue::Absent(
+                format!("目录 {} 不存在", base.display()),
             )),
-            Err(err) => Err(format!("目录 {} 读不了（{err}）", base.display())),
+            Err(err) => Err(LogTargetIssue::Problem(format!(
+                "目录 {} 读不了（{err}）",
+                base.display()
+            ))),
         };
     }
 
@@ -1795,16 +1839,20 @@ async fn check_log_target(target: &str) -> Result<(), String> {
     match tokio::fs::metadata(path).await {
         Ok(meta) if meta.is_dir() => match tokio::fs::read_dir(path).await {
             Ok(_) => Ok(()),
-            Err(err) => Err(format!("目录读不了（{err}）")),
+            Err(err) => Err(LogTargetIssue::Problem(format!("目录读不了（{err}）"))),
         },
         // 只对普通文件真开一次：FIFO / 设备文件开读会阻塞，那不能由诊断来触发。
         Ok(meta) if meta.is_file() => tokio::fs::File::open(path)
             .await
             .map(|_| ())
-            .map_err(|err| format!("文件打不开（{err}）")),
-        Ok(_) => Err("不是普通文件（管道 / 设备？采集器按行读普通文件）".to_string()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Err("不存在".to_string()),
-        Err(err) => Err(format!("读不了（{err}）")),
+            .map_err(|err| LogTargetIssue::Problem(format!("文件打不开（{err}）"))),
+        Ok(_) => Err(LogTargetIssue::Problem(
+            "不是普通文件（管道 / 设备？采集器按行读普通文件）".to_string(),
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(LogTargetIssue::Absent("不存在".to_string()))
+        }
+        Err(err) => Err(LogTargetIssue::Problem(format!("读不了（{err}）"))),
     }
 }
 
@@ -2944,8 +2992,10 @@ mod tests {
         );
 
         let missing = log_inputs_check(&config, None).await;
-        assert_eq!(missing.status, Status::Fail, "{missing:?}");
+        // 本机没有这个路径 = 不适用，不是故障：结论仍然是 ok（详情里点名哪一条）。
+        assert_eq!(missing.status, Status::Ok, "{missing:?}");
         assert!(missing.detail.contains("不存在"), "{missing:?}");
+        assert!(missing.title.contains("不适用"), "{missing:?}");
 
         std::fs::write(&eve, b"{\"event_type\":\"stats\"}\n").expect("write eve");
         let readable = log_inputs_check(&config, None).await;
@@ -2978,9 +3028,9 @@ mod tests {
             )],
         );
 
-        // 目录不存在 → FAIL（运行时也会报 MissingInput，而不是“暂时没匹配”）。
+        // 目录不存在 → OK（来源本机不适用）；运行时同样不再把它当采集失败。
         let absent = log_inputs_check(&config, None).await;
-        assert_eq!(absent.status, Status::Fail, "{absent:?}");
+        assert_eq!(absent.status, Status::Ok, "{absent:?}");
         assert!(absent.detail.contains("不存在"), "{absent:?}");
 
         // 目录在但一份都没匹配上 → OK（运行时同样不把“没匹配”当错误）。

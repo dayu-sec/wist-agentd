@@ -243,12 +243,17 @@ pub(super) fn invalid_output_failure(
     }
 }
 
+/// 路径本机不存在。**不是采集失败**：采集目录里的来源是跨发行版的
+/// （`/var/log/messages` 只在 RHEL 系），Ubuntu 上缺一个文件很常见。
+///
+/// 面级不算失败（见 `collection_health::severity`），但这仍然是一条**原因**：
+/// 现场要能回答“这个面到底采了哪几个文件、哪些本机没有”。
 pub(super) fn missing_input_failure(input: &LogFileInputSection) -> TelemetryFailure {
     TelemetryFailure {
-        kind: TelemetryFailureKind::MissingInput,
+        kind: TelemetryFailureKind::SourceAbsent,
         input_id: input.input_id.clone(),
         path: input.path.clone(),
-        detail: "source path does not exist".to_string(),
+        detail: "本机没有这个路径（不适用；不是采集故障）".to_string(),
         magnitude: None,
     }
 }

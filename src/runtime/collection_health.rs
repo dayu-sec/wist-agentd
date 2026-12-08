@@ -140,6 +140,9 @@ impl CollectionHealth {
 /// 失败的严重度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Severity {
+    /// 不是故障，也不是配置的正常结果：**本机没这个东西**（跨发行版清单 / 未安装）。
+    /// 只当一条原因上报，不影响面级结论。
+    NotApplicable,
     /// 不是故障，或只是配置的正常结果（噪音行 / 选源过滤）。
     Ignore,
     /// 采到了，但少了一部分（截断 / 挡下 / 容量触顶）。
@@ -150,6 +153,10 @@ enum Severity {
 
 fn severity(kind: &TelemetryFailureKind) -> Severity {
     match kind {
+        // 「本机根本没有这个路径」不算采不到：采集目录里的来源是跨发行版的，
+        // 一套清单要在 RHEL / Debian / macOS 上通用，就必然有几条在任意一台机上不存在。
+        // 把它算成 hard，等于每台 Ubuntu 永久 4 个黄灯，运维会把黄色当背景。
+        TelemetryFailureKind::SourceAbsent => Severity::NotApplicable,
         TelemetryFailureKind::NoiseDropped | TelemetryFailureKind::SelectionFiltered => {
             Severity::Ignore
         }
@@ -158,6 +165,8 @@ fn severity(kind: &TelemetryFailureKind) -> Severity {
         | TelemetryFailureKind::CapacityExceeded
         | TelemetryFailureKind::CatchupStalled
         | TelemetryFailureKind::HeadlessLinesDropped => Severity::Warn,
+        // `MissingInput` 在这里只剩「目标形态不合法」（`~` / 相对路径 / `**`）：
+        // 那是**配置错误**（本机肯定采不到），仍然算硬失败。
         TelemetryFailureKind::MissingInput
         | TelemetryFailureKind::ProcessingFailed
         | TelemetryFailureKind::InvalidOutput
@@ -318,6 +327,9 @@ fn assess_inner(
 
     let mut reasons: Vec<CollectionReason> = Vec::new();
     let mut hard_inputs: BTreeSet<&str> = BTreeSet::new();
+    // 本机没有这个路径的来源：不算失败，也不能算“健康”（它根本没在采）。
+    let mut absent_inputs: BTreeSet<&str> = BTreeSet::new();
+    let mut absent_reasons: Vec<CollectionReason> = Vec::new();
     let mut hard = 0usize;
     let mut soft = 0usize;
     let mut blocked_tool = 0usize;
@@ -334,6 +346,12 @@ fn assess_inner(
         );
         match severity(&failure.kind) {
             Severity::Ignore => {}
+            // 本机没有这个路径：作为**信息**留在原因里（现场要能回答“这一个到底采不采”），
+            // 但不进 hard / soft / blocked，也不拉黄色。排在真实问题之后。
+            Severity::NotApplicable => {
+                absent_inputs.insert(failure.input_id.as_str());
+                push_reason(&mut absent_reasons, reason);
+            }
             Severity::Warn => {
                 soft += 1;
                 push_reason(&mut reasons, reason);
@@ -343,6 +361,9 @@ fn assess_inner(
                 push_reason(&mut reasons, reason);
             }
         }
+    }
+    for item in absent_reasons {
+        push_reason(&mut reasons, item);
     }
 
     // 签发时就折算不了的单元：不是本 tick 的偶发，但同样意味着「这个面采不全」。
@@ -503,7 +524,10 @@ fn assess_inner(
     }
     let task_hard = hard_inputs.len();
     hard += task_hard;
-    let task_healthy = task_ids.len().saturating_sub(task_hard);
+    // 不存在的来源既不算失败，也不算健康：分母里扣掉，否则“全部不适用”会冒充成功。
+    let task_healthy = task_ids
+        .len()
+        .saturating_sub(task_hard + absent_inputs.len());
     // 主机流记录（HostFlow）：常驻 tc/eBPF 观测，与文件任务/导出器/指标并列。
     // 严重度按设计 §11 的映射表：内核/构建不支持、缺 CAP → 前置条件缺失（没执行，不是失败）；
     // 没有可用网卡 / 输出承载不了 → 还没就绪（等网络 / 等配置）；其余（qdisc、verifier、上送）→ 真没采成。
@@ -759,7 +783,9 @@ fn build_collection(
 fn reason_kind_for_telemetry(kind: &TelemetryFailureKind) -> &'static str {
     use TelemetryFailureKind::*;
     match kind {
-        MissingInput => collection_reason_kind::MISSING_INPUT,
+        // 「本机没有这个路径」与「形态不合法」在管理面上是同一列（采集结果里的输入问题），
+        // 区别由 severity 决定：前者不拉黄/红，后者算硬失败。
+        SourceAbsent | MissingInput => collection_reason_kind::MISSING_INPUT,
         ProcessingFailed | InvalidOutput | OutputWriteFailed => collection_reason_kind::RUN_FAILED,
         TruncatedLine => collection_reason_kind::TRUNCATED,
         // 持续追不平 = 这一面没读全（落后），与“挡下 / 触顶”同档：软缺陷，不判 failure。
@@ -1219,51 +1245,94 @@ mod tests {
         assert_eq!(result.result, collection_result::SUCCESS);
     }
 
+    /// 采集目录是跳发行版的：Ubuntu 上没有 `/var/log/secure`。**缺一条来源不是故障** ——
+    /// 面级仍然 ok，但那一条要作为原因留下来（现场得能回答“这个面到底采了哪些文件”）。
     #[test]
-    fn one_missing_file_out_of_two_is_degraded() {
+    fn a_path_that_is_not_present_is_not_a_failure() {
         let result = assess_simple(
             &standing(vec![
-                task("a", "/var/log/a.log"),
-                task("b", "/var/log/b.log"),
+                task("auth", "/var/log/auth.log"),
+                task("secure", "/var/log/secure"),
             ]),
             &[failure(
-                TelemetryFailureKind::MissingInput,
-                "b",
-                "/var/log/b.log",
-                "source path does not exist",
+                TelemetryFailureKind::SourceAbsent,
+                "secure",
+                "/var/log/secure",
+                "本机没有这个路径（不适用；不是采集故障）",
             )],
         );
-        assert_eq!(result.status, collection_status::DEGRADED);
+        assert_eq!(result.status, collection_status::OK);
+        assert_eq!(result.result, collection_result::SUCCESS);
         assert_eq!(result.prerequisites, collection_prerequisites::READY);
-        assert_eq!(result.result, collection_result::PARTIAL);
         assert!(
-            result.reasons.iter().any(|reason| reason.kind
-                == collection_reason_kind::MISSING_INPUT
-                && reason.subject == "/var/log/b.log"),
-            "{:?}",
+            result.reasons.iter().any(|reason| {
+                reason.kind == collection_reason_kind::MISSING_INPUT
+                    && reason.subject == "/var/log/secure"
+            }),
+            "缺的路径要作为信息留下：{:?}",
             result.reasons
-        );
-        assert!(
-            result.detail.contains("/var/log/b.log"),
-            "{}",
-            result.detail
         );
     }
 
+    /// 全部来源本机都不存在：「尚未观测」，不是失败，也不能冒充成功。
     #[test]
-    fn every_task_missing_is_failed() {
+    fn every_source_absent_is_pending_not_failed() {
         let result = assess_simple(
-            &standing(vec![task("a", "/var/log/a.log")]),
+            &standing(vec![task("messages", "/var/log/messages")]),
+            &[failure(
+                TelemetryFailureKind::SourceAbsent,
+                "messages",
+                "/var/log/messages",
+                "本机没有这个路径（不适用；不是采集故障）",
+            )],
+        );
+        assert_eq!(result.status, collection_status::UNKNOWN);
+        assert_eq!(result.result, collection_result::PENDING);
+        assert_ne!(result.status, collection_status::FAILED);
+    }
+
+    /// 形态不合法（`**` / `~` / 相对路径）仍然是**配置错误**，算硬失败。
+    #[test]
+    fn an_invalid_target_is_still_a_failure() {
+        let result = assess_simple(
+            &standing(vec![task("bad", "/var/log/**/*.log")]),
             &[failure(
                 TelemetryFailureKind::MissingInput,
-                "a",
-                "/var/log/a.log",
-                "source path does not exist",
+                "bad",
+                "/var/log/**/*.log",
+                "target must be an absolute path without `**`",
             )],
         );
         assert_eq!(result.status, collection_status::FAILED);
-        assert_eq!(result.prerequisites, collection_prerequisites::READY);
         assert_eq!(result.result, collection_result::FAILURE);
+    }
+
+    /// 缺路径不能把同面的真实失败盖掉：有内容在采 + 一条读失败 → 仍然是部分失败。
+    #[test]
+    fn an_absent_source_does_not_mask_a_real_failure() {
+        let result = assess_simple(
+            &standing(vec![
+                task("kern", "/var/log/kern.log"),
+                task("messages", "/var/log/messages"),
+                task("audit", "/var/log/audit/audit.log"),
+            ]),
+            &[
+                failure(
+                    TelemetryFailureKind::SourceAbsent,
+                    "messages",
+                    "/var/log/messages",
+                    "本机没有这个路径（不适用；不是采集故障）",
+                ),
+                failure(
+                    TelemetryFailureKind::ProcessingFailed,
+                    "audit",
+                    "/var/log/audit/audit.log",
+                    "Permission denied (os error 13)",
+                ),
+            ],
+        );
+        assert_eq!(result.status, collection_status::DEGRADED);
+        assert_eq!(result.result, collection_result::PARTIAL);
     }
 
     #[test]
