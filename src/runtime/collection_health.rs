@@ -525,9 +525,16 @@ fn assess_inner(
     let task_hard = hard_inputs.len();
     hard += task_hard;
     // 不存在的来源既不算失败，也不算健康：分母里扣掉，否则“全部不适用”会冒充成功。
-    let task_healthy = task_ids
-        .len()
-        .saturating_sub(task_hard + absent_inputs.len());
+    //
+    // 用**并集**而不是相加：同一条输入可能同时出现在两边（来源不存在 → 还会尝试回放
+    // spool，回放再失败就是一条 `ProcessingFailed`），相加会把健康数多扣一次，
+    // 把“还有文件在采”的面误判成 `failure`。
+    let unhealthy: BTreeSet<&str> = hard_inputs
+        .iter()
+        .chain(absent_inputs.iter())
+        .copied()
+        .collect();
+    let task_healthy = task_ids.len().saturating_sub(unhealthy.len());
     // 主机流记录（HostFlow）：常驻 tc/eBPF 观测，与文件任务/导出器/指标并列。
     // 严重度按设计 §11 的映射表：内核/构建不支持、缺 CAP → 前置条件缺失（没执行，不是失败）；
     // 没有可用网卡 / 输出承载不了 → 还没就绪（等网络 / 等配置）；其余（qdisc、verifier、上送）→ 真没采成。
@@ -1328,6 +1335,136 @@ mod tests {
                     "audit",
                     "/var/log/audit/audit.log",
                     "Permission denied (os error 13)",
+                ),
+            ],
+        );
+        assert_eq!(result.status, collection_status::DEGRADED);
+        assert_eq!(result.result, collection_result::PARTIAL);
+    }
+
+    /// 两条来源本机都不存在：仍在「尚未观测」，且**两条都要留下**。
+    ///
+    /// 这条同时钉住健康数的分母：不把不存在的来源扣掉，`healthy` 就会是 2 → 冒充成功。
+    #[test]
+    fn two_absent_sources_are_both_counted_and_stay_pending() {
+        let result = assess_simple(
+            &standing(vec![
+                task("messages", "/var/log/messages"),
+                task("secure", "/var/log/secure"),
+            ]),
+            &[
+                failure(
+                    TelemetryFailureKind::SourceAbsent,
+                    "messages",
+                    "/var/log/messages",
+                    "本机没有这个路径（不适用；不是采集故障）",
+                ),
+                failure(
+                    TelemetryFailureKind::SourceAbsent,
+                    "secure",
+                    "/var/log/secure",
+                    "本机没有这个路径（不适用；不是采集故障）",
+                ),
+            ],
+        );
+        assert_eq!(result.status, collection_status::UNKNOWN);
+        assert_eq!(result.result, collection_result::PENDING);
+        let missing = result
+            .reasons
+            .iter()
+            .filter(|reason| reason.kind == collection_reason_kind::MISSING_INPUT)
+            .count();
+        assert_eq!(missing, 2, "{:?}", result.reasons);
+    }
+
+    /// 真实问题排在「本机没有这个路径」之前。
+    ///
+    /// 原因最多留 `MAX_REASON_ITEMS` 条；如果信息项排在前面，真问题会被截掉，
+    /// 运维就会看到一张“只有不适用提示、没有失败原因”的卡。
+    #[test]
+    fn real_problems_come_before_the_absent_paths() {
+        let result = assess_simple(
+            &standing(vec![
+                task("messages", "/var/log/messages"),
+                task("audit", "/var/log/audit/audit.log"),
+            ]),
+            &[
+                failure(
+                    TelemetryFailureKind::SourceAbsent,
+                    "messages",
+                    "/var/log/messages",
+                    "本机没有这个路径（不适用；不是采集故障）",
+                ),
+                failure(
+                    TelemetryFailureKind::ProcessingFailed,
+                    "audit",
+                    "/var/log/audit/audit.log",
+                    "Permission denied (os error 13)",
+                ),
+            ],
+        );
+        let kinds: Vec<&str> = result.reasons.iter().map(|r| r.kind.as_str()).collect();
+        assert_eq!(
+            kinds.first(),
+            Some(&collection_reason_kind::RUN_FAILED),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds[1..]
+                .iter()
+                .all(|kind| *kind == collection_reason_kind::MISSING_INPUT),
+            "{kinds:?}"
+        );
+    }
+
+    /// 同一条输入既「本机没有」又「回放 spool 失败」时，只能占一个不健康名额：
+    /// 多扣一次会把“还有其它文件在采”的面从 `partial` 误判成 `failure`。
+    #[test]
+    fn an_absent_input_that_also_fails_counts_once() {
+        let result = assess_simple(
+            &standing(vec![
+                task("kern", "/var/log/kern.log"),
+                task("messages", "/var/log/messages"),
+            ]),
+            &[
+                failure(
+                    TelemetryFailureKind::SourceAbsent,
+                    "messages",
+                    "/var/log/messages",
+                    "本机没有这个路径（不适用；不是采集故障）",
+                ),
+                failure(
+                    TelemetryFailureKind::ProcessingFailed,
+                    "messages",
+                    "/var/log/messages",
+                    "failed to replay spool: No such file or directory (os error 2)",
+                ),
+            ],
+        );
+        assert_eq!(result.status, collection_status::DEGRADED);
+        assert_eq!(result.result, collection_result::PARTIAL);
+    }
+
+    /// 软问题（截断 / 触顶）+ 本机没有的路径 = 部分失败：软问题本身不能被降成成功。
+    #[test]
+    fn an_absent_source_beside_a_soft_problem_is_partial() {
+        let result = assess_simple(
+            &standing(vec![
+                task("kern", "/var/log/kern.log"),
+                task("messages", "/var/log/messages"),
+            ]),
+            &[
+                failure(
+                    TelemetryFailureKind::SourceAbsent,
+                    "messages",
+                    "/var/log/messages",
+                    "本机没有这个路径（不适用；不是采集故障）",
+                ),
+                failure(
+                    TelemetryFailureKind::TruncatedLine,
+                    "kern",
+                    "/var/log/kern.log",
+                    "line truncated",
                 ),
             ],
         );
