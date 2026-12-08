@@ -339,7 +339,8 @@ pub(super) fn probe_outcome<'a>(
         succeeded_targets: succeeded,
         failed_targets: failed,
         // 停摆的目标「本批没采到」：既不算成功也不算失败，但也不能静默丢弃 ——
-        // 记到契约里的 `dropped_targets`（与「超出采样上限」同一个口径）。
+        // 记到契约里的 `dropped_targets`。这是**唯一**一个 dropped 的含义：
+        // 采样上限（容器域）不记 dropped，它靠轮次轮转覆盖全部。
         dropped_targets: stale_targets,
         last_error,
         runtime_facts: Vec::new(),

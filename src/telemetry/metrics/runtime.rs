@@ -12,6 +12,7 @@ use super::scheduler;
 use std::io;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use wist_contracts::discovery::StringKeyValue;
@@ -253,7 +254,7 @@ fn build_process_outcome(targets: Vec<&MetricsTargetViewEntry>) -> MetricsCollec
                 last_error = probed.last_error.clone();
             }
         }
-        // **进程域不按 [`SAMPLE_LIMIT`] 截断**：这里的每个目标都是授权面按签名选出来的
+        // **进程域不按采样上限截断**：这里的每个目标都是授权面按签名选出来的
         // 代表进程（上限 `KEY_PROCESS_TARGET_LIMIT` = 50 已在选目标那一层卡过），
         // 少报一个就是“授权了某个服务却没有它的序列”。以前这里是 `SAMPLE_LIMIT = 3`，
         // 结果是 950 个目标只上送 3 条随机样本、其余记 `dropped` —— 那正是 0.35 停采的原因。
@@ -306,28 +307,38 @@ fn build_container_outcome(targets: Vec<&MetricsTargetViewEntry>) -> MetricsColl
 
     let mut succeeded_targets = 0usize;
     let mut failed_targets = 0usize;
-    let mut dropped_targets = 0usize;
-    let mut sample_targets = Vec::new();
+    let mut probed = Vec::with_capacity(targets.len());
+    let mut facts_total = 0usize;
     let mut last_error = None;
 
     // 容器域读的是同一个 pid 的进程事实，所以同样一轮取一次表。
     let table = crate::sys_proc::snapshot();
 
     for target in &targets {
-        let probed = container::probe_container_target(target, &table);
-        if probed.status == "failed" {
+        let sample = container::probe_container_target(target, &table);
+        if sample.status == "failed" {
             failed_targets += 1;
             if last_error.is_none() {
-                last_error = probed.last_error.clone();
+                last_error = sample.last_error.clone();
             }
         } else {
             succeeded_targets += 1;
         }
-        if sample_targets.len() < SAMPLE_LIMIT {
-            sample_targets.push(probed);
-        } else {
-            dropped_targets += 1;
-        }
+        facts_total += sample.runtime_facts.len();
+        probed.push(sample);
+    }
+
+    // 上送多少条由**规则**算出（序列预算 ÷ 本轮实测的每样本 facts 数），不是拍脑袋的常量。
+    let round = CONTAINER_SAMPLE_ROUND.fetch_add(1, Ordering::Relaxed);
+    let attempted_targets = probed.len();
+    let sample_targets = select_container_samples(probed, facts_total, round);
+    if sample_targets.len() < attempted_targets {
+        // 只有“容器数失控”的节点会走到这里：上面预算定得比现实机队高一档。
+        // 日志里必须留一行 —— 这时指标是“分轮发”，不是“不发”。
+        log::warn!(
+            "event=ContainerSamplingCap attempted={attempted_targets} sent={} round={round} series_budget={CONTAINER_SERIES_BUDGET_PER_ROUND}",
+            sample_targets.len()
+        );
     }
 
     let status = if failed_targets == 0 {
@@ -341,10 +352,12 @@ fn build_container_outcome(targets: Vec<&MetricsTargetViewEntry>) -> MetricsColl
     MetricsCollectionOutcome {
         collection_kind: "container_metrics".to_string(),
         status: status.to_string(),
-        attempted_targets: targets.len(),
+        attempted_targets,
         succeeded_targets,
         failed_targets,
-        dropped_targets,
+        // 采集端的 `dropped` **只**表示「探针停摆」；采样上限不是丢数据 ——
+        // 按轮次轮转会逐个覆盖到，只是不是同一拍而已。
+        dropped_targets: 0,
         last_error,
         runtime_facts: vec![
             StringKeyValue::new("container.probe.mode", container::container_probe_mode()),
@@ -380,7 +393,7 @@ impl MetricProvider for HostMetricsProvider {
     fn collect(&self, targets: Vec<&MetricsTargetViewEntry>) -> MetricsCollectionOutcome {
         let mut sample_targets = Vec::new();
         for target in &targets {
-            maybe_push_sample(&mut sample_targets, target);
+            push_host_sample(&mut sample_targets, target);
         }
         build_host_outcome(targets.len(), sample_targets)
     }
@@ -413,20 +426,69 @@ pub(super) fn push_fact_if_absent(facts: &mut Vec<StringKeyValue>, candidate: St
     facts.push(candidate);
 }
 
-/// 主机 / 容器域每批最多保留的目标样本数；超出部分计入 `dropped_targets`。
+/// 每轮容器域允许上送的**序列**预算。
 ///
-/// **进程域不适用**：它的目标集合已由授权面按签名卡到 [`KEY_PROCESS_TARGET_LIMIT`]
-/// （每个目标就是一个**服务**的代表进程），少报一个就是“授权了却没有序列”。
-const SAMPLE_LIMIT: usize = 3;
+/// 为什么是这个量级（不是拍脑袋）：单容器样本实测 10 条 facts；一台**很密**的 k8s
+/// 节点也就 1000~2000 个容器。20_000 条序列 ≈ 2000 容器，比现实机队高一档 ——
+/// 所以正常节点永远撞不到它，它只在“容器数失控”（Job / sidecar 堆积）时梯一下。
+const CONTAINER_SERIES_BUDGET_PER_ROUND: usize = 20_000;
 
-fn maybe_push_sample(
+/// 容器采样轮次：上限触发时按它环形轮转，保证每个容器最终都能被上送。
+///
+/// 不做持久化：重启从 0 开始最多晚一轮覆盖，为此多写一份 state 不划算。
+static CONTAINER_SAMPLE_ROUND: AtomicU64 = AtomicU64::new(0);
+
+/// 由**预算**算出本轮能上送多少条容器样本（不设配置项）。
+///
+/// 规则：`序列预算 ÷ 本轮实测的每样本 facts 数`。facts 变多自动收紧、变少自动放开；
+/// 结果被夹到 `1..=targets`：
+/// - 低于目标数 = 超额，由 [`rotate_container_samples`] 分轮覆盖；
+/// - 等于目标数 = 全量上送（正常机队的情况）。
+fn container_sample_limit(targets: usize, facts_total: usize) -> usize {
+    if targets == 0 {
+        return 0;
+    }
+    let per_sample = (facts_total / targets).max(1);
+    (CONTAINER_SERIES_BUDGET_PER_ROUND / per_sample).clamp(1, targets)
+}
+
+/// 本轮真正要上送的容器样本：按 `target_ref` 稳定排序后做**环形切片**。
+///
+/// 为什么不是“取前 N”：那样每轮都是同一批，剩下的容器永远没数据。环形切片保证
+/// `ceil(n / limit)` 轮覆盖全部，且不靠随机数（测试可重）。
+/// 本轮真正要上送的容器样本：先按规则算上限，再按轮次环形切片。
+///
+/// `facts_total` 单独传参是为了**可测**：单测能直接给一个“每样本 facts 很多”的合成值，
+/// 不必真的造 2000 个容器目标去触发上限。
+fn select_container_samples(
+    samples: Vec<MetricsCollectionTargetSample>,
+    facts_total: usize,
+    round: u64,
+) -> Vec<MetricsCollectionTargetSample> {
+    let limit = container_sample_limit(samples.len(), facts_total);
+    rotate_container_samples(samples, limit, round)
+}
+
+fn rotate_container_samples(
+    mut samples: Vec<MetricsCollectionTargetSample>,
+    limit: usize,
+    round: u64,
+) -> Vec<MetricsCollectionTargetSample> {
+    if limit == 0 || samples.len() <= limit {
+        return samples;
+    }
+    samples.sort_by(|left, right| left.target_ref.cmp(&right.target_ref));
+    let start = (round as usize).saturating_mul(limit) % samples.len();
+    samples.rotate_left(start);
+    samples.truncate(limit);
+    samples
+}
+
+fn push_host_sample(
     samples: &mut Vec<MetricsCollectionTargetSample>,
     target: &MetricsTargetViewEntry,
 ) {
-    if samples.len() >= SAMPLE_LIMIT {
-        return;
-    }
-
+    // 主机域只有**一个**目标（本机），没有截断的必要：再设上限只会静默少报。
     samples.push(MetricsCollectionTargetSample {
         candidate_id: target.candidate_id.clone(),
         target_ref: target.target_ref.clone(),
@@ -446,9 +508,10 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        MetricsCollectionOutcome, MetricsCollectionTargetSample, MetricsRuntimeSnapshot,
-        build_container_outcome, build_process_outcome, build_runtime_snapshot, build_snapshot,
-        path_for, store,
+        HostMetricsProvider, MetricProvider, MetricsCollectionOutcome,
+        MetricsCollectionTargetSample, MetricsRuntimeSnapshot, build_container_outcome,
+        build_process_outcome, build_runtime_snapshot, build_snapshot, container_sample_limit,
+        path_for, rotate_container_samples, select_container_samples, store,
     };
     use crate::telemetry::metrics::target_view::{MetricsTargetView, MetricsTargetViewEntry};
     use wist_contracts::discovery::StringKeyValue;
@@ -739,11 +802,172 @@ mod tests {
         assert_eq!(loaded, snapshot);
     }
 
-    /// 进程域**不**按 `SAMPLE_LIMIT` 截断：授权面选出来的每个代表进程都要有序列。
+    /// 容器采样上限由**序列预算**算出来，不是一个常量：
+    /// 正常节点（≤2000 容器）全量上送，只有“容器数失控”才被夹。
+    #[test]
+    fn container_sample_limit_follows_the_series_budget() {
+        // 153 容器 × 10 facts = 1530 序列：远在预算内 → 全量。
+        assert_eq!(container_sample_limit(153, 1_530), 153);
+        // 3000 容器 × 10 facts：预算 20k → 2000 条/轮，其余靠轮转。
+        assert_eq!(container_sample_limit(3_000, 30_000), 2_000);
+        // facts 变多自动收紧（预算不变，能发的条数变少）。
+        assert_eq!(container_sample_limit(2_000, 80_000), 500);
+        // 夹到 1..=targets：facts 极端多也不能变成 0。
+        assert_eq!(container_sample_limit(10, 300_000), 1);
+        assert_eq!(container_sample_limit(0, 0), 0);
+    }
+
+    /// 上限触发后按**轮次环形切片**：`ceil(n/limit)` 轮覆盖全部，不是每轮同一批。
+    #[test]
+    fn container_samples_rotate_across_rounds() {
+        let targets: Vec<MetricsCollectionTargetSample> = ["g", "a", "c", "b", "f", "d", "e"]
+            .iter()
+            .map(|name| sample(name))
+            .collect();
+
+        let mut seen = std::collections::BTreeSet::new();
+        for round in 0..3 {
+            let sent = rotate_container_samples(targets.clone(), 3, round);
+            assert_eq!(sent.len(), 3, "每轮只发 limit 条");
+            for item in &sent {
+                seen.insert(item.target_ref.clone());
+            }
+        }
+        assert_eq!(seen.len(), 7, "3 轮必须覆盖全部 7 个（轮转，不是取前 3）");
+
+        // 每轮换一批，不是“每轮同一批”。
+        assert_ne!(
+            rotate_container_samples(targets.clone(), 3, 0),
+            rotate_container_samples(targets.clone(), 3, 1)
+        );
+        // 不超额时原样返回。
+        let all = rotate_container_samples(vec![sample("a"), sample("b")], 10, 0);
+        assert_eq!(all.len(), 2);
+    }
+
+    /// 正常机队（不超过预算）：每个容器都要上送，`dropped` 必须是 0。
     ///
-    /// 以前这里是 3 —— 950 个目标只上送 3 条随机样本、其余记 `dropped`，
-    /// 正是 0.35 停采逐进程指标的原因。选目标那一层已经把组数卡到 50，这里再截一次
-    /// 只会让“授权了 nginx 却没有 nginx 的序列”变成静默少报。
+    /// 以前容器域写死 `SAMPLE_LIMIT = 3`，153 个容器只发 3 条、其余记 `dropped`，
+    /// 页面上就是一句「采集丢弃 150 个目标」。
+    #[test]
+    fn container_outcome_sends_every_target_when_under_budget() {
+        let view = MetricsTargetView {
+            generated_at: "2026-12-08T00:00:00Z".to_string(),
+            targets: (0..5)
+                .map(|idx| MetricsTargetViewEntry {
+                    candidate_id: format!("container-{idx}"),
+                    collection_kind: "container_metrics".to_string(),
+                    target_ref: format!("container-{idx}"),
+                    resource_ref: format!("container-{idx}"),
+                    execution_hints: Vec::new(),
+                })
+                .collect(),
+            process_selection_error: None,
+            container_scan_error: None,
+        };
+        let targets: Vec<&MetricsTargetViewEntry> = view.targets.iter().collect();
+        let outcome = build_container_outcome(targets);
+
+        assert_eq!(outcome.attempted_targets, 5);
+        assert_eq!(outcome.sample_targets.len(), 5, "不超额时全量上送");
+        assert_eq!(outcome.dropped_targets, 0, "采样上限不是「丢弃」");
+    }
+
+    /// 上限真的生效时：一轮只发 limit 条，且**不记 dropped**（轮转会覆盖全部）。
+    #[test]
+    fn a_capped_round_sends_only_the_rule_limit() {
+        // 每个样本 20_000 条 facts → 预算 20_000 只够 1 条/轮。
+        let samples: Vec<MetricsCollectionTargetSample> = (0..5)
+            .map(|idx| fat_sample(&format!("c{idx}"), 20_000))
+            .collect();
+        let facts_total: usize = samples.iter().map(|item| item.runtime_facts.len()).sum();
+
+        let sent = select_container_samples(samples.clone(), facts_total, 0);
+        assert_eq!(sent.len(), 1, "上限 = 预算 / 每样本 facts");
+
+        let next = select_container_samples(samples.clone(), facts_total, 1);
+        assert_ne!(
+            sent[0].target_ref, next[0].target_ref,
+            "超额时必须换批，不能每轮都发同一个"
+        );
+
+        let mut seen = std::collections::BTreeSet::new();
+        for round in 0..5 {
+            for item in select_container_samples(samples.clone(), facts_total, round) {
+                seen.insert(item.target_ref.clone());
+            }
+        }
+        assert_eq!(seen.len(), 5, "5 轮必须覆盖全部 5 个");
+    }
+
+    /// 轮次计数溢出（进程活了很久 / 极端输入）不能 panic，也不能因此一条不发。
+    #[test]
+    fn an_extreme_round_number_still_sends_the_limit() {
+        let samples: Vec<MetricsCollectionTargetSample> = (0..3)
+            .map(|idx| fat_sample(&format!("c{idx}"), 20_000))
+            .collect();
+        let sent = select_container_samples(samples, 60_000, u64::MAX);
+        assert_eq!(sent.len(), 1);
+    }
+
+    /// facts 越多，能发的条数只能变少（单调），不能反而变多。
+    #[test]
+    fn more_facts_never_raises_the_limit() {
+        let base = container_sample_limit(1_000, 10_000);
+        for extra in [0, 10_000, 100_000, 1_000_000, 100_000_000] {
+            assert!(
+                container_sample_limit(1_000, 10_000 + extra) <= base,
+                "facts 增加后上限不得变高"
+            );
+        }
+    }
+
+    /// 主机域不再有采样上限：主机目标（本机）只有 1 个，上限只会静默少报。
+    #[test]
+    fn the_host_domain_keeps_every_target() {
+        let entries: Vec<MetricsTargetViewEntry> = (0..4)
+            .map(|idx| MetricsTargetViewEntry {
+                candidate_id: format!("host-{idx}"),
+                collection_kind: "host_metrics".to_string(),
+                target_ref: format!("host-{idx}"),
+                resource_ref: format!("host-{idx}"),
+                execution_hints: Vec::new(),
+            })
+            .collect();
+        let targets: Vec<&MetricsTargetViewEntry> = entries.iter().collect();
+        let outcome = HostMetricsProvider.collect(targets);
+
+        assert_eq!(outcome.attempted_targets, 4);
+        assert_eq!(outcome.sample_targets.len(), 4, "主机域没有采样上限");
+        assert_eq!(outcome.dropped_targets, 0);
+    }
+
+    fn fat_sample(name: &str, facts: usize) -> MetricsCollectionTargetSample {
+        let mut item = sample(name);
+        item.runtime_facts = (0..facts)
+            .map(|idx| StringKeyValue::new(format!("k{idx}"), "v"))
+            .collect();
+        item
+    }
+
+    fn sample(name: &str) -> MetricsCollectionTargetSample {
+        MetricsCollectionTargetSample {
+            candidate_id: name.to_string(),
+            target_ref: name.to_string(),
+            resource_ref: name.to_string(),
+            status: "succeeded".to_string(),
+            last_error: None,
+            execution_hints: Vec::new(),
+            runtime_facts: Vec::new(),
+            labeled_facts: Vec::new(),
+        }
+    }
+
+    /// 进程域**不**按采样上限截断：授权面选出来的每个代表进程都要有序列。
+    ///
+    /// 以前进程域和容器域共用一个 `SAMPLE_LIMIT = 3` —— 950 个目标只上送 3 条，
+    /// 正是 0.35 停采逐进程指标的原因。现在进程域没有上限，容器域的上限
+    /// 由**序列预算**算出来（见 `container_sample_limit`）。
     #[test]
     fn build_runtime_snapshot_reports_every_process_target() {
         let state_dir = temp_dir("sample-limit");
