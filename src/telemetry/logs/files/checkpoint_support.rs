@@ -47,17 +47,33 @@ pub(super) async fn find_rotated_path_async(
     let Some(parent) = source_path.parent() else {
         return Ok(None);
     };
-    let mut dir = tokio::fs::read_dir(parent).await?;
-    while let Some(entry) = dir.next_entry().await? {
+    // 父目录已经不在了（k8s 回收 pod 目录、轮转后整目录被清）：旧文件随之消失，
+    // 没有尾巴可排空。这是「本机没有这个文件」，不是采集故障 —— 别把底层的
+    // `ENOENT` 抛出去，那会一路冒泡成一个文件族的面级失败。
+    let mut dir = match tokio::fs::read_dir(parent).await {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    loop {
+        let entry = match dir.next_entry().await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
         let path = entry.path();
         if path == source_path {
             continue;
         }
-        if rotated_entry_matches(previous, &path, &entry).await? {
-            return Ok(Some(path));
+        match rotated_entry_matches(previous, &path, &entry).await {
+            Ok(true) => return Ok(Some(path)),
+            Ok(false) => {}
+            // 条目在扫描途中被删：跳过它，继续看剩下的。
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
     }
-    Ok(None)
 }
 
 /// 判断目录中的某个条目是否为 `previous` 轮转后的文件：优先按 device/inode 精确匹配，
@@ -660,6 +676,30 @@ mod tests {
             .await
             .expect("find");
         assert_eq!(found, None);
+    }
+
+    /// 父目录已被回收（k8s 删 pod 目录）：没尾巴可排空，也**不是** IO 错误。
+    ///
+    /// 回归点：这里曾把 `read_dir` 的 `ENOENT` 原样往上抛，
+    /// 于是一个已经不存在的 pod 目录能把整个 `ContainerWorkload` 面拖成 `failed`。
+    #[tokio::test]
+    async fn find_rotated_path_returns_none_when_parent_directory_is_gone() {
+        let dir = temp_dir("rotated-gone");
+        let source = dir.join("gone-pod").join("0.log");
+
+        let previous = TrackedFileCheckpoint {
+            path: source.display().to_string(),
+            device_id: Some(1),
+            inode: Some(1),
+            ..checkpoint()
+        };
+
+        let found = find_rotated_path_async(&source, &previous)
+            .await
+            .expect("a missing parent directory must not be an error");
+        assert_eq!(found, None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

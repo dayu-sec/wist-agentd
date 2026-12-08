@@ -1017,6 +1017,103 @@ fn a_deleted_tracked_file_is_skipped_not_failed() {
     assert_eq!(outcome.records_processed, 0);
 }
 
+/// 站点现场（`10.168.1.145`）：`ContainerWorkload` 面恒 `failed`，
+/// detail 是 `/var/log/containers/*.log: No such file or directory`。
+///
+/// 根因不是「容器日志读不了」：checkpoint 里留着几条指向**已被 k8s 回收的 pod 目录**
+/// 的轮转日志（带未封口块 → 每轮都进工作集）→ `read_dir(父目录)` 抛 `ENOENT` →
+/// 被当成整个文件族的失败。本机确实没有这个文件，不该报错，条目也不该留着。
+#[test]
+fn a_checkpoint_under_a_deleted_directory_is_flushed_and_forgotten() {
+    let root = temp_dir("family-gone-dir");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let output = output_path(&root);
+
+    // pod 目录已经不在了，checkpoint 还指着它里面的轮转日志。
+    let gone = root
+        .join("pods")
+        .join("default_wparse-0")
+        .join("wparse")
+        .join("0.log.20261202-161910");
+    let mut state =
+        LogCheckpointState::new("input-app".to_string(), "2026-12-03T00:00:00Z".to_string());
+    state.files.push(tracked(
+        &gone.display().to_string(),
+        0,
+        Some(4096),
+        true,
+        None,
+    ));
+    write_json_atomic(&checkpoint_path(&root), &state).expect("seed");
+
+    let mut cfg = family_config(&root, &root.join("*.log"));
+    cfg.startup_position = StartupPosition::Head;
+    let mut processor = FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
+    let outcome = processor
+        .process_once()
+        .expect("a vanished directory must not fail the whole family");
+
+    // 手里那条未封口块按到期封口交出去，不能跟着丢。
+    let records = read_output_records(&output);
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.body.as_str())
+            .collect::<Vec<_>>(),
+        vec!["line\n"]
+    );
+    assert_eq!(outcome.records_processed, 1);
+
+    // 条目必须被摘掉：留着它下一轮还会因为「有未封口块」重新进工作集，
+    // 每轮对着一个不存在的路径白读一次 —— 现场就是在这里每轮红一次。
+    let state = read_state(&root);
+    assert!(state.files.is_empty(), "{:?}", state.files);
+
+    // 再跑一轮：同一个现场必须彻底安静。
+    let mut second = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    let outcome = second.process_once().expect("second round must be quiet");
+    assert_eq!(outcome.records_processed, 0);
+    assert_eq!(read_output_records(&output).len(), 1, "不得重复投递");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 同上，但条目是「有积压」（`offset < last_size`）而不是未封口块。
+///
+/// 两种标记都会让条目**每轮必读**（见 `collect_family_batch` 的 `protected`），
+/// 所以两条路径都得验：不报错、且条目被清掉。
+#[test]
+fn a_checkpoint_under_a_deleted_directory_with_backlog_is_forgotten() {
+    let root = temp_dir("family-gone-dir-backlog");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let output = output_path(&root);
+
+    let gone = root.join("pods").join("gone").join("0.log.1");
+    let mut state =
+        LogCheckpointState::new("input-app".to_string(), "2026-12-03T00:00:00Z".to_string());
+    state.files.push(tracked(
+        &gone.display().to_string(),
+        0,
+        Some(4096),
+        false,
+        None,
+    ));
+    write_json_atomic(&checkpoint_path(&root), &state).expect("seed");
+
+    let mut cfg = family_config(&root, &root.join("*.log"));
+    cfg.startup_position = StartupPosition::Head;
+    let mut processor = FileFamilyProcessor::new(cfg, FileRecordSink::new(output.clone()));
+    let outcome = processor
+        .process_once()
+        .expect("a vanished directory must not fail the whole family");
+
+    assert_eq!(outcome.records_processed, 0);
+    let state = read_state(&root);
+    assert!(state.files.is_empty(), "{:?}", state.files);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn exclude_globs_keep_matching_files_out_of_the_family() {
     let root = temp_dir("family-exclude");
@@ -1330,6 +1427,11 @@ fn one_unreadable_file_does_not_block_the_rest_of_the_family() {
     let mut first = FileFamilyProcessor::new(cfg.clone(), FileRecordSink::new(output.clone()));
     let err = first.process_once().expect_err("unreadable file must fail");
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    // 面级失败只有一个名额：detail 必须点名是哪个文件，否则现场只能猜。
+    assert!(
+        err.to_string().contains(&blocked.display().to_string()),
+        "面级失败必须带上具体文件：{err}"
+    );
 
     // 可读的那个已经交付并提交了 checkpoint。
     let records = read_output_records(&output);

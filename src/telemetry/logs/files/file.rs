@@ -1172,7 +1172,7 @@ where
             if budget.max_lines == 0 || budget.max_bytes == 0 {
                 break;
             }
-            if let Err(err) = self
+            match self
                 .read_one_file(
                     runtime,
                     display,
@@ -1185,10 +1185,24 @@ where
                 )
                 .await
             {
+                Ok(()) => {}
+                // 文件在本轮中途消失（读到一半被删 / 父目录被回收）：本机没有它了，
+                // 不是采集故障 —— 没尾巴可读，也没法报“读不了”。摘掉条目继续下一个。
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    self.forget_vanished_file(runtime, display, &mut gate, next_seq, &mut batch);
+                }
                 // 一个文件读不了不该拖垮整个文件族：跳过后面的文件继续读，
                 // 本轮先把读得到的那些交付 / 提交，再把错误报给上层（下一轮重试这个文件）。
                 // 否则一个 000 权限的旧文件会让同目录其它文件永远读不动。
-                batch.failure.get_or_insert(err);
+                //
+                // 面级失败只有一个名额（`get_or_insert`），所以把**具体文件**带上：
+                // 否则 detail 只剩 `Permission denied`，现场无从知道是哪个文件。
+                Err(err) => {
+                    batch.failure.get_or_insert(io::Error::new(
+                        err.kind(),
+                        format!("{}: {err}", display.display()),
+                    ));
+                }
             }
         }
         if !matches!(&prune, FamilyPrune::Skip) {
@@ -1254,28 +1268,13 @@ where
                     let drained = self
                         .drain_rotated(runtime, previous, gate, budget, next_seq, batch, handles)
                         .await?;
-                    // 找不到轮转目标（被删 / 被压缩搬走）：手里那条未封口块按到期封口交出去，
-                    // 并把 pending 从 checkpoint 里清掉。不清就成了一个既不会封口、也不会被
-                    // `prune_family_state` 清理的死块（«有 pending 就保留»）。
+                    // 找不到轮转目标（被删 / 被压缩搬走）：这个文件在本机确实没了。
+                    // 手里那条未封口块按到期封口交出去，并**摘掉整条 checkpoint** ——
+                    // 只清 pending 不够：条目还带着「有积压 / 有未封口块」的标记，下一轮
+                    // 又会进工作集，对着一个已经不存在的路径白读一次；而父目录又一起
+                    // 被回收时，那一次读就是一条 `ENOENT`（现场容器日志的红卡）。
                     if !drained {
-                        let display_path = display.display().to_string();
-                        if let Some(entry) = runtime
-                            .log_state
-                            .files
-                            .iter_mut()
-                            .find(|entry| entry.path == display_path)
-                        {
-                            let pending = entry.pending_multiline.take();
-                            let admitted = records_from_pending(
-                                self.config.multiline_mode,
-                                gate,
-                                &self.config.drop_if_contains,
-                                pending,
-                                next_seq,
-                            );
-                            batch.records.extend(admitted.records);
-                            batch.dropped_noise += admitted.dropped_noise;
-                        }
+                        self.forget_vanished_file(runtime, display, gate, next_seq, batch);
                     }
                 }
                 return Ok(());
@@ -1476,14 +1475,22 @@ where
         };
         let mut pending = previous.pending_multiline.clone();
         rebind_pending_source_on_rotate(&mut pending, Path::new(&previous.path), &rotated_path);
-        relocate_checkpoint_path(&mut runtime.log_state, previous, &rotated_path);
         let limits = ReadLimits {
             max_line_bytes: budget.max_line_bytes,
             max_bytes: budget.max_bytes,
             max_lines: budget.max_lines,
         };
         let (read, checkpoint_probe) =
-            read_segment(handles, &rotated_path, previous.checkpoint_offset, limits).await?;
+            match read_segment(handles, &rotated_path, previous.checkpoint_offset, limits).await {
+                Ok(pair) => pair,
+                // 刚找到旧文件、还没读就没（logrotate 压缩/删除、pod 目录被回收）：
+                // 没有尾巴可排空，交给调用方按“旧文件不见了”处理。
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err),
+            };
+        // 读完才改 checkpoint 的 path：读失败时条目还留在原位，
+        // 调用方才能按**显示路径**把它摘掉（否则它会换个名字变成一个死条目）。
+        relocate_checkpoint_path(&mut runtime.log_state, previous, &rotated_path);
         let consumed_lines = read.lines.len();
         let consumed_bytes = read
             .committed_end_offset
@@ -1537,6 +1544,46 @@ where
         budget.max_lines = budget.max_lines.saturating_sub(consumed_lines);
         budget.max_bytes = budget.max_bytes.saturating_sub(consumed_bytes as usize);
         Ok(true)
+    }
+
+    /// 文件在本机已经不在了：交出手里的未封口块，再摘掉这条 checkpoint。
+    ///
+    /// 与「读不了」（`EACCES` / I/O 错误）严格区分：那个是**真故障**，要报出来；
+    /// 这个是「本机根本没有这个文件」（pod 被回收、轮转文件被压缩删掉、目录被清），
+    /// 不算采集故障，更不该把整个文件族拖成失败。
+    ///
+    /// 必须摘掉整条条目，而不只是清 `pending`：条目只要还带着「有积压 / 有未封口块」
+    /// 就会一直进工作集，每轮对着一个不存在的路径白读一次；父目录一起消失时，
+    /// 那一读就是一条 `ENOENT`，而 `prune_family_state` 对「有未封口块」的条目永不清理。
+    fn forget_vanished_file(
+        &self,
+        runtime: &mut RuntimeState,
+        display: &Path,
+        gate: &mut UplinkGate<'_>,
+        next_seq: &mut u64,
+        batch: &mut FamilyBatch,
+    ) {
+        let display_path = display.display().to_string();
+        let pending = runtime
+            .log_state
+            .files
+            .iter_mut()
+            .find(|entry| entry.path == display_path)
+            .and_then(|entry| entry.pending_multiline.take());
+        // 文件没了，手里那条块再也不可能被写完：按到期封口交出去，不能跟着丢。
+        let admitted = records_from_pending(
+            self.config.multiline_mode,
+            gate,
+            &self.config.drop_if_contains,
+            pending,
+            next_seq,
+        );
+        batch.records.extend(admitted.records);
+        batch.dropped_noise += admitted.dropped_noise;
+        runtime
+            .log_state
+            .files
+            .retain(|entry| entry.path != display_path);
     }
 
     async fn commit_family_state(
