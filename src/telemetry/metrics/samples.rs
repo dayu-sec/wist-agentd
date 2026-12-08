@@ -299,7 +299,7 @@ fn agent_instance(runtime: &MetricsRuntimeSnapshot) -> String {
         .unwrap_or_else(crate::discovery::host::default_host_id)
 }
 
-/// 采集记账：每批按 `target_kind × outcome` 报目标数（`dropped` 必须有账）。
+/// 采集记账：每批按 `target_kind × outcome` 报目标数（`dropped` 必须**每轮**有账）。
 fn build_collect_target_samples(runtime: &MetricsRuntimeSnapshot) -> Vec<MetricsSampleRecord> {
     let mut samples = Vec::new();
     for outcome in &runtime.outcomes {
@@ -309,15 +309,7 @@ fn build_collect_target_samples(runtime: &MetricsRuntimeSnapshot) -> Vec<Metrics
             "container_metrics" => "container",
             _ => continue,
         };
-        // 部分成功（partial）计入 succeeded：outcome 只给了 succeeded/failed 两个计数。
-        for (result, count) in [
-            ("succeeded", outcome.succeeded_targets),
-            ("failed", outcome.failed_targets),
-            ("dropped", outcome.dropped_targets),
-        ] {
-            if count == 0 {
-                continue;
-            }
+        let mut push = |result: &str, count: usize| {
             samples.push(MetricsSampleRecord {
                 name: agent_metric::COLLECT_TARGETS.to_string(),
                 value: Value::Number(count.into()),
@@ -328,7 +320,21 @@ fn build_collect_target_samples(runtime: &MetricsRuntimeSnapshot) -> Vec<Metrics
                     StringKeyValue::new(label::OUTCOME, result),
                 ],
             });
+        };
+        // 部分成功（partial）计入 succeeded：outcome 只给了 succeeded/failed 两个计数。
+        // 为 0 不发（没目标就没这条读数）。
+        for (result, count) in [
+            ("succeeded", outcome.succeeded_targets),
+            ("failed", outcome.failed_targets),
+        ] {
+            if count > 0 {
+                push(result, count);
+            }
         }
+        // `dropped` 是「此刻有没有丢」的状态量，不是累计计数器：**0 也要发**。
+        // 跳过 0 会让「已恢复」在页面上停在最后一次非零值，直到 VM 的 lookback 过期
+        // （现场：容器采样上限修好后，页面还挂着 150 个丢弃目标好几分钟）。
+        push("dropped", outcome.dropped_targets);
     }
     samples
 }
@@ -866,6 +872,38 @@ mod tests {
             Some(3),
             "dropped targets must be accounted"
         );
+
+        // dropped 是状态量：恢复到 0 时也必须上报，否则页面会停在最后一次非零值
+        // 直到 VM 的 lookback 过期（现场：容器采样修好后还挂着 150 个丢弃目标）。
+        let healthy = MetricsRuntimeSnapshot {
+            outcomes: vec![MetricsCollectionOutcome {
+                collection_kind: "container_metrics".to_string(),
+                status: "succeeded".to_string(),
+                attempted_targets: 153,
+                succeeded_targets: 153,
+                failed_targets: 0,
+                dropped_targets: 0,
+                last_error: None,
+                runtime_facts: Vec::new(),
+                labeled_facts: Vec::new(),
+                sample_targets: Vec::new(),
+            }],
+            ..runtime.clone()
+        };
+        let healthy_snapshot = build_samples_snapshot(&healthy);
+        let dropped_zero = healthy_snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.samples.iter())
+            .find(|sample| {
+                sample.name == "agent_collect_targets"
+                    && sample
+                        .labels
+                        .iter()
+                        .any(|label| label.key == "outcome" && label.value == "dropped")
+            })
+            .expect("dropped 为 0 时也必须发这条读数");
+        assert_eq!(dropped_zero.value.as_i64(), Some(0));
 
         let lines = build_vm_metric_lines_with(&snapshot, "agent-1", &BTreeMap::new());
         let line = lines
