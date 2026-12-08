@@ -3,6 +3,19 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.58.7-alpha] - 2026-12-08
+
+**丢弃数不再「好了还挂在页面上」：`dropped` 每轮都报，含 0。**
+
+### 修复（采集记账）
+
+- `agent_collect_targets{outcome="dropped"}` 是**状态量**（此刻有多少目标没采到），不是累计计数器；
+  但生成样本时 `count == 0` 会被跳过，于是恢复之后页面上还挂着最后一次非零值，要等
+  VictoriaMetrics 的 lookback（默认 5 分钟）过期才消失。现场：容器采样上限从常量 3 改成
+  按序列预算轮转（0.58.5）后，页面仍然显示「丢弃 150」。
+- 现在 `dropped` **每轮都上报，含 0**；`succeeded` / `failed` 保持「为 0 不发」。
+- 单测钉住：`dropped = 0` 也必须产生这条读数。
+
 ## [0.58.6-alpha] - 2026-12-08
 
 **「本机已经没有这个文件」不再算采集失败：容器日志面不会每轮都红。**
