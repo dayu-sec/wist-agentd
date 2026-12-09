@@ -1433,7 +1433,7 @@ async fn run_investigation(
     uplink: &AppliedUplink,
     state_dir: &Path,
 ) -> (&'static str, String) {
-    match crate::investigate::run_for_command(config, request).await {
+    match crate::investigate::run_for_command(config, request, None).await {
         Ok((report, path)) => {
             deliver_investigation(config, command, &report, &path, uplink, state_dir).await
         }
@@ -1553,6 +1553,7 @@ async fn handle_command_queue(
         queue,
         config,
         None,
+        None,
         inflight,
         history,
         last_refresh_facts,
@@ -1568,6 +1569,9 @@ async fn handle_command_queue_with_keys(
     config: &AgentConfig,
     // 网关同步下来的信任锚目录（`<config-dir>/attestation/keys`）。
     managed_keys_dir: Option<&Path>,
+    // 配置目录本身：`diagnose` 题要看服务定义与信任锚。拿不到就传 `None`
+    // （那两项会如实报「跳过」，而不是静默消失）。
+    config_dir: Option<&Path>,
     inflight: &mut Vec<InflightInvestigation>,
     history: &mut commands::CommandHistory,
     last_refresh_facts: &mut Option<Instant>,
@@ -1798,8 +1802,14 @@ async fn handle_command_queue_with_keys(
                     });
                 }
                 let config_for_task = AgentConfig::clone(config);
+                let config_dir_for_task = config_dir.map(Path::to_path_buf);
                 let task = tokio::spawn(async move {
-                    crate::investigate::run_for_command(&config_for_task, &request).await
+                    crate::investigate::run_for_command(
+                        &config_for_task,
+                        &request,
+                        config_dir_for_task.as_deref(),
+                    )
+                    .await
                 });
                 inflight.push(InflightInvestigation {
                     command,
@@ -2513,6 +2523,7 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
             queue,
             &runtime_config,
             Some(&attestation_keys_dir),
+            Some(config_dir),
             &mut inflight_investigations,
             &mut command_history,
             &mut last_refresh_facts,
@@ -7761,11 +7772,11 @@ mod tests {
         let (disk_done, load_done) = tokio::join!(
             tokio::spawn({
                 let config = config.clone();
-                async move { crate::investigate::run_for_command(&config, &disk).await }
+                async move { crate::investigate::run_for_command(&config, &disk, None).await }
             }),
             tokio::spawn({
                 let config = config.clone();
-                async move { crate::investigate::run_for_command(&config, &load).await }
+                async move { crate::investigate::run_for_command(&config, &load, None).await }
             }),
         );
         let (disk_report, disk_path) = disk_done.expect("disk join").expect("disk scan");

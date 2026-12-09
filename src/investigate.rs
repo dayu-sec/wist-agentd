@@ -44,6 +44,11 @@ pub const TOPIC_PERSISTENCE: &str = "persistence";
 pub const TOPIC_EXPOSURE: &str = "exposure";
 /// 遥测健康：配好的安全日志源还活着吗（“我们瞎了多久”）。
 pub const TOPIC_TELEMETRY: &str = "telemetry-health";
+/// 全量本机诊断：`wist-agentd diagnose` 的那一套检查，搬成网关可下发的调查。
+///
+/// 为什么要它：`diagnose` 只能在目标机上跑，而排障的人常常只有网关 Web；
+/// v1 状态报文是 `deny_unknown_fields` 的，加字段会让旧读取方整份拒收，所以走调查通道。
+pub const TOPIC_DIAGNOSE: &str = "diagnose";
 
 pub const TOPICS: &[&str] = &[
     TOPIC_DISK,
@@ -52,6 +57,7 @@ pub const TOPICS: &[&str] = &[
     TOPIC_PERSISTENCE,
     TOPIC_EXPOSURE,
     TOPIC_TELEMETRY,
+    TOPIC_DIAGNOSE,
 ];
 
 /// 只出证据、不做安全判定的题：`verdict` 必须说“N 项证据”，不能说“全部正常”。
@@ -676,10 +682,24 @@ const RESET: &str = "\x1b[0m";
 pub async fn execute(
     request: &InvestigateRequest,
     config: Option<&AgentConfig>,
+    config_dir: Option<&Path>,
 ) -> Result<Report, String> {
     let mut request = request.clone();
     request.normalize();
     let topic = request.topic.clone();
+    if topic == TOPIC_DIAGNOSE {
+        // 诊断是**异步**的（网络探测 / TLS 握手）：不能扔进 `spawn_blocking`，
+        // 否则会在阻塞池里拿一个没有 reactor 的线程去 await。
+        let Some(config) = config else {
+            return Err("`diagnose` 需要本机配置：配置没读出来就无从诊断".to_string());
+        };
+        let findings = crate::investigate_diagnose::investigate(config, config_dir).await?;
+        return Ok(Report {
+            topic,
+            observed_at: now_rfc3339(),
+            findings,
+        });
+    }
     let topic_for_task = topic.clone();
     let config_for_task = config.cloned();
     // 扫描是**同步阻塞**的（目录遍历 + stat），而守护进程跑在同一套 tokio 运行时上：
@@ -719,7 +739,7 @@ pub async fn run(
     json: bool,
 ) -> AgentdResult<i32> {
     let config = config_root.and_then(load_optional_config);
-    let report = execute(&request, config.as_ref())
+    let report = execute(&request, config.as_ref(), config_root)
         .await
         .map_err(|detail| AgentdReason::system_error().to_err().with_detail(detail))?;
     let text = if json {
@@ -749,8 +769,10 @@ pub async fn run(
 pub(crate) async fn run_for_command(
     config: &AgentConfig,
     request: &InvestigateRequest,
+    // 配置目录（不是数据目录）：`diagnose` 题需要它才能检查服务定义与信任锚。
+    config_dir: Option<&Path>,
 ) -> Result<(Report, PathBuf), String> {
-    let report = execute(request, Some(config)).await?;
+    let report = execute(request, Some(config), config_dir).await?;
     let path = report_path(Path::new(&config.paths.state_dir), &report.topic);
     if let Err(err) = crate::fs_async::write_json_atomic_async(&path, &report.to_json()).await {
         log::warn!(
@@ -1382,7 +1404,9 @@ mod tests {
             topic: "memory".to_string(),
             ..InvestigateRequest::default()
         };
-        let err = execute(&request, None).await.expect_err("unknown topic");
+        let err = execute(&request, None, None)
+            .await
+            .expect_err("unknown topic");
         assert!(err.contains("memory"), "{err}");
     }
 
@@ -1394,7 +1418,7 @@ mod tests {
             max_seconds: 5,
             ..InvestigateRequest::default()
         };
-        let report = execute(&request, None).await.expect("report");
+        let report = execute(&request, None, None).await.expect("report");
         assert_eq!(report.topic, TOPIC_DISK);
         assert!(report.findings.iter().any(|f| f.id == "disk.filesystems"));
         assert!(report.findings.iter().any(|f| f.id == "disk.top_files"));
@@ -1430,7 +1454,7 @@ mod tests {
             ..InvestigateRequest::default()
         };
 
-        let (report, path) = run_for_command(&config, &request)
+        let (report, path) = run_for_command(&config, &request, None)
             .await
             .expect("investigation ran");
         assert_eq!(report.topic, TOPIC_DISK);
@@ -1442,6 +1466,64 @@ mod tests {
         assert_eq!(value["topic"], TOPIC_DISK);
         assert_eq!(value["report_schema"], "wist.investigation.disk/v1");
         assert!(value["findings"].as_array().is_some_and(|f| !f.is_empty()));
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// 网关发起的 `diagnose` 题：
+    /// - 报告必须过脱敏策略（题目已登记、finding id 落在 `diagnose.` 前缀内）；
+    /// - 「拿不到配置目录」必须**如实出现**，而不是静默少两项；
+    /// - 有 FAIL 才能把页面切成故障，所以 `judged` 必须是 true。
+    #[tokio::test]
+    async fn the_diagnose_topic_is_policy_clean_and_admits_what_it_skipped() {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let state_dir = std::env::temp_dir().join(format!("wist-agentd-diagnose-{suffix}"));
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+
+        let config = AgentConfig::new(
+            crate::config::agent_config::AgentSection::default(),
+            crate::config::agent_config::ControlPlaneSection::default(),
+            crate::config::agent_config::PathsSection {
+                state_dir: state_dir.display().to_string(),
+                ..crate::config::agent_config::PathsSection::default()
+            },
+            crate::config::agent_config::ExecutionSection::default(),
+        );
+        let request = InvestigateRequest {
+            topic: TOPIC_DIAGNOSE.to_string(),
+            max_seconds: 4,
+            ..InvestigateRequest::default()
+        };
+
+        let report = execute(&request, Some(&config), None)
+            .await
+            .expect("diagnose investigation ran");
+        assert_eq!(report.topic, TOPIC_DIAGNOSE);
+        assert_eq!(report.report_schema(), "wist.investigation.diagnose/v1");
+        assert!(!report.findings.is_empty(), "至少要有一节");
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.id.starts_with("diagnose.")),
+            "finding id 必须落在脱敏策略允许的前缀下"
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.id == "diagnose.service"),
+            "拿不到配置目录时也要报「服务定义未检查」，不能静默消失"
+        );
+
+        let value = report.to_json();
+        let violations = crate::investigate_safety::scan(&value);
+        assert!(violations.is_empty(), "报告违反脱敏策略：{violations:?}");
+        assert_eq!(value["judged"], serde_json::json!(true));
+        assert_eq!(value["report_schema"], "wist.investigation.diagnose/v1");
 
         let _ = std::fs::remove_dir_all(&state_dir);
     }

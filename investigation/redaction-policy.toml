@@ -46,6 +46,11 @@ id_prefixes = ["exposure."]
 [topics."telemetry-health"]
 id_prefixes = ["telemetry."]
 
+# 全量本机诊断（`wist-agentd diagnose` 的那套检查）。按类别聚成固定章节，
+# 所以只需要一个前缀。
+[topics.diagnose]
+id_prefixes = ["diagnose."]
+
 # ---------------------------------------------------------------------------
 # 字段名黑名单
 #

@@ -119,6 +119,26 @@ pub(crate) struct Check {
 }
 
 impl Check {
+    /// 任意状态的一项检查。
+    ///
+    /// 只用于测试构造：生产路径的检查来自 [`checks_after_config`]（`ok/warn/fail` 够用），
+    /// 而测试需要造 `Unknown` —— `Status` 的四个值都该能在用例里出现。
+    #[cfg(test)]
+    pub(crate) fn new(
+        id: &'static str,
+        status: Status,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            id,
+            status,
+            title: title.into(),
+            detail: detail.into(),
+            hint: None,
+        }
+    }
+
     fn ok(id: &'static str, title: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             id,
@@ -317,18 +337,47 @@ async fn diagnose(config_root: &Path, offline: bool) -> Report {
     };
 
     checks.push(config_path_check(&config_path));
-    checks.extend(control_plane_checks(&config));
-    checks.extend(path_checks(&config));
-    checks.extend(identity_checks(&config).await);
-    checks.extend(service_checks(config_root, &config));
-    checks.extend(exporter_tool_checks(&config));
-    checks.push(log_source_check(&config));
+    checks.extend(checks_after_config(&config, Some(config_root), offline).await);
+    Report { checks }
+}
+
+/// 配置**已经加载**之后的全部检查（不含「配置能不能读」那一条）。
+///
+/// 两个入口共用这一份：
+/// - CLI `diagnose`：先读配置，再把 `Some(config_root)` 传进来；
+/// - 网关发起的调查（`investigate` 的 `diagnose` 题）：它手上就有 `AgentConfig`，
+///   拿不到配置目录时传 `None` —— 那两项（服务定义 / 信任锚）会如实报「跳过」，
+///   而**不是静默消失**（消除一条检查而不留痕，正是诊断要避免的事）。
+pub(crate) async fn checks_after_config(
+    config: &AgentConfig,
+    config_root: Option<&Path>,
+    offline: bool,
+) -> Vec<Check> {
+    let mut checks = Vec::new();
+    checks.extend(control_plane_checks(config));
+    checks.extend(path_checks(config));
+    checks.extend(identity_checks(config).await);
+    match config_root {
+        Some(root) => checks.extend(service_checks(root, config)),
+        None => checks.push(
+            Check::warn(
+                "service.skipped",
+                "服务定义与信任锚未检查",
+                "本路径拿不到配置目录（网关发起的调查不携带它）",
+            )
+            .hint("在目标机上跑 `wist-agentd diagnose` 可看到这两项"),
+        ),
+    }
+    checks.extend(exporter_tool_checks(config));
+    checks.push(log_source_check(config));
     checks.push(kafka_discovery_check());
-    checks.push(attestation_anchor_check(&config, config_root));
+    if let Some(root) = config_root {
+        checks.push(attestation_anchor_check(config, root));
+    }
     checks.push(mysql_discovery_check());
     checks.push(pg_discovery_check());
     checks.push(doris_discovery_check());
-    checks.push(flows_check(&config));
+    checks.push(flows_check(config));
 
     if offline {
         checks.push(Check::warn(
@@ -337,27 +386,27 @@ async fn diagnose(config_root: &Path, offline: bool) -> Report {
             "控制面与数据面是否可达**未验证**",
         ));
         // 网络相关的跳过，但**本地就能得出的结论不该跟着丢**：生效输出 / spool 积压 / 本地工作。
-        checks.extend(uplink_local_checks(&config, None, true, None).await);
+        checks.extend(uplink_local_checks(config, None, true, None).await);
     } else {
-        let (network_checks, grant) = network_checks(&config).await;
+        let (network_checks, grant) = network_checks(config).await;
         checks.extend(network_checks);
         // 快照周期的主来源是控制面（按机器设）。诊断要多问一次，否则页面显示“已关闭”时
         // 分不清是网关下发的还是本机配置的（而处置完全相反）。
         let snapshot_grant =
-            crate::control::discovery_snapshot::fetch_discovery_snapshot(&config, None)
+            crate::control::discovery_snapshot::fetch_discovery_snapshot(config, None)
                 .await
                 .grant();
         checks.extend(
-            uplink_local_checks(&config, grant.as_ref(), false, snapshot_grant.as_ref()).await,
+            uplink_local_checks(config, grant.as_ref(), false, snapshot_grant.as_ref()).await,
         );
-        checks.extend(uplink_target_check(&config, grant.as_ref()).await);
+        checks.extend(uplink_target_check(config, grant.as_ref()).await);
     }
 
     // 升级器是**分离进程**：它死没死不在本进程的记忆里。agentd 判死后只把结论报给控制面，
     // 本机日志里只剩一行 —— 所以本地也报一项（离线也报：它只读本地文件）。
-    checks.push(local_upgrade_check(&config));
+    checks.push(local_upgrade_check(config));
 
-    Report { checks }
+    checks
 }
 
 /// 读配置；失败时压成一条 FAIL（附完整因果链的一行版本）。

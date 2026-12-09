@@ -3,6 +3,39 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.59.1-alpha] - 2026-12-09
+
+**`agentd diagnose` 可以在网关上跑了：新增调查题目 `diagnose`。**
+
+为什么：`diagnose` 只能在目标机上跑，而排障的人常常只有网关 Web；`flows.status` 这类
+“只落本机文件”的东西更是只有 SSH 上去才看得到。状态报文（v1）是 `deny_unknown_fields` 的，
+加字段会让旧读取方整份拒收 —— 所以走**已有的调查通道**（授权 / 脱敏 / 落盘 / 回传都是现成的）。
+
+### 新增
+
+- 调查题目 `diagnose`（`investigate diagnose`）：把 `wist-agentd diagnose` 的**全部**检查
+  搬成报告章节，按类别聚合为 `diagnose.config` / `diagnose.flows` / `diagnose.uplink` /
+  `diagnose.log_inputs` / … 每项检查作为该章节的一行证据（id / 状态 / 标题—详情）。
+  章节状态取 **Fail > Warn > Unknown > Ok**（`Unknown` 不能盖掉真故障）。
+- 检查本体仍然只有一份：[`doctor::checks_after_config`]；本题目只做「检查 → 章节」映射，
+  不复制任何判定（CLI 改了判定，报告自动跟着改）。
+- 拿不到配置目录时（网关发起的路径不携带它）如实报 `service.skipped`「服务定义与信任锚未检查」，
+  **不静默少两项**。
+- 脱敏策略登记 `[topics.diagnose]`（`id_prefixes = ["diagnose."]`）。
+
+### 变更
+
+- `investigate::execute` / `run_for_command` 多一个 `config_dir` 参数（仅 `diagnose` 题使用）；
+  守护进程的命令处理把配置目录传下去，拿不到就传 `None`。
+- `doctor::diagnose` 拆成「读配置」+ `checks_after_config`，两个入口共用后者。
+
+### 测试
+
+- 映射：每项检查都落到 `diagnose.` 前缀下、章节顺序稳定、FAIL 不被 UNKNOWN 降级、
+  行内容截断、hint 只取出问题的项并去重。
+- 端到端：`diagnose` 报告过 `investigate_safety::scan`（无违规）、`judged=true`、
+  拿不到配置目录时 `diagnose.service` 仍存在。
+
 ## [0.59.0-alpha] - 2026-12-09
 
 **丢数据从「只记失败次数」变成「记丢了多少」；FLOW 帧从「至多一次」改成有界队列 + 重发。**
