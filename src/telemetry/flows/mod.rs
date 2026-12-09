@@ -46,6 +46,11 @@ pub(crate) struct FlushBatch {
     /// 还有桶没取走（这一拍到了批量上限）：桶留在 BPF 表里，下一拍照着取。
     /// 不是丢数据，只是分拍 —— 见 [`record::plan_take`]。
     pub deferred: bool,
+    /// 本批读取窗口期间内核侧 `drops` 的增量（噪声地址 / 不支持的协议 / 聚合表更新失败）。
+    ///
+    /// 它不是「某个窗口丢了多少」，而是「这批窗口处理期间总共丢了多少包」；
+    /// 与窗口级 `truncated` 同源（`dropped > 0` 即该批标 truncated）。
+    pub dropped: u64,
 }
 
 /// 正在被观测的网卡（采集层快照，用于填记录上下文）。
@@ -204,7 +209,7 @@ impl Collector {
     }
 
     /// 把**所有**桶（含在途窗口）取出来，用于停采时的截断窗口。不限量：停采只有一次机会。
-    pub(crate) fn flush_all(&mut self, now_bucket: u64) -> Vec<FlushedFlow> {
+    pub(crate) fn flush_all(&mut self, now_bucket: u64) -> FlushBatch {
         #[cfg(all(target_os = "linux", have_flow_bpf))]
         {
             self.inner.flush_all(now_bucket)
@@ -212,7 +217,7 @@ impl Collector {
         #[cfg(not(all(target_os = "linux", have_flow_bpf)))]
         {
             let _ = now_bucket;
-            Vec::new()
+            FlushBatch::default()
         }
     }
 

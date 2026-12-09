@@ -568,6 +568,9 @@ fn assess_inner(
             );
         }
         // 窗口级的 `truncated` 是软问题（早就进记录里了）；这里只把它提升成「整体持续被截断」。
+        // 只用「有窗口记录被标 truncated」判 partial：BPF `drops` 里还包含链路本地/组播/
+        // ICMPv6 ND 这类**预期噪声**，仅凭它判 partial 会让纯 v6 噪声主机常亮。丢包数
+        // 仍然进 `kernel_dropped_packets` 计数与指标，供对账，不改变采集面结论。
         if flow.truncated_windows > 0 {
             soft += 1;
             push_reason(
@@ -576,8 +579,8 @@ fn assess_inner(
                     collection_reason_kind::TRUNCATED,
                     "flow_map",
                     format!(
-                        "{} 条窗口记录带着聚合表淘汰（truncated=true，量级不可解释）",
-                        flow.truncated_windows
+                        "{} 条窗口记录带着聚合表淘汰（truncated=true，本拍内核丢 {} 包，量级不可解释）",
+                        flow.truncated_windows, flow.kernel_dropped_packets
                     ),
                 ),
             );
@@ -2797,19 +2800,19 @@ mod tests {
         let health = observe_flow(&FlowReport {
             collecting: true,
             truncated_windows: 2,
+            kernel_dropped_packets: 5,
             ..Default::default()
         });
         let entry = health.get("w-flow").expect("flow entry");
         assert_eq!(entry.result, collection_result::PARTIAL);
-        assert!(
-            entry
-                .reasons
-                .iter()
-                .any(|reason| reason.kind == collection_reason_kind::TRUNCATED
-                    && reason.subject == "flow_map"),
-            "{:?}",
-            entry.reasons
-        );
+        let reason = entry
+            .reasons
+            .iter()
+            .find(|reason| reason.kind == collection_reason_kind::TRUNCATED)
+            .unwrap_or_else(|| panic!("{:?}", entry.reasons));
+        assert_eq!(reason.subject, "flow_map");
+        // 原因里要能看到本拍丢包数，便于对账。
+        assert!(reason.detail.contains("5"), "{}", reason.detail);
     }
 
     /// 丢了几条记录（网卡在窗口结束前消失）：软问题 —— 采集器还在跑，面不该变红。

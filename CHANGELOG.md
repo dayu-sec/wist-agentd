@@ -3,6 +3,51 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.59.0-alpha] - 2026-12-09
+
+**丢数据从「只记失败次数」变成「记丢了多少」；FLOW 帧从「至多一次」改成有界队列 + 重发。**
+
+### 新增（FLOW 上送改为可重发）
+
+- 上送失败的 FLOW 帧不再直接丢弃，而是留在**有界内存队列**里重发；队列满了按 `drop_oldest`
+  （丢最旧、留最新），并如实记账。
+- 新增配置段 `[telemetry.flows]`：`uplink_max_bytes`（默认 16 MiB）、`uplink_max_records`（5 万条）、
+  `uplink_max_age_secs`（1800 秒）。存活时间必须远小于下游 `--lookback-hours 3`，否则重发也不会被聚合。
+- 三种丢因分开计：`overflow_dropped_records`（队列满丢最旧）、`expired_dropped_records`
+  （超存活时间 / 采集已停而主动放弃）、`unretryable_dropped_records`（**写了一半**，重发会让下游
+  `COUNT(*)` 重复计数）。`uplink_dropped_records` 改为三者之和，即「**最终**丢弃」。
+- 新指标（依赖 `wist-metrics 0.24.1`）：`agent_flow_records_collected_total` /
+  `agent_flow_records_sent_total` / `agent_flow_pending_records` / `agent_flow_pending_bytes` /
+  `agent_flow_pending_oldest_age_seconds` / `agent_flow_uplink_retried_records_total` /
+  `agent_flow_overflow_dropped_records_total` / `agent_flow_expired_dropped_records_total` /
+  `agent_flow_unretryable_dropped_records_total`。
+- 记账不变量（同一拍末读）：`collected == sent + pending + dropped`。重发只在 `pending → sent`
+  移动，**绝不回流**到 `collected` —— 否则重发会让「丢了多少」算成负值。
+- `TelemetryRecordSink` 新增 `write_flow_measured`：把「一个字节都没出去」与「可能已写出半帧」
+  分开报告 —— 前者重发安全，后者只能丢。连接未建立不再报成「写了多少不可知」（`PayloadOutcome::not_sent`）。
+
+### 新增（投递丢失量化）
+
+- 指标：`write_metrics_uplink` 按帧记账，失败时把没送出去的采样条数计入
+  `agent_uplink_dropped_samples_total`。
+- 新指标：`agent_flow_uplink_dropped_records_total` / `agent_flow_kernel_dropped_packets_total`。
+- `agentd diagnose` 的 `flows.status` 行新增 `collected=` / `sent=` / `pending=` / `pending_age=` /
+  `dropped_uplink=`（含三个丢因拆分）/ `retried=` / `kernel_dropped=`：
+  现场可直接回答「采了多少、发出去多少、还欠着多少、丢了多少」。
+
+### 变更
+
+- `state/flows/status.json` 的 `uplink_dropped_records` 语义改为「最终丢弃」；新增待发队列快照
+  （`records_pending` / `pending_bytes` / `pending_oldest_age_secs`）与 `uplink_retried_records`。
+  旧文件按 0 读，不需要迁移。
+- `FlowRuntime` 在撤授权、文件输出、待命、停机时都会清空待发队列并计入 `expired`，
+  不会留下一个永远不归零的 `pending`。
+- 内核聚合表淘汰的采集健康原因带上本拍丢包数。
+
+### 依赖
+
+- `wist-metrics 0.24.1`（先发布 metrics，再发布 agentd）。
+
 ## [0.58.7-alpha] - 2026-12-08
 
 **丢弃数不再「好了还挂在页面上」：`dropped` 每轮都报，含 0。**

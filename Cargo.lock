@@ -3053,9 +3053,9 @@ dependencies = [
 
 [[package]]
 name = "wist-metrics"
-version = "0.24.0"
+version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91c87d10580ccd4d044fc9cc1b1025ea318486c35a9daebcc1e86c95a175abbe"
+checksum = "f7b669c2b0114ea8c8bb80a26c8cbd767593b9ea49abdcaa91db0382e10e6822"
 dependencies = [
  "jumo-derive",
  "serde",

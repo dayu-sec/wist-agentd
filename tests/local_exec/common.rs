@@ -197,6 +197,7 @@ fn standalone_config_with_logs(
             output,
             ..LogsSection::default()
         },
+        ..TelemetrySection::default()
     })
 }
 

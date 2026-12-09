@@ -499,18 +499,52 @@ netlink 路径挂在自己的 `pref`（不给别人抢位置），因此**只要
 - 记录里的 `truncated` 是**窗口级事实**（这一窗丢了），`collection-status` 里的 `truncated` 原因是**状态级判断**（整体持续被截断）。两者都要，不能互相替代。
 - **没有记录 ≠ 故障**：窗口内无流量是正常态（`success`）。故障只能由 `prerequisites/result` 表达，不能靠"记录变少"推断。
 - 心跳：窗口内零记录也上报一次采集状态（与 `FLOW` 帧分开），用于区分"没流量"与"采集中断"。
-- 计数器进自观测：`map_full_drops`、`late_bucket_drops`、`load_failures`、`interface_changes`、
-  `filtered`（被 §10.2 的采集范围丢掉的包数 —— 开着 `internet` 却一条流都没有时，
-  它回答「是被过滤了」还是「真的没流量」）。
-  **已落地**：落在 `state/flows/status.json`（节流 30s，失败面变化时立刻写），
-  由 `agentd diagnose` 的 `flows.status` 项输出。**不进** v1 状态报文 ——
-  那个报文是 `deny_unknown_fields` 的，加字段会让旧读取方整份拒收（见 §16.4）。
+- 计数器进自观测：
+  - 本机 `state/flows/status.json`：`records_flushed`（采集/切出的条数）、`windows_sent`（实际送达，含重发成功）、
+    `records_pending` / `pending_bytes` / `pending_oldest_age_secs`（待发队列快照）、
+    `uplink_retried_records`（重发救回）、
+    `uplink_failures`（写失败次数）、`uplink_dropped_records`（**最终**丢弃条数）、
+    `overflow_dropped_records` / `expired_dropped_records` / `unretryable_dropped_records`（丢因拆分）、
+    `kernel_dropped_packets`（内核 `drops`：噪声地址 / 不支持协议 / 聚合表更新失败）、`late_dropped`、`lost_records`、
+    `truncated_windows`、`load_failures`、`interface_changes`、`filtered`。
+  - 上游指标：`agent_flow_records_collected_total` / `agent_flow_records_sent_total` /
+    `agent_flow_pending_records` / `agent_flow_pending_bytes` / `agent_flow_pending_oldest_age_seconds` /
+    `agent_flow_uplink_retried_records_total` / `agent_flow_uplink_dropped_records_total`（及三个丢因计数） /
+    `agent_flow_kernel_dropped_packets_total`；`agent_uplink_metrics_failed_total` 只回答「断了几次」。
+  - **记账不变量**（同一拍末读）：
+    `collected == sent + pending + dropped`。重发只在 `pending → sent` 移动，**绝不回流**到 `collected`；
+    否则「丢了多少」会被重发骗成负值。
+  - `diagnose flows.status` 一行给出 `collected=… sent=… pending=… pending_age=…s dropped_uplink=…`；
+    完整快照仍**不进** v1 状态报文 —— 那个报文是 `deny_unknown_fields` 的，加字段会让旧读取方
+    整份拒收（见 §16.4）。
+  - `filtered` 回答的是另一种问题：开着 `internet` 却一条流都没有时，它区分「被范围过滤了」
+    与「真的没流量」，**不是**丢失。
 - 采集中断期间的窗口**不补**（没有数据可补），由采集状态 + `dropped` 共同表达。
 - **零记录 ≠ 故障**，且默认口径下多了一个正当理由：**流量全被范围过滤了**（§10.2）。
   一台只跑内网东西向的机器会持续 `sent=0`，这是 `success`，不是 `partial`。
   证据链：`state/flows/status.json` 的 `filtered` 计数器 + `diagnose flows.status` 的
   `sent=0 但 filtered>0` 提示。范围过滤**不进** `reasons` —— 它不是故障，
   塞进去会让管理面常态化报异常。
+
+### 11.1 上送失败的重发语义
+
+FLOW 帧曾经是「至多一次」：写失败就整批丢。现网代价是真实的——网关侧 tcp 上行短暂停顿（`tcp write stalled` → `in backoff`）就能让整分钟的流量从下游消失，而且事后只能看到一个整数。
+
+现在改成**有界内存队列 + 重发**：
+
+| 事实 | 处置 | 计到哪里 |
+|---|---|---|
+| 整帧写出成功 | 出队 | `sent`（首次）/ `retried`（失败过的） |
+| 一个字节都没出去（连接未建立 / 在退避期） | **留在队头**，下一拍再试 | 什么都不加 |
+| 可能已写出半帧（`tcp write stalled` 且有字节，或连接已坏） | **丢这一帧**，后续帧继续等 | `unretryable_dropped` |
+| 队列达上限（`uplink_max_bytes` / `uplink_max_records`） | 丢**最旧** | `overflow_dropped` |
+| 超过 `uplink_max_age_secs`，或采集/上送已停 | 清空 | `expired_dropped` |
+
+为什么「写了一半」不能重发：下游 `flow_peer_stat` 是 `COUNT(*)`，不做 `seq` 去重；半帧在 `len` 分帧下会被接收端丢弃，但**可能已经完整到达**（后台补完了尾巴）——重发就会让同一条流变两条。宁可少一条、但账是准的。
+
+为什么不用日志那套 256 MiB 盘上 spool：spool 满了会 `pause` 读源，而 FLOW 一停采，BPF 的 LRU 聚合表（65536 桶）会被新流量挤爆 → 内核侧**静默**丢流，比丢队列里最旧的记录糟得多。
+
+边界默认值（`[telemetry.flows]`，本机可配）：**16 MiB / 5 万条 / 30 分钟**。存活时间必须远小于下游批任务的 `--lookback-hours 3`，否则重发出去也不会被聚合——那是自欺。
 
 **安全红线**：只创建/使用自己的 clsact，卸载时只删自己加的 filter；异常退出也要清理。把主机网络搞坏是本功能最不可接受的失败模式，作为实现验收项，不是"注意事项"。
 

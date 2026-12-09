@@ -253,15 +253,27 @@ impl TelemetryRecordSink {
         matches!(self, Self::Tcp(_))
     }
 
-    /// 上送一帧**流记录**（` FLOW: ` 标记 + `HostFlowRecord` JSON）。
+    /// 上送一帧**流记录**（` FLOW: ` 标记 + `HostFlowRecord` JSON），
+    /// 并如实报告能否安全重发（见 [`FlowFrameWrite`]）。
     ///
     /// 为什么单开标记：数据面按**标记**分 sink，流记录与日志/事实的保留期和消费者
-    /// 都不同（窄、短时、量大；见设计文档 §5.2）。file sink 只承载日志，这里静默跳过 —
-    /// 由调用方的 [`Self::carries_flow_frames`] 在发送前判断。
-    pub(crate) async fn write_flow(&mut self, envelope: &DataFrame, body: &[u8]) -> io::Result<()> {
+    /// 都不同（窄、短时、量大；见设计文档 §5.2）。
+    ///
+    /// 为什么不能只返回 `Result`：调用方（重发队列）必须区分「一个字节都没出去」与
+    /// 「可能写了半帧」—— 前者重发安全，后者重发会让下游重复计数。
+    /// file sink 承载不了它，由调用方的 [`Self::carries_flow_frames`] 在发送前拦。
+    pub(crate) async fn write_flow_measured(
+        &mut self,
+        envelope: &DataFrame,
+        body: &[u8],
+    ) -> FlowFrameWrite {
         match self {
-            Self::File(_) => Ok(()),
-            Self::Tcp(sink) => sink.write_flow(envelope, body).await,
+            // 调用方已用 `carries_flow_frames` 拦过：走到这里说明状态不一致，如实报不可重发。
+            Self::File(_) => FlowFrameWrite::NotSent(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "FLOW frames need the data-plane TCP uplink",
+            )),
+            Self::Tcp(sink) => sink.write_flow_measured(envelope, body).await,
         }
     }
 
@@ -486,7 +498,9 @@ impl TcpRecordSink {
     /// 不落 spool 的控制类帧才需要后台补完（见 [`StallTail`]）。
     async fn write_payload(&mut self, payload: &[u8], tail: StallTail) -> PayloadOutcome {
         if let Err(err) = self.ensure_connected().await {
-            return PayloadOutcome::unknown(err);
+            // 连接没建起来：一个字节都没出去，**整批可以安全重试**。
+            // 不能报成 `unknown`（那在流记录侧等于「可能已经写了半帧」只能丢）。
+            return PayloadOutcome::not_sent(err);
         }
         let mut stream = self.stream.take().expect("connected");
         match write_payload_bytes(
@@ -578,10 +592,29 @@ impl TcpRecordSink {
         self.write_frame(&frame).await
     }
 
-    /// 写入一帧流记录（` FLOW: ` 标记 + `HostFlowRecord` JSON 正文）。
-    pub(crate) async fn write_flow(&mut self, envelope: &DataFrame, body: &[u8]) -> io::Result<()> {
-        let frame = build_flow_frame(envelope, body)?;
-        self.write_frame(&frame).await
+    /// 写入一帧流记录，并如实区分三种结果 —— 这是「能不能重发」的唯一依据。
+    ///
+    /// 为什么不能只返回 `Result`：重发要求「上一次一定没写出去」。同一条错误类型里，
+    /// 连接没建起来（零字节）与写到一半超时（可能已有半帧在线）的处置正好相反 ——
+    /// 前者重发是安全的，后者重发会让下游按 `COUNT(*)` 重复计数。
+    pub(crate) async fn write_flow_measured(
+        &mut self,
+        envelope: &DataFrame,
+        body: &[u8],
+    ) -> FlowFrameWrite {
+        let frame = match build_flow_frame(envelope, body) {
+            Ok(frame) => frame,
+            // 编不出帧：一个字节都没出去。但重发也不会变好，调用方按「不可重发」处理即可。
+            Err(err) => return FlowFrameWrite::NotSent(err),
+        };
+        let payload = build_payload_bytes(&frame, self.framing);
+        let outcome = self.write_payload(&payload, StallTail::Finish).await;
+        match (outcome.error, outcome.delivered_bytes) {
+            (None, _) => FlowFrameWrite::Complete,
+            (Some(err), Some(0)) => FlowFrameWrite::NotSent(err),
+            // `None`（连接坏了，写了多少不可知）与 `Some(n>0)` 同罪：都不能重发。
+            (Some(err), _) => FlowFrameWrite::Partial(err),
+        }
     }
 
     /// 测试用：缩短退避窗口，避免真实等待默认的 1s。
@@ -665,6 +698,21 @@ fn delivered_records(frame_ends: &[usize], written: Option<usize>, framing: TcpF
     frame_ends.partition_point(|end| *end <= written)
 }
 
+/// 一帧流记录的一次写出结果。
+///
+/// 只有三种结果，因为重发判定只需要一个事实：**线上有没有可能已经有这帧的一部分**。
+#[derive(Debug)]
+pub(crate) enum FlowFrameWrite {
+    /// 整帧写完（含分帧前缀）。
+    Complete,
+    /// 一个字节都没出去：整帧可以原样重发，不会重复。
+    NotSent(io::Error),
+    /// 可能已经写了半帧（或写了多少不可知）：不能重发，只能丢。
+    ///
+    /// 重发会让下游把它当成两条（`flow_peer_stat` 是 `COUNT(*)`，不做 `seq` 去重）。
+    Partial(io::Error),
+}
+
 /// 写停住后怎么处理线上那条尾巴。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StallTail {
@@ -720,6 +768,14 @@ impl PayloadOutcome {
     fn unknown(error: io::Error) -> Self {
         Self {
             delivered_bytes: None,
+            error: Some(error),
+        }
+    }
+
+    /// 一定没写过任何字节的失败（连接未建立 / 在退避期）。
+    fn not_sent(error: io::Error) -> Self {
+        Self {
+            delivered_bytes: Some(0),
             error: Some(error),
         }
     }

@@ -23,9 +23,37 @@ pub(crate) const SCHEMA_VERSION: &str = "agentd.flow_status/v1";
 /// 自观测计数器（累计值，随进程生命周期；重启归零 —— 它们是「这次运行表现如何」）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowCounters {
-    /// 累计上送成功的窗口记录数。
+    /// 累计上送成功的窗口记录数（= 实际送达的 FLOW 记录条数，**含重发成功**的）。
     #[serde(default)]
     pub windows_sent: u64,
+    /// 累计 flush 出的窗口记录数（上送前，**不含** `lost_records`）。
+    ///
+    /// 采集量只在这里计**一次**：重发不会让它变大。
+    /// 不变量：`records_flushed == windows_sent + records_pending + uplink_dropped_records`
+    /// （三个量必须在**同一个拍末**读才成立）。
+    #[serde(default)]
+    pub records_flushed: u64,
+    /// 待上送队列里此刻的记录条数（状态量，不是累计值）。
+    #[serde(default)]
+    pub records_pending: u64,
+    /// 待上送队列占用的字节数（状态量）。
+    #[serde(default)]
+    pub pending_bytes: u64,
+    /// 队列里最老一条的年龄秒数（状态量；空队列 = 0）。
+    #[serde(default)]
+    pub pending_oldest_age_secs: u64,
+    /// 重发**成功**的记录条数（只用于观测「救回了多少」，**不进** `records_flushed`）。
+    #[serde(default)]
+    pub uplink_retried_records: u64,
+    /// 队列达到上限、丢掉最旧记录的条数。
+    #[serde(default)]
+    pub overflow_dropped_records: u64,
+    /// 超过存活时间（或采集/上送已停而主动放弃）丢弃的条数。
+    #[serde(default)]
+    pub expired_dropped_records: u64,
+    /// 无法安全重发而丢弃的条数（写了一半 / 编码或取号失败）。
+    #[serde(default)]
+    pub unretryable_dropped_records: u64,
     /// 到达批量上限（剩下的桶留到下一拍）的拍数。
     #[serde(default)]
     pub flush_capped: u64,
@@ -47,9 +75,18 @@ pub struct FlowCounters {
     /// 墙钟跳变次数（按旧锚点归窗 + `partial=clock_changed`）。
     #[serde(default)]
     pub clock_jumps: u64,
-    /// 上送失败的批数（至多一次：本批丢弃，不重发）。
+    /// 上送**写失败**的次数（每次尝试一条；失败后会留在队列重发）。
     #[serde(default)]
     pub uplink_failures: u64,
+    /// **最终丢弃**的记录条数 = `overflow` + `expired` + `unretryable`。
+    ///
+    /// 与 `uplink_failures` 的批数分开：一批可能几十上百条；也与「暂时发不出去」分开：
+    /// 那些还躺在待发队列里（`records_pending`），不算丢。
+    #[serde(default)]
+    pub uplink_dropped_records: u64,
+    /// 内核侧丢弃的包数累计（BPF `drops`：噪声地址 / 不支持协议 / 聚合表更新失败）。
+    #[serde(default)]
+    pub kernel_dropped_packets: u64,
     /// 被采集范围（`scope`）过滤掉的包数：开着 `internet` 却一条流都没有时，
     /// 它回答“是被过滤了”还是“真的没流量”。
     #[serde(default)]
@@ -214,6 +251,9 @@ mod tests {
         // 旧文件里没有的计数器 = 0，而不是解析失败。
         assert_eq!(status.counters.clock_jumps, 0);
         assert_eq!(status.counters.uplink_failures, 0);
+        assert_eq!(status.counters.records_flushed, 0);
+        assert_eq!(status.counters.uplink_dropped_records, 0);
+        assert_eq!(status.counters.kernel_dropped_packets, 0);
         assert_eq!(status.counters.filtered, 0);
         // 旧文件里没有 `scope`：那时候确实什么都采，所以按 `all` 读（而不是默认的 `internet`）。
         assert_eq!(status.scope, "all");

@@ -120,6 +120,22 @@ impl MetricsTick {
     }
 }
 
+/// 一次指标帧上送的结果：总共要发多少帧、完整送达多少帧、失败原因。
+///
+/// 为什么要带 `frames`：失败时上层要能回答「丢了多少条采样」，而不是只知道「失败了」。
+#[derive(Debug)]
+pub(super) struct MetricsUplinkOutcome {
+    pub(super) frames: usize,
+    pub(super) delivered: usize,
+    pub(super) error: Option<io::Error>,
+}
+
+impl MetricsUplinkOutcome {
+    pub(super) fn dropped(&self) -> usize {
+        self.frames.saturating_sub(self.delivered)
+    }
+}
+
 /// 把指标运行时快照规范化成样本并拍平成 VM JSON lines 逐帧上送。无样本时跳过（避免空帧占用 uplink）。
 ///
 /// 指标帧与日志帧共用同一个 agent 级全局 `seq`（`next_seq`）：取号递增、先持久化高水位再发送，
@@ -131,11 +147,15 @@ pub(super) async fn write_metrics_uplink(
     selection: &std::collections::BTreeMap<String, String>,
     next_seq: &mut u64,
     global_seq_path: &Path,
-) -> io::Result<()> {
+) -> MetricsUplinkOutcome {
     let samples = samples::build_samples_snapshot(snapshot);
     let lines = samples::build_vm_metric_lines_with(&samples, agent_id, selection);
     if lines.is_empty() {
-        return Ok(());
+        return MetricsUplinkOutcome {
+            frames: 0,
+            delivered: 0,
+            error: None,
+        };
     }
     let observed_at = now_rfc3339();
     // 先从全局计数器取号（与日志同源），再统一持久化高水位、最后发送。
@@ -145,12 +165,31 @@ pub(super) async fn write_metrics_uplink(
         *next_seq += 1;
         frames.push((DataFrame::new(agent_id, observed_at.clone(), seq), line));
     }
+    let total = frames.len();
     // 前移一位持久化：崩溃只会浪费号，绝不回退撞号。
-    log_seq_state::store_async(global_seq_path, *next_seq).await?;
-    for (envelope, line) in frames {
-        sink.write_metrics(&envelope, line).await?;
+    if let Err(err) = log_seq_state::store_async(global_seq_path, *next_seq).await {
+        return MetricsUplinkOutcome {
+            frames: total,
+            delivered: 0,
+            error: Some(err),
+        };
     }
-    Ok(())
+    let mut delivered = 0usize;
+    for (envelope, line) in frames {
+        if let Err(err) = sink.write_metrics(&envelope, line).await {
+            return MetricsUplinkOutcome {
+                frames: total,
+                delivered,
+                error: Some(err),
+            };
+        }
+        delivered += 1;
+    }
+    MetricsUplinkOutcome {
+        frames: total,
+        delivered,
+        error: None,
+    }
 }
 
 /// 指标 tick：读 `target_view` → 构建运行时快照 → （内容变了才）落盘。
@@ -1083,7 +1122,7 @@ mod tests {
         let state_dir = temp_dir("metrics-uplink");
         let global_seq_path = crate::state_store::log_seq_state::path_for(&state_dir);
         let mut next_seq = 0u64;
-        write_metrics_uplink(
+        let outcome = write_metrics_uplink(
             &mut sink,
             "agent-001",
             &snapshot,
@@ -1091,8 +1130,9 @@ mod tests {
             &mut next_seq,
             &global_seq_path,
         )
-        .await
-        .expect("write metrics uplink");
+        .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(outcome.delivered, outcome.frames);
         drop(sink);
 
         let body = server.await.expect("join");
@@ -1102,6 +1142,81 @@ mod tests {
             body.contains("system_load_average_1m"),
             "normalized sample: {body}"
         );
+    }
+
+    /// 连不上时：所有帧都算没送出去，`dropped()` 必须等于 `frames`。
+    #[tokio::test(flavor = "current_thread")]
+    async fn write_metrics_uplink_counts_every_unsent_frame_when_the_uplink_is_down() {
+        let port = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => {
+                let port = listener.local_addr().expect("addr").port();
+                drop(listener);
+                port
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("bind listener: {err}"),
+        };
+        let mut sink = TelemetryRecordSink::Tcp(TcpRecordSink::new(
+            "127.0.0.1".to_string(),
+            port,
+            TcpFraming::Line,
+        ));
+        let snapshot = MetricsRuntimeSnapshot {
+            generated_at: "2026-04-19T00:00:00Z".to_string(),
+            total_targets: 1,
+            host_targets: 1,
+            process_targets: 0,
+            container_targets: 0,
+            outcomes: vec![MetricsCollectionOutcome {
+                collection_kind: "host_metrics".to_string(),
+                status: "succeeded".to_string(),
+                attempted_targets: 1,
+                succeeded_targets: 1,
+                failed_targets: 0,
+                dropped_targets: 0,
+                last_error: None,
+                runtime_facts: vec![StringKeyValue::new("host.loadavg.1m", "0.25")],
+                labeled_facts: Vec::new(),
+                sample_targets: vec![MetricsCollectionTargetSample {
+                    candidate_id: "host-1".to_string(),
+                    target_ref: "host-1:host".to_string(),
+                    status: "succeeded".to_string(),
+                    last_error: None,
+                    resource_ref: "host-1".to_string(),
+                    execution_hints: vec![],
+                    runtime_facts: vec![StringKeyValue::new("host.loadavg.1m", "0.25")],
+                    labeled_facts: Vec::new(),
+                }],
+            }],
+        };
+        let state_dir = temp_dir("metrics-uplink-down");
+        let global_seq_path = crate::state_store::log_seq_state::path_for(&state_dir);
+        let mut next_seq = 0u64;
+
+        let outcome = write_metrics_uplink(
+            &mut sink,
+            "agent-001",
+            &snapshot,
+            &Default::default(),
+            &mut next_seq,
+            &global_seq_path,
+        )
+        .await;
+
+        assert!(outcome.error.is_some(), "连不上时必须报错");
+        assert_eq!(outcome.delivered, 0, "一帧都没送出去");
+        assert!(outcome.frames > 0, "至少应有主机样本 + 自观测帧");
+        assert_eq!(
+            outcome.dropped(),
+            outcome.frames,
+            "没送出去的全部要计入丢样"
+        );
+        // 取号照旧前移并落盘：崩溃只浪费号，不回退撞号。
+        assert!(next_seq > 0);
+        let persisted = crate::state_store::log_seq_state::load_or_default_async(&global_seq_path)
+            .await
+            .expect("load seq");
+        assert_eq!(persisted, next_seq);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1167,7 +1282,7 @@ mod tests {
         };
 
         let mut next_seq = 5u64;
-        write_metrics_uplink(
+        let outcome = write_metrics_uplink(
             &mut sink,
             "agent-001",
             &snapshot,
@@ -1175,8 +1290,9 @@ mod tests {
             &mut next_seq,
             &global_seq_path,
         )
-        .await
-        .expect("write metrics uplink");
+        .await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(outcome.delivered, outcome.frames);
         drop(sink);
 
         // 取号递增 + 高水位持久化到独立全局 seq 文件。

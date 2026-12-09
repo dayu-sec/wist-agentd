@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use wist_contracts::SCHEMA_VERSION_V1;
 
-use crate::config::agent_config::{AgentConfig, KafkaSection, LogsSection};
+use crate::config::agent_config::{AgentConfig, FlowsSection, KafkaSection, LogsSection};
 use crate::telemetry::logs::files::discovery::MAX_QUIET_INTERVAL_MS;
 use wist_validate::{ValidationError, require_non_empty};
 
@@ -43,6 +43,7 @@ pub fn validate_config(contract: &AgentConfig) -> Result<(), ValidationError> {
     }
 
     validate_logs_section(&contract.telemetry.logs)?;
+    validate_flows_section(&contract.telemetry.flows)?;
     validate_kafka_section(&contract.kafka)?;
     // `[attestation]`：验签强制，但**空表是合法的** —— 锚可以从
     // `<config-dir>/attestation/keys/` 异步同步而来。这里只校验「显式钉死的那几把」的形状。
@@ -59,6 +60,24 @@ pub fn validate_config(contract: &AgentConfig) -> Result<(), ValidationError> {
     // 保留解析而不是拒收，是为了让带旧字段的 toml 仍能启动（`deny_unknown_fields` 会
     // 让“删掉结构体”变成“旧配置启动失败”）。
 
+    Ok(())
+}
+
+fn validate_flows_section(flows: &FlowsSection) -> Result<(), ValidationError> {
+    // 三个零值都能把队列变成「一律丢」：字节 0 或条数 0 会拒收每一条记录，
+    // 存活 0 秒会让每一帧入队即过期。全是静默失效，必须在加载时就拒收。
+    for (value, code) in [
+        (flows.uplink_max_bytes, "invalid_flows_uplink_max_bytes"),
+        (flows.uplink_max_records, "invalid_flows_uplink_max_records"),
+        (
+            flows.uplink_max_age_secs,
+            "invalid_flows_uplink_max_age_secs",
+        ),
+    ] {
+        if value == 0 {
+            return Err(ValidationError::new(code));
+        }
+    }
     Ok(())
 }
 
@@ -267,8 +286,41 @@ mod tests {
 
     #[test]
     fn a_config_with_explicit_logs_passes() {
-        let config = base_config().with_telemetry(TelemetrySection { logs: valid_logs() });
+        let config = base_config().with_telemetry(TelemetrySection {
+            logs: valid_logs(),
+            ..Default::default()
+        });
         validate_config(&config).expect("valid explicit logs config");
+    }
+
+    /// 待发队列的三个 0 值全是**静默失效**：字节 0 拒收每一条、条数 0 入队即丢、
+    /// 存活 0 秒入队即过期。必须在加载时就拒收，而不是上线后「重发永远不生效」。
+    #[test]
+    fn flows_queue_limits_must_be_positive() {
+        let mut config = base_config();
+        config.telemetry.flows.uplink_max_bytes = 0;
+        assert_code(validate_config(&config), "invalid_flows_uplink_max_bytes");
+
+        let mut config = base_config();
+        config.telemetry.flows.uplink_max_records = 0;
+        assert_code(validate_config(&config), "invalid_flows_uplink_max_records");
+
+        let mut config = base_config();
+        config.telemetry.flows.uplink_max_age_secs = 0;
+        assert_code(
+            validate_config(&config),
+            "invalid_flows_uplink_max_age_secs",
+        );
+    }
+
+    /// 显式写上的队列边界必须原样生效（不能静默退化成默认值）。
+    #[test]
+    fn explicit_flow_queue_limits_pass_validation() {
+        let mut config = base_config();
+        config.telemetry.flows.uplink_max_bytes = 1_048_576;
+        config.telemetry.flows.uplink_max_records = 1_000;
+        config.telemetry.flows.uplink_max_age_secs = 600;
+        validate_config(&config).expect("non-zero flow queue limits are valid");
     }
 
     #[test]
@@ -447,7 +499,10 @@ mod tests {
         for &(expected, mutate) in cases {
             let mut logs = valid_logs();
             mutate(&mut logs);
-            let config = base_config().with_telemetry(TelemetrySection { logs });
+            let config = base_config().with_telemetry(TelemetrySection {
+                logs,
+                ..Default::default()
+            });
             assert_code(validate_config(&config), expected);
         }
     }
@@ -462,23 +517,35 @@ mod tests {
 
         let mut logs = tcp_logs();
         logs.output.tcp.addr = " ".to_string();
-        let config = base_config().with_telemetry(TelemetrySection { logs });
+        let config = base_config().with_telemetry(TelemetrySection {
+            logs,
+            ..Default::default()
+        });
         assert_code(validate_config(&config), "missing_logs_output_tcp_addr");
 
         let mut logs = tcp_logs();
         logs.output.tcp.port = 0;
-        let config = base_config().with_telemetry(TelemetrySection { logs });
+        let config = base_config().with_telemetry(TelemetrySection {
+            logs,
+            ..Default::default()
+        });
         assert_code(validate_config(&config), "invalid_logs_output_tcp_port");
 
         let mut logs = tcp_logs();
         logs.output.tcp.framing = "auto".to_string();
-        let config = base_config().with_telemetry(TelemetrySection { logs });
+        let config = base_config().with_telemetry(TelemetrySection {
+            logs,
+            ..Default::default()
+        });
         assert_code(validate_config(&config), "invalid_logs_output_tcp_framing");
 
         for framing in ["line", "len"] {
             let mut logs = tcp_logs();
             logs.output.tcp.framing = framing.to_string();
-            let config = base_config().with_telemetry(TelemetrySection { logs });
+            let config = base_config().with_telemetry(TelemetrySection {
+                logs,
+                ..Default::default()
+            });
             validate_config(&config).expect("known tcp framing");
         }
     }
@@ -488,7 +555,10 @@ mod tests {
         let with_inputs = |mutate: fn(&mut LogFileInputSection)| {
             let mut logs = valid_logs();
             mutate(&mut logs.file_inputs[0]);
-            base_config().with_telemetry(TelemetrySection { logs })
+            base_config().with_telemetry(TelemetrySection {
+                logs,
+                ..Default::default()
+            })
         };
 
         assert_code(
@@ -556,7 +626,10 @@ suffixes = ["log"]
         logs.file_inputs[0].path = "/var/log/containers/*.log".to_string();
         logs.file_inputs[0].exclude_globs =
             vec!["/var/log/containers/*_kube-system_*.log".to_string()];
-        let config = base_config().with_telemetry(TelemetrySection { logs });
+        let config = base_config().with_telemetry(TelemetrySection {
+            logs,
+            ..Default::default()
+        });
         validate_config(&config).expect("glob input with excludes");
     }
 
@@ -567,7 +640,10 @@ suffixes = ["log"]
                 let mut logs = valid_logs();
                 logs.file_inputs[0].startup_position = startup_position.to_string();
                 logs.file_inputs[0].multiline_mode = (*multiline_mode).to_string();
-                let config = base_config().with_telemetry(TelemetrySection { logs });
+                let config = base_config().with_telemetry(TelemetrySection {
+                    logs,
+                    ..Default::default()
+                });
                 validate_config(&config).expect("known input modes");
             }
         }
@@ -580,7 +656,10 @@ suffixes = ["log"]
             "pam_unix(cron:session)".to_string(),
             "systemd-logind".to_string(),
         ];
-        let config = base_config().with_telemetry(TelemetrySection { logs });
+        let config = base_config().with_telemetry(TelemetrySection {
+            logs,
+            ..Default::default()
+        });
         validate_config(&config).expect("exact substrings");
     }
 
@@ -590,7 +669,10 @@ suffixes = ["log"]
         let mut duplicate = logs.file_inputs[0].clone();
         duplicate.path = "/tmp/root/other.log".to_string();
         logs.file_inputs.push(duplicate);
-        let config = base_config().with_telemetry(TelemetrySection { logs });
+        let config = base_config().with_telemetry(TelemetrySection {
+            logs,
+            ..Default::default()
+        });
         assert_code(validate_config(&config), "duplicate_log_input_id");
     }
 
@@ -600,7 +682,10 @@ suffixes = ["log"]
         let mut logs = valid_logs();
         logs.discovery_slo_ms = 10_000;
         logs.discovery_max_interval_ms = 5_000;
-        let config = base_config().with_telemetry(TelemetrySection { logs });
+        let config = base_config().with_telemetry(TelemetrySection {
+            logs,
+            ..Default::default()
+        });
         validate_config(&config).expect("低于 SLO 只能是运行期夹紧，不能拒绝启动");
     }
 
@@ -609,7 +694,10 @@ suffixes = ["log"]
     fn a_quiet_interval_of_zero_or_beyond_a_day_is_rejected() {
         let mut zero = valid_logs();
         zero.discovery_max_interval_ms = 0;
-        let config = base_config().with_telemetry(TelemetrySection { logs: zero });
+        let config = base_config().with_telemetry(TelemetrySection {
+            logs: zero,
+            ..Default::default()
+        });
         assert_code(
             validate_config(&config),
             "invalid_logs_discovery_max_interval_ms",
@@ -617,7 +705,10 @@ suffixes = ["log"]
 
         let mut beyond = valid_logs();
         beyond.discovery_max_interval_ms = MAX_QUIET_INTERVAL_MS + 1;
-        let config = base_config().with_telemetry(TelemetrySection { logs: beyond });
+        let config = base_config().with_telemetry(TelemetrySection {
+            logs: beyond,
+            ..Default::default()
+        });
         assert_code(
             validate_config(&config),
             "invalid_logs_discovery_max_interval_ms",

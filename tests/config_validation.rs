@@ -84,6 +84,56 @@ path = "log/out.ndjson"
     );
 }
 
+/// `[telemetry.flows]` 是本机可配的（重发队列的边界），缺省时用默认值。
+/// 写错键必须报错 —— 一个写错的 `uplink_max_byte` 会让上限静默退回默认值。
+#[test]
+fn telemetry_flows_section_is_parsed_and_typos_are_rejected() {
+    let base = r#"
+schema_version = "v1"
+
+[paths]
+root_dir = "/tmp/root"
+run_dir = "run"
+state_dir = "state"
+log_dir = "log"
+
+[execution]
+max_running_actions = 1
+cancel_grace_ms = 5000
+default_stdout_limit_bytes = 1048576
+default_stderr_limit_bytes = 1048576
+
+[telemetry.logs]
+spool_dir = "state/spool/logs"
+
+[telemetry.logs.output]
+kind = "file"
+
+[telemetry.logs.output.file]
+path = "log/out.ndjson"
+"#;
+
+    // 缺省：用默认的 16 MiB / 5 万条 / 30 分钟（`uplink_max_bytes` 与下游 3h 回看的关系见设计文档）。
+    let plain = toml::from_str::<AgentConfig>(base).expect("parse without flows section");
+    assert_eq!(plain.telemetry.flows.uplink_max_bytes, 16 * 1024 * 1024);
+    assert_eq!(plain.telemetry.flows.uplink_max_records, 50_000);
+    assert_eq!(plain.telemetry.flows.uplink_max_age_secs, 1800);
+
+    let with_flows = format!(
+        "{base}\n[telemetry.flows]\nuplink_max_bytes = 1048576\nuplink_max_records = 1000\nuplink_max_age_secs = 600\n"
+    );
+    let parsed = toml::from_str::<AgentConfig>(&with_flows).expect("parse [telemetry.flows]");
+    assert_eq!(parsed.telemetry.flows.uplink_max_bytes, 1_048_576);
+    assert_eq!(parsed.telemetry.flows.uplink_max_records, 1_000);
+    assert_eq!(parsed.telemetry.flows.uplink_max_age_secs, 600);
+
+    let typo = format!("{base}\n[telemetry.flows]\nuplink_max_byte = 1048576\n");
+    assert!(
+        toml::from_str::<AgentConfig>(&typo).is_err(),
+        "写错的键必须报错，不能静默退回默认值"
+    );
+}
+
 #[test]
 fn config_with_more_than_one_running_action_is_rejected() {
     let fixture = AgentConfig::new(
@@ -237,6 +287,7 @@ fn config_with_duplicate_log_input_ids_is_rejected() {
             },
             ..LogsSection::default()
         },
+        ..TelemetrySection::default()
     });
 
     let err = validate_config(&fixture).expect_err("config should be rejected");
@@ -306,6 +357,7 @@ fn config_with_invalid_log_startup_position_is_rejected() {
             },
             ..LogsSection::default()
         },
+        ..TelemetrySection::default()
     });
 
     let err = validate_config(&fixture).expect_err("config should be rejected");
@@ -375,6 +427,7 @@ fn config_with_invalid_log_spool_over_limit_is_rejected() {
             },
             ..LogsSection::default()
         },
+        ..TelemetrySection::default()
     });
 
     let err = validate_config(&fixture).expect_err("config should be rejected");
@@ -513,6 +566,7 @@ fn config_with_invalid_tcp_output_framing_is_rejected() {
             },
             ..LogsSection::default()
         },
+        ..TelemetrySection::default()
     });
 
     let err = validate_config(&fixture).expect_err("config should be rejected");

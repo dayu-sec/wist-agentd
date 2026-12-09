@@ -2155,7 +2155,7 @@ async fn fetch_discovery_policies(config: &AgentConfig) -> Option<DiscoveryAspec
 }
 
 use collection_health::CollectionHealth;
-use flows_support::{FlowHostContext, FlowRuntime};
+use flows_support::{FlowHostContext, FlowRuntime, FlowUplinkLimits};
 use metrics_support::{
     emit_metrics_failure, emit_metrics_failures, emit_metrics_tick,
     failure_signatures as metrics_failure_signatures,
@@ -2345,7 +2345,13 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
     //
     // 采集范围**暂时固定**为「只留一端是公网的流量」（出站与入站都算）：内置 agentd 没有本机配置面 —— 上千台机器没人会去改
     // 每台的 toml，加了也只会永远停在默认值（把「范围」交给平台下发是后续项，见设计 §10.2 / §13）。
-    let mut flow_runtime = FlowRuntime::new(FlowScope::Internet);
+    //
+    // 上送失败时的重发边界来自本机配置（`[telemetry.flows]`）：采不采由授权决定，
+    // 但「失败后能攒多久、攒多少」是资源约束，只能落在本机。
+    let mut flow_runtime = FlowRuntime::new(
+        FlowScope::Internet,
+        FlowUplinkLimits::from(&loop_ctx.config.telemetry.flows),
+    );
     let mut last_metrics_uplink: Option<Instant> = None;
     let mut last_discovery_uplink: Option<Instant> = None;
     // 只提醒一次：`snapshot_uplink_enabled = true` 搭配非 tcp 输出时，行为是
@@ -3191,7 +3197,7 @@ async fn run_once_with_failure_cache(
                 if let Some(snapshot) = metrics_tick.snapshot.as_ref()
                     && send_metrics
                 {
-                    match write_metrics_uplink(
+                    let outcome = write_metrics_uplink(
                         &mut *sink,
                         agent_id,
                         snapshot,
@@ -3199,27 +3205,39 @@ async fn run_once_with_failure_cache(
                         &mut next_seq,
                         &global_seq_path,
                     )
-                    .await
-                    {
+                    .await;
+                    // 失败时把「没送出去的采样条数」如实报出去：只记「中断轮次」无法回答
+                    // 「这次到底丢了多少数据」。
+                    let dropped = outcome.dropped();
+                    let frames = outcome.frames;
+                    let delivered = outcome.delivered;
+                    match outcome.error {
                         // 成功也记一行：否则“指标到底发没发”只能靠间接迹象去猜，
                         // 而运维问的第一个问题往往是这个（尤其是刚授权完）。
-                        Ok(()) => {
+                        None => {
                             self_obs::record_uplink_success();
                             log::info!(
-                                "event=MetricsUplinkSent agent_id={agent_id} targets={}",
-                                snapshot.total_targets
+                                "event=MetricsUplinkSent agent_id={agent_id} targets={} frames={} delivered={}",
+                                snapshot.total_targets,
+                                frames,
+                                delivered
                             )
                         }
-                        Err(err) => {
+                        Some(err) => {
                             // 至多一次：本批丢弃，下个周期重采；失败必须可观测。
                             //
                             // 但**一轮中断只计一次**（`record_uplink_failure` 返回是否新的一轮）：
                             // 网关 / 数据面重启时每 15s 重试一次，按批次计数会把一次中断
                             // 放大成十几条，页面「近 1 小时失败 N 次」因此虚高。
+                            self_obs::record_uplink_dropped_samples(dropped as u64);
                             if self_obs::record_uplink_failure() {
-                                log::warn!("wist-agentd metrics uplink failed: {err}")
+                                log::warn!(
+                                    "wist-agentd metrics uplink failed: {err} (frames={frames} delivered={delivered} dropped={dropped})"
+                                )
                             } else {
-                                log::debug!("wist-agentd metrics uplink still failing: {err}")
+                                log::debug!(
+                                    "wist-agentd metrics uplink still failing: {err} (frames={frames} delivered={delivered} dropped={dropped})"
+                                )
                             }
                         }
                     }

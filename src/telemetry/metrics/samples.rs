@@ -392,6 +392,71 @@ fn build_self_observation_samples(obs: &self_obs::SelfObservation) -> Vec<Metric
         Value::Number(obs.uplink_metrics_failed_total.into()),
         "counter_i64",
     );
+    // 下面三条是「丢了多少」：与「断了几次」分开计，0 也要发（与上面的失败计数同语义）。
+    push(
+        agent_metric::UPLINK_DROPPED_SAMPLES_TOTAL,
+        Value::Number(obs.uplink_dropped_samples_total.into()),
+        "counter_i64",
+    );
+    push(
+        agent_metric::FLOW_UPLINK_DROPPED_RECORDS_TOTAL,
+        Value::Number(obs.flow_uplink_dropped_records_total.into()),
+        "counter_i64",
+    );
+    push(
+        agent_metric::FLOW_KERNEL_DROPPED_PACKETS_TOTAL,
+        Value::Number(obs.flow_kernel_dropped_packets_total.into()),
+        "counter_i64",
+    );
+    // 采集 / 送达 / 重发：三份账分开记，否则「丢了多少」没有分母。
+    push(
+        agent_metric::FLOW_RECORDS_COLLECTED_TOTAL,
+        Value::Number(obs.flow_records_collected_total.into()),
+        "counter_i64",
+    );
+    push(
+        agent_metric::FLOW_RECORDS_SENT_TOTAL,
+        Value::Number(obs.flow_records_sent_total.into()),
+        "counter_i64",
+    );
+    push(
+        agent_metric::FLOW_UPLINK_RETRIED_RECORDS_TOTAL,
+        Value::Number(obs.flow_uplink_retried_records_total.into()),
+        "counter_i64",
+    );
+    // 丢因拆分：三者之和等于 `agent_flow_uplink_dropped_records_total`。
+    push(
+        agent_metric::FLOW_OVERFLOW_DROPPED_RECORDS_TOTAL,
+        Value::Number(obs.flow_overflow_dropped_records_total.into()),
+        "counter_i64",
+    );
+    push(
+        agent_metric::FLOW_EXPIRED_DROPPED_RECORDS_TOTAL,
+        Value::Number(obs.flow_expired_dropped_records_total.into()),
+        "counter_i64",
+    );
+    push(
+        agent_metric::FLOW_UNRETRYABLE_DROPPED_RECORDS_TOTAL,
+        Value::Number(obs.flow_unretryable_dropped_records_total.into()),
+        "counter_i64",
+    );
+    // 待发队列：状态量。**0 也发**，否则排空后页面会停在最后一次非零值
+    // 直到 VM 的 lookback 过期（与 `agent_collect_targets` 的 `dropped` 同一个坑）。
+    push(
+        agent_metric::FLOW_PENDING_RECORDS,
+        Value::Number(obs.flow_pending_records.into()),
+        "gauge_i64",
+    );
+    push(
+        agent_metric::FLOW_PENDING_BYTES,
+        Value::Number(obs.flow_pending_bytes.into()),
+        "gauge_i64",
+    );
+    push(
+        agent_metric::FLOW_PENDING_OLDEST_AGE_SECONDS,
+        Value::Number(obs.flow_pending_oldest_age_seconds.into()),
+        "gauge_i64",
+    );
 
     samples
 }
@@ -1182,6 +1247,18 @@ mod tests {
             admin_latency_seconds: None,
             discovery_policy_version: Some(7),
             uplink_metrics_failed_total: 3,
+            uplink_dropped_samples_total: 5,
+            flow_uplink_dropped_records_total: 7,
+            flow_kernel_dropped_packets_total: 11,
+            flow_records_collected_total: 21,
+            flow_records_sent_total: 13,
+            flow_uplink_retried_records_total: 2,
+            flow_overflow_dropped_records_total: 1,
+            flow_expired_dropped_records_total: 2,
+            flow_unretryable_dropped_records_total: 4,
+            flow_pending_records: 6,
+            flow_pending_bytes: 2048,
+            flow_pending_oldest_age_seconds: 42,
         };
 
         let samples = super::build_self_observation_samples(&obs);
@@ -1195,6 +1272,18 @@ mod tests {
                 "agent_cpu_ratio",
                 "agent_discovery_policy_version",
                 "agent_uplink_metrics_failed_total",
+                "agent_uplink_dropped_samples_total",
+                "agent_flow_uplink_dropped_records_total",
+                "agent_flow_kernel_dropped_packets_total",
+                "agent_flow_records_collected_total",
+                "agent_flow_records_sent_total",
+                "agent_flow_uplink_retried_records_total",
+                "agent_flow_overflow_dropped_records_total",
+                "agent_flow_expired_dropped_records_total",
+                "agent_flow_unretryable_dropped_records_total",
+                "agent_flow_pending_records",
+                "agent_flow_pending_bytes",
+                "agent_flow_pending_oldest_age_seconds",
             ]
         );
         let uplink = samples
@@ -1203,6 +1292,80 @@ mod tests {
             .expect("uplink counter");
         assert_eq!(uplink.value_type, "counter_i64");
         assert_eq!(uplink.value.as_i64(), Some(3));
+
+        // 「丢了多少」三条也要在，且值与输入一致。
+        for (name, expected) in [
+            ("agent_uplink_dropped_samples_total", 5),
+            ("agent_flow_uplink_dropped_records_total", 7),
+            ("agent_flow_kernel_dropped_packets_total", 11),
+            ("agent_flow_records_collected_total", 21),
+            ("agent_flow_records_sent_total", 13),
+            ("agent_flow_uplink_retried_records_total", 2),
+            ("agent_flow_overflow_dropped_records_total", 1),
+            ("agent_flow_expired_dropped_records_total", 2),
+            ("agent_flow_unretryable_dropped_records_total", 4),
+        ] {
+            let sample = samples
+                .iter()
+                .find(|sample| sample.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(sample.value_type, "counter_i64");
+            assert_eq!(sample.value.as_i64(), Some(expected), "{name}");
+        }
+
+        // 待发队列是状态量：类型必须是 gauge，否则 `rate()` 会把它当成计数器。
+        for (name, expected) in [
+            ("agent_flow_pending_records", 6),
+            ("agent_flow_pending_bytes", 2048),
+            ("agent_flow_pending_oldest_age_seconds", 42),
+        ] {
+            let sample = samples
+                .iter()
+                .find(|sample| sample.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(sample.value_type, "gauge_i64", "{name}");
+            assert_eq!(sample.value.as_i64(), Some(expected), "{name}");
+        }
+    }
+
+    /// 「丢了多少」是真实计数器：0 也要发（与中断轮次同语义）。
+    ///
+    /// 待发队列的 gauge 同理：排空后必须发 0，否则页面会停在最后一次非零值。
+    #[test]
+    fn dropped_counters_are_emitted_even_when_zero() {
+        let obs = super::self_obs::SelfObservation::default();
+        let samples = super::build_self_observation_samples(&obs);
+        for name in [
+            "agent_uplink_dropped_samples_total",
+            "agent_flow_uplink_dropped_records_total",
+            "agent_flow_kernel_dropped_packets_total",
+            "agent_flow_records_collected_total",
+            "agent_flow_records_sent_total",
+            "agent_flow_uplink_retried_records_total",
+            "agent_flow_overflow_dropped_records_total",
+            "agent_flow_expired_dropped_records_total",
+            "agent_flow_unretryable_dropped_records_total",
+        ] {
+            let sample = samples
+                .iter()
+                .find(|sample| sample.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(sample.value_type, "counter_i64", "{name}");
+            assert_eq!(sample.value.as_i64(), Some(0), "{name}");
+        }
+        // 待发队列是状态量：类型必须是 gauge，且 0 也要发。
+        for name in [
+            "agent_flow_pending_records",
+            "agent_flow_pending_bytes",
+            "agent_flow_pending_oldest_age_seconds",
+        ] {
+            let sample = samples
+                .iter()
+                .find(|sample| sample.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(sample.value_type, "gauge_i64", "{name}");
+            assert_eq!(sample.value.as_i64(), Some(0), "{name}");
+        }
     }
 
     #[test]
@@ -1231,6 +1394,9 @@ mod tests {
             .collect();
         assert!(sample_names.contains(&"agent_collect_targets"));
         assert!(sample_names.contains(&"agent_uplink_metrics_failed_total"));
+        assert!(sample_names.contains(&"agent_uplink_dropped_samples_total"));
+        assert!(sample_names.contains(&"agent_flow_uplink_dropped_records_total"));
+        assert!(sample_names.contains(&"agent_flow_kernel_dropped_packets_total"));
     }
 
     /// `agent_*` 与主机序列必须落在同一个 `instance` 上，否则关联不出 `host_ip`。

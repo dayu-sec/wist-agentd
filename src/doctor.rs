@@ -1253,7 +1253,7 @@ fn flows_check_at(path: &Path) -> Check {
 
     let c = &status.counters;
     let detail = format!(
-        "collecting={} scope={} path={} kernel={} ifaces={} sent={} filtered={} late_dropped={} truncated={} capped={} lost={} load_failures={} iface_changes={} clock_jumps={} uplink_failures={} updated={}",
+        "collecting={} scope={} path={} kernel={} ifaces={} collected={} sent={} pending={} pending_bytes={} pending_age={}s dropped_uplink={} (overflow={} expired={} unretryable={}) retried={} filtered={} late_dropped={} truncated={} kernel_dropped={} capped={} lost={} load_failures={} iface_changes={} clock_jumps={} uplink_failures={} updated={}",
         status.collecting,
         status.scope,
         status.attach_path,
@@ -1263,10 +1263,20 @@ fn flows_check_at(path: &Path) -> Check {
         } else {
             status.ifaces.join(",")
         },
+        c.records_flushed,
         c.windows_sent,
+        c.records_pending,
+        c.pending_bytes,
+        c.pending_oldest_age_secs,
+        c.uplink_dropped_records,
+        c.overflow_dropped_records,
+        c.expired_dropped_records,
+        c.unretryable_dropped_records,
+        c.uplink_retried_records,
         c.filtered,
         c.late_dropped,
         c.truncated_windows,
+        c.kernel_dropped_packets,
         c.flush_capped,
         c.lost_records,
         c.load_failures,
@@ -1288,14 +1298,29 @@ fn flows_check_at(path: &Path) -> Check {
         // 不写这句的话，现场第一眼会把「一切都 OK、就是没数据」当成 bug（我们在别处
         // 反复强调「零记录 ≠ 故障」，但诊察项里得把理由当场给出来）。
         let ok = Check::ok("flows.status", "流记录在采", detail);
-        return if c.windows_sent == 0 && c.filtered > 0 {
-            ok.hint(format!(
+        if c.windows_sent == 0 && c.filtered > 0 {
+            return ok.hint(format!(
                 "`sent=0` 但 `filtered={}`：默认只采「一端是公网的流量」，本机这段时间只有内网东西向（不是采集器坏了）",
                 c.filtered
-            ))
-        } else {
-            ok
-        };
+            ));
+        }
+        if c.uplink_dropped_records > 0 {
+            return ok.hint(format!(
+                "自上次启动最终丢弃 {} 条 FLOW 记录（溢出 {} / 过期 {} / 无法重发 {}），另有 {} 条已靠重发救回；优先查网关/数据面接入是否抖动（`tcp write stalled` / `tcp uplink in backoff`）",
+                c.uplink_dropped_records,
+                c.overflow_dropped_records,
+                c.expired_dropped_records,
+                c.unretryable_dropped_records,
+                c.uplink_retried_records
+            ));
+        }
+        if c.records_pending > 0 {
+            return ok.hint(format!(
+                "待发队列还有 {} 条（{} 字节，最老 {}s）：出口在失败但数据还没丢；超过存活时间会进 `expired`",
+                c.records_pending, c.pending_bytes, c.pending_oldest_age_secs
+            ));
+        }
+        return ok;
     }
     Check::warn("flows.status", "流记录当前不在采", detail).hint(
         "没有 `HostFlow` 授权 / 输出不是 tcp（file 输出承载不了 FLOW 帧）/ 采集器在起不来的重试冷却",
@@ -2841,6 +2866,9 @@ mod tests {
             ifaces: vec!["eth0".to_string()],
             counters: crate::state_store::flows::FlowCounters {
                 windows_sent: 12,
+                records_flushed: 15,
+                uplink_dropped_records: 3,
+                kernel_dropped_packets: 4,
                 late_dropped: 2,
                 ..Default::default()
             },
@@ -2850,11 +2878,16 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&status).expect("json")).expect("write");
         let ok = flows_check_at(&path);
         assert_eq!(ok.status, Status::Ok, "{ok:?}");
+        assert!(ok.detail.contains("collected=15"), "{}", ok.detail);
         assert!(ok.detail.contains("sent=12"), "{}", ok.detail);
+        assert!(ok.detail.contains("dropped_uplink=3"), "{}", ok.detail);
+        assert!(ok.detail.contains("kernel_dropped=4"), "{}", ok.detail);
         assert!(ok.detail.contains("late_dropped=2"), "{}", ok.detail);
         assert!(ok.detail.contains("path=tcx"), "{}", ok.detail);
         assert!(ok.detail.contains("scope=internet"), "{}", ok.detail);
         assert!(ok.detail.contains("filtered=0"), "{}", ok.detail);
+        let hint = ok.hint.expect("丢弃过 FLOW 记录必须给出提示");
+        assert!(hint.contains("3"), "{hint}");
 
         // 3) 不在采、有原因：FAIL，原因原样带出来。
         status.collecting = false;

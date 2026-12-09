@@ -57,9 +57,9 @@ wist-api = { version = "0.16" }
 # 本地联调：切 path（整条链一起切）
 #wist-api = { version = "0.13", path = "../wist-api" }
 # 规范指标名 / label 键 / 单位换算（与网关写入侧共用）。
-wist-metrics = { version = "0.24" }
+wist-metrics = { version = "0.24.1" }
 # 本地联调：切 path（整条链一起切）
-#wist-metrics = { version = "0.20", path = "../wist-metrics" }
+#wist-metrics = { version = "0.24", path = "../wist-metrics" }
 wist-shared = { version = "0.2" }
 # 运行日志：`log` 门面 + 共享 crate `wist-log`（级别 / 格式 / 落点 / 轮转 统一口径）。
 # env_logger 由 `wist-log` 内部装配，本仓不直依赖。
@@ -161,5 +161,9 @@ path = "src/bin/wist-upgrader.rs"
 # 2026-12-05：数据库 P1 指标（pg/mysql/doris 的阻塞、checkpoint/WAL/IO、死元组等）在
 # `wist-metrics` 里新增了 spec。**0.24.0 已发布**，patch 已注回 registry（留着会让 CI 报
 # `patch location ... does not contain packages`）。
-# wist-metrics = { path = "../wist-metrics" }
+# 2026-12-09：新增丢数据量化与「待发队列/重发」口径（`agent_uplink_dropped_samples_total`、
+# `agent_flow_*` 共 11 条），所以下限抬到 **0.24.1**。
+# 0.24.1 发布前本机联调解开下一行（并 `cargo update -p wist-metrics`）；发布后保持注释
+# （留着会让 CI 报 `patch location ... does not contain packages`）。
+#wist-metrics = { version = "0.24", path = "../wist-metrics" }
 

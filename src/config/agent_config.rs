@@ -401,6 +401,58 @@ pub struct AttestationKeySection {
 pub struct TelemetrySection {
     #[serde(default)]
     pub logs: LogsSection,
+    /// 主机流记录（`FLOW:` 帧）的上送队列。
+    ///
+    /// 只给**上送失败之后的重发**划边界：采集开关由采集面授权决定，不在这里。
+    #[serde(default)]
+    pub flows: FlowsSection,
+}
+
+/// `[telemetry.flows]`：流记录上送队列的上限。
+///
+/// 为什么需要这道闸：上送失败（网关重启 / 数据面抖动）时记录不能像日志那样落盘暂停采集 ——
+/// flow 一停采，BPF 的 LRU 聚合表会被新流量挤爆，变成**内核侧静默丢流**，反而更糟。
+/// 所以改成在内存里攒一段（能救回来就重发），并把边界明写下来。
+///
+/// 满了的行为是 `drop_oldest`（丢最旧、留最新）：越新的记录越可能落在下游的聚合窗口里。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]
+#[jumo(kind = "struct", domain = "Discovery", module = "Discovery.Config")]
+#[serde(deny_unknown_fields)]
+pub struct FlowsSection {
+    /// 待发队列的字节上限。默认 16 MiB（约为日志 spool 的 1/16）。
+    #[serde(default = "default_flows_uplink_max_bytes")]
+    pub uplink_max_bytes: u64,
+    /// 待发队列的记录条数上限。默认 5 万条（字节上限之外的第二道闸，防小包场景算不准）。
+    #[serde(default = "default_flows_uplink_max_records")]
+    pub uplink_max_records: u64,
+    /// 待发记录的最长存活时间（秒）。默认 30 分钟。
+    ///
+    /// **必须远小于下游的回看窗口**（批任务 `--lookback-hours 3`）：超过就丢，
+    /// 否则重发出去也不会被聚合进 `flow_peer_stat`，白占内存还骗自己「救回来了」。
+    #[serde(default = "default_flows_uplink_max_age_secs")]
+    pub uplink_max_age_secs: u64,
+}
+
+impl Default for FlowsSection {
+    fn default() -> Self {
+        Self {
+            uplink_max_bytes: default_flows_uplink_max_bytes(),
+            uplink_max_records: default_flows_uplink_max_records(),
+            uplink_max_age_secs: default_flows_uplink_max_age_secs(),
+        }
+    }
+}
+
+fn default_flows_uplink_max_bytes() -> u64 {
+    16 * 1024 * 1024
+}
+
+fn default_flows_uplink_max_records() -> u64 {
+    50_000
+}
+
+fn default_flows_uplink_max_age_secs() -> u64 {
+    1800
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]

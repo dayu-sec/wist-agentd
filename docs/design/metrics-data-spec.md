@@ -655,10 +655,22 @@ process_state{state="running"} 1
 | `agent_discovery_policy_version` | gauge_i64 | 1 | — | 已生效的发现策略版本 |
 | `agent_collect_targets` | gauge_i64 | 1 | `target_kind`,`outcome` | 本批次各结果的目标计数；`target_kind` ∈ {`host`,`process`,`container`}，`outcome` ∈ {`succeeded`,`failed`,`dropped`} |
 | `agent_uplink_metrics_failed_total` | counter_i64 | 1 | — | 指标上送失败累计次数（每轮中断 +1） |
+| `agent_uplink_dropped_samples_total` | counter_i64 | 1 | — | 指标帧失败时没送出去的采样条数（与「中断轮次」分开计） |
+| `agent_flow_uplink_dropped_records_total` | counter_i64 | 1 | — | FLOW 记录**最终丢弃**的条数（= 溢出 + 过期 + 无法重发；重发救回的不算） |
+| `agent_flow_kernel_dropped_packets_total` | counter_i64 | 1 | — | 内核侧丢弃的包数（BPF `drops`：噪声地址 / 不支持协议 / 聚合表更新失败） |
+| `agent_flow_records_collected_total` | counter_i64 | 1 | — | 采集到的 FLOW 记录条数（**重发不入账**） |
+| `agent_flow_records_sent_total` | counter_i64 | 1 | — | 送达的 FLOW 记录条数（含重发成功） |
+| `agent_flow_pending_records` | gauge_i64 | 1 | — | 待发队列里的记录条数（状态量，0 也发） |
+| `agent_flow_pending_bytes` | gauge_i64 | 1 | — | 待发队列占用的字节数 |
+| `agent_flow_pending_oldest_age_seconds` | gauge_i64 | s | — | 待发队列里最老一条的年龄 |
+| `agent_flow_uplink_retried_records_total` | counter_i64 | 1 | — | 重发救回的记录条数（只用于观测，不进采集量） |
+| `agent_flow_overflow_dropped_records_total` | counter_i64 | 1 | — | 队列达上限而丢掉**最旧**记录的条数 |
+| `agent_flow_expired_dropped_records_total` | counter_i64 | 1 | — | 超存活时间（或主动放弃）丢弃的条数 |
+| `agent_flow_unretryable_dropped_records_total` | counter_i64 | 1 | — | 写了一半等无法安全重发而丢弃的条数 |
 
 规则：
 
-1. **拿不到就不发**：字段无值时不写该序列，**不补 0**。只有 `agent_uplink_metrics_failed_total` 是真实计数器，0 也发（0 是有意义的历史值）。
+1. **拿不到就不发**：字段无值时不写该序列，**不补 0**。只有 `*_total` 计数器是真实计数器，0 也发（0 是有意义的历史值）。
 2. **窗口声明**：`agent_cpu_ratio` 是单核口径，窗口取**相邻两次样本的间隔**；首轮没有基线不发。换算整机占比 = `agent_cpu_ratio / agent_cpu_cores`，换算在查询侧做。
 3. **计数器重置**：`*_total` 在进程重启后从 0 开始，不做持久化；查询用 `rate` / `increase`，不直接对原始值做差。
 4. **`instance` 与主机指标一致**（host resource id）：自观测与 `agent_collect_targets` 共享同一组身份，可直接
@@ -698,6 +710,7 @@ process_state{state="running"} 1
 | D15 | CPU 表示 | 只存累计秒，比例在查询层派生 | 比例必须带分母口径，落库即固化 |
 | D17 | 网关与注册表的关系 | 网关**不依赖** `wist-metrics`，按线上名字字符串查询；名字契约由规范 + 测试守 | 加依赖会把网关绑进 crate 发布链（每次改注册表都要重发网关）；代价是名字写错编译期不报错，用白名单常量 + 真实 VM 校验兜底 |
 | D18 | 主机可读身份（`host_ip` / `host_name` / `os` / `arch` / `kernel`） | 单独一条 `system_host_info` info 指标；测量序列不带这些 label | IP / 主机名会随 DHCP、改名、迁移变化，平铺会在变化时切断全部 `system_*` 历史；info 指标只让这一条换 label。代价是查询需要 `group_left` join（§9 第 10 条） |
+| D19 | FLOW 记录的投递语义 | 有界内存队列 + 重发（`drop_oldest`），**采集量与送达量分开记账** | FLOW 不能像日志那样落盘 + 暂停采集：BPF 的 LRU 聚合表会被新流量挤爆 → 内核侧静默丢流。有界队列 + 明账比「停下来」好：丢的是可数的，且丢的是最旧的。重发只在 `pending → sent` 移动，`collected` 不变 —— 否则「丢了多少」会被重发骗成负值 |
 
 ---
 
@@ -731,7 +744,7 @@ process_state{state="running"} 1
 | 选择类取值 | 值小写、无空格；`env` ∈ 闭集；值不得编码其他维度（不含环境名、应用名）；不得含动态状态、版本、归属、IP/PID |
 | 覆盖完整性 | 每个采集域的 fact 产出集合 ⊆ 注册表 ∪ ignore 表 |
 | info 指标 | 每批 `(name, agent, instance)` 至多一条；值恒为 `1`；`host_name` / `host_ip` / `os` / `arch` / `kernel` **只**出现在 `system_host_info`，测量序列不得携带 |
-| 投递可观测 | 每轮中断至少反映在 `agent_uplink_metrics_failed_total` 上一次 |
+| 投递可观测 | 每轮中断至少反映在 `agent_uplink_metrics_failed_total`；**丢了多少数据**分别反映在 `agent_uplink_dropped_samples_total`（指标采样）与 `agent_flow_uplink_dropped_records_total`（FLOW 记录）上。FLOW 侧还有一个**不变量**（同一拍末读）：`agent_flow_records_collected_total = agent_flow_records_sent_total + agent_flow_pending_records + agent_flow_uplink_dropped_records_total`；重发只在 `pending → sent` 之间移动，绝不回流到 `collected`（D19） |
 
 ---
 

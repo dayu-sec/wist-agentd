@@ -439,8 +439,8 @@ impl Collector {
     /// 只在**停采**时用（撤授权 / 接口切换 / 进程退出）：那一刻的在途窗口没有“下一轮”可等，
     /// 丢掉它等于让这一分钟凭空少一段。分批只会把数据留给一个马上要被 drop 的采集器，
     /// 所以这里宁可一次取完（停采是一次性事件，不是每 3s 的稳态开销）。
-    pub(crate) fn flush_all(&mut self, now_bucket: u64) -> Vec<FlushedFlow> {
-        self.take_buckets(|_| true, now_bucket, 0).flows
+    pub(crate) fn flush_all(&mut self, now_bucket: u64) -> FlushBatch {
+        self.take_buckets(|_| true, now_bucket, 0)
     }
 
     /// 刷新 BPF 侧的「墙钟 − 单调」偏移（每拍一次）。
@@ -474,10 +474,17 @@ impl Collector {
     fn take_buckets(&mut self, want: impl Fn(u64) -> bool, horizon: u64, max: usize) -> FlushBatch {
         let drops = self.take_drops();
         let Some(map) = self.bpf.map_mut(MAP_NAME) else {
-            return FlushBatch::default();
+            // 表不见了也要把刚读到的 drops 交出去：否则这段丢包会静默消失。
+            return FlushBatch {
+                dropped: drops,
+                ..Default::default()
+            };
         };
         let Ok(mut hash) = HashMap::<&mut MapData, RawFlowKey, RawFlowVal>::try_from(map) else {
-            return FlushBatch::default();
+            return FlushBatch {
+                dropped: drops,
+                ..Default::default()
+            };
         };
 
         // 先收集候选（迭代中删除会破坏遍历），再逐条取走。
@@ -534,6 +541,7 @@ impl Collector {
         FlushBatch {
             flows: flushed,
             deferred: plan.deferred,
+            dropped: drops,
         }
     }
     /// drops 的**累计**值（只给真机测试用；`take_drops` 会推进增量基线，这里不动）。
@@ -1283,7 +1291,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_secs();
-        let flows = collector.flush_all(now / WINDOW_SECONDS);
+        let flows = collector.flush_all(now / WINDOW_SECONDS).flows;
         let flow = flows
             .iter()
             .find(|flow| flow.ifindex == iface.ifindex && flow.key.dst_port == port)

@@ -164,10 +164,34 @@ label 基数不可控）、容量由存储系统管理，不是宿主机文件�
 | `agent_admin_latency_seconds` | gauge_f64 | s | — | 最近一次成功的管理面交互耗时 |
 | `agent_discovery_policy_version` | gauge_i64 | 1 | — | 已生效的发现策略版本（阶标，不进趋势） |
 | `agent_uplink_metrics_failed_total` | counter_i64 | 1 | — | 指标上送失败累计（每轮中断 +1，进程生命周期内） |
+| `agent_uplink_dropped_samples_total` | counter_i64 | 1 | — | 指标帧失败时没送出去的采样条数（与「中断轮次」分开计） |
+| `agent_flow_uplink_dropped_records_total` | counter_i64 | 1 | — | FLOW 记录**最终丢弃**的条数（= 溢出 + 过期 + 无法重发） |
+| `agent_flow_kernel_dropped_packets_total` | counter_i64 | 1 | — | 内核侧丢弃的包数（BPF `drops`：噪声地址 / 不支持协议 / 聚合表更新失败） |
+| `agent_flow_records_collected_total` | counter_i64 | 1 | — | 采集到的 FLOW 记录条数（**重发不入账**；送达率的分母） |
+| `agent_flow_records_sent_total` | counter_i64 | 1 | — | 送达的 FLOW 记录条数（含重发成功） |
+| `agent_flow_pending_records` | gauge_i64 | 1 | — | 待发队列里的记录条数（状态量，0 也发） |
+| `agent_flow_pending_bytes` | gauge_i64 | 1 | — | 待发队列占用的字节数（状态量） |
+| `agent_flow_pending_oldest_age_seconds` | gauge_i64 | `s` | — | 待发队列里最老一条的年龄（提前报警信号） |
+| `agent_flow_uplink_retried_records_total` | counter_i64 | 1 | — | 重发救回的记录条数（只用于观测，不进采集量） |
+| `agent_flow_overflow_dropped_records_total` | counter_i64 | 1 | — | 队列达上限而丢掉**最旧**记录的条数 |
+| `agent_flow_expired_dropped_records_total` | counter_i64 | 1 | — | 超存活时间（或采集/上送已停而主动放弃）丢弃的条数 |
+| `agent_flow_unretryable_dropped_records_total` | counter_i64 | 1 | — | 写了一半等无法安全重发而丢弃的条数 |
 | `agent_collect_targets` | gauge_i64 | 1 | `target_kind`,`outcome` | 每批按目标类型 × 结果的目标数（`dropped` 也记账） |
 
 `agent_*` 的 `instance` 与主机指标一致（host resource id），可直接与 `system_host_info` 关联。
 这**不改变**测量对象：它们仍然描述 agent 自己。
+
+FLOW 那组的读法（三份账，**不能互相代替**）：
+
+```
+送达率  = rate(agent_flow_records_sent_total)      / rate(agent_flow_records_collected_total)
+重发率  = rate(agent_flow_uplink_retried_records_total)
+丢率    = rate(agent_flow_uplink_dropped_records_total) / rate(agent_flow_records_collected_total)
+```
+
+不变量（同一拍末读）：`collected = sent + pending + dropped`。重发只在 `pending → sent` 移动，
+**不进** `collected` —— 否则重发会让「丢了多少」算成负值。`pending_oldest_age_seconds` 是唯一
+能**提前**报警的信号：它逼近下游回看窗口时，`dropped` 一定跟着涨。
 
 ### 3.1 `agent_cpu_ratio` 与 `system_cpu_usage_ratio` 的区别
 

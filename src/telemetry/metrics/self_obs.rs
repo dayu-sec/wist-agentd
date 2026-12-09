@@ -44,6 +44,32 @@ static LAST_CPU_RATIO: Mutex<Option<f64>> = Mutex::new(None);
 static ADMIN_LATENCY_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// 已生效的发现策略版本；`i64::MIN` 表示还没收到过策略。
 static POLICY_VERSION: AtomicI64 = AtomicI64::new(i64::MIN);
+/// 指标帧上送失败时没送出去的采样条数累计。
+static UPLINK_DROPPED_SAMPLES: AtomicU64 = AtomicU64::new(0);
+/// 流记录上送失败时没送出去的记录条数累计。
+///
+/// 语义是**最终丢弃**：暂时发不出去、还躺在待发队列里的不算（那些在 pending gauge 里）。
+static FLOW_UPLINK_DROPPED_RECORDS: AtomicU64 = AtomicU64::new(0);
+/// 内核侧聚合表丢弃的包数累计。
+static FLOW_KERNEL_DROPPED_PACKETS: AtomicU64 = AtomicU64::new(0);
+/// 采集到的流记录条数（重发不入账）。
+static FLOW_RECORDS_COLLECTED: AtomicU64 = AtomicU64::new(0);
+/// 送达的流记录条数（含重发成功）。
+static FLOW_RECORDS_SENT: AtomicU64 = AtomicU64::new(0);
+/// 重发救回的记录条数（**不进**采集量）。
+static FLOW_UPLINK_RETRIED_RECORDS: AtomicU64 = AtomicU64::new(0);
+/// 丢因拆分：队列满丢最旧。
+static FLOW_OVERFLOW_DROPPED_RECORDS: AtomicU64 = AtomicU64::new(0);
+/// 丢因拆分：超过存活时间 / 主动放弃。
+static FLOW_EXPIRED_DROPPED_RECORDS: AtomicU64 = AtomicU64::new(0);
+/// 丢因拆分：写了一半或编不出帧，重发会重复计数。
+static FLOW_UNRETRYABLE_DROPPED_RECORDS: AtomicU64 = AtomicU64::new(0);
+/// 待发队列深度（状态量）。
+static FLOW_PENDING_RECORDS: AtomicU64 = AtomicU64::new(0);
+/// 待发队列字节数（状态量）。
+static FLOW_PENDING_BYTES: AtomicU64 = AtomicU64::new(0);
+/// 待发队列里最老一条的年龄秒数（状态量）。
+static FLOW_PENDING_OLDEST_AGE_SECS: AtomicU64 = AtomicU64::new(0);
 /// 指标上送失败计数（每轮**中断** +1，不是每个失败批次 +1）。
 ///
 /// 一次网关 / 数据面重启会让我们每 15s 重试一次，而那些重试**是同一个故障**。
@@ -89,6 +115,30 @@ pub(crate) struct SelfObservation {
     pub(crate) admin_latency_seconds: Option<f64>,
     pub(crate) discovery_policy_version: Option<i64>,
     pub(crate) uplink_metrics_failed_total: u64,
+    /// 指标帧失败时没送出去的采样条数（与「中断轮次」分开计）。
+    pub(crate) uplink_dropped_samples_total: u64,
+    /// 流记录**最终丢弃**的条数。
+    pub(crate) flow_uplink_dropped_records_total: u64,
+    /// 内核侧聚合表丢弃的包数。
+    pub(crate) flow_kernel_dropped_packets_total: u64,
+    /// 采集到的流记录条数（重发不入账）。
+    pub(crate) flow_records_collected_total: u64,
+    /// 送达的流记录条数（含重发成功）。
+    pub(crate) flow_records_sent_total: u64,
+    /// 重发救回的记录条数。
+    pub(crate) flow_uplink_retried_records_total: u64,
+    /// 队列满丢最旧的记录条数。
+    pub(crate) flow_overflow_dropped_records_total: u64,
+    /// 超时/主动放弃的记录条数。
+    pub(crate) flow_expired_dropped_records_total: u64,
+    /// 无法重发的记录条数。
+    pub(crate) flow_unretryable_dropped_records_total: u64,
+    /// 待发队列深度（状态量）。
+    pub(crate) flow_pending_records: u64,
+    /// 待发队列字节数（状态量）。
+    pub(crate) flow_pending_bytes: u64,
+    /// 待发队列最老一条的年龄（状态量）。
+    pub(crate) flow_pending_oldest_age_seconds: u64,
 }
 
 /// 记录一次管理面交互延迟（毫秒）。
@@ -108,6 +158,77 @@ pub(crate) fn record_uplink_failure() -> bool {
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .failure()
+}
+
+/// 记录指标帧失败时没送出去的采样条数。
+pub(crate) fn record_uplink_dropped_samples(samples: u64) {
+    if samples > 0 {
+        UPLINK_DROPPED_SAMPLES.fetch_add(samples, Ordering::Relaxed);
+    }
+}
+
+/// 记录流记录失败时没送出去的条数。
+pub(crate) fn record_flow_uplink_dropped(records: u64) {
+    if records > 0 {
+        FLOW_UPLINK_DROPPED_RECORDS.fetch_add(records, Ordering::Relaxed);
+    }
+}
+
+/// 记录采集到的流记录条数（每批一次，**重发不调这里**）。
+pub(crate) fn record_flow_collected(records: u64) {
+    if records > 0 {
+        FLOW_RECORDS_COLLECTED.fetch_add(records, Ordering::Relaxed);
+    }
+}
+
+/// 记录送达的流记录条数（直发与重发成功都算）。
+pub(crate) fn record_flow_sent(records: u64) {
+    if records > 0 {
+        FLOW_RECORDS_SENT.fetch_add(records, Ordering::Relaxed);
+    }
+}
+
+/// 记录重发救回的流记录条数。
+pub(crate) fn record_flow_retried(records: u64) {
+    if records > 0 {
+        FLOW_UPLINK_RETRIED_RECORDS.fetch_add(records, Ordering::Relaxed);
+    }
+}
+
+/// 记录因队列上限丢掉的最旧记录条数。
+pub(crate) fn record_flow_overflow_dropped(records: u64) {
+    if records > 0 {
+        FLOW_OVERFLOW_DROPPED_RECORDS.fetch_add(records, Ordering::Relaxed);
+    }
+}
+
+/// 记录因超时/主动放弃丢弃的条数。
+pub(crate) fn record_flow_expired_dropped(records: u64) {
+    if records > 0 {
+        FLOW_EXPIRED_DROPPED_RECORDS.fetch_add(records, Ordering::Relaxed);
+    }
+}
+
+/// 记录无法重发（写了一半 / 编不出帧）而丢弃的条数。
+pub(crate) fn record_flow_unretryable_dropped(records: u64) {
+    if records > 0 {
+        FLOW_UNRETRYABLE_DROPPED_RECORDS.fetch_add(records, Ordering::Relaxed);
+    }
+}
+
+/// 刷新待发队列的三个状态量。**每拍都写**（含 0）：
+/// 否则队列排空后页面会停在最后一次非零值，直到 VM 的 lookback 过期。
+pub(crate) fn set_flow_pending(records: u64, bytes: u64, oldest_age_secs: u64) {
+    FLOW_PENDING_RECORDS.store(records, Ordering::Relaxed);
+    FLOW_PENDING_BYTES.store(bytes, Ordering::Relaxed);
+    FLOW_PENDING_OLDEST_AGE_SECS.store(oldest_age_secs, Ordering::Relaxed);
+}
+
+/// 记录内核侧聚合表丢弃的包数。
+pub(crate) fn record_flow_kernel_dropped(packets: u64) {
+    if packets > 0 {
+        FLOW_KERNEL_DROPPED_PACKETS.fetch_add(packets, Ordering::Relaxed);
+    }
 }
 
 /// 一次成功上送：关闭当前中断轮次，下次失败重新计数。
@@ -130,6 +251,19 @@ pub(crate) fn snapshot() -> SelfObservation {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .total,
+        uplink_dropped_samples_total: UPLINK_DROPPED_SAMPLES.load(Ordering::Relaxed),
+        flow_uplink_dropped_records_total: FLOW_UPLINK_DROPPED_RECORDS.load(Ordering::Relaxed),
+        flow_kernel_dropped_packets_total: FLOW_KERNEL_DROPPED_PACKETS.load(Ordering::Relaxed),
+        flow_records_collected_total: FLOW_RECORDS_COLLECTED.load(Ordering::Relaxed),
+        flow_records_sent_total: FLOW_RECORDS_SENT.load(Ordering::Relaxed),
+        flow_uplink_retried_records_total: FLOW_UPLINK_RETRIED_RECORDS.load(Ordering::Relaxed),
+        flow_overflow_dropped_records_total: FLOW_OVERFLOW_DROPPED_RECORDS.load(Ordering::Relaxed),
+        flow_expired_dropped_records_total: FLOW_EXPIRED_DROPPED_RECORDS.load(Ordering::Relaxed),
+        flow_unretryable_dropped_records_total: FLOW_UNRETRYABLE_DROPPED_RECORDS
+            .load(Ordering::Relaxed),
+        flow_pending_records: FLOW_PENDING_RECORDS.load(Ordering::Relaxed),
+        flow_pending_bytes: FLOW_PENDING_BYTES.load(Ordering::Relaxed),
+        flow_pending_oldest_age_seconds: FLOW_PENDING_OLDEST_AGE_SECS.load(Ordering::Relaxed),
     }
 }
 
@@ -493,6 +627,38 @@ mod tests {
         assert_eq!(snapshot().uplink_metrics_failed_total, before + 2);
 
         record_uplink_success();
+    }
+
+    /// 「丢了多少」三个计数器：累加、0 不产生增量、可经 `snapshot` 读出。
+    #[test]
+    fn drop_counters_accumulate_through_the_public_entry_points() {
+        static DROP_COUNTER_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = DROP_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
+        let before = snapshot();
+        record_uplink_dropped_samples(3);
+        record_flow_uplink_dropped(5);
+        record_flow_kernel_dropped(7);
+        // 0 是「本拍没丢」，不该产生增量。
+        record_uplink_dropped_samples(0);
+        record_flow_uplink_dropped(0);
+        record_flow_kernel_dropped(0);
+
+        let after = snapshot();
+        assert_eq!(
+            after.uplink_dropped_samples_total,
+            before.uplink_dropped_samples_total + 3
+        );
+        assert_eq!(
+            after.flow_uplink_dropped_records_total,
+            before.flow_uplink_dropped_records_total + 5
+        );
+        assert_eq!(
+            after.flow_kernel_dropped_packets_total,
+            before.flow_kernel_dropped_packets_total + 7
+        );
     }
 
     #[test]

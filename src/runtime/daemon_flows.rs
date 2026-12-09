@@ -9,6 +9,7 @@
 //! 3. 记录的构造只有一处（`record::record_from_window`），这里只填上下文：
 //!    `host_id`/`host_name` 与 `OBSFACT` 同源（事实摘要），云侧身份一律不碰。
 
+use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -17,6 +18,7 @@ use wist_contracts::local_work::collection_reason_kind;
 use wist_contracts::telemetry_record::DataFrame;
 use wist_shared::time::{now_rfc3339, now_ts_ms};
 
+use crate::config::agent_config::FlowsSection;
 use crate::control::work::AppliedWorkGrant;
 use crate::state_store::flows as flows_state;
 use crate::state_store::log_seq_state;
@@ -28,7 +30,8 @@ use crate::telemetry::flows::record::{
 use crate::telemetry::flows::scope::FlowScope;
 use crate::telemetry::flows::support::{FlowSupport, Unavailable};
 use crate::telemetry::flows::{self, Collector, WatchedIface};
-use crate::telemetry::warp_parse::TelemetryRecordSink;
+use crate::telemetry::metrics::self_obs;
+use crate::telemetry::warp_parse::{FlowFrameWrite, TelemetryRecordSink};
 
 /// 采集器起不来之后的重试间隔。
 ///
@@ -60,6 +63,51 @@ struct WindowCut {
     reason: PartialReason,
 }
 
+/// 待发队列的边界（来自本机配置 `[telemetry.flows]`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FlowUplinkLimits {
+    pub(super) max_bytes: usize,
+    pub(super) max_records: usize,
+    pub(super) max_age: Duration,
+}
+
+impl From<&FlowsSection> for FlowUplinkLimits {
+    fn from(section: &FlowsSection) -> Self {
+        Self {
+            // `usize` 在 32 位目标上只有 4 GiB：饱和而不是回绕（否则上限会变成「几乎不攒」）。
+            max_bytes: usize::try_from(section.uplink_max_bytes).unwrap_or(usize::MAX),
+            max_records: usize::try_from(section.uplink_max_records).unwrap_or(usize::MAX),
+            max_age: Duration::from_secs(section.uplink_max_age_secs),
+        }
+    }
+}
+
+/// 一帧**已取号、已序列化**的流记录，在待发队列里等上送。
+///
+/// 存最终字节而不存 `HostFlowRecord`：重发必须是**同一个帧** —— 重新取号会让下游
+/// 把它当成第二条流（`(agent, seq)` 是去重键），重新算 `observed_at` 会把窗口时间搞错。
+struct PendingFrame {
+    envelope: DataFrame,
+    body: Vec<u8>,
+    /// 入队时刻（单调时钟）：存活时间按它算。
+    enqueued_at: Instant,
+    /// 这一帧在队列里占的字节数（正文 + 信封粗估，见 [`FRAME_ENVELOPE_BYTES`]）。
+    bytes: usize,
+    /// 已经失败过几次写出。> 0 表示最终送达时算「重发救回」（否则是首发送达）。
+    failed_attempts: u32,
+}
+
+/// 一拍最多重发多少帧（与 `MAX_FLOWS_PER_FLUSH` 同量级）。
+///
+/// 不设上限时，一次长时间断链恢复会让**一拍**顺序写几万帧，把主循环（心跳 / 命令认领 /
+/// 日志采集）钉住几秒。剩下的留到下一拍 —— 队列不会因此丢数据，只是发得慢一点。
+const MAX_RETRY_FRAMES_PER_TICK: usize = 4_096;
+
+/// 一帧的信封与分帧前缀的粗估开销（`agent` / `observed_at` / `seq` / `FLOW:` 标记 / 换行）。
+///
+/// 只用于队列上限判定，不需要精确到字节；宁可估大（早一点丢最旧），不要估小（把内存上限突破）。
+const FRAME_ENVELOPE_BYTES: usize = 128;
+
 /// 拿旧锚点外推「与锚点相隔 `elapsed` 秒的那一刻，墙钟应该是几点」。饱和运算：
 /// 单调时钟倒退（读数异常）不会 panic。
 fn extrapolate(anchor_wall: u64, anchor_mono: u64, now_mono: u64) -> u64 {
@@ -90,10 +138,28 @@ impl FlowFailure {
 pub(super) struct FlowReport {
     /// 本拍采集器是否在跑。
     pub(super) collecting: bool,
-    /// 本拍 flush 出的窗口记录数（上送前）。
+    /// 本拍 flush 出的窗口记录数（上送前；取号失败的也在里面，由 `unretryable_dropped` 对冲）。
     pub(super) flushed: usize,
-    /// 其中真的交出去的数量（上送失败时为 0）。
+    /// 本拍真的交出去的数量（直发 + 从队列里重发成功；上送失败时小于 `flushed`）。
     pub(super) delivered: usize,
+    /// 本拍 `delivered` 里有多少是**重发**救回来的（之前至少失败过一次；只用于观测）。
+    pub(super) retried: usize,
+    /// 本拍**最终丢弃**的记录数 = `overflow` + `expired` + `unretryable`。
+    pub(super) uplink_dropped_records: usize,
+    /// 本拍因待发队列达上限而丢掉**最旧**记录的条数。
+    pub(super) overflow_dropped: usize,
+    /// 本拍因超过存活时间（或主动放弃）丢弃的条数。
+    pub(super) expired_dropped: usize,
+    /// 本拍因无法安全重发（写了一半 / 编不出帧）丢弃的条数。
+    pub(super) unretryable_dropped: usize,
+    /// 拍末待发队列深度。
+    pub(super) pending_records: usize,
+    /// 拍末待发队列字节数。
+    pub(super) pending_bytes: usize,
+    /// 拍末队列里最老一帧的年龄（秒）。
+    pub(super) pending_oldest_age_secs: u64,
+    /// 本拍内核侧丢弃的包数（BPF `drops` 增量：噪声地址 / 不支持协议 / 聚合表更新失败）。
+    pub(super) kernel_dropped_packets: u64,
     /// 本拍有多少条记录带着 `truncated`（状态级的软问题）。
     pub(super) truncated_windows: usize,
     /// 本拍因为**批量上限**没取完（剩下的留在表里，下一拍继续）。
@@ -138,6 +204,26 @@ pub(super) struct FlowRuntime {
     anchor: Option<(u64, u64)>,
     /// 自观测计数器（累计到这次运行结束）。
     counters: flows_state::FlowCounters,
+    /// 上送失败后等重发的帧（FIFO：最老的先走；满了丢最旧）。
+    ///
+    /// 为什么不用日志那套 256 MiB 盘上 spool：日志 spool 满了会 `pause` 读源，
+    /// 而 flow 停采会让 BPF 的 LRU 聚合表被新流量挤爆（内核侧静默丢流），反而更糟。
+    /// 流记录可以接受「有界地丢最旧 + 明账」，不能接受「停下来」。
+    pending: VecDeque<PendingFrame>,
+    /// `pending` 的字节数（与队列同步维护，避免每拍 O(n) 求和）。
+    pending_bytes: usize,
+    /// 队列边界（本机配置）。
+    uplink: FlowUplinkLimits,
+    /// 本拍已经用掉多少重发配额（每拍清零）。
+    ///
+    /// 为什么是字段而不是局部变量：一拍里 `drain_pending` 会被调用两次
+    /// （先补发旧队列、再发新采的），局部计数会让上限变成 2 倍。
+    retry_budget_used: usize,
+    /// 本拍上送已经失败过：后面的写尝试直接跳过。
+    ///
+    /// sink 失败后会自己进退避，同一拍里再试只是白拿一个 `in backoff` 错误，
+    /// 还会把「写失败」的计数与失败原因多记一遍。
+    uplink_blocked: bool,
     /// 上次写状态快照的时刻 / 签名（节流用）。
     last_status_at: Option<Instant>,
     last_status_sig: Option<String>,
@@ -159,7 +245,7 @@ struct HostFacts {
 }
 
 impl FlowRuntime {
-    pub(super) fn new(scope: FlowScope) -> Self {
+    pub(super) fn new(scope: FlowScope, uplink: FlowUplinkLimits) -> Self {
         Self {
             scope,
             collector: None,
@@ -170,6 +256,11 @@ impl FlowRuntime {
             cut: None,
             anchor: None,
             counters: flows_state::FlowCounters::default(),
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            uplink,
+            retry_budget_used: 0,
+            uplink_blocked: false,
             last_status_at: None,
             last_status_sig: None,
             kernel: "unknown".to_string(),
@@ -191,11 +282,29 @@ impl FlowRuntime {
         state_dir: &Path,
     ) -> FlowReport {
         let global_seq_path = log_seq_state::path_for(state_dir);
-        let report = self
+        let mut report = self
             .run_tick(work, host, sink, next_seq, &global_seq_path)
             .await;
+        // 「最终丢弃」是三个丢因之和：重发救回的不算丢，还在队列里等发的也不算。
+        report.uplink_dropped_records = report
+            .overflow_dropped
+            .saturating_add(report.expired_dropped)
+            .saturating_add(report.unretryable_dropped);
+        report.pending_records = self.pending.len();
+        report.pending_bytes = self.pending_bytes;
+        report.pending_oldest_age_secs = self.pending_oldest_age_secs();
         // 指标只在采集真的在跑时导出：否则冻结的计数器会被 `rate()` 读成 0 带宽。
         flows::traffic::set_collecting(report.collecting);
+        // 「丢了多少」进 agent 自观测（`agent_flow_*`）；本机 counters 与它同源同量。
+        self_obs::record_flow_kernel_dropped(report.kernel_dropped_packets);
+        self_obs::record_flow_uplink_dropped(report.uplink_dropped_records as u64);
+        self_obs::record_flow_collected(report.flushed as u64);
+        self_obs::record_flow_sent(report.delivered as u64);
+        self_obs::record_flow_retried(report.retried as u64);
+        self_obs::record_flow_overflow_dropped(report.overflow_dropped as u64);
+        self_obs::record_flow_expired_dropped(report.expired_dropped as u64);
+        self_obs::record_flow_unretryable_dropped(report.unretryable_dropped as u64);
+        self.sync_pending_gauges();
         self.absorb(&report);
         self.persist_status(state_dir, &report).await;
         report
@@ -211,6 +320,9 @@ impl FlowRuntime {
         global_seq_path: &Path,
     ) -> FlowReport {
         let mut report = FlowReport::default();
+        // 每拍重置重发配额与「本拍已失败」标记。
+        self.retry_budget_used = 0;
+        self.uplink_blocked = false;
         // 记住这一拍的本机身份：停机时没有外部上下文，要靠它把在途窗口发出去。
         self.host = Some(HostFacts {
             agent_id: host.agent_id.to_string(),
@@ -232,12 +344,17 @@ impl FlowRuntime {
                 &mut report,
             )
             .await;
+            // 队列里已经采到的记录不因为撤授权就作废：数据面通常还活着，尽力送出去。
+            self.flush_pending(sink, &mut report).await;
             return report;
         }
         if !sink.carries_flow_frames() {
             // 本地 file 输出只承载日志：采了也没处送。不采（省掉整条 BPF 路径），
             // 但**必须让采集面看得见** —— 否则就是「授权了、没数据、也不报错」。
             self.teardown();
+            // 队列里那些只能放弃了：没有出口能承载 FLOW 帧，留着只会把内存占住。
+            let abandoned = self.abandon_pending();
+            report.expired_dropped = report.expired_dropped.saturating_add(abandoned);
             if !self.warned_file_output {
                 self.warned_file_output = true;
                 log::warn!(
@@ -254,6 +371,10 @@ impl FlowRuntime {
             return report;
         }
         self.warned_file_output = false;
+
+        // 先把上一拍没送出去的记录补发掉，再采新窗口：队列是有界的，
+        // 拖到下一拍照样得发，先发老的更容易落在下游聚合窗口里。
+        self.flush_pending(sink, &mut report).await;
 
         // 接口集合变了（网卡热插拔 / ifindex 复用）：先把在途窗口切开发出去，再重挂。
         if self.collector.is_some() && self.interfaces_changed() {
@@ -355,6 +476,31 @@ impl FlowRuntime {
         counters.windows_sent = counters
             .windows_sent
             .saturating_add(report.delivered as u64);
+        counters.records_flushed = counters
+            .records_flushed
+            .saturating_add(report.flushed as u64);
+        counters.uplink_retried_records = counters
+            .uplink_retried_records
+            .saturating_add(report.retried as u64);
+        counters.overflow_dropped_records = counters
+            .overflow_dropped_records
+            .saturating_add(report.overflow_dropped as u64);
+        counters.expired_dropped_records = counters
+            .expired_dropped_records
+            .saturating_add(report.expired_dropped as u64);
+        counters.unretryable_dropped_records = counters
+            .unretryable_dropped_records
+            .saturating_add(report.unretryable_dropped as u64);
+        counters.uplink_dropped_records = counters
+            .uplink_dropped_records
+            .saturating_add(report.uplink_dropped_records as u64);
+        // 状态量：直接覆盖，不累加（它们描述「此刻」。）
+        counters.records_pending = report.pending_records as u64;
+        counters.pending_bytes = report.pending_bytes as u64;
+        counters.pending_oldest_age_secs = report.pending_oldest_age_secs;
+        counters.kernel_dropped_packets = counters
+            .kernel_dropped_packets
+            .saturating_add(report.kernel_dropped_packets);
         counters.flush_capped = counters
             .flush_capped
             .saturating_add(u64::from(report.flush_capped));
@@ -366,6 +512,188 @@ impl FlowRuntime {
         counters.lost_records = counters
             .lost_records
             .saturating_add(report.lost_records as u64);
+    }
+
+    /// 队列里最老一帧等了多久（秒；空队列 = 0）。
+    fn pending_oldest_age_secs(&self) -> u64 {
+        self.pending
+            .front()
+            .map(|frame| frame.enqueued_at.elapsed().as_secs())
+            .unwrap_or(0)
+    }
+
+    /// 把队列深度/字节/最老年龄刷进自观测（状态量，**0 也要写**）。
+    fn sync_pending_gauges(&self) {
+        self_obs::set_flow_pending(
+            self.pending.len() as u64,
+            self.pending_bytes as u64,
+            self.pending_oldest_age_secs(),
+        );
+    }
+
+    /// 尽力把待发队列送出去（最老的先走）。
+    async fn flush_pending(&mut self, sink: &mut TelemetryRecordSink, report: &mut FlowReport) {
+        if sink.carries_flow_frames() {
+            self.drain_pending(sink, report).await;
+        } else {
+            // 没有能承载 FLOW 帧的出口：留着只会占内存，如实计入「过期丢弃」。
+            let abandoned = self.abandon_pending();
+            report.expired_dropped = report.expired_dropped.saturating_add(abandoned);
+        }
+    }
+
+    /// 逐帧重发，直到遇到第一个发不出去的就停（后面的拍再试）。
+    async fn drain_pending(&mut self, sink: &mut TelemetryRecordSink, report: &mut FlowReport) {
+        // 先淘汰过期帧：即使本拍发不出去，年龄也得往前走。
+        self.expire_pending(report);
+        if self.uplink_blocked {
+            return;
+        }
+        loop {
+            if self.retry_budget_used >= MAX_RETRY_FRAMES_PER_TICK {
+                log::info!(
+                    "event=HostFlowRetryCapped limit={MAX_RETRY_FRAMES_PER_TICK} pending={} detail=\"本拍重发达上限，剩余留到下一拍\"",
+                    self.pending.len()
+                );
+                return;
+            }
+            let Some(frame) = self.pending.front_mut() else {
+                return;
+            };
+            let outcome = sink.write_flow_measured(&frame.envelope, &frame.body).await;
+            match outcome {
+                FlowFrameWrite::Complete => {
+                    let frame = self.pending.pop_front().expect("just checked");
+                    self.pending_bytes = self.pending_bytes.saturating_sub(frame.bytes);
+                    self.retry_budget_used += 1;
+                    report.delivered += 1;
+                    if frame.failed_attempts > 0 {
+                        report.retried += 1;
+                    }
+                }
+                FlowFrameWrite::NotSent(err) => {
+                    // 一个字节都没出去：整帧原样留着，下一拍再试（退避由 sink 自己节流）。
+                    if let Some(frame) = self.pending.front_mut() {
+                        frame.failed_attempts = frame.failed_attempts.saturating_add(1);
+                    }
+                    self.uplink_blocked = true;
+                    self.note_uplink_failure(report, err, "一个字节都没出去，留在待发队列等重发");
+                    return;
+                }
+                FlowFrameWrite::Partial(err) => {
+                    // 线上可能已有半帧：重发会让下游 `COUNT(*)` 重复计数，只能丢这一帧。
+                    let frame = self.pending.pop_front().expect("just checked");
+                    self.pending_bytes = self.pending_bytes.saturating_sub(frame.bytes);
+                    report.unretryable_dropped += 1;
+                    self.uplink_blocked = true;
+                    self.note_uplink_failure(report, err, "可能已写出半帧，丢弃（重发会重复计数）");
+                    // 连接已坏且已进退避：后面的必然也发不出去，下一拍再试。
+                    return;
+                }
+            }
+        }
+    }
+
+    /// 丢掉已经过了存活时间的帧（FIFO：队头最老，遇到年轻的就停）。
+    fn expire_pending(&mut self, report: &mut FlowReport) {
+        let max_age = self.uplink.max_age;
+        let mut expired = 0usize;
+        while let Some(frame) = self.pending.front() {
+            if frame.enqueued_at.elapsed() < max_age {
+                break;
+            }
+            let frame = self.pending.pop_front().expect("just checked");
+            self.pending_bytes = self.pending_bytes.saturating_sub(frame.bytes);
+            expired += 1;
+        }
+        if expired > 0 {
+            // 一次一条会把日志刷满：按拍聚合成一行，但必须留痕（这是真的丢数据）。
+            log::warn!(
+                "event=HostFlowPendingExpired records={expired} max_age_secs={} pending={} detail=\"待发队列超存活时间，已丢弃（下游回看窗口更短，再发也不会被聚合）\"",
+                max_age.as_secs(),
+                self.pending.len()
+            );
+            report.expired_dropped = report.expired_dropped.saturating_add(expired);
+        }
+    }
+
+    /// 入队。超上限时丢**最旧**的：越新的记录越可能落在下游聚合窗口里。
+    fn push_pending(&mut self, frames: Vec<PendingFrame>, report: &mut FlowReport) {
+        let mut overflowed = 0usize;
+        for frame in frames {
+            while self.pending.len() >= self.uplink.max_records
+                || self.pending_bytes.saturating_add(frame.bytes) > self.uplink.max_bytes
+            {
+                let Some(oldest) = self.pending.pop_front() else {
+                    break;
+                };
+                self.pending_bytes = self.pending_bytes.saturating_sub(oldest.bytes);
+                overflowed += 1;
+            }
+            self.pending_bytes = self.pending_bytes.saturating_add(frame.bytes);
+            self.pending.push_back(frame);
+        }
+        if overflowed > 0 {
+            log::warn!(
+                "event=HostFlowPendingOverflow dropped={overflowed} max_records={} max_bytes={} pending={} detail=\"待发队列达上限，已丢弃最旧的记录\"",
+                self.uplink.max_records,
+                self.uplink.max_bytes,
+                self.pending.len()
+            );
+            report.overflow_dropped = report.overflow_dropped.saturating_add(overflowed);
+        }
+    }
+
+    /// 清空队列，返回丢掉的条数（由调用方决定怎么记账）。
+    ///
+    /// **不在报告路径上自行记账**：`FlowReport` 的归属方（`tick`）会把它并进
+    /// counters 与自观测，两边都记就是双计。只有不产出 report 的路径
+    /// （`release_for_idle` / `shutdown`）才调 [`Self::record_abandoned`]。
+    fn abandon_pending(&mut self) -> usize {
+        let dropped = self.pending.len();
+        self.pending.clear();
+        self.pending_bytes = 0;
+        if dropped > 0 {
+            log::warn!(
+                "event=HostFlowPendingAbandoned records={dropped} detail=\"采集/上送已停，待发队列丢弃\""
+            );
+        }
+        dropped
+    }
+
+    /// 记账「主动放弃」（仅用于不产出 `FlowReport` 的路径）。
+    fn record_abandoned(&mut self, dropped: usize) {
+        // 状态量无论如何归零：队列真的空了，否则 `status.json` 会一直显示「还欠着 N 条」。
+        self.counters.records_pending = 0;
+        self.counters.pending_bytes = 0;
+        self.counters.pending_oldest_age_secs = 0;
+        if dropped == 0 {
+            return;
+        }
+        let dropped = dropped as u64;
+        self.counters.expired_dropped_records = self
+            .counters
+            .expired_dropped_records
+            .saturating_add(dropped);
+        self.counters.uplink_dropped_records =
+            self.counters.uplink_dropped_records.saturating_add(dropped);
+        self_obs::record_flow_expired_dropped(dropped);
+        self_obs::record_flow_uplink_dropped(dropped);
+    }
+
+    /// 记一次「写失败」，并让采集面看得见。
+    ///
+    /// **不计入指标上送失败计数器**：那条序列是 `agent_uplink_metrics_failed_total`，
+    /// 页面把它读作「指标帧上送失败」。流量帧失败有自己的 `uplink_failures` 计数，
+    /// 两件事不能挤进同一个数字。
+    fn note_uplink_failure(&mut self, report: &mut FlowReport, err: io::Error, detail: &str) {
+        self.counters.uplink_failures = self.counters.uplink_failures.saturating_add(1);
+        log::warn!("wist-agentd flow uplink write failed: {err} ({detail})");
+        report.failures.push(FlowFailure {
+            kind: collection_reason_kind::RUN_FAILED,
+            subject: "uplink".to_string(),
+            detail: format!("FLOW 帧上送失败：{err}（{detail}）"),
+        });
     }
 
     /// 落一份运行态快照（节流）。
@@ -555,6 +883,11 @@ impl FlowRuntime {
         state_dir: &Path,
     ) {
         if self.collector.is_none() {
+            // 采集器已经卸了，但队列里可能还剩上一拍没发完的记录：停机前如实记账。
+            let abandoned = self.abandon_pending();
+            self.record_abandoned(abandoned);
+            self.sync_pending_gauges();
+            self.persist_status(state_dir, &FlowReport::default()).await;
             return;
         }
         let global_seq_path = log_seq_state::path_for(state_dir);
@@ -562,7 +895,11 @@ impl FlowRuntime {
             log::info!(
                 "event=HostFlowStopped reason=shutdown flushed=0 detail=\"没有本机身份快照，在途窗口丢弃\""
             );
+            let abandoned = self.abandon_pending();
+            self.record_abandoned(abandoned);
+            self.sync_pending_gauges();
             self.teardown();
+            self.persist_status(state_dir, &FlowReport::default()).await;
             return;
         };
         let ctx = FlowHostContext {
@@ -571,6 +908,10 @@ impl FlowRuntime {
             host_name: facts.host_name.as_deref(),
         };
         let mut report = FlowReport::default();
+        // 停机不走 tick：自己重置「本拍已失败」与重发配额，否则上一拍用光的配额会让
+        // 停机时一条都发不出去（这是最后一次机会）。
+        self.retry_budget_used = 0;
+        self.uplink_blocked = false;
         let has_sink = sink.is_some();
         if let Some(sink) = sink {
             self.collect_and_upload_with(
@@ -585,11 +926,16 @@ impl FlowRuntime {
             .await;
         }
         log::info!(
-            "event=HostFlowStopped reason=shutdown flushed={} delivered={} sink={}",
+            "event=HostFlowStopped reason=shutdown flushed={} delivered={} pending={} sink={}",
             report.flushed,
             report.delivered,
+            self.pending.len(),
             has_sink
         );
+        // 停机了就不再有下一拍：剩下发不出去的一律计「过期丢弃」。
+        let abandoned = self.abandon_pending();
+        self.record_abandoned(abandoned);
+        self.sync_pending_gauges();
         self.teardown();
         // 停机后再落一份（`collecting=false`）：否则 diagnose 会一直读到上一次的“在跑”。
         self.persist_status(state_dir, &FlowReport::default()).await;
@@ -601,6 +947,10 @@ impl FlowRuntime {
     /// 关闸期数据面不收，继续 attach 只是白烧 CPU（聚合表还会被 LRU 淘汰）。
     /// 在途窗口没有可交付的出口，只能丢弃，但丢一整个窗口这件事要留一行日志。
     pub(super) fn release_for_idle(&mut self) {
+        // 待命/终态没人收帧：队列里的东西不会再发出去，现在就把账结清（不能挂着非零 pending）。
+        let abandoned = self.abandon_pending();
+        self.record_abandoned(abandoned);
+        self.sync_pending_gauges();
         if self.collector.is_none() {
             return;
         }
@@ -644,16 +994,19 @@ impl FlowRuntime {
         let now_secs = as_of.unwrap_or_else(now_secs);
         // 水位用同一坐标系的桶号：否则跳变那一拍会按新墙钟判「已 settle」。
         let now_bucket = bucket_at(now_secs);
-        let (flushed, deferred, watched, late, filtered) = {
+        let (flushed, deferred, kernel_dropped, watched, late, filtered) = {
             let Some(collector) = self.collector.as_mut() else {
                 return;
             };
-            let (flushed, deferred) = match force {
+            let (flushed, deferred, kernel_dropped) = match force {
                 // 停采：一次取完（采集器马上要被 drop，剩下的就真丢了）。
-                Some(_) => (collector.flush_all(now_bucket), false),
+                Some(_) => {
+                    let batch = collector.flush_all(now_bucket);
+                    (batch.flows, false, batch.dropped)
+                }
                 None => {
                     let batch = collector.flush(now_bucket, MAX_FLOWS_PER_FLUSH);
-                    (batch.flows, batch.deferred)
+                    (batch.flows, batch.deferred, batch.dropped)
                 }
             };
             let filtered = collector.take_filtered();
@@ -661,6 +1014,7 @@ impl FlowRuntime {
             (
                 flushed,
                 deferred,
+                kernel_dropped,
                 collector.watched().to_vec(),
                 late,
                 filtered,
@@ -668,6 +1022,10 @@ impl FlowRuntime {
         };
         report.late_dropped = report.late_dropped.saturating_add(late);
         report.filtered = report.filtered.saturating_add(filtered);
+        // 内核侧 `drops` 是「这批窗口处理期间」的增量，不是某个窗口的逐条计数；
+        // 与窗口级 `truncated` 同源（`dropped > 0` 即该批标 truncated）。
+        report.kernel_dropped_packets =
+            report.kernel_dropped_packets.saturating_add(kernel_dropped);
         if deferred {
             // 不是丢数据：桶留在 BPF 表里，下一拍照着取（最老的先走）。但现场应当能看见“跟不上”。
             report.flush_capped = true;
@@ -729,32 +1087,42 @@ impl FlowRuntime {
             return;
         }
         report.flushed += records.len();
-        let ifaces = watched.len();
-        match write_flow_uplink(sink, host.agent_id, &records, next_seq, global_seq_path).await {
-            Ok(()) => {
-                report.delivered += records.len();
-                log::info!(
-                    "event=HostFlowUplinkSent records={} ifaces={} late_dropped={}",
-                    records.len(),
-                    ifaces,
-                    report.late_dropped
-                );
-            }
+        // 取号 + 序列化 + 入队，然后**立刻尝试送出**：多数情况下这一拍就能直发完，
+        // 队列只在出口出问题时才真正攒起来。
+        match encode_flow_frames(host.agent_id, &records, next_seq, global_seq_path).await {
+            Ok(frames) => self.push_pending(frames, report),
             Err(err) => {
-                // 至多一次：本批丢弃，不重发（重发会破坏「一个幂等键一条记录」）。
-                //
-                // **不计入指标上送失败计数器**：那条序列是 `agent_uplink_metrics_failed_total`，
-                // 页面把它读作「指标帧上送失败」。流量帧失败有自己的 `uplink_failures` 计数
-                // 与采集失败原因，两件事不能挤进同一个数字。
+                // 编不出帧 / 取号高水位落不了盘：这一批既不能发也不能退号重发（会砸号），
+                // 只能整批丢，并如实记账。
+                report.unretryable_dropped =
+                    report.unretryable_dropped.saturating_add(records.len());
                 self.counters.uplink_failures = self.counters.uplink_failures.saturating_add(1);
-                log::warn!("wist-agentd flow uplink failed: {err}");
+                log::warn!(
+                    "wist-agentd flow frame encode failed: {err} (records={} dropped)",
+                    records.len()
+                );
                 report.failures.push(FlowFailure {
                     kind: collection_reason_kind::RUN_FAILED,
                     subject: "uplink".to_string(),
-                    detail: format!("FLOW 帧上送失败：{err}（本批丢弃，不重发）"),
+                    detail: format!(
+                        "FLOW 帧生成/取号失败：{err}（本批 {} 条无法重发）",
+                        records.len()
+                    ),
                 });
+                return;
             }
         }
+        // 没有能承载 FLOW 帧的出口时 `flush_pending` 会直接算账，不会先尝试写。
+        self.flush_pending(sink, report).await;
+        let (delivered, pending) = (report.delivered, self.pending.len());
+        log::info!(
+            "event=HostFlowUplink records={} delivered={} pending={} ifaces={} late_dropped={}",
+            records.len(),
+            delivered,
+            pending,
+            watched.len(),
+            report.late_dropped
+        );
     }
 
     /// 这个窗口是否被截断、实际覆盖了多少秒。
@@ -812,19 +1180,21 @@ fn window_ctx(host: &FlowHostContext<'_>, iface: &WatchedIface, kernel: &str) ->
     }
 }
 
-/// 逐条上送 ` FLOW: ` 帧。
+/// 逐条取号并序列化，得到可以直接写出去的帧（**不发送**）。
 ///
-/// 与指标帧同一套号（agent 级全局 `seq`）：先取号、再持久化高水位、最后发送 ——
+/// 与指标帧同一套号（agent 级全局 `seq`）：先取号、再持久化高水位、最后才入队发送 ——
 /// 崩溃只会浪费号，绝不回退撞号（`(agent, seq)` 是数据面的去重键）。
-async fn write_flow_uplink(
-    sink: &mut TelemetryRecordSink,
+///
+/// 一旦返回 `Err`，这批记录既没入队也没送出；因为高水位可能已经落盘，不能退号重取，
+/// 调用方只能整批计丢（`unretryable_dropped`）。
+async fn encode_flow_frames(
     agent_id: &str,
     records: &[HostFlowRecord],
     next_seq: &mut u64,
     global_seq_path: &Path,
-) -> io::Result<()> {
+) -> io::Result<Vec<PendingFrame>> {
     if records.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let observed_at = now_rfc3339();
     let mut frames = Vec::with_capacity(records.len());
@@ -833,14 +1203,17 @@ async fn write_flow_uplink(
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         let seq = *next_seq;
         *next_seq += 1;
-        frames.push((DataFrame::new(agent_id, observed_at.clone(), seq), body));
+        frames.push(PendingFrame {
+            envelope: DataFrame::new(agent_id, observed_at.clone(), seq),
+            bytes: body.len().saturating_add(FRAME_ENVELOPE_BYTES),
+            body,
+            enqueued_at: Instant::now(),
+            failed_attempts: 0,
+        });
     }
     // 前移一位持久化：崩溃只会浪费号，绝不回退撞号。
     log_seq_state::store_async(global_seq_path, *next_seq).await?;
-    for (envelope, body) in frames {
-        sink.write_flow(&envelope, &body).await?;
-    }
-    Ok(())
+    Ok(frames)
 }
 
 /// 失败面 + 采集态的签名：变了就立刻落盘（不等 [`STATUS_INTERVAL`]）。
@@ -870,6 +1243,11 @@ mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
     use wist_contracts::work::{WorkSpecSource, WorkSpecUnit};
+
+    /// 测试用的队列边界：默认配置（16 MiB / 5 万条 / 30 分钟）。
+    fn test_limits() -> FlowUplinkLimits {
+        FlowUplinkLimits::from(&FlowsSection::default())
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1009,8 +1387,19 @@ mod tests {
         }
     }
 
+    /// 一帧人工构造的待发记录（用于队列机制的单测，不需要真跑完那条链路）。
+    fn queued(seq: u64, bytes: usize) -> PendingFrame {
+        PendingFrame {
+            envelope: DataFrame::new("agent-1", "2026-12-09T00:00:00Z", seq),
+            body: vec![b'x'; bytes.saturating_sub(FRAME_ENVELOPE_BYTES)],
+            enqueued_at: Instant::now(),
+            bytes,
+            failed_attempts: 0,
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
-    async fn write_flow_uplink_sends_one_flow_frame_per_record() {
+    async fn every_collected_record_becomes_one_flow_frame() {
         let Some((listener, port)) = tcp_listener().await else {
             return;
         };
@@ -1023,15 +1412,24 @@ mod tests {
         let state_dir = temp_dir("flow-uplink");
         let seq_path = log_seq_state::path_for(&state_dir);
         let mut next_seq = 0u64;
-        write_flow_uplink(
-            &mut sink,
+        let frames = encode_flow_frames(
             "agent-1",
             &[record(1_700_000_040), record(1_700_000_100)],
             &mut next_seq,
             &seq_path,
         )
         .await
-        .expect("flow uplink");
+        .expect("encode");
+
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
+        let mut report = FlowReport::default();
+        runtime.push_pending(frames, &mut report);
+        runtime.drain_pending(&mut sink, &mut report).await;
+
+        assert_eq!(report.delivered, 2);
+        assert_eq!(report.retried, 0, "首发送达不算「重发救回」");
+        assert_eq!(report.overflow_dropped, 0);
+        assert!(runtime.pending.is_empty());
         drop(sink);
 
         let body = server.await.expect("join");
@@ -1054,7 +1452,87 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn write_flow_uplink_persists_the_seq_high_water_mark() {
+    async fn encoding_persists_the_seq_high_water_mark_before_sending() {
+        let state_dir = temp_dir("flow-seq");
+        let seq_path = log_seq_state::path_for(&state_dir);
+        let mut next_seq = 7u64;
+
+        let frames = encode_flow_frames(
+            "agent-1",
+            &[record(1_700_000_040)],
+            &mut next_seq,
+            &seq_path,
+        )
+        .await
+        .expect("encode");
+
+        assert_eq!(next_seq, 8);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].envelope.seq, 7);
+        let persisted = log_seq_state::load_or_default_async(&seq_path)
+            .await
+            .expect("load seq");
+        assert_eq!(persisted, 8, "先落盘高水位再发送：崩溃只浪费号，不回退");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_zero_byte_failure_keeps_every_frame_queued() {
+        // 拿一个「刚释放、确定没人监听」的端口：connect 会立刻被拒，不依赖 5s 超时。
+        let port = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => {
+                let port = listener.local_addr().expect("addr").port();
+                drop(listener);
+                port
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("bind listener: {err}"),
+        };
+        let mut sink = TelemetryRecordSink::Tcp(TcpRecordSink::new(
+            "127.0.0.1".to_string(),
+            port,
+            TcpFraming::Line,
+        ));
+        let state_dir = temp_dir("flow-uplink-down");
+        let seq_path = log_seq_state::path_for(&state_dir);
+        let mut next_seq = 0u64;
+        let frames = encode_flow_frames(
+            "agent-1",
+            &[record(1_700_000_040), record(1_700_000_100)],
+            &mut next_seq,
+            &seq_path,
+        )
+        .await
+        .expect("encode");
+
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
+        let mut report = FlowReport::default();
+        runtime.push_pending(frames, &mut report);
+        runtime.drain_pending(&mut sink, &mut report).await;
+
+        // 关键：零字节失败**一条都不能丢** —— 它们还等着重发。
+        assert_eq!(report.delivered, 0, "连不上时一帧都没送出去");
+        assert_eq!(
+            report.unretryable_dropped, 0,
+            "零字节失败不属于「不能重发」"
+        );
+        assert_eq!(report.expired_dropped, 0);
+        assert_eq!(runtime.pending.len(), 2, "两帧都留在队列里等重发");
+        assert!(!report.failures.is_empty(), "写失败必须让采集面看得见");
+        assert_eq!(
+            runtime.counters.uplink_failures, 1,
+            "一次写失败算一次失败（不是每帧一条）"
+        );
+
+        // 取号照旧前移并落盘：崩溃只浪费号，不会回退撞号。
+        assert_eq!(next_seq, 2);
+        let persisted = log_seq_state::load_or_default_async(&seq_path)
+            .await
+            .expect("load seq");
+        assert_eq!(persisted, 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_frame_that_failed_before_counts_as_retried_when_it_lands() {
         let Some((listener, port)) = tcp_listener().await else {
             return;
         };
@@ -1064,31 +1542,166 @@ mod tests {
             port,
             TcpFraming::Line,
         ));
-        let state_dir = temp_dir("flow-seq");
+        let state_dir = temp_dir("flow-retried");
         let seq_path = log_seq_state::path_for(&state_dir);
-        let mut next_seq = 7u64;
-        write_flow_uplink(
-            &mut sink,
+        let mut next_seq = 0u64;
+        let mut frames = encode_flow_frames(
             "agent-1",
             &[record(1_700_000_040)],
             &mut next_seq,
             &seq_path,
         )
         .await
-        .expect("flow uplink");
+        .expect("encode");
+        // 模拟上一拍写失败过：重发成功后应当记成「救回」，而不是新采集。
+        frames[0].failed_attempts = 1;
+
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
+        let mut report = FlowReport::default();
+        runtime.push_pending(frames, &mut report);
+        runtime.drain_pending(&mut sink, &mut report).await;
+
+        assert_eq!(report.delivered, 1);
+        assert_eq!(report.retried, 1, "失败过的帧送达才算「重发救回」");
+        assert_eq!(report.flushed, 0, "重发不进采集量");
         drop(sink);
         let body = server.await.expect("join");
-        assert!(body.contains("\"seq\":7"), "{body}");
-        assert_eq!(next_seq, 8);
-        let persisted = log_seq_state::load_or_default_async(&seq_path)
-            .await
-            .expect("load seq");
-        assert_eq!(persisted, 8, "先落盘高水位再发送：崩溃只浪费号，不回退");
+        assert!(body.contains("\"seq\":0"), "重发用原号：{body}");
+    }
+
+    /// 队列满了丢**最旧**的：越新的记录越可能落在下游聚合窗口里。
+    #[test]
+    fn overflow_drops_the_oldest_and_keeps_the_newest() {
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
+        runtime.uplink.max_records = 2;
+        let mut report = FlowReport::default();
+
+        runtime.push_pending(vec![queued(0, 512), queued(1, 512)], &mut report);
+        assert_eq!(report.overflow_dropped, 0);
+        runtime.push_pending(vec![queued(2, 512)], &mut report);
+
+        assert_eq!(report.overflow_dropped, 1, "只丢一条（最旧的）");
+        let seqs: Vec<u64> = runtime.pending.iter().map(|f| f.envelope.seq).collect();
+        assert_eq!(seqs, vec![1, 2], "留下的是更新的两帧");
+        assert_eq!(runtime.pending_bytes, 1024, "被丢的那条也要从字节数里扣掉");
+    }
+
+    /// 字节上限与条数上限是两道闸：任何一道超了都要开始丢最旧。
+    #[test]
+    fn overflow_also_respects_the_byte_cap() {
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
+        runtime.uplink.max_bytes = 1024;
+        let mut report = FlowReport::default();
+
+        runtime.push_pending(vec![queued(0, 512), queued(1, 512)], &mut report);
+        runtime.push_pending(vec![queued(2, 512)], &mut report);
+
+        assert_eq!(report.overflow_dropped, 1);
+        assert_eq!(runtime.pending.len(), 2);
+        assert!(runtime.pending_bytes <= 1024, "{}", runtime.pending_bytes);
+    }
+
+    /// 超过存活时间的记录直接丢：发出去也不会被下游聚合（回看窗口更短）。
+    #[test]
+    fn expired_frames_are_dropped_from_the_front() {
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
+        // `Duration::ZERO` = 入队即过期（比伪造一个 30 分钟前的 `Instant` 更稳）。
+        runtime.uplink.max_age = Duration::ZERO;
+        let mut report = FlowReport::default();
+        runtime.push_pending(vec![queued(0, 512), queued(1, 512)], &mut report);
+
+        runtime.expire_pending(&mut report);
+
+        assert_eq!(report.expired_dropped, 2);
+        assert!(runtime.pending.is_empty());
+        assert_eq!(runtime.pending_bytes, 0);
+    }
+
+    /// 一拍最多重发多少帧是**硬上限**：不设限时一次断链恢复会把主循环钉住。
+    ///
+    /// （其余帧留在队里，不丢——只是下一拍继续。）
+    #[tokio::test(flavor = "current_thread")]
+    async fn one_tick_retries_at_most_the_per_tick_cap() {
+        let Some((listener, port)) = tcp_listener().await else {
+            return;
+        };
+        let server = drain(listener);
+        let mut sink = TelemetryRecordSink::Tcp(TcpRecordSink::new(
+            "127.0.0.1".to_string(),
+            port,
+            TcpFraming::Line,
+        ));
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
+        let mut report = FlowReport::default();
+        let overflow = 2u64;
+        let frames: Vec<PendingFrame> = (0..MAX_RETRY_FRAMES_PER_TICK as u64 + overflow)
+            .map(|seq| queued(seq, 512))
+            .collect();
+        runtime.push_pending(frames, &mut report);
+
+        runtime.drain_pending(&mut sink, &mut report).await;
+
+        assert_eq!(report.delivered, MAX_RETRY_FRAMES_PER_TICK);
+        assert_eq!(runtime.pending.len(), overflow as usize, "剩下的留到下一拍");
+        assert!(runtime.pending_bytes > 0);
+        drop(sink);
+        let _ = server.await;
+    }
+
+    /// 待命 / 终态时队列被清空，`status.json` 里的 pending 也必须归零：
+    /// 否则诊断会永远显示「还欠着 N 条」，而它们其实已经被计过丢弃了。
+    #[test]
+    fn going_idle_zeroes_a_stale_pending_snapshot() {
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
+        // 模拟上一拍落盘的值（此刻队列已排空）。
+        runtime.counters.records_pending = 7;
+        runtime.counters.pending_bytes = 4_096;
+        runtime.counters.pending_oldest_age_secs = 900;
+
+        runtime.release_for_idle();
+
+        assert_eq!(runtime.counters.records_pending, 0);
+        assert_eq!(runtime.counters.pending_bytes, 0);
+        assert_eq!(runtime.counters.pending_oldest_age_secs, 0);
+        // 没有真的丢东西：不能凭空多出丢弃计数。
+        assert_eq!(runtime.counters.uplink_dropped_records, 0);
+        assert_eq!(runtime.counters.expired_dropped_records, 0);
+    }
+
+    /// 不变量：采集量 = 送达 + 在途 + 最终丢弃（同一拍末读才成立）。
+    #[test]
+    fn the_four_way_invariant_holds_across_a_failed_batch() {
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
+        runtime.uplink.max_records = 2;
+        let mut report = FlowReport {
+            flushed: 5,
+            delivered: 2,
+            retried: 1,
+            overflow_dropped: 1,
+            expired_dropped: 0,
+            unretryable_dropped: 0,
+            pending_records: 2,
+            ..Default::default()
+        };
+        report.uplink_dropped_records =
+            report.overflow_dropped + report.expired_dropped + report.unretryable_dropped;
+        runtime.absorb(&report);
+
+        let c = &runtime.counters;
+        assert_eq!(c.records_flushed, 5);
+        assert_eq!(c.windows_sent, 2);
+        assert_eq!(c.uplink_retried_records, 1);
+        assert_eq!(c.uplink_dropped_records, 1);
+        assert_eq!(c.records_pending, 2);
+        assert_eq!(
+            c.records_flushed,
+            c.windows_sent + c.records_pending + c.uplink_dropped_records
+        );
     }
 
     #[test]
     fn window_shape_reports_truncated_start_and_forced_windows() {
-        let mut runtime = FlowRuntime::new(FlowScope::All);
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
         // 桶号就是 UTC 整分序号：窗口起点 = 桶号 × 60（两者必须自洽）。
         let bucket = 1_700_000_040u64 / WINDOW_SECONDS;
         let window = window_of_bucket(bucket);
@@ -1141,7 +1754,7 @@ mod tests {
     /// 墙钟跳变：用**旧锚点**的单调秒外推的时间判断，单调没动、墙钟回拨也不能当成正常。
     #[test]
     fn a_wall_clock_jump_is_detected_against_the_monotonic_clock() {
-        let mut runtime = FlowRuntime::new(FlowScope::All);
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
         // 锚点：(墙钟 1_700_000_100, 单调 600s)。
         runtime.anchor = Some((1_700_000_100, 600));
         // 单调走 3s、墙钟走 3s：正常（慢速纠偏在这个量级）。
@@ -1154,7 +1767,7 @@ mod tests {
         // 回拨 210s：负数也要认出来。
         assert_eq!(runtime.clock_jump(1_699_999_953, 663), Some(-210));
         // 没有锚点（刚启动）：无从判定，不报跳变。
-        let fresh = FlowRuntime::new(FlowScope::All);
+        let fresh = FlowRuntime::new(FlowScope::All, test_limits());
         assert_eq!(fresh.clock_jump(1_700_000_010, 663), None);
     }
 
@@ -1165,7 +1778,7 @@ mod tests {
     /// 只带出桶刚开始那几秒的增量，并给帧标上 `partial_reason=clock_changed`。
     #[test]
     fn crossing_a_monotonic_bucket_is_not_a_clock_jump() {
-        let mut runtime = FlowRuntime::new(FlowScope::All);
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
         // 锚点落在桶边界前 1s（单调 599s ⇒ 桶 9），之后每 3s 一拍。
         runtime.anchor = Some((1_700_000_040, 599));
         // 200 拍 = 600s：期间跨过 9 次单调桶边界、也跨过 9 次 UTC 整分。
@@ -1180,7 +1793,7 @@ mod tests {
     /// 跳变**前**的现在 —— 用新墙钟会因为前移/回拨而虚增或下溢。
     #[test]
     fn a_jump_shapes_the_window_on_the_old_timeline() {
-        let mut runtime = FlowRuntime::new(FlowScope::All);
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
         runtime.anchor = Some((1_700_000_100, 600));
         let jumped_wall = 1_700_000_010; // 回拨 90s
         let old_now = runtime.extrapolated_wall(jumped_wall, 603); // 单调只走了 3s
@@ -1206,7 +1819,7 @@ mod tests {
     /// 跳变后的这一窗同样是“截断”的：原因要写成 `clock_changed` 而不是 `agent_start`。
     #[test]
     fn a_clock_changed_window_says_so() {
-        let mut runtime = FlowRuntime::new(FlowScope::All);
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
         let bucket = 1_700_000_040u64 / WINDOW_SECONDS;
         let window = window_of_bucket(bucket);
         runtime.cut = Some(WindowCut {
@@ -1223,9 +1836,12 @@ mod tests {
     /// 计数器是**累计**的（每拍增量并进去），diagnose 读的就是它们。
     #[test]
     fn counters_accumulate_from_each_report() {
-        let mut runtime = FlowRuntime::new(FlowScope::All);
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
         runtime.absorb(&FlowReport {
             delivered: 5,
+            flushed: 8,
+            uplink_dropped_records: 3,
+            kernel_dropped_packets: 13,
             flush_capped: true,
             late_dropped: 2,
             truncated_windows: 1,
@@ -1234,13 +1850,25 @@ mod tests {
         });
         runtime.absorb(&FlowReport {
             delivered: 1,
+            flushed: 2,
+            uplink_dropped_records: 1,
             ..Default::default()
         });
         assert_eq!(runtime.counters.windows_sent, 6);
+        assert_eq!(runtime.counters.records_flushed, 10);
+        assert_eq!(runtime.counters.uplink_dropped_records, 4);
+        assert_eq!(runtime.counters.kernel_dropped_packets, 13);
         assert_eq!(runtime.counters.flush_capped, 1);
         assert_eq!(runtime.counters.late_dropped, 2);
         assert_eq!(runtime.counters.truncated_windows, 1);
         assert_eq!(runtime.counters.lost_records, 3);
+        // 不变量：切出的记录 = 送达 + 在途 + 最终丢弃（三个量同一拍末读）。
+        assert_eq!(
+            runtime.counters.records_flushed,
+            runtime.counters.windows_sent
+                + runtime.counters.records_pending
+                + runtime.counters.uplink_dropped_records
+        );
     }
 
     /// `state/flows/status.json` 是 `agentd diagnose` 的唯一数据源：失败面要写进去，
@@ -1250,7 +1878,7 @@ mod tests {
         let state_dir = temp_dir("flow-status");
         let mut sink =
             TelemetryRecordSink::File(FileRecordSink::new(state_dir.join("records.jsonl")));
-        let mut runtime = FlowRuntime::new(FlowScope::All);
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
         let mut next_seq = 0u64;
         let work = flow_grant();
 
@@ -1298,7 +1926,7 @@ mod tests {
         let state_dir = temp_dir("flow-file-output");
         let mut sink =
             TelemetryRecordSink::File(FileRecordSink::new(state_dir.join("records.jsonl")));
-        let mut runtime = FlowRuntime::new(FlowScope::All);
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
         let mut next_seq = 0u64;
         let work = flow_grant();
 
@@ -1327,7 +1955,7 @@ mod tests {
         let state_dir = temp_dir("flow-no-grant");
         let mut sink =
             TelemetryRecordSink::File(FileRecordSink::new(state_dir.join("records.jsonl")));
-        let mut runtime = FlowRuntime::new(FlowScope::All);
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
         let mut next_seq = 0u64;
 
         let report = runtime
@@ -1360,7 +1988,7 @@ mod tests {
             TcpFraming::Line,
         ));
         let state_dir = temp_dir("flow-not-built");
-        let mut runtime = FlowRuntime::new(FlowScope::All);
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
         let mut next_seq = 0u64;
 
         let report = runtime
@@ -1411,7 +2039,7 @@ mod tests {
         ));
         let state_dir = temp_dir("flow-real");
         let mut next_seq = 0u64;
-        let mut runtime = FlowRuntime::new(FlowScope::All);
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
         let work = flow_grant();
 
         let started = runtime
@@ -1502,7 +2130,7 @@ mod tests {
         ));
         let state_dir = temp_dir("flow-shutdown");
         let mut next_seq = 0u64;
-        let mut runtime = FlowRuntime::new(FlowScope::All);
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
 
         let started = runtime
             .tick(
