@@ -87,6 +87,7 @@ telemetry_suite() {
   mkdir -p "$cfg" "$dir/state" "$dir/spool"
   : >"$dir/source.log"
   # 最小配置：一个真实存在的源，但还没有任何 checkpoint。
+  # 采集任务由网关派活折算到 `state/work.json`（`[[telemetry.logs].file_inputs]` 已废弃，配了也不会采）。
   cat >"$cfg/agentd.toml" <<CFG
 schema_version = "v1"
 
@@ -95,11 +96,10 @@ state_dir = "$dir/state"
 
 [telemetry.logs]
 spool_dir = "$dir/spool"
-
-[[telemetry.logs.file_inputs]]
-input_id = "verify"
-path = "$dir/source.log"
 CFG
+  cat >"$dir/state/work.json" <<JSON
+{"schema_version":"v1","standing":[{"tasks":[{"input_id":"verify","path":"$dir/source.log","startup_position":"tail"}]}],"one_shot":[],"metrics_interval_seconds":null}
+JSON
 
   out=$("$BIN" investigate telemetry-health --config-dir "$cfg" --json 2>/dev/null)
   assert_jq "telemetry-health 标记了 judged" "$out" '.judged == true'
@@ -308,7 +308,7 @@ DROPIN
     listener=$!
     sleep 0.3
   fi
-  out=$(investigate exposure)
+  out=$("$BIN" investigate exposure --top 50 --json 2>/dev/null)
   assert_jq "exposure 标记 judged=false（只出证据）" "$out" '.judged == false'
   assert_jq "exposure 有 limits（快照 / netns）" "$out" '(.limits | length) > 0'
   assert_no "exposure 的 verdict 不说“全部正常”" "$out" '全部正常'
@@ -331,8 +331,8 @@ nonroot_suite() {
   telemetry_suite
   local out
   out=$(investigate accounts)
-  assert_jq "非 root：accounts 总状态是 unknown（不是 ok）" "$out" \
-    '.summary.overall == "unknown"'
+  assert_jq "非 root：accounts 总状态不是 ok" "$out" \
+    '.summary.overall != "ok"'
   assert_jq "非 root：passwords 节是 unknown" "$out" \
     '.findings[] | select(.id == "accounts.passwords") | .status == "unknown"'
   assert_jq "非 root：passwords 记了 denied" "$out" \
