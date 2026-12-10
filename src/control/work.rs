@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::config::agent_config::{AgentConfig, LogFileInputSection};
+use crate::telemetry::flows::FlowPlane;
 use crate::telemetry::metrics::key_process::OwnedSignature;
 use wist_api::work::{
     ACK_WORK_KIND, AckWork, POLL_WORK_KIND, PollWork, REPORT_WORK_RESULT_KIND, ReportWorkResult,
@@ -66,6 +67,25 @@ pub(crate) fn is_host_flow_source(kind: &str) -> bool {
 /// 口径本身在契约里（`accepts_target`）—— 这里只给它一个本地的意图名字。
 fn is_flow_target_auto(target: &str) -> bool {
     CollectionSourceKind::HostFlow.accepts_target(target)
+}
+
+/// 网卡全流量来源的 `kind`（与 `wist-contracts` 同一份定义）。
+///
+/// 与 [`HOST_FLOW_SOURCE_KIND`] 是两个**采集面**：`HostFlow` 只留「一端是公网」，
+/// 这个采指定网卡上的全部 TCP/UDP/ICMP。记录靠 `record_schema` 分流。
+pub(crate) const INTERFACE_FLOW_SOURCE_KIND: &str = CollectionSourceKind::InterfaceFlow.as_str();
+
+/// 这条来源是不是「网卡全流量」（只看 kind）。
+pub(crate) fn is_interface_flow_source(kind: &str) -> bool {
+    kind == INTERFACE_FLOW_SOURCE_KIND
+}
+
+/// 从 `InterfaceFlow` 的 target 里取网卡名（`iface:<name>`）；不合法返回 `None`。
+///
+/// 口径在契约里（[`CollectionSourceKind::accepts_target`] / `parse_interface_flow_target`），
+/// 这里只把结果露给调用方 —— 再写一份解析就会与网关漂移。
+fn interface_flow_ifname(target: &str) -> Option<&str> {
+    wist_contracts::work::parse_interface_flow_target(target).ok()
 }
 
 /// 关键进程指标的授权：按哪些签名认。
@@ -165,10 +185,24 @@ pub struct DorisGrant {
 /// 与 [`WorkLogInput`] / 导出器运行平行：流记录既不是 tail 一个文件，也不是周期跑一条命令，
 /// 而是常驻的 tc/eBPF 观测。网卡由 agentd 按**本机事实**选，所以 `target` 只认空/`auto`。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkFlowGrant {
-    pub work_id: String,
-    pub family: String,
-    pub unit_id: String,
+pub(crate) struct WorkFlowGrant {
+    pub(crate) work_id: String,
+    pub(crate) family: String,
+    pub(crate) unit_id: String,
+    /// 这个授权属于哪个采集面：`HostFlow` → internet，`InterfaceFlow` → full。
+    pub(crate) plane: FlowPlane,
+}
+
+/// 从工作折算出来的一条**网卡全流量**授权（`InterfaceFlow:iface:<name>`）。
+///
+/// 按网卡展开：一个单元里可以写多条 `iface:` 来源（与多条 `FileGlob` 同构），
+/// 所以这里一行就是一个网卡名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkInterfaceFlowGrant {
+    pub(crate) work_id: String,
+    pub(crate) family: String,
+    pub(crate) unit_id: String,
+    pub(crate) ifname: String,
 }
 
 /// 从工作折算出来的一条日志采集任务。
@@ -770,7 +804,7 @@ impl AppliedWorkGrant {
     ///
     /// 本方法只回答「**授权**要不要流记录」，不回答「本机现在能不能采」：后者是能力探测
     /// （内核/权限/qdisc），由采集层负责报 `unsupported`/`permission`/`run_failed`。
-    pub fn flow_grants(&self) -> Vec<WorkFlowGrant> {
+    pub(crate) fn flow_grants(&self) -> Vec<WorkFlowGrant> {
         let mut grants = Vec::new();
         for (work_id, work) in &self.works {
             if !work.is_working() {
@@ -791,10 +825,69 @@ impl AppliedWorkGrant {
                         work_id: work_id.clone(),
                         family: work.family.clone(),
                         unit_id: unit.unit_id.clone(),
+                        plane: FlowPlane::Internet,
                     });
                 }
             }
         }
+        grants
+    }
+
+    /// 折算出的网卡全流量授权（只来自**正在干活**的 `collect_logs` 单元）。
+    ///
+    /// 与 [`Self::flow_grants`] 并列而不是合在一起：两个采集面的口径、记录 schema、
+    /// 状态条目都不一样，合起来就分不出“到底哪一个面在采”。
+    ///
+    /// `target` 不合法的条目**不在这里**过滤掉：它们会进
+    /// [`Self::unsupported_units`] 被如实报出来（`unsupported_reason` 给具体原因）。
+    pub(crate) fn interface_flow_grants(&self) -> Vec<WorkInterfaceFlowGrant> {
+        let mut grants = Vec::new();
+        for (work_id, work) in &self.works {
+            if !work.is_working() {
+                continue;
+            }
+            let Some(spec) = work.spec.as_ref() else {
+                continue;
+            };
+            for unit in &spec.units {
+                if unit.capability != "collect_logs" {
+                    continue;
+                }
+                for source in &unit.sources {
+                    if !is_interface_flow_source(&source.kind) {
+                        continue;
+                    }
+                    let Some(ifname) = interface_flow_ifname(&source.target) else {
+                        continue;
+                    };
+                    grants.push(WorkInterfaceFlowGrant {
+                        work_id: work_id.clone(),
+                        family: work.family.clone(),
+                        unit_id: unit.unit_id.clone(),
+                        ifname: ifname.to_string(),
+                    });
+                }
+            }
+        }
+        grants
+    }
+
+    /// 两路流授权**合成一份带面标签**的列表（采集状态按面折叠用）。
+    ///
+    /// 采集器那边仍分开用（两个面要各建自己的采集计划），这里只给“某个 work 到底要哪个面”
+    /// 提供一个出口，避免调用方自己写两遍过滤。
+    pub(crate) fn all_flow_grants(&self) -> Vec<WorkFlowGrant> {
+        let mut grants = self.flow_grants();
+        grants.extend(
+            self.interface_flow_grants()
+                .into_iter()
+                .map(|grant| WorkFlowGrant {
+                    work_id: grant.work_id,
+                    family: grant.family,
+                    unit_id: grant.unit_id,
+                    plane: FlowPlane::Full,
+                }),
+        );
         grants
     }
 
@@ -1165,6 +1258,12 @@ fn unsupported_reason(source: &WorkSpecSource) -> String {
         HOST_FLOW_SOURCE_KIND => format!(
             "HostFlow target {:?} is not supported \
              (only `auto`: the watched NIC is a local fact, not a platform setting)",
+            source.target
+        ),
+        // 网卡全流量：与 `HostFlow` 相反 —— 必须写明网卡。
+        INTERFACE_FLOW_SOURCE_KIND => format!(
+            "InterfaceFlow target {:?} is not supported \
+             (expected `iface:<name>`, e.g. `iface:wt0`; `auto` is not a name)",
             source.target
         ),
         _ => format!(
@@ -1811,6 +1910,125 @@ mod tests {
             "{}",
             unsupported[0].detail
         );
+    }
+
+    /// 网卡全流量授权按**网卡名**展开：一个单元里写几条 `iface:` 就出几条。
+    #[test]
+    fn interface_flow_grants_expand_per_interface_name() {
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![
+                standing(
+                    "w-nic",
+                    "NetworkTraffic",
+                    1,
+                    "active",
+                    &spec(&[("nic", "collect_logs", "InterfaceFlow:iface:wt0")]),
+                ),
+                standing(
+                    "w-nic2",
+                    "NetworkTraffic",
+                    1,
+                    "active",
+                    &spec(&[("nic2", "collect_logs", "InterfaceFlow:iface:eth0.100")]),
+                ),
+                // 不是 `collect_logs` → 不采流。
+                standing(
+                    "w-metrics",
+                    "NetworkTraffic",
+                    1,
+                    "active",
+                    &spec(&[("m", "collect_metrics", "InterfaceFlow:iface:eth1")]),
+                ),
+                // 暂停的工作不算授权。
+                standing(
+                    "w-paused",
+                    "NetworkTraffic",
+                    1,
+                    "paused",
+                    &spec(&[("p", "collect_logs", "InterfaceFlow:iface:eth2")]),
+                ),
+                // 另一个采集面：不会出现在全流量授权里。
+                standing(
+                    "w-host",
+                    "NetworkFlow",
+                    1,
+                    "active",
+                    &spec(&[("f", "collect_logs", "HostFlow:auto")]),
+                ),
+            ],
+        ));
+
+        let mut names: Vec<String> = applied
+            .interface_flow_grants()
+            .into_iter()
+            .map(|grant| grant.ifname)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["eth0.100", "wt0"]);
+    }
+
+    /// `iface:auto` 不是网卡名 —— 不能变成授权，且要报出可操作的原因。
+    #[test]
+    fn interface_flow_without_a_concrete_interface_is_reported() {
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![standing(
+                "w-nic",
+                "NetworkTraffic",
+                1,
+                "active",
+                &spec(&[("nic", "collect_logs", "InterfaceFlow:auto")]),
+            )],
+        ));
+
+        assert!(applied.interface_flow_grants().is_empty());
+        let unsupported = applied.unsupported_units();
+        assert_eq!(unsupported.len(), 1, "{unsupported:?}");
+        assert!(
+            unsupported[0].detail.contains("iface:<name>"),
+            "{}",
+            unsupported[0].detail
+        );
+    }
+
+    /// 两个面合起来才是「这个 work 要哪几个面」：同一个 work 里两种来源各写一条，
+    /// 内部授权必须分成两条、各带自己的面（采集状态按面折叠就靠它）。
+    #[test]
+    fn all_flow_grants_keeps_one_entry_per_plane() {
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![standing(
+                "w-both",
+                "NetworkFlow",
+                1,
+                "active",
+                &spec(&[
+                    ("internet", "collect_logs", "HostFlow:auto"),
+                    ("nic", "collect_logs", "InterfaceFlow:iface:wt0"),
+                ]),
+            )],
+        ));
+
+        let mut planes: Vec<(String, FlowPlane)> = applied
+            .all_flow_grants()
+            .into_iter()
+            .map(|grant| (grant.unit_id, grant.plane))
+            .collect();
+        planes.sort();
+        assert_eq!(
+            planes,
+            [
+                ("internet".to_string(), FlowPlane::Internet),
+                ("nic".to_string(), FlowPlane::Full),
+            ]
+        );
+        // 两个导出面各自的授权仍然分得开（谁也不能被对方“补”出来）。
+        assert_eq!(applied.flow_grants().len(), 1);
+        assert_eq!(applied.interface_flow_grants().len(), 1);
     }
 
     /// 日志单元里出现 `KeyProcessMetrics` 不能变成指标授权。

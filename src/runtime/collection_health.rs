@@ -28,7 +28,9 @@ use super::telemetry_support::{
     TelemetryTick,
 };
 use crate::control::work::{AppliedWorkGrant, UnsupportedUnit, WorkExporterRun, WorkFlowGrant};
+use crate::runtime::daemon::flows_support::FlowFailure;
 use crate::state_store::work::StandingWorkRecord;
+use crate::telemetry::flows::FlowPlane;
 use wist_contracts::work::{CollectionSourceKind, WorkSpecUnit};
 
 /// 每个常驻工作（采集面）最近一轮的采集结果。
@@ -79,7 +81,8 @@ impl CollectionHealth {
         let spec_failures: BTreeMap<String, String> = work.spec_failures().into_iter().collect();
         let unsupported = work.unsupported_units();
         let exporters = work.exporter_runs();
-        let flow_grants = work.flow_grants();
+        // 两个采集面都算「这个工作在采流记录」，且各自带面标签。
+        let flow_grants = work.all_flow_grants();
         // 导出器失败按「下次成功运行」清，不按 tick 清（见字段说明）。
         for failure in &exporter_report.failures {
             self.exporter_failures
@@ -535,15 +538,33 @@ fn assess_inner(
         .copied()
         .collect();
     let task_healthy = task_ids.len().saturating_sub(unhealthy.len());
-    // 主机流记录（HostFlow）：常驻 tc/eBPF 观测，与文件任务/导出器/指标并列。
-    // 严重度按设计 §11 的映射表：内核/构建不支持、缺 CAP → 前置条件缺失（没执行，不是失败）；
-    // 没有可用网卡 / 输出承载不了 → 还没就绪（等网络 / 等配置）；其余（qdisc、verifier、上送）→ 真没采成。
-    let flow_granted = flow_grants
-        .iter()
-        .any(|grant| grant.work_id == standing.work_id);
+    // 主机流记录（两个采集面）：常驻 tc/eBPF 观测，与文件任务/导出器/指标并列。
+    //
+    // 按**面**折叠：授权了哪个面，就只看那个面的证据。两个面共有的失败（qdisc / verifier /
+    // 权限 / 内核 / 上送）属于整条采集，不管哪个面在采都算一次 —— 但**不能**因为一个面
+    // 的问题就说另一个面也坏了。
+    let granted_planes: Vec<FlowPlane> = FlowPlane::ALL
+        .into_iter()
+        .filter(|plane| {
+            flow_grants
+                .iter()
+                .any(|grant| grant.work_id == standing.work_id && grant.plane == *plane)
+        })
+        .collect();
+    let flow_granted = !granted_planes.is_empty();
     let mut flow_healthy = 0usize;
     if flow_granted {
-        for failure in &flow.failures {
+        // 面无关的失败只算一次；面自己的失败只算给那个面（每个 failure 只出现一次，天然去重）。
+        let flow_failures: Vec<&FlowFailure> = flow
+            .failures
+            .iter()
+            .filter(|failure| {
+                failure
+                    .plane
+                    .is_none_or(|plane| granted_planes.contains(&plane))
+            })
+            .collect();
+        for failure in &flow_failures {
             match failure.kind {
                 collection_reason_kind::UNSUPPORTED | collection_reason_kind::PERMISSION => {
                     blocked_tool += 1;
@@ -567,37 +588,49 @@ fn assess_inner(
                 ),
             );
         }
-        // 窗口级的 `truncated` 是软问题（早就进记录里了）；这里只把它提升成「整体持续被截断」。
-        // 只用「有窗口记录被标 truncated」判 partial：BPF `drops` 里还包含链路本地/组播/
-        // ICMPv6 ND 这类**预期噪声**，仅凭它判 partial 会让纯 v6 噪声主机常亮。丢包数
-        // 仍然进 `kernel_dropped_packets` 计数与指标，供对账，不改变采集面结论。
-        if flow.truncated_windows > 0 {
-            soft += 1;
-            push_reason(
-                &mut reasons,
-                reason(
-                    collection_reason_kind::TRUNCATED,
-                    "flow_map",
-                    format!(
-                        "{} 条窗口记录带着聚合表淘汰（truncated=true，本拍内核丢 {} 包，量级不可解释）",
-                        flow.truncated_windows, flow.kernel_dropped_packets
+        for plane in &granted_planes {
+            let stats = &flow.planes[plane.index() as usize];
+            // 窗口级的 `truncated` 是软问题（早就进记录里了）；这里只把它提升成「整体持续被截断」。
+            // 只用「有窗口记录被标 truncated」判 partial：BPF `drops` 里还包含链路本地/组播/
+            // ICMPv6 ND 这类**预期噪声**，仅凭它判 partial 会让纯 v6 噪声主机常亮。丢包数
+            // 仍然进 `kernel_dropped_packets` 计数与指标，供对账，不改变采集面结论。
+            if stats.truncated_windows > 0 {
+                soft += 1;
+                let subject = match plane {
+                    FlowPlane::Internet => "flow_map",
+                    FlowPlane::Full => "flow_map_full",
+                };
+                push_reason(
+                    &mut reasons,
+                    reason(
+                        collection_reason_kind::TRUNCATED,
+                        subject,
+                        format!(
+                            "[{}] {} 条窗口记录带着聚合表淘汰（truncated=true，本面内核丢 {} 包，量级不可解释）",
+                            plane.as_str(),
+                            stats.truncated_windows,
+                            stats.kernel_dropped_packets
+                        ),
                     ),
-                ),
-            );
-        }
-        if flow.collecting {
-            flow_healthy = 1;
-        } else if flow.failures.is_empty() {
-            // 授权了、采集器没在跑、也没给出原因：本拍才刚授权（下一拍就有了）。
-            blocked_input += 1;
-            push_reason(
-                &mut reasons,
-                reason(
-                    collection_reason_kind::TARGET_NOT_READY,
-                    "flow_ebpf",
-                    "已授权，采集器尚未启动（本拍刚开始或正在等重试冷却）",
-                ),
-            );
+                );
+            }
+            if stats.collecting {
+                flow_healthy += 1;
+            } else if flow_failures.is_empty() {
+                // 授权了、采集器没在跑、也没给出原因：本拍才刚授权（下一拍就有了）。
+                blocked_input += 1;
+                push_reason(
+                    &mut reasons,
+                    reason(
+                        collection_reason_kind::TARGET_NOT_READY,
+                        "flow_ebpf",
+                        format!(
+                            "{} 面已授权，采集器尚未启动（本拍刚开始或正在等重试冷却）",
+                            plane.as_str()
+                        ),
+                    ),
+                );
+            }
         }
     }
     let healthy = task_healthy + exporter_healthy + metric_healthy + flow_healthy;
@@ -809,7 +842,7 @@ fn reason_kind_for_telemetry(kind: &TelemetryFailureKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::super::flows_support::FlowFailure;
+    use super::super::flows_support::{FlowFailure, PlaneFlowStats};
     use super::*;
     use crate::control::work::UnsupportedUnit;
     use crate::state_store::work::{StandingWorkRecord, WorkTaskRecord};
@@ -2663,7 +2696,35 @@ mod tests {
 
     /// 一份只含 `HostFlow:auto` 的面（与网关实际下发的最小形状一致）。
     fn flow_grant_record() -> crate::state_store::work::WorkRecord {
+        flow_grant_record_with(&[("flow", "collect_logs", "HostFlow:auto")])
+    }
+
+    /// 任意来源组合的流工作（`(unit_id, capability, kind:target)`）。
+    fn flow_grant_record_with(
+        units: &[(&str, &str, &str)],
+    ) -> crate::state_store::work::WorkRecord {
         use wist_contracts::work::WorkSpecSource;
+        let units: Vec<WorkSpecUnit> = units
+            .iter()
+            .map(|(unit_id, capability, source)| {
+                let (kind, target) = source.split_once(':').expect("kind:target");
+                WorkSpecUnit {
+                    unit_id: unit_id.to_string(),
+                    capability: capability.to_string(),
+                    rule_ref: "r".to_string(),
+                    requires_privilege: "root".to_string(),
+                    sources: vec![WorkSpecSource {
+                        kind: kind.to_string(),
+                        target: target.to_string(),
+                        multiline: "none".to_string(),
+                        exclude_globs: Vec::new(),
+                        suffixes: Vec::new(),
+                        filters: Default::default(),
+                        drop_if_contains: Vec::new(),
+                    }],
+                }
+            })
+            .collect();
         crate::state_store::work::WorkRecord {
             schema_version: crate::state_store::work::SCHEMA_VERSION_V1.to_string(),
             recorded_at: "2026-11-27T00:00:00Z".to_string(),
@@ -2675,21 +2736,7 @@ mod tests {
                 plan_version: 1,
                 acknowledged_version: Some(1),
                 effective_from: "2026-11-27T00:00:00Z".to_string(),
-                units: vec![WorkSpecUnit {
-                    unit_id: "flow".to_string(),
-                    capability: "collect_logs".to_string(),
-                    rule_ref: "r".to_string(),
-                    requires_privilege: "root".to_string(),
-                    sources: vec![WorkSpecSource {
-                        kind: "HostFlow".to_string(),
-                        target: "auto".to_string(),
-                        multiline: "none".to_string(),
-                        exclude_globs: Vec::new(),
-                        suffixes: Vec::new(),
-                        filters: Default::default(),
-                        drop_if_contains: Vec::new(),
-                    }],
-                }],
+                units,
                 tasks: Vec::new(),
             }],
             one_shot: Vec::new(),
@@ -2697,11 +2744,10 @@ mod tests {
         }
     }
 
-    fn observe_flow(flow: &FlowReport) -> CollectionHealth {
-        let work = AppliedWorkGrant::restore(&flow_grant_record());
+    fn observe_flow_with(work: &AppliedWorkGrant, flow: &FlowReport) -> CollectionHealth {
         let mut health = CollectionHealth::default();
         health.observe(
-            &work,
+            work,
             &TelemetryTick::silent(),
             &quiet_metrics(),
             &ExporterReport::default(),
@@ -2712,22 +2758,116 @@ mod tests {
         health
     }
 
+    fn observe_flow(flow: &FlowReport) -> CollectionHealth {
+        observe_flow_with(&AppliedWorkGrant::restore(&flow_grant_record()), flow)
+    }
+
+    /// 面级折叠：**full 面自己的失败不能把只授了 `HostFlow` 的工作拉成失败**。
+    #[test]
+    fn a_full_plane_failure_does_not_touch_an_internet_only_work() {
+        let mut report = collecting_report();
+        report.planes[FlowPlane::Full.index() as usize].collecting = false;
+        report.failures.push(FlowFailure {
+            plane: Some(FlowPlane::Full),
+            kind: collection_reason_kind::SOURCE_NOT_READY,
+            subject: "iface:wt0".to_string(),
+            detail: "wt0 不存在".to_string(),
+        });
+
+        let health = observe_flow(&report);
+        let entry = health.get("w-flow").expect("flow entry");
+        assert_eq!(
+            entry.result,
+            collection_result::SUCCESS,
+            "{:?}",
+            entry.reasons
+        );
+        assert!(
+            entry
+                .reasons
+                .iter()
+                .all(|reason| reason.subject != "iface:wt0"),
+            "别的面的失败不该出现在这个面上：{:?}",
+            entry.reasons
+        );
+    }
+
+    /// 反过来：只授了全流量面的工作，看到且**只**看到自己那个面的证据。
+    #[test]
+    fn an_interface_flow_work_sees_only_its_own_plane() {
+        let mut report = collecting_report();
+        report.planes[FlowPlane::Full.index() as usize].collecting = false;
+        report.failures.push(FlowFailure {
+            plane: Some(FlowPlane::Full),
+            kind: collection_reason_kind::SOURCE_NOT_READY,
+            subject: "iface:wt0".to_string(),
+            detail: "wt0 不存在".to_string(),
+        });
+
+        let work = AppliedWorkGrant::restore(&flow_grant_record_with(&[(
+            "nic",
+            "collect_logs",
+            "InterfaceFlow:iface:wt0",
+        )]));
+        let health = observe_flow_with(&work, &report);
+        let entry = health.get("w-flow").expect("flow entry");
+        assert_eq!(entry.prerequisites, collection_prerequisites::BLOCKED);
+        assert!(
+            entry
+                .reasons
+                .iter()
+                .any(|reason| reason.subject == "iface:wt0"),
+            "{:?}",
+            entry.reasons
+        );
+    }
+
+    /// 两个面共有的失败（qdisc / verifier / 权限）在每个授权面上都要看得见。
+    #[test]
+    fn shared_failures_reach_every_granted_plane() {
+        let mut report = FlowReport::default();
+        report.failures.push(flow_failure(
+            collection_reason_kind::RUN_FAILED,
+            "qdisc:eth0",
+        ));
+        let entry = observe_flow(&report)
+            .get("w-flow")
+            .cloned()
+            .expect("flow entry");
+        assert_eq!(entry.result, collection_result::FAILURE);
+        assert!(
+            entry
+                .reasons
+                .iter()
+                .any(|reason| reason.subject == "qdisc:eth0")
+        );
+    }
+
     fn flow_failure(kind: &'static str, subject: &str) -> FlowFailure {
         FlowFailure {
             kind,
             subject: subject.to_string(),
             detail: format!("{subject} 采不了"),
+            plane: None,
         }
+    }
+
+    /// 一份「采集器在跑、每个授权面都在采」的报告（大多数用例的起点）。
+    fn collecting_report() -> FlowReport {
+        let mut report = FlowReport::default();
+        for plane in FlowPlane::ALL {
+            report.planes[plane.index() as usize].collecting = true;
+        }
+        report
     }
 
     /// 只含流记录的面、采集器在跑：这是 `success` —— 「本拍没新记录」不等于没采成。
     #[test]
     fn a_flow_only_work_that_is_collecting_succeeds() {
         let health = observe_flow(&FlowReport {
-            collecting: true,
             flushed: 3,
             delivered: 0,
-            ..Default::default()
+            ..collecting_report()
         });
         let entry = health.get("w-flow").expect("flow entry");
         assert_eq!(entry.result, collection_result::SUCCESS);
@@ -2798,9 +2938,18 @@ mod tests {
     #[test]
     fn flow_map_truncation_is_partial() {
         let health = observe_flow(&FlowReport {
-            collecting: true,
-            truncated_windows: 2,
-            kernel_dropped_packets: 5,
+            planes: [
+                PlaneFlowStats {
+                    collecting: true,
+                    truncated_windows: 2,
+                    kernel_dropped_packets: 5,
+                    ..Default::default()
+                },
+                PlaneFlowStats {
+                    collecting: true,
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         });
         let entry = health.get("w-flow").expect("flow entry");
@@ -2819,14 +2968,14 @@ mod tests {
     #[test]
     fn lost_window_records_are_partial_not_failed() {
         let health = observe_flow(&FlowReport {
-            collecting: true,
             lost_records: 3,
             failures: vec![FlowFailure {
                 kind: collection_reason_kind::INCOMPLETE_DATA,
                 subject: "flow_iface".to_string(),
                 detail: "丢弃 3 条窗口记录：找不到对应网卡".to_string(),
+                plane: None,
             }],
-            ..Default::default()
+            ..collecting_report()
         });
         let entry = health.get("w-flow").expect("flow entry");
         assert_eq!(entry.result, collection_result::PARTIAL);

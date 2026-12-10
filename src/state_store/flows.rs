@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use crate::fs_async::write_json_atomic_async;
 
 /// 快照格式版本。改字段语义要升它（`diagnose` 只读自己这版）。
-pub(crate) const SCHEMA_VERSION: &str = "agentd.flow_status/v1";
+///
+/// v2：`scope` 换成 `planes`（两个采集面），并新增按面的采集侧计数。
+/// 旧文件（v1）会被 `diagnose` 报「版本不认识」而不是按新字段名错着渲染。
+pub(crate) const SCHEMA_VERSION: &str = "agentd.flow_status/v2";
 
 /// 自观测计数器（累计值，随进程生命周期；重启归零 —— 它们是「这次运行表现如何」）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +96,35 @@ pub struct FlowCounters {
     pub filtered: u64,
 }
 
+/// 一个面的采集侧计数（**只含采集侧**）。
+///
+/// 上送相关（delivered / pending / 最终丢弃）是 agent 级的：两种 schema 混在同一条
+/// TCP 上、共用一条待发队列，按面拆只能是估算 —— 所以那些只在上面的 [`FlowCounters`] 里。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaneFlowCounters {
+    /// 本面累计 flush 出的窗口记录数。
+    #[serde(default)]
+    pub records_flushed: u64,
+    /// 带 `truncated=true` 的窗口记录数。
+    #[serde(default)]
+    pub truncated_windows: u64,
+    /// 迟到丢弃的包数（不补发）。
+    #[serde(default)]
+    pub late_dropped: u64,
+    /// 被范围过滤掉的包数（只有公网面有意义）。
+    #[serde(default)]
+    pub filtered: u64,
+    /// 内核侧丢弃（表满 / 噪声地址 / 不支持的协议）。
+    #[serde(default)]
+    pub kernel_dropped_packets: u64,
+    /// 因观测上下文丢失而丢的记录数。
+    #[serde(default)]
+    pub lost_records: u64,
+    /// 到达批量上限的拍数。
+    #[serde(default)]
+    pub flush_capped: u64,
+}
+
 /// 一份运行态快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowStatus {
@@ -101,11 +133,10 @@ pub struct FlowStatus {
     pub updated_at: String,
     /// 采集器当前是否在跑。
     pub collecting: bool,
-    /// 采集范围：`internet`（默认，只留**一端是公网**的流量，含入站）| `all`（全采，含内网东西向）。
-    ///
-    /// 旧文件（这个字段还不存在时）默认按 `all` 读 —— 那时候确实什么都采。
-    #[serde(default = "default_scope")]
-    pub scope: String,
+    /// 正在采哪几个面：`internet`（只留一端是公网）| `full`（不做地址过滤）。
+    /// 两个都在 = 同一批网卡同时出两种记录。
+    #[serde(default)]
+    pub planes: Vec<String>,
     /// 走哪条 attach 路径：`tcx`（≥6.6，内核自动摘）| `netlink`（<6.6，需自己清残留）。
     pub attach_path: String,
     /// 运行内核版本。
@@ -115,13 +146,12 @@ pub struct FlowStatus {
     pub ifaces: Vec<String>,
     #[serde(default)]
     pub counters: FlowCounters,
+    /// 按面的采集侧计数（键 = `internet` / `full`）。
+    #[serde(default)]
+    pub counters_by_plane: std::collections::BTreeMap<String, PlaneFlowCounters>,
     /// 最近一次失败的一句话（没有失败就没有这个键）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-}
-
-fn default_scope() -> String {
-    "all".to_string()
 }
 
 pub(crate) fn path_for(state_dir: &Path) -> PathBuf {
@@ -158,7 +188,7 @@ mod tests {
             schema_version: SCHEMA_VERSION.to_string(),
             updated_at: "2026-11-27T00:00:00Z".to_string(),
             collecting: true,
-            scope: "all".to_string(),
+            planes: vec!["internet".to_string()],
             attach_path: "tcx".to_string(),
             kernel: "6.8.0-138-generic".to_string(),
             ifaces: vec!["eth0".to_string()],
@@ -167,8 +197,42 @@ mod tests {
                 late_dropped: 3,
                 ..Default::default()
             },
+            counters_by_plane: Default::default(),
             last_error: None,
         }
+    }
+
+    #[test]
+    fn planes_and_per_plane_counters_are_written() {
+        let mut status = status();
+        status.planes = vec!["internet".to_string(), "full".to_string()];
+        status.counters_by_plane.insert(
+            "full".to_string(),
+            PlaneFlowCounters {
+                records_flushed: 9,
+                truncated_windows: 1,
+                ..Default::default()
+            },
+        );
+        let text = serde_json::to_string(&status).expect("json");
+        assert!(
+            text.contains("\"planes\":[\"internet\",\"full\"]"),
+            "{text}"
+        );
+        assert!(text.contains("counters_by_plane"), "{text}");
+        // 回读后按面的计数不能串。
+        let back: FlowStatus = serde_json::from_str(&text).expect("from");
+        assert_eq!(back.planes, status.planes);
+        assert_eq!(
+            back.counters_by_plane
+                .get("full")
+                .map(|c| c.records_flushed),
+            Some(9)
+        );
+        assert!(
+            !back.counters_by_plane.contains_key("internet"),
+            "没采过的面不写"
+        );
     }
 
     #[test]
@@ -255,8 +319,10 @@ mod tests {
         assert_eq!(status.counters.uplink_dropped_records, 0);
         assert_eq!(status.counters.kernel_dropped_packets, 0);
         assert_eq!(status.counters.filtered, 0);
-        // 旧文件里没有 `scope`：那时候确实什么都采，所以按 `all` 读（而不是默认的 `internet`）。
-        assert_eq!(status.scope, "all");
+        // 旧文件（v1）里没有 `planes` / `counters_by_plane`：解析成空，而不是报错。
+        // 注意 `schema_version` 仍是 v1，`diagnose` 会把它当「版本不认识」而不解释字段。
+        assert!(status.planes.is_empty());
+        assert!(status.counters_by_plane.is_empty());
         assert_eq!(status.last_error, None);
         std::fs::remove_dir_all(&dir).ok();
     }

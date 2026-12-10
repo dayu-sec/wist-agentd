@@ -38,12 +38,24 @@ pub(crate) enum Unavailable {
     /// 网卡还没拿到地址），等一会儿可能就自己好了 —— 所以映射到 `source_not_ready`，
     /// 而不是 `unsupported`。
     NoObservedInterface { detail: String },
+    /// 平台指定的网卡现在不存在（`InterfaceFlow:iface:<name>`）。
+    ///
+    /// 与 [`Self::NoObservedInterface`] 分开：那是“本机没选出任何网卡”（`auto` 面），
+    /// 这里是“指定了一张不存在的卡”（覆盖网还没建出来 / 名字写错）。
+    /// 两者都是 `source_not_ready`，但 `subject` 不同（`iface:<name>` vs `iface`），
+    /// 现场能直接看出是哪张卡没就绪。
+    RequestedInterfaceMissing { ifname: String },
     /// 内核低于基线（`gso_segs` / tc 能力缺失）。
     KernelTooOld { running: String, required: String },
     /// 缺 capability（`CAP_BPF` / `CAP_NET_ADMIN`）。
     PermissionDenied { capability: String },
     /// `clsact` 装不上或与既有 qdisc 冲突。
     QdiscConflict { ifname: String, detail: String },
+    /// 目标网卡的链路层形态本版不认（既不是以太网也不是 L3 设备）。
+    ///
+    /// 单独一条而不是合并进 `LoadFailed`：这不是“加载失败”，而是“这个对象本版解析不了” ——
+    /// 报成 `unsupported` 才能让现场去换采集面，而不是去查 verifier。
+    UnsupportedLinkType { ifname: String, netdev_type: u32 },
     /// verifier 拒绝 / 对象加载失败。
     LoadFailed { detail: String },
 }
@@ -53,9 +65,13 @@ impl Unavailable {
     pub(crate) const fn reason_kind(&self) -> &'static str {
         match self {
             // 内核/构建不支持：能力层面没有，不是失败。
-            Self::NotBuilt { .. } | Self::KernelTooOld { .. } => "unsupported",
-            // 采集器本身没问题，缺的是本机网络事实（默认路由/地址）。
-            Self::NoObservedInterface { .. } => "source_not_ready",
+            Self::NotBuilt { .. }
+            | Self::KernelTooOld { .. }
+            | Self::UnsupportedLinkType { .. } => "unsupported",
+            // 采集器本身没问题，缺的是本机网络事实（默认路由/地址/指定的网卡）。
+            Self::NoObservedInterface { .. } | Self::RequestedInterfaceMissing { .. } => {
+                "source_not_ready"
+            }
             Self::PermissionDenied { .. } => "permission",
             // 运行期失败：装不上 qdisc / 加载不了对象。
             Self::QdiscConflict { .. } | Self::LoadFailed { .. } => "run_failed",
@@ -68,8 +84,10 @@ impl Unavailable {
             Self::NotBuilt { platform } => platform.clone(),
             Self::KernelTooOld { running, .. } => running.clone(),
             Self::NoObservedInterface { .. } => "iface".to_string(),
+            Self::RequestedInterfaceMissing { ifname } => format!("iface:{ifname}"),
             Self::PermissionDenied { capability } => capability.clone(),
             Self::QdiscConflict { ifname, .. } => format!("qdisc:{ifname}"),
+            Self::UnsupportedLinkType { ifname, .. } => format!("link:{ifname}"),
             Self::LoadFailed { .. } => "bpf_load".to_string(),
         }
     }
@@ -89,6 +107,10 @@ impl Unavailable {
                 "HostFlow found no NIC to observe: {detail} \
                  (needs a default route and a routable address; container/loopback NICs are skipped)"
             ),
+            Self::RequestedInterfaceMissing { ifname } => format!(
+                "InterfaceFlow was asked to watch {ifname}, but that interface does not exist \
+                 (overlay NIC not created yet, or the name is wrong)"
+            ),
             Self::PermissionDenied { capability } => {
                 format!(
                     "HostFlow needs {capability} (agentd must run as root or hold the capability)"
@@ -97,6 +119,13 @@ impl Unavailable {
             Self::QdiscConflict { ifname, detail } => {
                 format!("HostFlow could not attach to {ifname} (clsact qdisc): {detail}")
             }
+            Self::UnsupportedLinkType {
+                ifname,
+                netdev_type,
+            } => format!(
+                "HostFlow cannot parse {ifname}: netdev type {netdev_type} is neither \
+                 ethernet (1) nor L3 (65534) — pick an interface the collector understands"
+            ),
             Self::LoadFailed { detail } => {
                 format!(
                     "HostFlow BPF object failed to load: {}",

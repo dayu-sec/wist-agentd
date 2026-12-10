@@ -26,9 +26,58 @@ mod linux;
 
 use iface::IfaceSnapshot;
 use record::{FlowKey, WindowAgg};
-use scope::FlowScope;
 use std::net::IpAddr;
 use support::{FlowSupport, Unavailable};
+
+/// 采集面：**同一份采集可以产出多个面**，每个面一张聚合表、一段记录 schema。
+///
+/// 为什么不是“一张卡一个采集器”：同一张卡可能同时被平台显式指定（全流量）
+/// 与被 `auto` 选中（公网），每个包只解析一次、按面各记一笔 —— 这是「共享采集、
+/// 分面输出」的全部含义。记录里靠 `record_schema` 区分，**不靠 ifname**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum FlowPlane {
+    /// 只留「一端是公网」的流量（`HostFlow` 的口径）。
+    Internet,
+    /// 不做地址范围过滤（`InterfaceFlow` 的口径）。
+    Full,
+}
+
+impl FlowPlane {
+    /// 全部面，稠定顺序（状态与统计输出靠它稳定）。
+    pub(crate) const ALL: [Self; 2] = [Self::Internet, Self::Full];
+
+    /// 与 `flow.bpf.c` 的 `PLANE_*_IDX` 同一套值：`drops` 的数组下标。
+    pub(crate) const fn index(self) -> u32 {
+        match self {
+            Self::Internet => 0,
+            Self::Full => 1,
+        }
+    }
+
+    /// 与 `flow.bpf.c` 的 `PLANE_*` 同一套值：`iface_cfg` 里的位掩码。
+    pub(crate) const fn bit(self) -> u32 {
+        1 << self.index()
+    }
+
+    /// 写进日志 / 状态快照的稳定词（与 `FlowScope::as_str` 同一套说法）。
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Internet => "internet",
+            Self::Full => "full",
+        }
+    }
+
+    /// 这个面产出的记录版本闸门（正文 `record_schema`）。
+    ///
+    /// 两个面的字段集相同（共用 `HostFlowRecord`），**分流只看这个值**：
+    /// 下游不得靠 `ifname`（主机本地事实）或信封来区分。
+    pub(crate) const fn schema(self) -> &'static str {
+        match self {
+            Self::Internet => wist_contracts::host_flow::RECORD_SCHEMA_V1,
+            Self::Full => wist_contracts::nic_flow::RECORD_SCHEMA_NIC_V1,
+        }
+    }
+}
 
 /// 一次 flush 交出去的一条聚合（窗口墙钟由调用方换算）。
 #[derive(Debug, Clone)]
@@ -37,6 +86,8 @@ pub(crate) struct FlushedFlow {
     pub key: FlowKey,
     pub window_bucket: u64,
     pub agg: WindowAgg,
+    /// 这一条属于哪个面（同一张卡同一窗口可能在两个面各有一条）。
+    pub plane: FlowPlane,
 }
 
 /// 一次 flush 的结果。
@@ -51,6 +102,10 @@ pub(crate) struct FlushBatch {
     /// 它不是「某个窗口丢了多少」，而是「这批窗口处理期间总共丢了多少包」；
     /// 与窗口级 `truncated` 同源（`dropped > 0` 即该批标 truncated）。
     pub dropped: u64,
+    /// 按面拆开的 `dropped` / `deferred`（索引 = [`FlowPlane::index`]）：
+    /// 一个面表满不能把另一个面的状态也拉成 `truncated`。
+    pub dropped_by_plane: [u64; 2],
+    pub deferred_by_plane: [bool; 2],
 }
 
 /// 正在被观测的网卡（采集层快照，用于填记录上下文）。
@@ -60,6 +115,20 @@ pub(crate) struct WatchedIface {
     pub ifindex: u32,
     pub mac: Option<String>,
     pub addrs: Vec<IpAddr>,
+    /// 这张卡当前出哪几个面（位掩码）。两张面共一张卡时两个位都置。
+    pub planes: u32,
+}
+
+/// 一个采集单元：**一张网卡 + 这张卡要出哪几个面**。
+///
+/// 为什么按网卡而不是按面组织：同一个 `ifindex` 上只能 attach 一次、每个包只解析一次。
+/// 平台可以既要公网面又要全流量面（比如 `auto` 选中的那张卡正好也被 `iface:` 指定），
+/// 那就一个采集单元、两个输出 —— 两份记录的 `packets`/`bytes` 必须逐字相同。
+#[derive(Debug, Clone)]
+pub(crate) struct CaptureIface {
+    pub iface: IfaceSnapshot,
+    /// 要出的面（[`FlowPlane::bit`] 的位或）。**不得为 0**。
+    pub planes: u32,
 }
 
 /// 真机测试的**网卡互斥**。
@@ -169,17 +238,17 @@ pub(crate) struct Collector {
 }
 
 impl Collector {
-    /// 在给定网卡上开始观测。
+    /// 在给定的采集单元上开始观测。
     ///
     /// 返回 `Err` 表示**采不了**（内核/权限/qdisc/加载失败），调用方必须如实上报。
-    pub(crate) fn start(ifaces: &[&IfaceSnapshot], scope: FlowScope) -> Result<Self, Unavailable> {
+    pub(crate) fn start(captures: &[CaptureIface]) -> Result<Self, Unavailable> {
         #[cfg(all(target_os = "linux", have_flow_bpf))]
         {
-            linux::Collector::start(ifaces, scope).map(|inner| Self { inner })
+            linux::Collector::start(captures).map(|inner| Self { inner })
         }
         #[cfg(not(all(target_os = "linux", have_flow_bpf)))]
         {
-            let _ = (ifaces, scope);
+            let _ = captures;
             Err(not_built())
         }
     }
@@ -192,6 +261,18 @@ impl Collector {
         #[cfg(not(all(target_os = "linux", have_flow_bpf)))]
         {
             &[]
+        }
+    }
+
+    /// 这个采集器当前在采哪些面（位掩码，所有采集单元之或）。
+    pub(crate) fn planes(&self) -> u32 {
+        #[cfg(all(target_os = "linux", have_flow_bpf))]
+        {
+            self.inner.planes()
+        }
+        #[cfg(not(all(target_os = "linux", have_flow_bpf)))]
+        {
+            0
         }
     }
 
@@ -244,15 +325,15 @@ impl Collector {
         }
     }
 
-    /// 上一轮 flush 之后落进已 flush 窗口的包数（迟到，不补发）。
-    pub(crate) fn take_late_dropped(&mut self) -> u64 {
+    /// 上一轮 flush 之后落进已 flush 窗口的包数（迟到，不补发），**按面**。
+    pub(crate) fn take_late_dropped(&mut self) -> [u64; 2] {
         #[cfg(all(target_os = "linux", have_flow_bpf))]
         {
             self.inner.take_late_dropped()
         }
         #[cfg(not(all(target_os = "linux", have_flow_bpf)))]
         {
-            0
+            [0; 2]
         }
     }
 }

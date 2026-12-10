@@ -3,6 +3,62 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.61.0-alpha] - 2026-12-10
+
+**新增一个采集面：可以按网卡采「全量流量」了（`InterfaceFlow`）。**
+
+为什么：`HostFlow` 只回答「这台机器跟公网谁通信」，东西向在聚合**前**就被丢掉。
+要看清一张卡上到底跑了什么（内网东西向、`wt0` 上的覆盖网流量、排障时对账总量），
+需要一个不做地址过滤的面。它是**新的采集面**，不是 `HostFlow` 的开关 ——
+口径、授权粒度、聚合表、状态条目都不同，塞进一个 kind 里会让数据无法解释。
+
+### 新增
+
+- 采集面 `InterfaceFlow`，target 语法 `iface:<name>`（1..15 字节，`[A-Za-z0-9_.@-]`）：
+  **不接受 `auto`、不接受空**（按名字采是它的全部意义）；网卡名不合法时在授权解析阶段就拒，
+  而不是采成一个空面。
+- 记录契约 `wist.nic_flow/v1`：**形状与 `wist.host_flow/v1` 完全相同**，只有 `record_schema` 不同。
+  下游只看这个值分流，不看 `ifname`、不看信封（帧标记仍是 ` FLOW: `，数据面零改动）。
+- 新增指标族 `host.net.interface_{receive,transmit}_bytes_total`（带 `ifname` / `direction`），
+  来自全流量面。原有的 `host.net.internet_*` 口径不变；**两族不得相加**
+  （同一张卡两面都授权时同一批字节会被计两次，这是设计如此）。
+- 每面独立的聚合表：`flow_map_full`（65536 条，≈9MB）与公网表分开，
+  东西向流量不再挤占涉公网流的 LRU 位置。
+
+### 变更
+
+- 同一张网卡被两个面同时授权时，**只 attach 一次**：用户态按 `ifindex` 合并观测计划，
+  BPF 用位掩码一次解析、按面分别入账 —— 于是同一窗口会产出**两条**记录
+  （`record_schema` 不同）。平台侧幂等键因此以 `record_schema` 打头。
+- 观测计划变化（新增/移除授权面、换网卡）**整体重挂**，切窗照旧打 `partial_reason=interface_changed`
+  （不新增取值）。
+- `L3` 设备（`tun` / `wireguard`）按 IP 版本号解析，不假设以太头；这类设备没有 MAC，
+  `if_mac` 按契约**省略**（不写空串、不写全 0）。
+- 本机状态文件 `state/flows/status.json` 升到 `agentd.flow_status/v2`：`scope` 换成 `planes`
+  （位掩码）并新增 `counters_by_plane`。`agentd diagnose` 打出 `planes=`。
+- `collection-status` 按**面**折叠：整条采集共享的失败（内核/CAP/qdisc/verifier/上送）
+  对每个已授权面各算一次，面私有问题只归该面；一个面的问题不会把另一个面拖成 `partial`。
+
+### 兼容性
+
+- 没授权 `InterfaceFlow` 的主机行为**完全不变**：不发新帧、不写新指标、不占 `flow_map_full` 之外的资源。
+- 旧 agentd 收到 `InterfaceFlow` 授权 → 如实报 `unsupported`（不是静默忽略）。
+- 升级顺序：`wist-contracts` →（`wist-api` / `wist-metrics` / `wist-validate`）→ **网关** → agentd。
+  网关先升最稳（它只需认识新 kind，零代码改动）；反序不会丢数据（agentd 有降级重发），
+  但现场会看到「授了全流量却一条记录也没有」。
+
+### 运维
+
+- 授权的网卡不存在时报 `source_not_ready` + `subject="iface:<name>"`，**每拍都报**，
+  网卡出现（或 `wt0` 起来）后自动恢复 —— 不会静默成一个「空的成功」。
+
+### 测试
+
+- 新增契约/解析/面级折叠/指标命名/状态写出等单测；真机用例三条：
+  `one_nic_produces_two_planes_with_identical_counters`（同卡两面计数逐字段相同）、
+  `veth_frames_are_parsed_with_an_ethernet_header`（L2 路径）、
+  `l3_tun_frames_are_parsed_without_an_ethernet_header`（L3 设备无以太头）。
+
 ## [0.60.1-alpha] - 2026-12-10
 
 **测试修复，制品与 0.60.0 功能一致。**

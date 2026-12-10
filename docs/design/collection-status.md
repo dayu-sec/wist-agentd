@@ -68,6 +68,26 @@
 
 判定**每 tick 全量重算**，失败修好后会自然恢复（不靠人工清状态）。
 
+### 2.1 主机流记录按采集面折叠
+
+主机流记录在同一个 source 下可以**同时有两个面**（`HostFlow:auto` → `internet`；
+`InterfaceFlow:iface:<name>` → `full`，见设计文档 §6.7）。状态按**面**折叠，不按授权条数：
+
+| 情形 | 归属 |
+|---|---|
+| 面无关失败（内核过低、缺 CAP、`tc`/qdisc 失败、verifier 拒绝、上送关闸） | 共享：**每个已授权面各算一次**，但不能拿它去否定未授权的面 |
+| 面私有失败（该面聚合表淘汰、该面 `truncated_windows>0`） | 只算给那个面，`subject` 用 `flow_map` / `flow_map_full` |
+| 某个已授权面 `collecting=false` 且无失败原因 | `target_not_ready` + `pending`：本拍刚授权，或网卡还没出现 |
+| 工作授权了该面但收集器未启动 | 同上（授权了就要看得见，不能静默） |
+| 只授权了 `full` 面而公网面失败 | **不影响**这个面的结论；反之亦然 |
+
+折叠规则本身不变（§2 第 6 步），只是分母从「一条授权」变成「已授权的面」。
+**两个面的计数器不得相加**：同一张卡两面都授权时，同一批字节会被计两次（这是设计如此）。
+
+**观测计划变化**（新增/移除授权面、网卡被换掉）一律**整体重挂**：先让旧观测停掉、
+切窗时给窗口打 `partial_reason=interface_changed`，再按新计划重新 attach + 写 `iface_cfg`。
+重挂是正常动作，不产生失败原因；状态从下一拍自然回到 `collecting`。
+
 ## 3. 什么**不是**错误
 
 | 现象 | 字段组合 | 说明 |
@@ -81,6 +101,7 @@
 | **导出器工具未安装**（如 `smartctl`） | `prerequisites=blocked`、`result=cancelled`、reason `missing_tool` | 装上即自动恢复 |
 | 发现层目标未产出 | `prerequisites=blocked`、`result=pending`、reason `target_not_ready` | 等自动条件 |
 | 首轮还没跑完 | `result=pending` | 还没有可判定的观测 |
+| 授权的网卡不存在（`InterfaceFlow:iface:<name>`） | `blocked` + `pending`，reason `source_not_ready`，`subject="iface:<name>"` | **不是** `unsupported`：网卡插回来（或 `wt0` 起来）就自动恢复 |
 
 `smartctl` 的完整形态：
 

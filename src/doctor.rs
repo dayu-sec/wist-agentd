@@ -1302,9 +1302,13 @@ fn flows_check_at(path: &Path) -> Check {
 
     let c = &status.counters;
     let detail = format!(
-        "collecting={} scope={} path={} kernel={} ifaces={} collected={} sent={} pending={} pending_bytes={} pending_age={}s dropped_uplink={} (overflow={} expired={} unretryable={}) retried={} filtered={} late_dropped={} truncated={} kernel_dropped={} capped={} lost={} load_failures={} iface_changes={} clock_jumps={} uplink_failures={} updated={}",
+        "collecting={} planes={} path={} kernel={} ifaces={} collected={} sent={} pending={} pending_bytes={} pending_age={}s dropped_uplink={} (overflow={} expired={} unretryable={}) retried={} filtered={} late_dropped={} truncated={} kernel_dropped={} capped={} lost={} load_failures={} iface_changes={} clock_jumps={} uplink_failures={} updated={}",
         status.collecting,
-        status.scope,
+        if status.planes.is_empty() {
+            "-".to_string()
+        } else {
+            status.planes.join(",")
+        },
         status.attach_path,
         status.kernel,
         if status.ifaces.is_empty() {
@@ -2909,7 +2913,8 @@ mod tests {
             schema_version: crate::state_store::flows::SCHEMA_VERSION.to_string(),
             updated_at: "2026-11-27T00:00:00Z".to_string(),
             collecting: true,
-            scope: "internet".to_string(),
+            planes: vec!["internet".to_string()],
+            counters_by_plane: Default::default(),
             attach_path: "tcx".to_string(),
             kernel: "6.8.0".to_string(),
             ifaces: vec!["eth0".to_string()],
@@ -2933,7 +2938,7 @@ mod tests {
         assert!(ok.detail.contains("kernel_dropped=4"), "{}", ok.detail);
         assert!(ok.detail.contains("late_dropped=2"), "{}", ok.detail);
         assert!(ok.detail.contains("path=tcx"), "{}", ok.detail);
-        assert!(ok.detail.contains("scope=internet"), "{}", ok.detail);
+        assert!(ok.detail.contains("planes=internet"), "{}", ok.detail);
         assert!(ok.detail.contains("filtered=0"), "{}", ok.detail);
         let hint = ok.hint.expect("丢弃过 FLOW 记录必须给出提示");
         assert!(hint.contains("3"), "{hint}");
@@ -2980,7 +2985,8 @@ mod tests {
             schema_version: crate::state_store::flows::SCHEMA_VERSION.to_string(),
             updated_at: "2026-11-27T00:00:00Z".to_string(),
             collecting: true,
-            scope: "internet".to_string(),
+            planes: vec!["internet".to_string()],
+            counters_by_plane: Default::default(),
             attach_path: "tcx".to_string(),
             kernel: "6.8.0".to_string(),
             ifaces: vec!["eth0".to_string()],
@@ -4137,7 +4143,8 @@ mod tests {
             schema_version: crate::state_store::flows::SCHEMA_VERSION.to_string(),
             updated_at: "2026-11-27T00:00:00Z".to_string(),
             collecting,
-            scope: "internet".to_string(),
+            planes: vec!["internet".to_string()],
+            counters_by_plane: Default::default(),
             attach_path: "tcx".to_string(),
             kernel: "6.8.0-138-generic".to_string(),
             ifaces: vec!["eth0".to_string()],
@@ -4228,13 +4235,13 @@ mod tests {
     fn flows_check_reports_an_unknown_schema_version_as_unknown() {
         let dir = flow_status_dir("schema");
         let mut status = flow_status(true, None);
-        status.schema_version = "agentd.flow_status/v2".to_string();
+        status.schema_version = "agentd.flow_status/v9".to_string();
         let path = write_flow_status(&dir, &status);
 
         let check = flows_check_at(&path);
         assert_eq!(check.status, Status::Unknown, "{}", check.detail);
         assert!(
-            check.detail.contains("agentd.flow_status/v2"),
+            check.detail.contains("agentd.flow_status/v9"),
             "{}",
             check.detail
         );

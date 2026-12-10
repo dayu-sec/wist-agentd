@@ -24,6 +24,7 @@ agentd 只负责构造与序列化，不重建形状。
 | 未知键 | 正文是 `deny_unknown_fields` 的：多一个键就是契约被改了（或拼错），消费端应当**当场失败**，而不是继续读 |
 | 信封 | 信封是**加性**的：新键必须是可选且"为空时不出现"，否则旧读取方（`deny_unknown_fields`）会整份拒收 |
 | 消费者 | 数据面只按帧标记分派 + 保留 `body` 原文，不建模；富化与判定在平台（设计文档 §4） |
+| 第二个闸门 | `record_schema = "wist.nic_flow/v1"` 是**同一份记录形状**的第二个采集面（§8.4）。分面**只看这个值**：两个面的信封相同、帧标记相同，靠信封或 `ifname` 猜面一定错 |
 
 ## 1. 范围
 
@@ -59,6 +60,9 @@ agentd 只负责构造与序列化，不重建形状。
 - 正文不转义、不 base64：数据面可以直接 `json(...)` 解，也可以只保留原文；
 - **只有数据面 TCP sink 承载**：本地 `file` 输出静默跳过（`file` 只承载日志），
   此时采集器不启动并在 `collection-status` 里报 `target_not_ready`（授权了但没处送，必须可见）。
+- **标记被两个采集面共用**：` HostFlow`（`wist.host_flow/v1`）与 `InterfaceFlow`（`wist.nic_flow/v1`）
+  都写 ` FLOW: `。标记的判据是「**载荷形态**」（信封 + 结构化正文），不是「哪个采集面」——
+  再开一个同形态的面也不新增标记。分面靠正文的 `record_schema`，见 §0 与 §8.4。
 
 ### 2.3 信封
 
@@ -213,9 +217,9 @@ rule agent_uplink_flow {
 
 | 字段 | 取值 | 含义 |
 |---|---|---|
-| `record_schema` | `wist.host_flow/v1` | 记录版本 |
+| `record_schema` | `wist.host_flow/v1` / `wist.nic_flow/v1` | 记录版本 **+ 采集面**（前者是人类流，后者是网卡全流量，见 §8.4） |
 | `source` | `host_ebpf` | 观测来源（主机侧 eBPF）。下游据此与云侧流日志**择一**使用，不相加 |
-| `coverage` | `host_partial` | 主机视角有缺口（见 §8.1） |
+| `coverage` | `host_partial` | 主机视角有缺口（见 §8.2） |
 | `capture` | `tc_egress` / `tc_ingress` | hook 位置；与 `direction` 一一对应 |
 | `direction` | `in` / `out` | **相对被观测网卡**；用云侧词表，不是 `ingress`/`egress` |
 | `protocol` | `6` / `17` / `1` / `58` | IANA 协议号 |
@@ -227,10 +231,13 @@ rule agent_uplink_flow {
 平台侧去重与 upsert 的唯一键：
 
 ```text
-(collector_instance_id, ifname, direction, protocol,
+(record_schema, collector_instance_id, ifname, direction, protocol,
  srcaddr, srcport, dstaddr, dstport, icmp_type, icmp_code, start)
 ```
 
+- **`record_schema` 打头**：两个采集面可能**同时**观测同一张网卡上同一批包
+  （§8.4），它们产出的记录形状相同、五元组相同、窗口相同 —— 只靠后 10 项会互相覆盖。
+  面是幂等键的一部分，不是可加可不加的前缀；
 - **不含** `seq`（`seq` 是传输层的去重/查缺键，重发同一条记录时 `seq` 会变、业务键不会）；
 - **不含** `end` / `window_seconds`（它们由 `start` + 是否 `partial` 决定）；
 - 含 **`icmp_type`/`icmp_code`**：echo 与 unreachable 相加没有意义，不同类型不能落进同一条记录；
@@ -257,6 +264,7 @@ rule agent_uplink_flow {
 - 同一批窗口的 `bytes` 还会按 `(网卡, 方向)` 累加成主机指标
   `system_network_internet_{receive,transmit}_bytes_total`。两者的对账口径（同窗口求和、
   暂停/停机边界、指标帧失败可自愈）见 [`metrics-data-spec.md`](./metrics-data-spec.md) §10.1。
+  全流量面的另一族指标**不可与这一族相加**，见 §8.5。
 
 ### 8.2 `coverage = host_partial` 覆盖的两类缺口
 
@@ -264,6 +272,7 @@ rule agent_uplink_flow {
 2. **按口径不采**东西向（§8.1）。
 
 两者都在"记录缺失"里，但原因不同：前者要归因到云侧策略，后者是设计口径。
+第 2 类**只属于 `wist.host_flow/v1`**：全流量面（§8.4）没有这个缺口。
 
 ### 8.3 缺口字段怎么读
 
@@ -273,6 +282,32 @@ rule agent_uplink_flow {
 | `dropped>0` | 本窗口有事件没计入（表满 / 读表竞态 / 迟到落进已 flush 窗口）；**不补发** |
 | `partial=true` + `partial_reason` | 窗口被截断（重启 / 暂停 / 换网卡 / 关机 / 墙钟跳变），`window_seconds` 是实际秒数 |
 | 零记录 | 窗口内没有符合口径的流量 —— 正常态 |
+
+### 8.4 第二个面：`wist.nic_flow/v1`（网卡全流量，0.61.0+）
+
+由**另一个采集面**产出（授权 `InterfaceFlow:iface:<name>`，见设计文档 §6.7），
+字段集与 `wist.host_flow/v1` **完全相同**，只有 `record_schema` 不同。读数据时要知道：
+
+| 项 | 口径 |
+|---|---|
+| 地址过滤 | **无**。§8.1 那张表对它不成立：东西向、同 VPC、`wt0` 上的覆盖网流量都在内 |
+| `filtered` | 恒为 `0`（没有过滤）。面级计数器分开计（`counters_by_plane`），不要拿两面的 `filtered` 相加 |
+| 同一张卡被两个面授权 | BPF 只 attach 一次，包按位掩码进两个面 → **两条记录**（`record_schema` 不同），不是一条合并记录 |
+| 与 `host_flow` 相加 | **不得相加**（§8.5） |
+| L3 设备（`tun` / `wireguard`） | 无以太头：`bytes` = IP 总长；`if_mac` 在 sysfs 里不存在，按 §5 **省略**，不写空串/全 0 |
+| 仍会丢的 | 多播/广播、IPv6 链路本地、ICMPv6 ND/MLD、不支持的 L4 → 只进 `dropped` |
+| 接口不存在 | 不产记录；状态里是 `source_not_ready` + `subject = "iface:<name>"`（不是 `unsupported`，网卡插回来就会自己恢复） |
+
+### 8.5 两族主机指标不得相加
+
+| 指标族 | 来自 |
+|---|---|
+| `system_network_internet_{receive,transmit}_bytes_total`（事实键 `host.net.internet_*`） | `wist.host_flow/v1` 的记录量累加 |
+| `system_network_interface_{receive,transmit}_bytes_total`（事实键 `host.net.interface_*`） | `wist.nic_flow/v1` 的记录量累加（按网卡 label） |
+
+同一张网卡同时被两个面授权时，**同一批字节会被计两次** —— 这是刻意的：两族各自回答
+「这台机器跟公网传了多少」与「这张卡上一共走了多少」，**不是**两个可以求和的分解项。
+求和、求差、做比率都不成立；要做总量请直接用全流量族（它不含地址过滤）。
 
 ## 9. 完整示例
 
@@ -306,6 +341,8 @@ rule agent_uplink_flow {
 - [ ] 帧能被 `<len><空格>` 切出来，且 `len == 帧字节数`；
 - [ ] 帧里恰好一处 ` FLOW: `（两侧各一空格），信封只含 `schema`/`agent`/`ts`/`seq`；
 - [ ] 正文能反序列化成 `HostFlowRecord`（`deny_unknown_fields` 生效：多键即失败）；
+- [ ] `record_schema` ∈ {`wist.host_flow/v1`, `wist.nic_flow/v1`}；**分面只按它**，不按 `ifname`、不按信封；
+- [ ] 同一张网卡同时被两面授权时，同一窗口产出**两条** `record_schema` 不同的记录，幂等键（§7）不同；
 - [ ] 未知的 `partial_reason` / `capture` / `coverage` 不让解析崩溃；
 - [ ] 幂等键（§7）重复 upsert 不产生两条；
 - [ ] `end - start == window_seconds`，且 `start % 60 == 0`；
@@ -328,7 +365,9 @@ bash dev/tests/agent-uplink-flow.test.sh
 
 ## 11. 下一步（未定）
 
-- `coverage` 目前表达不了"东西向按口径不采"（§8.2 第 2 类）。计划随 `wist-contracts`
-  下一版新增取值（如 `host_public_peer`）并同步四侧渲染 —— 见设计文档 §13 #12；
+- `coverage` 目前表达不了"东西向按口径不采"（§8.2 第 2 类）。**已用第二个采集面绕过去**：
+  要看东西向就直接授权 `InterfaceFlow:iface:<name>`（§8.4），不改现有字段的语义。
+  `coverage` 本身仍保留 `host_partial`（两个面都看不到到卡之前被丢的流量），
+  所以「要不要给 coverage 加取值」降级为文案问题 —— 见设计文档 §13 #12；
 - 采集范围若要按站点/主机下发，走平台策略通道（设计文档 §13 #10），届时**记录格式不变**，
   只是"哪些流量会进来"变了。

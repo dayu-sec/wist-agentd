@@ -28,35 +28,38 @@
 //! 只能走平台下发（现有 `discovery-policies:poll` 是最近的落点），那是单独的契约改动，
 //! 见设计 §10.2 / §13 #9。
 
-/// 采集范围。
+use super::FlowPlane;
+
+/// 采集范围（**采集器级**的选面：同一个采集实例的所有网卡共用）。
+///
+/// 平台下发后，口径是**按网卡**（`iface:<name>`）的，那时这个枚举会被每个网卡的
+/// 观测计划取代（见设计文档「采集面与观测计划」）。现在只有真机用例会选 `All`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum FlowScope {
     /// 只保留「一端是公网」的流量（`src` 或 `dst` 是公网；**出站、入站都留**）。
     /// **生产唯一路径。**
     #[default]
     Internet,
-    /// 全采（含内网东西向）。成本随连接数线性上升。
+    /// 不做地址范围过滤（含内网东西向）。成本随连接数线性上升。
     ///
     /// 目前只有真机用例走这条（它们发往私网地址，不切全采就测不到流）；
-    /// 将来平台下发口径时才会在生产里出现。所以生产构建里它是"未构造"的。
+    /// 将来平台按 `iface:<name>` 下发全流量面。所以生产构建里它是"未构造"的。
     #[cfg_attr(not(test), allow(dead_code))]
     All,
 }
 
 impl FlowScope {
-    /// 写进状态快照 / 诊断的稳定词。改动它等于改现场语义，别随手改。
-    pub(crate) const fn as_str(self) -> &'static str {
+    /// 这个范围对应出哪个面（写进 BPF `iface_cfg.planes`）。
+    ///
+    /// 两个面是**互斥的选面**，不是叠加：`All` 走全流量表就不再同时写公网表 ——
+    /// 否则同一张卡同一窗口会出两份记录，下游必须去重才能用，那是把一致性推给消费者。
+    ///
+    /// 为什么不再有 `as_str`：状态快照已经改成按 `planes`（两个面）描述，
+    /// 这个枚举只剩「`auto` 选出的网卡进哪个面」这一个用途。
+    pub(crate) const fn plane(self) -> FlowPlane {
         match self {
-            Self::Internet => "internet",
-            Self::All => "all",
-        }
-    }
-
-    /// 写进 BPF 的 `scope_mode`：`0` = 全采（过滤器恒真），`1` = 只留涉公网。
-    pub(crate) const fn bpf_mode(self) -> u32 {
-        match self {
-            Self::Internet => 1,
-            Self::All => 0,
+            Self::Internet => FlowPlane::Internet,
+            Self::All => FlowPlane::Full,
         }
     }
 }
@@ -68,20 +71,18 @@ mod tests {
     #[test]
     fn the_default_is_internet_only() {
         assert_eq!(FlowScope::default(), FlowScope::Internet);
-        assert_eq!(FlowScope::default().as_str(), "internet");
+        assert_eq!(FlowScope::default().plane(), FlowPlane::Internet);
     }
 
     #[test]
-    fn bpf_mode_matches_the_program_contract() {
-        // 0 = 不过滤（全采），1 = 只留涉公网。BPF 侧按 `if (mode == 0) return 0;` 分支。
-        assert_eq!(FlowScope::All.bpf_mode(), 0);
-        assert_eq!(FlowScope::Internet.bpf_mode(), 1);
-    }
-
-    #[test]
-    fn the_wire_words_are_stable() {
-        // 这两个词进了 `state/flows/status.json` 与 `diagnose` 输出，改它就是改现场语义。
-        assert_eq!(FlowScope::Internet.as_str(), "internet");
-        assert_eq!(FlowScope::All.as_str(), "all");
+    fn scopes_map_to_planes() {
+        // 两个面互斥：`all` 不是「两个面都写」，否则同一窗口会出两份记录。
+        assert_eq!(FlowScope::Internet.plane(), FlowPlane::Internet);
+        assert_eq!(FlowScope::All.plane(), FlowPlane::Full);
+        // BPF 侧的位掩码与数组下标是两套值，别有地方把两者弄反。
+        assert_eq!(FlowPlane::Internet.bit(), 1);
+        assert_eq!(FlowPlane::Full.bit(), 2);
+        assert_eq!(FlowPlane::Internet.index(), 0);
+        assert_eq!(FlowPlane::Full.index(), 1);
     }
 }

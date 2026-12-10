@@ -935,7 +935,7 @@ fn build_investigation_frame(envelope: &DataFrame, body: &[u8]) -> io::Result<Ve
 }
 
 /// TCP 流记录帧：与事实/快照帧同构，但帧标记为 ` FLOW: `（host flow record），
-/// 正文是 `host_flow/v1` 的一条窗口记录。
+/// 正文是一条窗口记录，版本闸门看采集面：`host_flow/v1`（公网面）或 `nic_flow/v1`（全流量面）。
 ///
 /// 为什么不蹭 `LOGRAW`：`LOGRAW` 的正文是「原文、不转义」，要走各采集面的 WPL + raw_log
 /// 兜底 —— 流记录会变成“日志”，占日志保留期且抽不出五元组；为什么不蹭 `METRICS`：

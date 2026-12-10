@@ -6,15 +6,14 @@
 //! 这样桶边界天然落在整分上，用户态不需要（也不应该）再按「桶差」回推窗口时间。
 
 use crate::telemetry::flows::iface::{
-    IfaceSnapshot, parse_default_routes_v4, parse_default_routes_v6,
+    self, IfaceSnapshot, parse_default_routes_v4, parse_default_routes_v6,
 };
 use crate::telemetry::flows::record::{
     Direction, FLUSH_LAG_WINDOWS, FlowKey, PROTO_ICMP, PROTO_ICMPV6, WindowAgg, is_late, plan_take,
     proto_is_collected,
 };
-use crate::telemetry::flows::scope::FlowScope;
 use crate::telemetry::flows::support::{FlowSupport, Unavailable};
-use crate::telemetry::flows::{FlushBatch, FlushedFlow, WatchedIface};
+use crate::telemetry::flows::{CaptureIface, FlowPlane, FlushBatch, FlushedFlow, WatchedIface};
 use aya::maps::{Array, HashMap, MapData, PerCpuArray};
 use aya::programs::ProgramError;
 use aya::programs::tc::{
@@ -35,10 +34,21 @@ const TCX_MIN_KERNEL: (u32, u32) = (6, 6);
 const PROG_EGRESS: &str = "flow_egress";
 const PROG_INGRESS: &str = "flow_ingress";
 const MAP_NAME: &str = "flow_map";
+const MAP_NAME_FULL: &str = "flow_map_full";
 const MAP_DROPS: &str = "drops";
-const MAP_SCOPE: &str = "scope_mode";
+const MAP_IFACE_CFG: &str = "iface_cfg";
 const MAP_FILTERED: &str = "filtered";
 const MAP_CLOCK: &str = "clock_offset";
+
+/// 每张卡的观测计划（与 `flow.bpf.c` 的 `struct iface_cfg` 逐字节一致）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct RawIfaceCfg {
+    l2_len: u32,
+    planes: u32,
+}
+// SAFETY: `repr(C)`、两个 u32，没有指针也没有未初始化字节。
+unsafe impl aya::Pod for RawIfaceCfg {}
 
 /// BPF map 的键（与 `flow.bpf.c` 的 `struct flow_key` 逐字节一致）。
 #[repr(C, packed)]
@@ -122,14 +132,20 @@ pub(crate) fn probe() -> FlowSupport {
 pub(crate) struct Collector {
     bpf: Ebpf,
     ifaces: Vec<WatchedIface>,
-    /// 上次读到的 drops 累计值（per-cpu 计数器本身不清零，只算增量）。
-    last_drops: u64,
+    /// 这个采集器要读哪些面（位掩码 = 所有采集单元的面之或）。
+    planes: u32,
+    /// 上次读到的 drops 累计值（per-cpu 计数器本身不清零，只算增量），按面分开。
+    last_drops: [u64; 2],
     /// 上次读到的「被范围过滤」累计值（同上，只算增量）。
     last_filtered: u64,
-    /// 已经 flush 到哪个桶（含）。再落进这个桶的包是**迟到**，只能计丢，不能再发一条。
-    flushed_through: u64,
-    /// 迟到包数（补发会破坏「一个键一个窗口一条记录」，所以只记数）。
-    late_dropped: u64,
+    /// 已经 flush 到哪个桶（含），**每个面一份**。再落进这个桶的包是**迟到**，
+    /// 只能计丢，不能再发一条。
+    ///
+    /// 为什么按面分开：两个面各自受批量上限约束。共用一份时，没被截断的面会把
+    /// 水位推到 horizon，另一个面**被推迟的桶**就会被判成迟到而静默丢掉（真机难查）。
+    flushed_through: [u64; 2],
+    /// 迟到包数（补发会破坏「一个键一个窗口一条记录」，所以只记数），按面分开。
+    late_dropped: [u64; 2],
     /// 上次刷新偏移失败的原因（只在**变化**时告警，不每拍刷屏）。
     clock_error: Option<String>,
 }
@@ -283,30 +299,70 @@ fn write_clock_offset(bpf: &mut Ebpf, offset: u64) -> Result<(), String> {
     array.set(0, &offset, 0).map_err(|err| err.to_string())
 }
 
+/// `/sys/class/net/<if>/type`（`ARPHRD_*`）。读不到返回 `None`，由调用方如实报。
+fn netdev_type(ifname: &str) -> Option<u32> {
+    std::fs::read_to_string(format!("/sys/class/net/{ifname}/type"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// 写一张卡的观测计划（链路层形态 + 要出的面）。
+///
+/// 必须在 **attach 之前**写：BPF 侧 `handle()` 读不到配置就直接返回（不采）。
+/// 写不进去不是“降级成默认值”——那样会把 L3 设备当成以太网解析、静默采不到任何流，
+/// 所以这里宁可让整个采集器起不来。
+fn write_iface_cfg(
+    bpf: &mut Ebpf,
+    ifindex: u32,
+    l2_len: u32,
+    planes: u32,
+) -> Result<(), Unavailable> {
+    let map = bpf
+        .map_mut(MAP_IFACE_CFG)
+        .ok_or_else(|| Unavailable::LoadFailed {
+            detail: "iface_cfg map missing from flow.bpf.o".to_string(),
+        })?;
+    let mut hash =
+        HashMap::<_, u32, RawIfaceCfg>::try_from(map).map_err(|err| Unavailable::LoadFailed {
+            detail: err.to_string(),
+        })?;
+    hash.insert(&ifindex, &RawIfaceCfg { l2_len, planes }, 0)
+        .map_err(|err| Unavailable::LoadFailed {
+            detail: err.to_string(),
+        })
+}
+
 impl Collector {
-    /// `scope` 决定 BPF 侧是否只保留「一端是公网」的流量（见 [`FlowScope`]）。
-    /// 必须在**挂之前**写进 map。
-    pub(crate) fn start(ifaces: &[&IfaceSnapshot], scope: FlowScope) -> Result<Self, Unavailable> {
+    /// `captures` 是**按网卡**组织的观测计划；每张卡带自己那几位面。
+    ///
+    /// 必须在**挂之前**写进 `iface_cfg`：BPF 侧读不到配置就不采。
+    pub(crate) fn start(captures: &[CaptureIface]) -> Result<Self, Unavailable> {
         let mut bpf = Ebpf::load(FLOW_BPF).map_err(|err: EbpfError| Unavailable::LoadFailed {
             detail: err.to_string(),
         })?;
 
-        // 采集范围：单条目数组 map。读不到就按“全采”跑（宁可多采，不少采），
-        // 但要留痕 —— 静默变成另一种口径是这类开关最糟糕的失败形状。
-        let scope_written = match bpf.map_mut(MAP_SCOPE) {
-            Some(map) => match Array::<_, u32>::try_from(map) {
-                Ok(mut array) => array
-                    .set(0, &scope.bpf_mode(), 0)
-                    .map_err(|err| err.to_string()),
-                Err(err) => Err(err.to_string()),
-            },
-            None => Err("scope_mode map missing".to_string()),
-        };
-        if let Err(err) = scope_written {
-            log::warn!(
-                "event=HostFlowScopeUnavailable scope={} detail=\"{err}\"（本次按全采运行）",
-                scope.as_str()
-            );
+        // 观测计划：每张卡的链路层形态 + 要出的面。
+        // 判不出链路层就**如实报**，不猜 —— 猜错的后果是静默的错数据（比如在 tun 上
+        // 按以太头解析，一条流都采不到，而且不报错）。
+        let mut planes = 0u32;
+        for capture in captures {
+            let iface = &capture.iface;
+            // 读不到 `type` = 接口在选卡之后不见了（热拔/重命名）：这是**网络事实**变了，
+            // 不是能力不支持 —— 报 `source_not_ready`，下一拍重选卡就能自愈。
+            let netdev_type =
+                netdev_type(&iface.name).ok_or_else(|| Unavailable::NoObservedInterface {
+                    detail: format!("读不到 /sys/class/net/{}/type（接口已消失？）", iface.name),
+                })?;
+            let l2_len = iface::l2_len_for_netdev_type(netdev_type).ok_or_else(|| {
+                Unavailable::UnsupportedLinkType {
+                    ifname: iface.name.clone(),
+                    netdev_type,
+                }
+            })?;
+            write_iface_cfg(&mut bpf, iface.ifindex, l2_len, capture.planes)?;
+            planes |= capture.planes;
         }
 
         // 墙钟对齐：不写这个偏移，桶号就是纯单调计数，记录里的窗口时间会全错 ——
@@ -337,7 +393,7 @@ impl Collector {
                 })?;
         }
 
-        for iface in ifaces {
+        for capture in captures {
             for (name, attach_type) in [
                 (PROG_EGRESS, TcAttachType::Egress),
                 (PROG_INGRESS, TcAttachType::Ingress),
@@ -350,30 +406,32 @@ impl Collector {
                         detail: err.to_string(),
                     })?;
                 // aya 会在需要时创建 clsact；失败按「装不上」归类，**不强行删已有 qdisc**。
-                let cname = std::ffi::CString::new(iface.name.as_str()).map_err(|_| {
+                let cname = std::ffi::CString::new(capture.iface.name.as_str()).map_err(|_| {
                     Unavailable::QdiscConflict {
-                        ifname: iface.name.clone(),
+                        ifname: capture.iface.name.clone(),
                         detail: "interface name contains a NUL byte".to_string(),
                     }
                 })?;
-                attach(program, &iface.name, cname.as_c_str(), attach_type)?;
+                attach(program, &capture.iface.name, cname.as_c_str(), attach_type)?;
             }
         }
 
         Ok(Self {
             bpf,
-            last_drops: 0,
+            planes,
+            last_drops: [0; 2],
             last_filtered: 0,
-            flushed_through: 0,
-            late_dropped: 0,
+            flushed_through: [0; 2],
+            late_dropped: [0; 2],
             clock_error: None,
-            ifaces: ifaces
+            ifaces: captures
                 .iter()
-                .map(|iface| WatchedIface {
-                    name: iface.name.clone(),
-                    ifindex: iface.ifindex,
-                    mac: iface.mac.clone(),
-                    addrs: iface.addrs.clone(),
+                .map(|capture| WatchedIface {
+                    name: capture.iface.name.clone(),
+                    ifindex: capture.iface.ifindex,
+                    mac: capture.iface.mac.clone(),
+                    addrs: capture.iface.addrs.clone(),
+                    planes: capture.planes,
                 })
                 .collect(),
         })
@@ -383,20 +441,27 @@ impl Collector {
         &self.ifaces
     }
 
-    /// 读「表满/更新失败」计数并返回**增量**（per-cpu 计数器只增不清，避免重置语义）。
-    fn take_drops(&mut self) -> u64 {
+    /// 当前在采哪些面（位掩码）。
+    pub(crate) fn planes(&self) -> u32 {
+        self.planes
+    }
+
+    /// 读某个面「表满/更新失败」计数的**增量**（per-cpu 计数器只增不清）。
+    fn take_drops(&mut self, plane: FlowPlane) -> u64 {
+        let idx = plane.index();
         let Some(map) = self.bpf.map_mut(MAP_DROPS) else {
             return 0;
         };
         let Ok(counter) = PerCpuArray::<_, u64>::try_from(map) else {
             return 0;
         };
-        let total: u64 = match counter.get(&0, 0) {
+        let total: u64 = match counter.get(&idx, 0) {
             Ok(values) => values.iter().copied().sum(),
             Err(_) => return 0,
         };
-        let delta = total.saturating_sub(self.last_drops);
-        self.last_drops = total;
+        let slot = &mut self.last_drops[idx as usize];
+        let delta = total.saturating_sub(*slot);
+        *slot = total;
         delta
     }
 
@@ -417,8 +482,8 @@ impl Collector {
         delta
     }
 
-    /// 迟到包数（上一次 flush 之后落进已 flush 窗口的包）。自观测用。
-    pub(crate) fn take_late_dropped(&mut self) -> u64 {
+    /// 迟到包数（上一次 flush 之后落进已 flush 窗口的包），按面分开。自观测用。
+    pub(crate) fn take_late_dropped(&mut self) -> [u64; 2] {
         std::mem::take(&mut self.late_dropped)
     }
 
@@ -431,7 +496,7 @@ impl Collector {
     /// [`plan_take`] 的两条性质。
     pub(crate) fn flush(&mut self, now_bucket: u64, max: usize) -> FlushBatch {
         let horizon = now_bucket.saturating_sub(FLUSH_LAG_WINDOWS);
-        self.take_buckets(|window| window <= horizon, horizon, max)
+        self.take_buckets(&|window| window <= horizon, horizon, max)
     }
 
     /// 把**所有**桶都取出来（含还没 settle 的当前窗口），**不限量**。
@@ -440,7 +505,7 @@ impl Collector {
     /// 丢掉它等于让这一分钟凭空少一段。分批只会把数据留给一个马上要被 drop 的采集器，
     /// 所以这里宁可一次取完（停采是一次性事件，不是每 3s 的稳态开销）。
     pub(crate) fn flush_all(&mut self, now_bucket: u64) -> FlushBatch {
-        self.take_buckets(|_| true, now_bucket, 0)
+        self.take_buckets(&|_| true, now_bucket, 0)
     }
 
     /// 刷新 BPF 侧的「墙钟 − 单调」偏移（每拍一次）。
@@ -471,80 +536,96 @@ impl Collector {
         }
     }
 
-    fn take_buckets(&mut self, want: impl Fn(u64) -> bool, horizon: u64, max: usize) -> FlushBatch {
-        let drops = self.take_drops();
-        let Some(map) = self.bpf.map_mut(MAP_NAME) else {
+    /// 扫**每个在采的面**的聚合表。
+    ///
+    /// 分面只影响“读写哪张表”与水位的推进：窗口号是同一个坐标系，所以时间语义不变；
+    /// `late_dropped` 仍是一个汇总量（两个面加起来）。
+    fn take_buckets(&mut self, want: &dyn Fn(u64) -> bool, horizon: u64, max: usize) -> FlushBatch {
+        let mut batch = FlushBatch::default();
+        for plane in FlowPlane::ALL {
+            if self.planes & plane.bit() == 0 {
+                continue;
+            }
+            let drops = self.take_drops(plane);
+            batch.dropped = batch.dropped.saturating_add(drops);
+            batch.dropped_by_plane[plane.index() as usize] = drops;
+            let map_name = match plane {
+                FlowPlane::Internet => MAP_NAME,
+                FlowPlane::Full => MAP_NAME_FULL,
+            };
             // 表不见了也要把刚读到的 drops 交出去：否则这段丢包会静默消失。
-            return FlushBatch {
-                dropped: drops,
-                ..Default::default()
+            let Some(map) = self.bpf.map_mut(map_name) else {
+                continue;
             };
-        };
-        let Ok(mut hash) = HashMap::<&mut MapData, RawFlowKey, RawFlowVal>::try_from(map) else {
-            return FlushBatch {
-                dropped: drops,
-                ..Default::default()
+            let Ok(mut hash) = HashMap::<&mut MapData, RawFlowKey, RawFlowVal>::try_from(map)
+            else {
+                continue;
             };
-        };
 
-        // 先收集候选（迭代中删除会破坏遍历），再逐条取走。
-        let mut candidates: Vec<RawFlowKey> = Vec::new();
-        for entry in hash.iter() {
-            let Ok((key, _)) = entry else { continue };
-            if want(key.window_id) {
-                candidates.push(key);
+            // 先收集候选（迭代中删除会破坏遍历），再逐条取走。
+            let mut candidates: Vec<RawFlowKey> = Vec::new();
+            for entry in hash.iter() {
+                let Ok((key, _)) = entry else { continue };
+                if want(key.window_id) {
+                    candidates.push(key);
+                }
             }
-        }
-        // 最老的先走（批量上限下这是公平性要求，见 `plan_take`）。
-        candidates.sort_unstable_by_key(|key| key.window_id);
-        let windows: Vec<u64> = candidates.iter().map(|key| key.window_id).collect();
-        let plan = plan_take(&windows, horizon, max);
-        candidates.truncate(plan.taken);
+            // 最老的先走（批量上限下这是公平性要求，见 `plan_take`）。
+            candidates.sort_unstable_by_key(|key| key.window_id);
+            let windows: Vec<u64> = candidates.iter().map(|key| key.window_id).collect();
+            let plan = plan_take(&windows, horizon, max);
+            candidates.truncate(plan.taken);
 
-        let mut flushed = Vec::with_capacity(candidates.len());
-        for key in candidates {
-            let Ok(value) = hash.get(&key, 0) else {
-                continue;
-            };
-            let _ = hash.remove(&key);
-            // 迟到：这个桶在上一轮已经 flush 过，再发一条就是同一幂等键的第二条记录。
-            if is_late(key.window_id, self.flushed_through) {
-                self.late_dropped = self.late_dropped.saturating_add(1);
-                continue;
+            let mut flushed = Vec::with_capacity(candidates.len());
+            for key in candidates {
+                let Ok(value) = hash.get(&key, 0) else {
+                    continue;
+                };
+                let _ = hash.remove(&key);
+                // 迟到：这个桶在上一轮已经 flush 过，再发一条就是同一幂等键的第二条记录。
+                // 判据用**本面**的水位：另一个面推到哪不影响这一面还没交出去的桶。
+                if is_late(key.window_id, self.flushed_through[plane.index() as usize]) {
+                    self.late_dropped[plane.index() as usize] =
+                        self.late_dropped[plane.index() as usize].saturating_add(1);
+                    continue;
+                }
+                let agg = WindowAgg {
+                    packets: value.packets,
+                    bytes: value.bytes,
+                    wire_bytes: (value.flags & FLAG_WIRE_BYTES_MISSING == 0)
+                        .then_some(value.wire_bytes),
+                    skb_count: value.skb_count,
+                    gso_skb_count: value.gso_skb_count,
+                    dropped: value.dropped,
+                    // 近似：BPF 侧只知道「自上次读取以来有没有失败过」，没有按窗口分桶。
+                    // 这里用的是**本面**的 drops —— 全流量面表满不该让公网面的记录挂 truncated。
+                    truncated: drops > 0,
+                };
+                if agg.is_empty() {
+                    continue;
+                }
+                let Some(decoded) = decode_key(&key) else {
+                    continue;
+                };
+                flushed.push(FlushedFlow {
+                    ifindex: key.ifindex,
+                    key: decoded,
+                    window_bucket: key.window_id,
+                    agg,
+                    plane,
+                });
             }
-            let agg = WindowAgg {
-                packets: value.packets,
-                bytes: value.bytes,
-                wire_bytes: (value.flags & FLAG_WIRE_BYTES_MISSING == 0)
-                    .then_some(value.wire_bytes),
-                skb_count: value.skb_count,
-                gso_skb_count: value.gso_skb_count,
-                dropped: value.dropped,
-                // 近似：BPF 侧只知道「自上次读取以来有没有失败过」，没有按窗口分桶。
-                // 宁可多报一轮（truncated=true），也不要在丢过数据时静默报完整。
-                truncated: drops > 0,
-            };
-            if agg.is_empty() {
-                continue;
-            }
-            let Some(decoded) = decode_key(&key) else {
-                continue;
-            };
-            flushed.push(FlushedFlow {
-                ifindex: key.ifindex,
-                key: decoded,
-                window_bucket: key.window_id,
-                agg,
-            });
+            batch.flows.extend(flushed);
+            batch.deferred |= plan.deferred;
+            batch.deferred_by_plane[plane.index() as usize] |= plan.deferred;
+            // 水位只推进到**本面真正取走的那一窗**（推迟的桶不能被判成迟到）。
+            let slot = &mut self.flushed_through[plane.index() as usize];
+            *slot = (*slot).max(plan.advance_to);
         }
-        self.flushed_through = self.flushed_through.max(plan.advance_to);
-        FlushBatch {
-            flows: flushed,
-            deferred: plan.deferred,
-            dropped: drops,
-        }
+        batch
     }
     /// drops 的**累计**值（只给真机测试用；`take_drops` 会推进增量基线，这里不动）。
+    /// 两个面的计数相加。
     #[cfg(test)]
     pub(crate) fn drops_total(&mut self) -> u64 {
         let Some(map) = self.bpf.map_mut(MAP_DROPS) else {
@@ -553,42 +634,55 @@ impl Collector {
         let Ok(counter) = PerCpuArray::<_, u64>::try_from(map) else {
             return 0;
         };
-        match counter.get(&0, 0) {
-            Ok(values) => values.iter().copied().sum(),
-            Err(_) => 0,
+        let mut total = 0u64;
+        for plane in FlowPlane::ALL {
+            if let Ok(values) = counter.get(&plane.index(), 0) {
+                total = total.saturating_add(values.iter().copied().sum::<u64>());
+            }
         }
+        total
     }
 
-    /// 不按窗口过滤地把表里的条目全取出来（只给真机冒烟测试用）。
+    /// 不按窗口过滤地把**在采的每个面**的表里条目全取出来（只给真机冒烟测试用）。
     #[cfg(test)]
     pub(crate) fn snapshot_all(&mut self) -> Vec<FlushedFlow> {
-        let Some(map) = self.bpf.map_mut(MAP_NAME) else {
-            return Vec::new();
-        };
-        let Ok(hash) = HashMap::<&mut MapData, RawFlowKey, RawFlowVal>::try_from(map) else {
-            return Vec::new();
-        };
         let mut out = Vec::new();
-        for entry in hash.iter() {
-            let Ok((key, value)) = entry else { continue };
-            let Some(decoded) = decode_key(&key) else {
+        for plane in FlowPlane::ALL {
+            if self.planes & plane.bit() == 0 {
+                continue;
+            }
+            let map_name = match plane {
+                FlowPlane::Internet => MAP_NAME,
+                FlowPlane::Full => MAP_NAME_FULL,
+            };
+            let Some(map) = self.bpf.map_mut(map_name) else {
                 continue;
             };
-            out.push(FlushedFlow {
-                ifindex: key.ifindex,
-                key: decoded,
-                window_bucket: key.window_id,
-                agg: WindowAgg {
-                    packets: value.packets,
-                    bytes: value.bytes,
-                    wire_bytes: (value.flags & FLAG_WIRE_BYTES_MISSING == 0)
-                        .then_some(value.wire_bytes),
-                    skb_count: value.skb_count,
-                    gso_skb_count: value.gso_skb_count,
-                    dropped: value.dropped,
-                    truncated: false,
-                },
-            });
+            let Ok(hash) = HashMap::<&mut MapData, RawFlowKey, RawFlowVal>::try_from(map) else {
+                continue;
+            };
+            for entry in hash.iter() {
+                let Ok((key, value)) = entry else { continue };
+                let Some(decoded) = decode_key(&key) else {
+                    continue;
+                };
+                out.push(FlushedFlow {
+                    ifindex: key.ifindex,
+                    key: decoded,
+                    window_bucket: key.window_id,
+                    plane,
+                    agg: WindowAgg {
+                        packets: value.packets,
+                        bytes: value.bytes,
+                        wire_bytes: (value.flags & FLAG_WIRE_BYTES_MISSING == 0)
+                            .then_some(value.wire_bytes),
+                        skb_count: value.skb_count,
+                        gso_skb_count: value.gso_skb_count,
+                        dropped: value.dropped,
+                        truncated: false,
+                    },
+                });
+            }
         }
         out
     }
@@ -873,6 +967,18 @@ mod tests {
     use crate::telemetry::flows::record::{WINDOW_SECONDS, window_of_bucket};
     use std::mem::{offset_of, size_of};
 
+    /// 真机用例的便捷入口：一组网卡 + 一个面 → 采集单元。
+    fn start_for_test(refs: &[&IfaceSnapshot], plane: FlowPlane) -> Result<Collector, Unavailable> {
+        let captures: Vec<CaptureIface> = refs
+            .iter()
+            .map(|iface| CaptureIface {
+                iface: (*iface).clone(),
+                planes: plane.bit(),
+            })
+            .collect();
+        Collector::start(&captures)
+    }
+
     /// C 与 Rust 两边的结构必须逐字节一致：改了任一边而没改另一边，map 会解析出垃圾。
     #[test]
     fn raw_struct_layout_matches_the_bpf_object() {
@@ -990,7 +1096,7 @@ mod tests {
         let refs: Vec<&IfaceSnapshot> = ifaces.iter().collect();
         // 这个用例验的是「聚合口径」，用的是发往默认网关（私网）的流量 —— 必须显式
         // `All`，否则默认的 `internet` 范围会把它的包全过滤掉（那才是正确行为）。
-        let mut collector = Collector::start(&refs, FlowScope::All).expect("attach tc");
+        let mut collector = start_for_test(&refs, FlowPlane::Full).expect("attach tc");
 
         // 诊断：attach **成功但看不到包**时，光靠断言分不清是「没挂上」还是「挂错位置」。
         // 把选了哪张网卡、attach 后这张网卡上的 tc 实际状态打进 stderr ——
@@ -1272,7 +1378,7 @@ mod tests {
         let ifaces = [iface.clone()];
         let refs: Vec<&IfaceSnapshot> = ifaces.iter().collect();
         // 发往默认网关是内网流量：必须显式 `All`，否则默认的 `internet` 范围会把它过滤掉。
-        let mut collector = Collector::start(&refs, FlowScope::All).expect("attach tc");
+        let mut collector = start_for_test(&refs, FlowPlane::Full).expect("attach tc");
 
         // 目的地址用 TEST-NET-1（RFC 5737）：不会打到真实主机，但会走默认路由、
         // 必定从被观测网卡发出去 —— 用例只需要“包真的经过 tc egress hook”。
@@ -1340,7 +1446,7 @@ mod tests {
         let gateway = default_gateway_v4().expect("默认网关");
         let ifaces = [iface.clone()];
         let refs: Vec<&IfaceSnapshot> = ifaces.iter().collect();
-        let mut collector = Collector::start(&refs, FlowScope::Internet).expect("attach tc");
+        let mut collector = start_for_test(&refs, FlowPlane::Internet).expect("attach tc");
         let local_v4 = iface
             .addrs
             .iter()
@@ -1421,5 +1527,393 @@ mod tests {
         );
         let filtered = collector.take_filtered();
         assert!(filtered >= 3, "被过滤的包要计数（got {filtered}）");
+    }
+
+    /// L2 路径（以太网）必须剥 14 字节：用一对 **veth** 做，不依赖真实网卡与外网。
+    ///
+    /// 为什么不用 eth0：真机用例需要“真流量”，而 CI/开发机的 eth0 可能因为
+    /// 虚拟化/多队列而根本不经过注入点（未改动的 HEAD 也一样采不到）—— 那是环境的
+    /// 不确定，不是采集器的对错。veth 两端都在本机，链路层是标准以太网，可控。
+    #[test]
+    #[ignore = "需要 root + ip 命令（在 Linux 真机上跑）"]
+    fn veth_frames_are_parsed_with_an_ethernet_header() {
+        let _exclusive = crate::telemetry::flows::REAL_NIC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(_guard) = setup_veth() else {
+            eprintln!("skip: 建不了 / 配不上 veth（需要 CAP_NET_ADMIN）");
+            return;
+        };
+        let Some(iface) = veth_host_iface() else {
+            eprintln!("skip: 读不到 {} 的 ifindex", VETH_HOST);
+            return;
+        };
+        let ifindex = iface.ifindex;
+        assert_eq!(netdev_type(VETH_HOST), Some(1), "应该 ARPHRD_ETHER");
+        let refs = vec![&iface];
+        let mut collector = start_for_test(&refs, FlowPlane::Full).expect("attach tc on veth");
+
+        let payload_len = 16usize;
+        // 不能开 socket 发：两端在**同一个 netns** 里，`192.168.99.2` 被当成本机地址，
+        // 内核走 loopback 直接投递，根本不在 wistvh0 上出现。改用 AF_PACKET 注入
+        // 以太帧（与 eth0 那几条真机用例同一个做法），目的地址特意用不可达的公网段。
+        let src_mac = veth_src_mac();
+        let peer_ip: Ipv4Addr = "198.51.100.7".parse().expect("peer ip");
+        let src_ip = Ipv4Addr::new(192, 168, 99, 1);
+        for _ in 0..3 {
+            let frame = build_tagged_udp4(src_mac, &[], src_ip, peer_ip, 40000, 9999, payload_len);
+            send_raw(ifindex, &frame).expect("send across veth");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let flows = collector.snapshot_all();
+        let flow = flows
+            .iter()
+            .find(|flow| {
+                flow.ifindex == ifindex
+                    && flow.key.protocol == 17
+                    && flow.key.direction == Direction::Out
+                    && flow.key.dst_port == 9999
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "没数到 veth 的出向 UDP；已看到 {:?}",
+                    flows
+                        .iter()
+                        .map(|f| (f.key.direction, f.key.protocol, f.key.dst_port, f.agg.bytes))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(
+            flow.agg.bytes,
+            3 * (20 + 8 + payload_len) as u64,
+            "以太网卡上的 L3 字节必须排除 14 字节以太头"
+        );
+        assert_eq!(flow.agg.packets, 3, "三个包");
+    }
+
+    /// veth 的兜底清理：测试提前 return / panic 都不会把设备留在机器上。
+    struct VethGuard;
+
+    impl Drop for VethGuard {
+        fn drop(&mut self) {
+            let _ = ip(&["link", "del", VETH_HOST]);
+        }
+    }
+
+    const VETH_HOST: &str = "wistvh0";
+    const VETH_PEER: &str = "wistvh1";
+
+    /// 建一对已配好地址的 veth。失败返回 `None`（调用方打 `skip:` 返回）。
+    fn setup_veth() -> Option<VethGuard> {
+        // 上一次失败残留：先清掉（删一端会连带删对端）。
+        let _ = ip(&["link", "del", VETH_HOST]);
+        if !ip(&[
+            "link", "add", VETH_HOST, "type", "veth", "peer", "name", VETH_PEER,
+        ]) {
+            return None;
+        }
+        // 先建 guard 再配地址：配置失败也不会留下设备。
+        let guard = VethGuard;
+        for (dev, addr) in [
+            (VETH_HOST, "192.168.99.1/24"),
+            (VETH_PEER, "192.168.99.2/24"),
+        ] {
+            if !ip(&["addr", "add", addr, "dev", dev]) || !ip(&["link", "set", dev, "up"]) {
+                return None;
+            }
+        }
+        Some(guard)
+    }
+
+    fn veth_host_iface() -> Option<IfaceSnapshot> {
+        Some(IfaceSnapshot {
+            name: VETH_HOST.to_string(),
+            ifindex: ifindex_of(VETH_HOST)?,
+            mac: read_mac(VETH_HOST),
+            addrs: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 99, 1))],
+            is_default_egress: false,
+        })
+    }
+
+    fn veth_src_mac() -> [u8; 6] {
+        let text = read_mac(VETH_HOST).expect("veth 有 MAC");
+        let mut mac = [0u8; 6];
+        for (slot, part) in mac.iter_mut().zip(text.split(':')) {
+            *slot = u8::from_str_radix(part, 16).expect("mac octet");
+        }
+        mac
+    }
+
+    /// **一张卡同时出两个面**：采集共享，两份记录的计数必须逐字相同。
+    ///
+    /// 这是「重叠授权」的核心验收：平台既让 `auto` 选中了这张卡、又用 `iface:` 指定了它 ——
+    /// 一个采集单元、两个面（`internet` + `full`），每个包只解析一次。
+    #[test]
+    #[ignore = "需要 root + ip 命令（在 Linux 真机上跑）"]
+    fn one_nic_produces_two_planes_with_identical_counters() {
+        let _exclusive = crate::telemetry::flows::REAL_NIC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(_guard) = setup_veth() else {
+            eprintln!("skip: 建不了 / 配不上 veth（需要 CAP_NET_ADMIN）");
+            return;
+        };
+        let Some(iface) = veth_host_iface() else {
+            eprintln!("skip: 读不到 {} 的 ifindex", VETH_HOST);
+            return;
+        };
+        let captures = vec![CaptureIface {
+            iface: iface.clone(),
+            planes: FlowPlane::Internet.bit() | FlowPlane::Full.bit(),
+        }];
+        let mut collector = Collector::start(&captures).expect("attach tc on veth");
+
+        // 目的地址用 TEST-NET-3（公网）：这样公网面也会留下来，两个面才能对账。
+        let public: Ipv4Addr = "203.0.113.9".parse().expect("test-net");
+        let payload_len = 16usize;
+        let port = 8080u16;
+        for _ in 0..3 {
+            let frame = build_tagged_udp4(
+                veth_src_mac(),
+                &[],
+                Ipv4Addr::new(192, 168, 99, 1),
+                public,
+                40002,
+                port,
+                payload_len,
+            );
+            send_raw(iface.ifindex, &frame).expect("send across veth");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let flows = collector.snapshot_all();
+        let find = |plane: FlowPlane| {
+            flows
+                .iter()
+                .find(|flow| {
+                    flow.plane == plane
+                        && flow.key.direction == Direction::Out
+                        && flow.key.dst_port == port
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{plane:?} 面没数到这条流；已看到 {:?}",
+                        flows
+                            .iter()
+                            .map(|f| (f.plane, f.key.direction, f.key.dst_port, f.agg.bytes))
+                            .collect::<Vec<_>>()
+                    )
+                })
+        };
+        let internet = find(FlowPlane::Internet);
+        let full = find(FlowPlane::Full);
+        let expected = 3 * (20 + 8 + payload_len) as u64;
+        assert_eq!(internet.agg.bytes, expected, "公网面：3 个包、排除以太头");
+        assert_eq!(
+            full.agg.bytes, internet.agg.bytes,
+            "两个面的计数必须逐字相同"
+        );
+        assert_eq!(full.agg.packets, internet.agg.packets);
+        assert_eq!(full.agg.skb_count, internet.agg.skb_count);
+        assert_eq!(full.agg.gso_skb_count, internet.agg.gso_skb_count);
+    }
+
+    // ── L3 设备（tun）：没有以太头 ──
+
+    /// 自己开一个 tun 设备：只有持有 fd 才能往里**注入**包，`ip tuntap add` 做不到。
+    struct TunDevice {
+        fd: libc::c_int,
+        name: String,
+    }
+
+    impl TunDevice {
+        fn create(name: &str) -> Option<Self> {
+            const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+            #[repr(C)]
+            struct IfReqFlags {
+                name: [libc::c_char; libc::IFNAMSIZ],
+                flags: libc::c_short,
+                _pad: [u8; 22],
+            }
+            let path = std::ffi::CString::new("/dev/net/tun").ok()?;
+            let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR) };
+            if fd < 0 {
+                return None;
+            }
+            let mut req = IfReqFlags {
+                name: [0; libc::IFNAMSIZ],
+                flags: (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short,
+                _pad: [0; 22],
+            };
+            for (slot, byte) in req.name.iter_mut().zip(name.bytes()) {
+                *slot = byte as libc::c_char;
+            }
+            if unsafe { libc::ioctl(fd, TUNSETIFF, &mut req) } < 0 {
+                unsafe { libc::close(fd) };
+                return None;
+            }
+            Some(Self {
+                fd,
+                name: name.to_string(),
+            })
+        }
+
+        fn write_packet(&self, packet: &[u8]) -> std::io::Result<()> {
+            let written = unsafe {
+                libc::write(
+                    self.fd,
+                    packet.as_ptr() as *const libc::c_void,
+                    packet.len(),
+                )
+            };
+            if written < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for TunDevice {
+        fn drop(&mut self) {
+            // 关闭 fd 就是删设备：不留任何东西给下一轮/下一台。
+            unsafe { libc::close(self.fd) };
+        }
+    }
+
+    /// 一个只含 L3 头的 UDP 包（**没有以太头**）。
+    #[cfg(test)]
+    fn build_l3_udp4(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        payload_len: usize,
+    ) -> Vec<u8> {
+        let mut packet = Vec::with_capacity(28 + payload_len);
+        let total_len = (20 + 8 + payload_len) as u16;
+        packet.push(0x45);
+        packet.push(0);
+        packet.extend_from_slice(&total_len.to_be_bytes());
+        packet.extend_from_slice(&0u16.to_be_bytes()); // id
+        packet.extend_from_slice(&0x4000u16.to_be_bytes()); // DF
+        packet.push(64); // ttl
+        packet.push(17); // udp
+        packet.extend_from_slice(&0u16.to_be_bytes()); // checksum（tc 不校验）
+        packet.extend_from_slice(&src.octets());
+        packet.extend_from_slice(&dst.octets());
+        packet.extend_from_slice(&src_port.to_be_bytes());
+        packet.extend_from_slice(&dst_port.to_be_bytes());
+        packet.extend_from_slice(&((8 + payload_len) as u16).to_be_bytes());
+        packet.extend_from_slice(&0u16.to_be_bytes()); // checksum=0（IPv4 允许）
+        packet.extend(std::iter::repeat_n(b'q', payload_len));
+        packet
+    }
+
+    fn ifindex_of(name: &str) -> Option<u32> {
+        let cname = std::ffi::CString::new(name).ok()?;
+        let index = unsafe { libc::if_nametoindex(cname.as_ptr()) };
+        (index > 0).then_some(index)
+    }
+
+    fn ip(args: &[&str]) -> bool {
+        std::process::Command::new("ip")
+            .args(args)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    /// L3 设备（tun）上必须**不按以太头解析**：这一条走的就是 `wt0` 那条路。
+    ///
+    /// 判据全在「没有以太头」本身：
+    /// 1) `bytes` 必须等于 IP 总长（旧实现会多减 14）；
+    /// 2) 包能采到（旧实现拿 `buf[12..13]` 当 ethertype，一条都采不到，而且不报错）；
+    /// 3) 能 attach = BPF 程序过了 verifier（含新的动态 `l2_len` 分支）。
+    #[test]
+    #[ignore = "需要 root + /dev/net/tun（在 Linux 真机上跑）"]
+    fn l3_tun_frames_are_parsed_without_an_ethernet_header() {
+        let _exclusive = crate::telemetry::flows::REAL_NIC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(tun) = TunDevice::create("wistun0") else {
+            eprintln!("skip: 拿不到 /dev/net/tun（或没有 CAP_NET_ADMIN）");
+            return;
+        };
+        let name = tun.name.clone();
+        // 地址只是为了有本地事实可读；本用例只验**入站**（写进 tun = 从网卡进来）。
+        if !ip(&["addr", "add", "100.92.7.4/24", "dev", name.as_str()]) {
+            eprintln!("skip: 给 {name} 配地址失败（可能已存在）");
+            return;
+        }
+        if !ip(&["link", "set", name.as_str(), "up"]) {
+            eprintln!("skip: {name} 起不来");
+            return;
+        }
+        let Some(ifindex) = ifindex_of(&name) else {
+            eprintln!("skip: 读不到 {name} 的 ifindex");
+            return;
+        };
+        let iface = IfaceSnapshot {
+            name: name.clone(),
+            ifindex,
+            mac: read_mac(&name),
+            addrs: vec![IpAddr::V4(Ipv4Addr::new(100, 92, 7, 4))],
+            is_default_egress: false,
+        };
+        assert_eq!(
+            netdev_type(&name),
+            Some(65534),
+            "{name} 应该是 ARPHRD_NONE（tun）"
+        );
+        let refs = vec![&iface];
+        // `All` = 全流量面：本用例验的就是“不过滤 + L3 解析”。
+        let mut collector = start_for_test(&refs, FlowPlane::Full).expect("attach tc on tun");
+
+        let payload_len = 16usize;
+        let packet = build_l3_udp4(
+            Ipv4Addr::new(100, 92, 7, 9),
+            Ipv4Addr::new(100, 92, 7, 4),
+            50123,
+            51820,
+            payload_len,
+        );
+        tun.write_packet(&packet).expect("write into tun");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let flows = collector.snapshot_all();
+        let dump = || {
+            flows
+                .iter()
+                .map(|f| {
+                    (
+                        f.key.direction,
+                        f.key.protocol,
+                        f.key.src,
+                        f.key.dst,
+                        f.key.dst_port,
+                        f.agg.bytes,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let flow = flows
+            .iter()
+            .find(|flow| {
+                flow.ifindex == ifindex
+                    && flow.key.protocol == 17
+                    && flow.key.direction == Direction::In
+                    && flow.key.dst_port == 51820
+            })
+            .unwrap_or_else(|| panic!("没数到 tun 的入向 UDP；已看到 {:?}", dump()));
+        assert_eq!(
+            flow.agg.bytes,
+            (20 + 8 + payload_len) as u64,
+            "L3 字节必须等于 IP 总长（按以太头减 14 就会少 14）"
+        );
+        assert_eq!(flow.agg.packets, 1, "一个包");
+        assert_eq!(flow.key.src, IpAddr::V4(Ipv4Addr::new(100, 92, 7, 9)));
     }
 }

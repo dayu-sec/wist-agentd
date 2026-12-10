@@ -13,10 +13,11 @@
 
 use std::net::IpAddr;
 
+use super::FlowPlane;
 pub(crate) use wist_contracts::host_flow::HostFlowRecord;
 use wist_contracts::host_flow::{
     CAPTURE_TC_EGRESS, CAPTURE_TC_INGRESS, COVERAGE_HOST_PARTIAL, DIRECTION_IN, DIRECTION_OUT,
-    RECORD_SCHEMA_V1, SOURCE_HOST_EBPF, WINDOW_SECONDS_DEFAULT, WIRE_BYTES_SOURCE_UNAVAILABLE,
+    SOURCE_HOST_EBPF, WINDOW_SECONDS_DEFAULT, WIRE_BYTES_SOURCE_UNAVAILABLE,
     WIRE_BYTES_SOURCE_WIRE_LEN,
 };
 
@@ -242,6 +243,8 @@ pub(crate) struct FlowKey {
 /// 由键 + 累计量 + 上下文构造一条记录（**唯一构造点**）。
 ///
 /// `window` 是窗口起点；`partial` 只在窗口被提前截断时给。
+/// `plane` 决定 `record_schema`：两个采集面的**字段集相同**，版本闸门不同 ——
+/// 下游只能按这个字段分流（不看 `ifname`，也不看信封）。
 ///
 /// 为什么是自由函数而不是 `impl HostFlowRecord`：类型定义在 `wist-contracts`，
 /// 跨 crate 不能写 inherent impl（E0116）。
@@ -253,6 +256,7 @@ pub(crate) fn record_from_window(
     window_seconds: u32,
     agg: &WindowAgg,
     partial: Option<PartialReason>,
+    plane: FlowPlane,
 ) -> HostFlowRecord {
     let (srcport, dstport) = if proto_has_ports(key.protocol) && !key.port_unavailable {
         (key.src_port.to_string(), key.dst_port.to_string())
@@ -264,7 +268,7 @@ pub(crate) fn record_from_window(
         _ => (None, None),
     };
     HostFlowRecord {
-        record_schema: RECORD_SCHEMA_V1.to_string(),
+        record_schema: plane.schema().to_string(),
         source: SOURCE_HOST_EBPF.to_string(),
         coverage: COVERAGE_HOST_PARTIAL.to_string(),
         capture: key.direction.capture().to_string(),
@@ -309,6 +313,7 @@ pub(crate) fn record_from_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wist_contracts::host_flow::RECORD_SCHEMA_V1;
     use wist_contracts::telemetry_record::DataFrame;
 
     fn ctx() -> WindowCtx {
@@ -451,6 +456,27 @@ mod tests {
         assert!(is_flushable(1_789_469_700, now));
     }
 
+    /// 水位必须**按面分开**：一个面没被截断时把水位推到 horizon，另一个面
+    /// 被批量上限推迟的桶就会被判成迟到 —— 那是静默的数据丢失，不是分拍。
+    ///
+    /// 这条用例锁的是“两个面各自推进自己的水位”这个用法（实际的推进在
+    /// `linux.rs::Collector::take_buckets`，那里只有 Linux 才能跑）。
+    #[test]
+    fn each_plane_advances_its_own_watermark() {
+        let windows = [10u64, 20, 30];
+        // A 面没到上限：它会推进到 horizon。
+        let a = plan_take(&windows, 40, MAX_FLOWS_PER_FLUSH);
+        // B 面只剩 1 条预算：推迟到下一拍，水位只到 10。
+        let b = plan_take(&windows, 40, 1);
+        assert!(!a.deferred && a.advance_to == 40);
+        assert!(b.deferred && b.advance_to == 10);
+
+        // 若共用 A 的水位，B 还没交出去的 20/30 会被当成迟到丢掉。
+        assert!(is_late(20, a.advance_to), "共用水位时 20 会误判迟到");
+        assert!(!is_late(20, b.advance_to), "按 B 自己的水位，20 还没交出去");
+        assert!(!is_late(30, b.advance_to));
+    }
+
     #[test]
     fn take_plan_keeps_old_windows_first_and_never_skips_advanced_windows() {
         // 没到上限：全取，水位推到 horizon（空老窗口里的迟到包才算真迟到）。
@@ -493,8 +519,45 @@ mod tests {
     }
 
     #[test]
+    fn each_plane_stamps_its_own_record_schema() {
+        // 字段集相同、闸门不同：下游只靠 `record_schema` 分流。
+        let internet = record_from_window(
+            &ctx(),
+            &tcp_key(),
+            1_789_469_760,
+            60,
+            &agg(),
+            None,
+            FlowPlane::Internet,
+        );
+        let full = record_from_window(
+            &ctx(),
+            &tcp_key(),
+            1_789_469_760,
+            60,
+            &agg(),
+            None,
+            FlowPlane::Full,
+        );
+        assert_eq!(internet.record_schema, "wist.host_flow/v1");
+        assert_eq!(full.record_schema, "wist.nic_flow/v1");
+        // 除了闸门，其它字段必须逐字相同（同一份观测不应因为面不同而变）。
+        let mut same = full.clone();
+        same.record_schema = internet.record_schema.clone();
+        assert_eq!(same, internet);
+    }
+
+    #[test]
     fn tcp_record_carries_no_icmp_and_no_wire_bytes_when_unavailable() {
-        let record = record_from_window(&ctx(), &tcp_key(), 1_789_469_760, 60, &agg(), None);
+        let record = record_from_window(
+            &ctx(),
+            &tcp_key(),
+            1_789_469_760,
+            60,
+            &agg(),
+            None,
+            FlowPlane::Internet,
+        );
         let text = serde_json::to_string(&record).expect("serialize");
         assert!(text.contains("\"protocol\":\"6\""));
         assert!(text.contains("\"direction\":\"out\""));
@@ -525,7 +588,15 @@ mod tests {
             icmp_code: Some(0),
             port_unavailable: false,
         };
-        let record = record_from_window(&ctx(), &key, 1_789_469_760, 60, &agg(), None);
+        let record = record_from_window(
+            &ctx(),
+            &key,
+            1_789_469_760,
+            60,
+            &agg(),
+            None,
+            FlowPlane::Internet,
+        );
         assert_eq!(record.srcport, "0");
         assert_eq!(record.dstport, "0");
         assert_eq!(record.icmp_type.as_deref(), Some("8"));
@@ -538,7 +609,15 @@ mod tests {
     fn fragmented_packets_mark_ports_unavailable() {
         let mut key = tcp_key();
         key.port_unavailable = true;
-        let record = record_from_window(&ctx(), &key, 1_789_469_760, 60, &agg(), None);
+        let record = record_from_window(
+            &ctx(),
+            &key,
+            1_789_469_760,
+            60,
+            &agg(),
+            None,
+            FlowPlane::Internet,
+        );
         assert_eq!(record.srcport, "0");
         assert_eq!(record.dstport, "0");
         assert_eq!(record.port_unavailable, Some(true));
@@ -553,6 +632,7 @@ mod tests {
             30,
             &agg(),
             Some(PartialReason::Paused),
+            FlowPlane::Internet,
         );
         assert_eq!(record.partial, Some(true));
         assert_eq!(record.partial_reason.as_deref(), Some("paused"));
@@ -563,7 +643,15 @@ mod tests {
     /// 云侧字段一个都不许出现：它们由平台富化（`action` 更不能塞 `observed` 进枚举）。
     #[test]
     fn cloud_side_fields_never_appear() {
-        let record = record_from_window(&ctx(), &tcp_key(), 1_789_469_760, 60, &agg(), None);
+        let record = record_from_window(
+            &ctx(),
+            &tcp_key(),
+            1_789_469_760,
+            60,
+            &agg(),
+            None,
+            FlowPlane::Internet,
+        );
         let text = serde_json::to_string(&record).expect("serialize");
         for forbidden in [
             "\"action\"",

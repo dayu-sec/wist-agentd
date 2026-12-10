@@ -1061,27 +1061,45 @@ pub(super) fn macos_whole_disk(device: &str) -> String {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn collect_disk_io(_disks: &Disks, _labeled: &mut Vec<MetricsLabeledFact>) {}
 
-/// 互联网出入流量：把流采集的窗口累计（`flows::traffic`）搬成带 `device` 的计数事实。
+/// 两个采集面的累计字节：公网面 → `host.net.internet_*`，全流量面 → `host.net.interface_*`。
 ///
-/// 没有观测到窗口时这里就是空的（没授权 / 内核不支持 / 权限不足 / 窗口尚未 settle），
-/// 调用方因此不会产出任何序列 —— **不补 0**。
+/// 两条序列**绝不能相加**：同一张网卡在两个面的数字本来就是两种口径
+/// （设计 §10.2 / 指标清单里的那条）。
 fn collect_internet_traffic_facts(labeled: &mut Vec<MetricsLabeledFact>) {
-    labeled.extend(internet_traffic_facts(
-        &crate::telemetry::flows::traffic::snapshot(),
-    ));
+    for (keys, plane) in [
+        (
+            (
+                "host.net.internet_receive_bytes",
+                "host.net.internet_transmit_bytes",
+            ),
+            crate::telemetry::flows::FlowPlane::Internet,
+        ),
+        (
+            (
+                "host.net.interface_receive_bytes",
+                "host.net.interface_transmit_bytes",
+            ),
+            crate::telemetry::flows::FlowPlane::Full,
+        ),
+    ] {
+        labeled.extend(traffic_facts(
+            keys,
+            &crate::telemetry::flows::traffic::snapshot(plane),
+        ));
+    }
 }
 
 /// 纯函数：`(device, received_bytes, transmitted_bytes)` → 两条计数事实。
 ///
 /// 拆出来是为了在 macOS / 非 eBPF 构建上也能验证 fact key / label / 值（流采集本身
 /// 只在 Linux 且编进 BPF 对象时才会产出数字）。
-fn internet_traffic_facts(totals: &[(String, u64, u64)]) -> Vec<MetricsLabeledFact> {
+fn traffic_facts(keys: (&str, &str), totals: &[(String, u64, u64)]) -> Vec<MetricsLabeledFact> {
     let mut facts = Vec::with_capacity(totals.len() * 2);
     for (device, received, transmitted) in totals {
         let labels = vec![StringKeyValue::new("device", device.clone())];
         for (key, value) in [
-            ("host.net.internet_receive_bytes", received.to_string()),
-            ("host.net.internet_transmit_bytes", transmitted.to_string()),
+            (keys.0, received.to_string()),
+            (keys.1, transmitted.to_string()),
         ] {
             facts.push(MetricsLabeledFact {
                 key: key.to_string(),
@@ -1526,12 +1544,41 @@ mod tests {
         );
     }
 
+    /// 两个采集面的指标名必须不同：一旦重名，下游按 device 求和就会把两种口径混在一起。
     #[test]
-    fn internet_traffic_facts_are_per_device_counters() {
-        let facts = super::internet_traffic_facts(&[
-            ("eth0".to_string(), 1200, 3400),
-            ("eth1".to_string(), 0, 7),
-        ]);
+    fn the_two_planes_use_distinct_metric_names() {
+        let internet = super::traffic_facts(
+            (
+                "host.net.internet_receive_bytes",
+                "host.net.internet_transmit_bytes",
+            ),
+            &[("wt0".to_string(), 100, 200)],
+        );
+        let full = super::traffic_facts(
+            (
+                "host.net.interface_receive_bytes",
+                "host.net.interface_transmit_bytes",
+            ),
+            &[("wt0".to_string(), 900, 1000)],
+        );
+        let internet_keys: Vec<&str> = internet.iter().map(|fact| fact.key.as_str()).collect();
+        let full_keys: Vec<&str> = full.iter().map(|fact| fact.key.as_str()).collect();
+        assert!(internet_keys.iter().all(|key| !full_keys.contains(key)));
+        // 同一个 device 在两族序列里各一条（`device` label 不唯一，**不能**跨名相加）。
+        assert_eq!(internet[0].labels[0].value, full[0].labels[0].value);
+        assert_eq!(internet[0].value, "100");
+        assert_eq!(full[0].value, "900");
+    }
+
+    #[test]
+    fn traffic_facts_are_per_device_counters() {
+        let facts = super::traffic_facts(
+            (
+                "host.net.internet_receive_bytes",
+                "host.net.internet_transmit_bytes",
+            ),
+            &[("eth0".to_string(), 1200, 3400), ("eth1".to_string(), 0, 7)],
+        );
         let value = |device: &str, key: &str| {
             facts
                 .iter()
@@ -1564,7 +1611,7 @@ mod tests {
             "流量只按 device 拆序列"
         );
         // 没有任何已观测窗口时不能变成「0 字节」：空快照就应当没有事实。
-        assert!(super::internet_traffic_facts(&[]).is_empty());
+        assert!(super::traffic_facts(("a", "b"), &[]).is_empty());
     }
 
     fn local_filesystem(kind: &'static str) -> super::LocalFilesystem {

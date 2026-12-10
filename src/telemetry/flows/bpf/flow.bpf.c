@@ -41,6 +41,16 @@
 
 #define FLOW_WINDOW_NS 60000000000ULL
 
+/* 采集面（位掩码，与 Rust `FlowPlane::bit` 同一套值）：
+ * - internet：只留「一端是公网」（`HostFlow` 的口径）；
+ * - full：不过滤（`InterfaceFlow` 的口径）。
+ * 同一个程序可以同时给一张卡出两个面（平台显式指定 + `auto` 选中同一张卡），
+ * 所以这里是**位掩码**而不是枚举。 */
+#define PLANE_INTERNET 1u
+#define PLANE_FULL 2u
+#define PLANE_INTERNET_IDX 0u
+#define PLANE_FULL_IDX 1u
+
 /* 802.1ad 的上限就是两层（S-tag + C-tag）。三层以上是非标准形态：不解析，
  * 但要让它们**可见**（进 drops），而不是无声消失。 */
 #define MAX_VLAN_TAGS 2
@@ -80,6 +90,33 @@ struct {
     __type(value, struct flow_val);
 } flow_map SEC(".maps");
 
+/* 全流量面的聚合表：与 `flow_map` **分开一张**，因为 LRU 是整表淘汰 ——
+ * 共用一张表时，一张繁忙的网卡会把另一个面的桶挤掉（设计 §10.2 的同一条理由）。 */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 65536);
+    __type(key, struct flow_key);
+    __type(value, struct flow_val);
+} flow_map_full SEC(".maps");
+
+/* 每张卡的观测计划（attach 前由用户态写入，按 `skb->ifindex` 取）：
+ * - `l2_len`：14 = 以太网（要剥 VLAN），0 = L3 设备（tun / wireguard，包从 IP 头开始）；
+ * - `planes`：这张卡要出哪几个面（上面的位掩码）。
+ * 为什么按 ifindex 而不是单条目：同一份 BPF 对象同时挂多张网卡，而不同卡的
+ * 链路层与面都可能不同。上限 64 张卡：单机观测的网卡数远低于这个数，
+ * 真超了用户态 insert 会报错、采集器起不来（宁可起不来，不要静默少采）。 */
+struct iface_cfg {
+    __u32 l2_len;
+    __u32 planes;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 64);
+    __type(key, __u32);
+    __type(value, struct iface_cfg);
+} iface_cfg SEC(".maps");
+
 /* 「墙钟 − 单调时钟」的偏移（纳秒，u64 补码），用户态在 start 时写入、之后每拍刷新。
  *
  * `window_id = (bpf_ktime_get_ns() + offset) / 60e9` 就是 `floor(epoch/60)` —— 桶边界
@@ -92,23 +129,14 @@ struct {
     __type(value, __u64);
 } clock_offset SEC(".maps");
 
-/* 每次 flush 由用户态读走并清零：非零 → 这一批记录不完整（表满被淘汰）。 */
+/* 每次 flush 由用户态读走：非零 → 这个面的这一批记录不完整（表满被淘汰）。
+ * 按面分开（索引见 `PLANE_*_IDX`）：全流量面表满不能污染公网面的 `truncated` 判定。 */
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-    __uint(max_entries, 1);
+    __uint(max_entries, 2);
     __type(key, __u32);
     __type(value, __u64);
 } drops SEC(".maps");
-
-/* 采集范围（单条目，加载时由用户态写）：0 = 全采，1 = 只留「一端是公网」的流量
- * （入站与出站都算，别把入站丢了）。
- * 为什么走 map 而不走编译期常量：同一份 BPF 对象要给不同站点用，不能为每个站点重编。 */
-struct {
-    __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 1);
-    __type(key, __u32);
-    __type(value, __u32);
-} scope_mode SEC(".maps");
 
 /* 被范围过滤掉的包数（per-cpu，只增）：开着过滤却一条流都没有时，它回答“是被过滤了”。
  * 与 `drops` 同口径：**每个 skb 记 1**（不按 gso_segs 展开），所以它是“有没有东西被丢”
@@ -144,12 +172,22 @@ static __always_inline int v6_noise(const __u8 *a)
     return link_local || multicast;
 }
 
-static __always_inline void note_drop(void)
+/* 计一次丢弃。`planes` 是位掩码：解析层的丢弃（噪声地址 / 扩展头 / 三层 VLAN）
+ * 对**每个在采的面**都算一次，否则「两个面都少了一段」时只有一个面看得见。 */
+static __always_inline void note_drop(__u32 planes)
 {
-    __u32 zero = 0;
-    __u64 *counter = bpf_map_lookup_elem(&drops, &zero);
-    if (counter)
-        *counter += 1;
+    if (planes & PLANE_INTERNET) {
+        __u32 idx = PLANE_INTERNET_IDX;
+        __u64 *counter = bpf_map_lookup_elem(&drops, &idx);
+        if (counter)
+            *counter += 1;
+    }
+    if (planes & PLANE_FULL) {
+        __u32 idx = PLANE_FULL_IDX;
+        __u64 *counter = bpf_map_lookup_elem(&drops, &idx);
+        if (counter)
+            *counter += 1;
+    }
 }
 
 static __always_inline void note_filtered(void)
@@ -206,17 +244,15 @@ static __always_inline int v6_internal(const __u8 *a)
     return 0;
 }
 
-/* 这个包该不该进聚合表。
+/* 这个包该不该进**公网面**的聚合表。
  *
- * `internet` 模式：`src` / `dst` **任意一个是公网**就留（只判 dst 会把入站全丢掉）。
- * 返回 0 = 丢弃（由调用方计 filtered）。 */
+ * `src` / `dst` **任意一个是公网**就留（只判 dst 会把入站全丢掉）。
+ * 返回 0 = 丢弃（由调用方计 filtered）。
+ *
+ * 这是 `internet` 面**定义的一部分**，不是开关：全流量面（`full`）根本不走这里 ——
+ * 所以这里不再读 map，「全采」不再是一个能被配错的状态。 */
 static __always_inline int keep_in_scope(struct flow_key *key)
 {
-    __u32 zero = 0;
-    __u32 *mode = bpf_map_lookup_elem(&scope_mode, &zero);
-    if (!mode || *mode == 0)
-        return 1; /* 全采（也包含 map 读失败：宁可多采，不少采） */
-
     if (key->family == 4) {
         if (!v4_internal(key->src) || !v4_internal(key->dst))
             return 1;
@@ -232,36 +268,22 @@ static __always_inline int keep_in_scope(struct flow_key *key)
  * 直接算 `floor(epoch/60)`，桶边界就是 UTC 整分 —— 用户态拿到 `window_id` 乘 60 就是
  * 窗口起点，不需要再按「桶差」回推。偏移读不到（理论上不该发生）时退化为单调分桶，
  * 并给这一批记录标上 `truncated`，而不是静默换一种时间口径。 */
-static __always_inline __u64 wall_window_id(void)
+static __always_inline __u64 wall_window_id(__u32 planes)
 {
     __u32 zero = 0;
     __u64 *offset = bpf_map_lookup_elem(&clock_offset, &zero);
     if (!offset) {
-        note_drop();
+        note_drop(planes);
         return bpf_ktime_get_ns() / FLOW_WINDOW_NS;
     }
     return (bpf_ktime_get_ns() + *offset) / FLOW_WINDOW_NS;
 }
 
-/* 只收三个参数：BPF inline 函数超过 5 个参数 clang 会退化成栈传参而拒绝编译。
- *
- * `l2_len` 必须传进来：tc 上 `skb->len` **包含以太头**（实测 57 = 14 + 43），
- * 而记录的 `bytes` 口径是 **L3**（设计 §8）。`wire_len` 是线缆长度，保持原样。 */
-static __always_inline int account(struct __sk_buff *skb, struct flow_key *key, __u32 l2_len)
+/* 往一张表里累加。两张表各一份：BPF 里 map 指针必须是编译期常量（传参 / 用三元
+ * 选表都会被 verifier 拒），所以宁可两段几乎一样的代码，并靠注释钉住同步。 */
+static __always_inline int accumulate_net(struct flow_key *key, __u32 segments,
+                                         __u32 l3_len)
 {
-    /* 范围过滤在聚合**之前**：东西向的包根本不进表，也就不会被每拍扫到、不会挤掉
-     * 对外流（LRU 淘汰是按写入顺序的，这条顺序很重要）。 */
-    if (!keep_in_scope(key)) {
-        note_filtered();
-        return TC_ACT_OK;
-    }
-
-    key->window_id = wall_window_id();
-    key->ifindex = skb->ifindex;
-
-    __u32 segments = skb->gso_segs ? skb->gso_segs : 1;
-    __u32 l3_len = skb->len > l2_len ? skb->len - l2_len : skb->len;
-
     struct flow_val *value = bpf_map_lookup_elem(&flow_map, key);
     if (value) {
         value->packets += segments;
@@ -273,7 +295,7 @@ static __always_inline int account(struct __sk_buff *skb, struct flow_key *key, 
          * **拒绝加载整个程序**（不是退化成 0）。为了守住 5.4 基线，这里不读它，
          * 线缆字节统一报 unavailable；5.14+ 的精确口径留给后续的程序变体。 */
         value->flags |= FLAG_WIRE_BYTES_MISSING;
-        return TC_ACT_OK;
+        return 1;
     }
 
     struct flow_val fresh = {};
@@ -282,52 +304,141 @@ static __always_inline int account(struct __sk_buff *skb, struct flow_key *key, 
     fresh.skb_count = 1;
     fresh.gso_skb_count = segments > 1;
     fresh.flags = FLAG_WIRE_BYTES_MISSING;
-    if (bpf_map_update_elem(&flow_map, key, &fresh, BPF_ANY) != 0) {
-        /* LRU 满时会淘汰旧条目；更新失败说明真丢了，必须让用户态看见。 */
-        note_drop();
+    /* LRU 满时会淘汰旧条目；更新失败说明真丢了，由调用方计入 drops。 */
+    return bpf_map_update_elem(&flow_map, key, &fresh, BPF_ANY) == 0;
+}
+
+/* 与 `accumulate_net` 完全同构，只换表（见上面的注释）。 */
+static __always_inline int accumulate_full(struct flow_key *key, __u32 segments,
+                                           __u32 l3_len)
+{
+    struct flow_val *value = bpf_map_lookup_elem(&flow_map_full, key);
+    if (value) {
+        value->packets += segments;
+        value->bytes += l3_len;
+        value->skb_count += 1;
+        if (segments > 1)
+            value->gso_skb_count += 1;
+        value->flags |= FLAG_WIRE_BYTES_MISSING;
+        return 1;
+    }
+
+    struct flow_val fresh = {};
+    fresh.packets = segments;
+    fresh.bytes = l3_len;
+    fresh.skb_count = 1;
+    fresh.gso_skb_count = segments > 1;
+    fresh.flags = FLAG_WIRE_BYTES_MISSING;
+    return bpf_map_update_elem(&flow_map_full, key, &fresh, BPF_ANY) == 0;
+}
+
+/* 一次解析、按面入账。两个面共享同一份 skb 计数 —— 同一条公网流在两个面的记录里
+ * `packets` / `bytes` 必须逐字段相同（下游不得相加，但可以互相校验）。
+ *
+ * `l2_len` 必须传进来：tc 上 `skb->len` 在**以太网**卡包含 L2（实测 57 = 14 + 43），
+ * 而记录 `bytes` 的口径是 L3（设计 §8）；L3 设备上它是 0，原样使用。
+ * inline 函数最多 5 个参数（多了 clang 会退化成栈传参而拒绝编译），这里 4 个。 */
+static __always_inline int account(struct __sk_buff *skb, struct flow_key *key,
+                                   __u32 l2_len, __u32 planes)
+{
+    key->window_id = wall_window_id(planes);
+    key->ifindex = skb->ifindex;
+
+    __u32 segments = skb->gso_segs ? skb->gso_segs : 1;
+    /* L3 设备上 `skb->len` 本来就不含 L2（`l2_len = 0`），别硬减 14。 */
+    __u32 l3_len = skb->len > l2_len ? skb->len - l2_len : skb->len;
+
+    if (planes & PLANE_FULL) {
+        if (!accumulate_full(key, segments, l3_len))
+            note_drop(PLANE_FULL);
+    }
+
+    /* 范围过滤在**聚合之前**：东西向的包根本不进公网表，也就不会被每拍扫到、
+     * 不会挤掉对外流（LRU 淘汰按写入顺序，这条顺序很重要）。 */
+    if (planes & PLANE_INTERNET) {
+        if (!keep_in_scope(key)) {
+            note_filtered();
+            return TC_ACT_OK;
+        }
+        if (!accumulate_net(key, segments, l3_len))
+            note_drop(PLANE_INTERNET);
     }
     return TC_ACT_OK;
 }
 
 static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
 {
-    /* 按**包长**加载（上限 64）：
+    /* 这张卡的观测计划（attach 前用户态写入）。读不到就**不采** —— 宁可不采，
+     * 也不要猜一个 L2/L3 形态把包解析错（猜错的后果是静默的错数据）。
+     * 但“不采”必须**看得见**：计到两个面上（这时不知道哪个面该负责，两边都算不完整）。 */
+    __u32 ifindex = skb->ifindex;
+    struct iface_cfg *cfg = bpf_map_lookup_elem(&iface_cfg, &ifindex);
+    if (!cfg || cfg->planes == 0) {
+        note_drop(PLANE_INTERNET | PLANE_FULL);
+        return TC_ACT_OK;
+    }
+    __u32 l2_len = cfg->l2_len;
+    __u32 planes = cfg->planes;
+
+    /* 按**包长**加载（上限 80）：
      * - 固定读 64 会让小于 64 字节的包（TCP ACK、UDP 探测、DNS 查询）整个失败；
      * - 用固定的几档（64/42/34）又会让"中间长度"的包丢端口 —— 例如 58 字节的 QinQ 帧
      *   （14 + 8 标签 + 20 + 8 + 8）端口落在 46，档位 42 就够不着。
      * 上限 80 而不是 64：QinQ(22) + IPv6 头(40) + 端口(4) = 66，64 会把端口切掉。
      * 栈缓冲先清零：未加载的尾部是 0，verifier 也只接受已初始化的读。 */
     __u8 buf[80] = {};
-    __u32 want = skb->len;
-    if (want > 80)
-        want = 80;
-    /* 下界 34 = 以太(14) + IPv4(20)：再短连地址都读不全。
-     * 必须给下界，否则 verifier 会按"可能为 0"拒绝变长读。 */
-    if (want < 34)
+    __u32 len = skb->len;
+    /* 下界：以太网 34 = 以太(14) + IPv4(20)；L3 设备只要 20（IPv4 头）。
+     * 先判下界：只能读到的就是它自己那几十字节，不值得为它再进一次 helper。 */
+    __u32 l3_min = l2_len == 0 ? 20 : 34;
+    if (len < l3_min)
         return TC_ACT_OK;
-    if (bpf_skb_load_bytes(skb, 0, buf, want) < 0)
+    /* 上限**内联在三元表达式里**，不落成具名变量：真机 verifier 踩过 ——
+     * 落成变量时 clang 会把**未收敛的** `skb->len` spill 到栈槽，再把栈值当
+     * `bpf_skb_load_bytes` 的 size 参数，于是报 "R4 invalid zero-sized read:
+     * u64=[0,4294967295]"。三元的结果是唯一会被 spill 的值，它的范围就是 [0,80]。 */
+    if (bpf_skb_load_bytes(skb, 0, buf, len > 80 ? 80 : len) < 0) {
+        /* 读不出来（截断帧 / 竞态）：计 drop，别让包无声消失。 */
+        note_drop(planes);
         return TC_ACT_OK;
-    __u32 have = want;
-
-    /* 剥 VLAN：单层 802.1Q 与 QinQ（802.1ad + 802.1Q）各一层，最多剥两层。
-     * 每层 4 字节（TCI + 内层 ethertype）。 */
-    __u32 l3 = ETH_HLEN;
-    __u16 eth_proto = (__u16)((buf[12] << 8) | buf[13]);
-#pragma unroll
-    for (int tag = 0; tag < MAX_VLAN_TAGS; tag++) {
-        if (eth_proto != ETH_P_8021Q && eth_proto != ETH_P_8021AD &&
-            eth_proto != ETH_P_9100)
-            break;
-        if (have < l3 + 4)
-            return TC_ACT_OK;
-        l3 += 4;
-        eth_proto = (__u16)((buf[l3 - 2] << 8) | buf[l3 - 1]);
     }
-    /* 剥完上限仍是 VLAN TPID：三层以上标签，本版不解析。计 drop，别让它无声消失。 */
-    if (eth_proto == ETH_P_8021Q || eth_proto == ETH_P_8021AD ||
-        eth_proto == ETH_P_9100) {
-        note_drop();
-        return TC_ACT_OK;
+    __u32 have = len > 80 ? 80 : len;
+
+    __u32 l3;
+    __u16 eth_proto;
+    if (l2_len == 0) {
+        /* L3 设备（tun / wireguard）：**没有以太头**，`buf[0]` 就是 IP 头首字节。
+         * 读 `buf[12..13]` 当 ethertype 会静默一条流都采不到，所以这里用版本号推。 */
+        l3 = 0;
+        __u8 version_nibble = buf[0] >> 4;
+        if (version_nibble == 4) {
+            eth_proto = ETH_P_IP;
+        } else if (version_nibble == 6) {
+            eth_proto = ETH_P_IPV6;
+        } else {
+            return TC_ACT_OK;
+        }
+    } else {
+        /* 剥 VLAN：单层 802.1Q 与 QinQ（802.1ad + 802.1Q）各一层，最多剥两层。
+         * 每层 4 字节（TCI + 内层 ethertype）。 */
+        l3 = ETH_HLEN;
+        eth_proto = (__u16)((buf[12] << 8) | buf[13]);
+#pragma unroll
+        for (int tag = 0; tag < MAX_VLAN_TAGS; tag++) {
+            if (eth_proto != ETH_P_8021Q && eth_proto != ETH_P_8021AD &&
+                eth_proto != ETH_P_9100)
+                break;
+            if (have < l3 + 4)
+                return TC_ACT_OK;
+            l3 += 4;
+            eth_proto = (__u16)((buf[l3 - 2] << 8) | buf[l3 - 1]);
+        }
+        /* 剥完上限仍是 VLAN TPID：三层以上标签，本版不解析。计 drop，别让它无声消失。 */
+        if (eth_proto == ETH_P_8021Q || eth_proto == ETH_P_8021AD ||
+            eth_proto == ETH_P_9100) {
+            note_drop(planes);
+            return TC_ACT_OK;
+        }
     }
 
     struct flow_key key = {};
@@ -347,7 +458,7 @@ static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
         const __u8 *src = &buf[l3 + 12];
         const __u8 *dst = &buf[l3 + 16];
         if (v4_noise(src) || v4_noise(dst)) {
-            note_drop();
+            note_drop(planes);
             return TC_ACT_OK;
         }
         key.family = 4;
@@ -369,7 +480,7 @@ static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
                 key.icmp_code = buf[port_at + 1];
             }
         }
-        return account(skb, &key, l3);
+        return account(skb, &key, l2_len, planes);
     }
 
     if (eth_proto == ETH_P_IPV6 && version == 6) {
@@ -380,13 +491,13 @@ static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
             /* 扩展头（0 hop-by-hop / 43 routing / 44 fragment / 60 dest-opts）本版不解析。
              * 但要让这部分**可见**（进 drops）：否则 v6 主机上这段流量会无声消失。 */
             if (protocol == 0 || protocol == 43 || protocol == 44 || protocol == 60)
-                note_drop();
+                note_drop(planes);
             return TC_ACT_OK;
         }
         const __u8 *src = &buf[l3 + 8];
         const __u8 *dst = &buf[l3 + 24];
         if (v6_noise(src) || v6_noise(dst)) {
-            note_drop();
+            note_drop(planes);
             return TC_ACT_OK;
         }
         key.family = 6;
@@ -398,7 +509,7 @@ static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
         __u32 port_at = l3 + 40;
         if (port_at + 4 > have) {
             key.flags |= FLAG_PORT_UNAVAILABLE;
-            return account(skb, &key, l3);
+            return account(skb, &key, l2_len, planes);
         }
         if (proto_has_ports(protocol)) {
             __builtin_memcpy(&key.src_port, &buf[port_at], 2);
@@ -408,11 +519,11 @@ static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
             key.icmp_code = buf[port_at + 1];
             /* ICMPv6 的 ND（133-137）与 MLD（130-132,143）是持续噪音。 */
             if (key.icmp_type >= 130 && key.icmp_type <= 143) {
-                note_drop();
+                note_drop(planes);
                 return TC_ACT_OK;
             }
         }
-        return account(skb, &key, l3);
+        return account(skb, &key, l2_len, planes);
     }
 
     return TC_ACT_OK;

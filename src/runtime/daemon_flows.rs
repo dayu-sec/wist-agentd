@@ -1,15 +1,16 @@
 //! 主机流记录（` FLOW: ` 帧）的 daemon 接线：授权 → 能力探测 → 采集器启停 → 窗口上送。
 //!
 //! 设计见 `docs/design/host-ebpf-flow-collection.md`。这一层只做**编排**，三条边界：
-//! 1. 采不采由**工作授权**决定（`AppliedWorkGrant::flow_grants`）：撤授权就卸掉 tc filter，
-//!    不留常驻采集；
+//! 1. 采不采由**工作授权**决定（`AppliedWorkGrant::flow_grants` / `interface_flow_grants`）：
+//!    撤授权就卸掉 tc filter，不留常驻采集；两个授权面折成「按网卡」的采集计划
+//!    （[`plan_captures`]），同一个 `ifindex` 只 attach 一次；
 //! 2. 能不能采由**本机事实**决定（`flows::probe` / `Collector::start` / 网卡选择）：
 //!    采不了必须进采集状态（[`FlowReport::failures`]），**不静默** —— 那正是设计 §11 要防的
 //!    「授权了、没数据、也不报错」；
 //! 3. 记录的构造只有一处（`record::record_from_window`），这里只填上下文：
 //!    `host_id`/`host_name` 与 `OBSFACT` 同源（事实摘要），云侧身份一律不碰。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -22,14 +23,14 @@ use crate::config::agent_config::FlowsSection;
 use crate::control::work::AppliedWorkGrant;
 use crate::state_store::flows as flows_state;
 use crate::state_store::log_seq_state;
-use crate::telemetry::flows::iface::{is_flow_addr, select_observed};
+use crate::telemetry::flows::iface::{IfaceSnapshot, is_flow_addr, select_observed, select_target};
 use crate::telemetry::flows::record::{
     HostFlowRecord, MAX_FLOWS_PER_FLUSH, PartialReason, WINDOW_SECONDS, WindowCtx, bucket_at,
     is_flushable, record_from_window, window_of_bucket,
 };
 use crate::telemetry::flows::scope::FlowScope;
 use crate::telemetry::flows::support::{FlowSupport, Unavailable};
-use crate::telemetry::flows::{self, Collector, WatchedIface};
+use crate::telemetry::flows::{self, CaptureIface, Collector, FlowPlane, WatchedIface};
 use crate::telemetry::metrics::self_obs;
 use crate::telemetry::warp_parse::{FlowFrameWrite, TelemetryRecordSink};
 
@@ -121,16 +122,65 @@ pub(super) struct FlowFailure {
     pub(super) kind: &'static str,
     pub(super) subject: String,
     pub(super) detail: String,
+    /// 这条失败属于哪个面。`None` = **两个面共有**：
+    /// 物理失败（qdisc / verifier / 权限 / 内核 / 输出载体）与上送失败都不属于某个面。
+    pub(super) plane: Option<FlowPlane>,
 }
 
 impl FlowFailure {
-    fn from_unavailable(reason: &Unavailable) -> Self {
+    /// 面无关的失败（物理失败 / 上送失败）→ 两个面都要看到。
+    fn shared(kind: &'static str, subject: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
-            kind: reason.reason_kind(),
-            subject: reason.subject(),
-            detail: reason.detail(),
+            kind,
+            subject: subject.into(),
+            detail: detail.into(),
+            plane: None,
         }
     }
+
+    /// 只影响一个面的失败（指定的网卡不存在、那个面自己丢记录…）。
+    fn capture(
+        plane: FlowPlane,
+        kind: &'static str,
+        subject: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            subject: subject.into(),
+            detail: detail.into(),
+            plane: Some(plane),
+        }
+    }
+
+    fn from_unavailable(reason: &Unavailable) -> Self {
+        Self::shared(reason.reason_kind(), reason.subject(), reason.detail())
+    }
+
+    fn from_unavailable_for(plane: FlowPlane, reason: &Unavailable) -> Self {
+        Self::capture(
+            plane,
+            reason.reason_kind(),
+            reason.subject(),
+            reason.detail(),
+        )
+    }
+}
+
+/// 一个面本拍的证据（采集侧）。
+///
+/// 上送相关的计数**不分面**：待发队列是 agent 级的（两种 schema 混在同一条 TCP 上），
+/// 按面拆开只能是估算。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct PlaneFlowStats {
+    pub(super) collecting: bool,
+    pub(super) flushed: usize,
+    pub(super) truncated_windows: usize,
+    pub(super) flush_capped: bool,
+    pub(super) lost_records: usize,
+    pub(super) late_dropped: u64,
+    pub(super) filtered: u64,
+    pub(super) kernel_dropped_packets: u64,
 }
 
 /// 一拍流采集的结论（进采集健康 + 日志）。
@@ -172,6 +222,9 @@ pub(super) struct FlowReport {
     pub(super) filtered: u64,
     /// 硬失败：采不了 / 发不出去。一条一条进采集状态。
     pub(super) failures: Vec<FlowFailure>,
+    /// 面级证据（索引 = [`FlowPlane::index`]）：采集状态按面折叠。
+    /// 上面的汇总量照旧（总览与既有测试都用它），这里只多一份**按面**的。
+    pub(super) planes: [PlaneFlowStats; 2],
 }
 
 /// 本拍填记录所需的上下文（本机事实；`host_*` 与 `OBSFACT` 同源）。
@@ -186,16 +239,21 @@ pub(super) struct FlowHostContext<'a> {
 
 /// 跨 tick 的流采集运行态。
 pub(super) struct FlowRuntime {
-    /// 采集范围：挂载前写进 BPF，之后不可变（生产恒为 [`FlowScope::Internet`]，
-    /// 没有本机配置面；全采只在真机用例里用）。
+    /// `auto` 选出的网卡进哪个面（生产恒为 [`FlowScope::Internet`]）。
+    /// 平台显式指定的网卡（`InterfaceFlow`）总是进全流量面，不受它影响。
     scope: FlowScope,
     collector: Option<Collector>,
     /// 最近一次起不来的原因：冷却期内不重试，但**每拍照报** —— 只报第一拍等于事后看不见。
     unavailable: Option<Unavailable>,
     last_start_attempt: Option<Instant>,
     last_iface_check: Option<Instant>,
-    /// 正在观测的网卡（`(ifindex, name)`，升序）：集合变了就要切窗重挂。
-    watched: Vec<(u32, String)>,
+    /// 正在观测的网卡（`(ifindex, name, planes)`，升序）：集合或面变了就要切窗重挂。
+    watched: Vec<(u32, String, u32)>,
+    /// 指定了但当前不存在的网卡（`InterfaceFlow`）。
+    ///
+    /// 存在运行时里而不是“启动那一拍报一次”：采集器一旦跑起来，后续每拍
+    /// `start_if_needed` 都直接返回 —— 只报一次就再也看不见了，而那个面其实一直没采。
+    missing_ifaces: Vec<String>,
     /// 有一窗被**人为截断**（采集器启动 / 墙钟跳变）：那个窗口的 `window_seconds` 不足 60。
     /// `None` = 没有待处理的截断。
     cut: Option<WindowCut>,
@@ -204,6 +262,8 @@ pub(super) struct FlowRuntime {
     anchor: Option<(u64, u64)>,
     /// 自观测计数器（累计到这次运行结束）。
     counters: flows_state::FlowCounters,
+    /// 同一批计数的**采集侧**部分，按面（索引 = `FlowPlane::index()`）。
+    counters_by_plane: [flows_state::PlaneFlowCounters; 2],
     /// 上送失败后等重发的帧（FIFO：最老的先走；满了丢最旧）。
     ///
     /// 为什么不用日志那套 256 MiB 盘上 spool：日志 spool 满了会 `pause` 读源，
@@ -253,9 +313,14 @@ impl FlowRuntime {
             last_start_attempt: None,
             last_iface_check: None,
             watched: Vec::new(),
+            missing_ifaces: Vec::new(),
             cut: None,
             anchor: None,
             counters: flows_state::FlowCounters::default(),
+            counters_by_plane: [
+                flows_state::PlaneFlowCounters::default(),
+                flows_state::PlaneFlowCounters::default(),
+            ],
             pending: VecDeque::new(),
             pending_bytes: 0,
             uplink,
@@ -333,7 +398,7 @@ impl FlowRuntime {
             },
             host_name: host.host_name.map(str::to_string),
         });
-        if work.flow_grants().is_empty() {
+        if work.flow_grants().is_empty() && work.interface_flow_grants().is_empty() {
             // 撤授权 / 工作暂停：授权期内采到的在途窗口照发（标 `partial=paused`），再卸 filter。
             self.stop(
                 PartialReason::Paused,
@@ -367,6 +432,7 @@ impl FlowRuntime {
                 detail: "FLOW frames need the data-plane TCP uplink; the current output is a \
                          local file sink, so nothing would be sent"
                     .to_string(),
+                plane: None,
             });
             return report;
         }
@@ -376,11 +442,11 @@ impl FlowRuntime {
         // 拖到下一拍照样得发，先发老的更容易落在下游聚合窗口里。
         self.flush_pending(sink, &mut report).await;
 
-        // 接口集合变了（网卡热插拔 / ifindex 复用）：先把在途窗口切开发出去，再重挂。
-        if self.collector.is_some() && self.interfaces_changed() {
+        // 观测计划变了（网卡集合 / 哪个面 / 授权变化）：先把在途窗口切开发出去，再重挂。
+        if self.collector.is_some() && self.capture_plan_changed(work) {
             self.counters.interface_changes = self.counters.interface_changes.saturating_add(1);
             log::info!(
-                "event=HostFlowInterfaceChanged detail=\"被观测网卡集合变化：切窗后重挂 tc filter\""
+                "event=HostFlowPlanChanged detail=\"观测计划变化（网卡集合 / 面 / 授权）：切窗后整体重挂 tc filter\""
             );
             self.stop(
                 PartialReason::InterfaceChanged,
@@ -393,7 +459,13 @@ impl FlowRuntime {
             .await;
         }
 
-        self.start_if_needed(&mut report);
+        self.start_if_needed(work, &mut report);
+
+        // “指定了但不存在”的网卡**每拍都报**：这一类失败不属于某一次启动，
+        // 而是“这个面现在没在采”的持续事实。
+        report
+            .failures
+            .extend(missing_iface_failures(&self.missing_ifaces));
 
         let now_secs = now_secs();
         let now_mono = flows::monotonic_secs();
@@ -438,6 +510,17 @@ impl FlowRuntime {
         // 锚点每拍都更新（采集器没在跑也更新）：否则停一段再起来会被当成跳变。
         self.anchor = Some((now_secs, now_mono));
         report.collecting = self.collector.is_some();
+        // 面级 `collecting` **每拍都写**（不能只在 start 那一刻写）：采集器一旦跑起来，
+        // 后续每拍 `start_if_needed` 都直接返回，只在 start 里设会让状态从第二拍起
+        // 变成「已授权、未启动」。
+        if let Some(collector) = self.collector.as_ref() {
+            let running = collector.planes();
+            for plane in FlowPlane::ALL {
+                if running & plane.bit() != 0 {
+                    report.planes[plane.index() as usize].collecting = true;
+                }
+            }
+        }
         report
     }
 
@@ -512,6 +595,25 @@ impl FlowRuntime {
         counters.lost_records = counters
             .lost_records
             .saturating_add(report.lost_records as u64);
+        // 采集侧计数按面累积（总览仍用上面的 `counters`）。
+        for plane in FlowPlane::ALL {
+            let idx = plane.index() as usize;
+            let stats = &report.planes[idx];
+            let slot = &mut self.counters_by_plane[idx];
+            slot.records_flushed = slot.records_flushed.saturating_add(stats.flushed as u64);
+            slot.truncated_windows = slot
+                .truncated_windows
+                .saturating_add(stats.truncated_windows as u64);
+            slot.late_dropped = slot.late_dropped.saturating_add(stats.late_dropped);
+            slot.filtered = slot.filtered.saturating_add(stats.filtered);
+            slot.kernel_dropped_packets = slot
+                .kernel_dropped_packets
+                .saturating_add(stats.kernel_dropped_packets);
+            slot.lost_records = slot.lost_records.saturating_add(stats.lost_records as u64);
+            slot.flush_capped = slot
+                .flush_capped
+                .saturating_add(u64::from(stats.flush_capped));
+        }
     }
 
     /// 队列里最老一帧等了多久（秒；空队列 = 0）。
@@ -693,6 +795,7 @@ impl FlowRuntime {
             kind: collection_reason_kind::RUN_FAILED,
             subject: "uplink".to_string(),
             detail: format!("FLOW 帧上送失败：{err}（{detail}）"),
+            plane: None,
         });
     }
 
@@ -707,15 +810,33 @@ impl FlowRuntime {
         if !due && self.last_status_sig.as_deref() == Some(signature.as_str()) {
             return;
         }
+        let running = self.collector.as_ref().map(Collector::planes).unwrap_or(0);
         let status = flows_state::FlowStatus {
             schema_version: flows_state::SCHEMA_VERSION.to_string(),
             updated_at: now_rfc3339(),
             collecting: self.collector.is_some(),
-            scope: self.scope.as_str().to_string(),
+            planes: FlowPlane::ALL
+                .into_iter()
+                .filter(|plane| running & plane.bit() != 0)
+                .map(|plane| plane.as_str().to_string())
+                .collect(),
             attach_path: flows::attach_path().to_string(),
             kernel: self.kernel.clone(),
-            ifaces: self.watched.iter().map(|(_, name)| name.clone()).collect(),
+            ifaces: self
+                .watched
+                .iter()
+                .map(|(_, name, _)| name.clone())
+                .collect(),
             counters: self.counters.clone(),
+            counters_by_plane: FlowPlane::ALL
+                .into_iter()
+                .map(|plane| {
+                    (
+                        plane.as_str().to_string(),
+                        self.counters_by_plane[plane.index() as usize].clone(),
+                    )
+                })
+                .collect(),
             last_error: report
                 .failures
                 .last()
@@ -753,7 +874,11 @@ impl FlowRuntime {
             report,
         )
         .await;
-        let names: Vec<&str> = self.watched.iter().map(|(_, name)| name.as_str()).collect();
+        let names: Vec<&str> = self
+            .watched
+            .iter()
+            .map(|(_, name, _)| name.as_str())
+            .collect();
         log::info!(
             "event=HostFlowStopped reason={} ifaces={}",
             reason.as_str(),
@@ -766,7 +891,7 @@ impl FlowRuntime {
     ///
     /// 冷却期内**不重试但每拍照报** —— 只报第一拍等于事后看不见；反之每拍都重试只会
     /// 白烧 CPU（权限没补上之前必然失败）。
-    fn start_if_needed(&mut self, report: &mut FlowReport) {
+    fn start_if_needed(&mut self, work: &AppliedWorkGrant, report: &mut FlowReport) {
         if self.collector.is_some() {
             return;
         }
@@ -786,13 +911,15 @@ impl FlowRuntime {
             FlowSupport::Unavailable(reason) => Err(reason),
             FlowSupport::Available => {
                 let snapshot = flows::interfaces();
-                let chosen = select_observed(&snapshot);
-                if chosen.is_empty() {
+                let plan = plan_captures(self.scope, work, &snapshot);
+                // 先记下“指定了但不存在”的网卡：后面每拍都要报（见 `missing_ifaces` 字段）。
+                self.missing_ifaces = plan.missing.clone();
+                if plan.captures.is_empty() {
                     Err(Unavailable::NoObservedInterface {
                         detail: format!("{} interfaces present", snapshot.len()),
                     })
                 } else {
-                    Collector::start(&chosen, self.scope)
+                    Collector::start(&plan.captures)
                 }
             }
         };
@@ -811,11 +938,15 @@ impl FlowRuntime {
                 self.watched = collector
                     .watched()
                     .iter()
-                    .map(|iface| (iface.ifindex, iface.name.clone()))
+                    .map(|iface| (iface.ifindex, iface.name.clone(), iface.planes))
                     .collect();
                 self.last_start_attempt = Some(Instant::now());
                 self.last_iface_check = Some(Instant::now());
-                let names: Vec<&str> = self.watched.iter().map(|(_, name)| name.as_str()).collect();
+                let names: Vec<&str> = self
+                    .watched
+                    .iter()
+                    .map(|(_, name, _)| name.as_str())
+                    .collect();
                 // 网卡集合变了：旧网卡的累计不再导出（否则会被 `rate()` 读成 0 带宽）。
                 flows::traffic::retain(&names);
                 log::info!(
@@ -845,8 +976,11 @@ impl FlowRuntime {
         }
     }
 
-    /// 被观测的网卡集合变了？（节流到 [`IFACE_RECHECK`]）
-    fn interfaces_changed(&mut self) -> bool {
+    /// 观测计划变了？（网卡集合、每张卡的面、或者授权变了）
+    ///
+    /// 节流到 [`IFACE_RECHECK`]。**面变了也算变化**：`iface_cfg` 只在 attach 前写，
+    /// 在位掩码上打补丁会让那个面缺一段时间 → 直接整体重挂（设计上选择了这种简化）。
+    fn capture_plan_changed(&mut self, work: &AppliedWorkGrant) -> bool {
         if self
             .last_iface_check
             .is_some_and(|at| at.elapsed() < IFACE_RECHECK)
@@ -855,9 +989,17 @@ impl FlowRuntime {
         }
         self.last_iface_check = Some(Instant::now());
         let snapshot = flows::interfaces();
-        let current: Vec<(u32, String)> = select_observed(&snapshot)
+        let plan = plan_captures(self.scope, work, &snapshot);
+        let current: Vec<(u32, String, u32)> = plan
+            .captures
             .iter()
-            .map(|iface| (iface.ifindex, iface.name.clone()))
+            .map(|capture| {
+                (
+                    capture.iface.ifindex,
+                    capture.iface.name.clone(),
+                    capture.planes,
+                )
+            })
             .collect();
         current != self.watched
     }
@@ -866,6 +1008,7 @@ impl FlowRuntime {
         // aya 的 `Ebpf::drop` 负责摘掉自己挂上去的 tc filter（不动宿主已有的 qdisc）。
         self.collector = None;
         self.watched.clear();
+        self.missing_ifaces.clear();
         self.cut = None;
         // 停采后不再导出流量指标：冻结的计数器被 `rate()` 读成 0 带宽会误导现场。
         flows::traffic::set_collecting(false);
@@ -954,7 +1097,11 @@ impl FlowRuntime {
         if self.collector.is_none() {
             return;
         }
-        let names: Vec<&str> = self.watched.iter().map(|(_, name)| name.as_str()).collect();
+        let names: Vec<&str> = self
+            .watched
+            .iter()
+            .map(|(_, name, _)| name.as_str())
+            .collect();
         log::info!(
             "event=HostFlowStopped reason=idle ifaces={} detail=\"待命/终态：不采流记录，在途窗口丢弃\"",
             names.join(",")
@@ -994,33 +1141,51 @@ impl FlowRuntime {
         let now_secs = as_of.unwrap_or_else(now_secs);
         // 水位用同一坐标系的桶号：否则跳变那一拍会按新墙钟判「已 settle」。
         let now_bucket = bucket_at(now_secs);
-        let (flushed, deferred, kernel_dropped, watched, late, filtered) = {
+        let (
+            flushed,
+            deferred,
+            deferred_by_plane,
+            kernel_dropped,
+            kernel_by_plane,
+            watched,
+            late,
+            filtered,
+        ) = {
             let Some(collector) = self.collector.as_mut() else {
                 return;
             };
-            let (flushed, deferred, kernel_dropped) = match force {
-                // 停采：一次取完（采集器马上要被 drop，剩下的就真丢了）。
-                Some(_) => {
-                    let batch = collector.flush_all(now_bucket);
-                    (batch.flows, false, batch.dropped)
-                }
-                None => {
-                    let batch = collector.flush(now_bucket, MAX_FLOWS_PER_FLUSH);
-                    (batch.flows, batch.deferred, batch.dropped)
-                }
+            // 停采：一次取完（采集器马上要被 drop，剩下的就真丢了）。
+            let batch = match force {
+                Some(_) => collector.flush_all(now_bucket),
+                None => collector.flush(now_bucket, MAX_FLOWS_PER_FLUSH),
             };
             let filtered = collector.take_filtered();
             let late = collector.take_late_dropped();
             (
-                flushed,
-                deferred,
-                kernel_dropped,
+                batch.flows,
+                batch.deferred,
+                batch.deferred_by_plane,
+                batch.dropped,
+                batch.dropped_by_plane,
                 collector.watched().to_vec(),
                 late,
                 filtered,
             )
         };
-        report.late_dropped = report.late_dropped.saturating_add(late);
+        // 面级证据先落盘：即使这一拍没有任何记录，`capped` / `kernel_dropped` 也要能看见。
+        for plane in FlowPlane::ALL {
+            let idx = plane.index() as usize;
+            let stats = &mut report.planes[idx];
+            stats.flush_capped |= deferred_by_plane[idx];
+            stats.kernel_dropped_packets = stats
+                .kernel_dropped_packets
+                .saturating_add(kernel_by_plane[idx]);
+            stats.late_dropped = stats.late_dropped.saturating_add(late[idx]);
+            if plane == FlowPlane::Internet {
+                stats.filtered = stats.filtered.saturating_add(filtered);
+            }
+        }
+        report.late_dropped = report.late_dropped.saturating_add(late.iter().sum::<u64>());
         report.filtered = report.filtered.saturating_add(filtered);
         // 内核侧 `drops` 是「这批窗口处理期间」的增量，不是某个窗口的逐条计数；
         // 与窗口级 `truncated` 同源（`dropped > 0` 即该批标 truncated）。
@@ -1036,24 +1201,38 @@ impl FlowRuntime {
         if flushed.is_empty() {
             return;
         }
+        // 本批覆盖了哪些面：现场看到“只出 internet、不出 full”时，这一行就能区分
+        // 「没下发全流量面」与「下发了但一条没采到」。
+        let planes = planes_label(&flushed);
 
         // 同一批窗口的字节数顺手进主机指标（与 FLOW 记录同一份数据、同一口径）。
         // 这是**观测到的**流量：上送失败只丢记录，不撤回计量。拿不到网卡的窗口
         // 已经会被记录侧计 `lost_records`，这里同样不计入序列。
-        let windows: Vec<flows::traffic::WindowTraffic> = flushed
-            .iter()
-            .map(|flow| (flow.ifindex, flow.key.direction, flow.agg.bytes))
-            .collect();
-        flows::traffic::record(&flows::traffic::sum_windows(&windows, &watched));
+        //
+        // 两个面各进自己的序列（`traffic` 内部按面分账）：公网面 → `host.net.internet_*`，
+        // 全流量面 → `host.net.interface_*`。绝不在 `internet` 名下混入东西向字节。
+        for plane in FlowPlane::ALL {
+            let windows: Vec<flows::traffic::WindowTraffic> = flushed
+                .iter()
+                .filter(|flow| flow.plane == plane)
+                .map(|flow| (flow.ifindex, flow.key.direction, flow.agg.bytes))
+                .collect();
+            if !windows.is_empty() {
+                flows::traffic::record(plane, &flows::traffic::sum_windows(&windows, &watched));
+            }
+        }
 
         let mut records = Vec::with_capacity(flushed.len());
-        let mut lost = 0usize;
+        let mut lost = [0usize; 2];
+        let mut truncated = [0usize; 2];
+        let mut kept = [0usize; 2];
         for flow in &flushed {
+            let idx = flow.plane.index() as usize;
             // 观测上下文按 `ifindex` 取：接口在 start 之后不会再变（变了就重挂）。
             let Some(iface) = watched.iter().find(|iface| iface.ifindex == flow.ifindex) else {
                 // 网卡在窗口结束前消失：没有 ifname/MAC 就组不出一条合法记录，只能丢 ——
                 // 但**必须留痕迹**，静默丢一整个窗口是这条链路最糟糕的失败形状。
-                lost += 1;
+                lost[idx] += 1;
                 continue;
             };
             // 窗口起点**只由桶号决定**：BPF 已经把墙钟写进桶号（UTC 整分对齐），
@@ -1061,8 +1240,9 @@ impl FlowRuntime {
             let start = window_of_bucket(flow.window_bucket);
             let (partial, seconds) = self.window_shape(flow.window_bucket, start, now_secs, force);
             if flow.agg.truncated {
-                report.truncated_windows += 1;
+                truncated[idx] += 1;
             }
+            kept[idx] += 1;
             records.push(record_from_window(
                 &window_ctx(host, iface, &self.kernel),
                 &flow.key,
@@ -1070,18 +1250,35 @@ impl FlowRuntime {
                 seconds,
                 &flow.agg,
                 partial,
+                flow.plane,
             ));
         }
-        if lost > 0 {
-            report.lost_records += lost;
+        for plane in FlowPlane::ALL {
+            let idx = plane.index() as usize;
+            report.planes[idx].lost_records += lost[idx];
+            report.planes[idx].truncated_windows += truncated[idx];
+            report.planes[idx].flushed += kept[idx];
+        }
+        let lost_total: usize = lost.iter().sum();
+        report.truncated_windows += truncated.iter().sum::<usize>();
+        if lost_total > 0 {
+            report.lost_records += lost_total;
             log::warn!(
-                "event=HostFlowRecordsLost count={lost} detail=\"窗口里有记录找不到对应网卡（网卡在窗口结束前消失），已丢弃\""
+                "event=HostFlowRecordsLost count={lost_total} detail=\"窗口里有记录找不到对应网卡（网卡在窗口结束前消失），已丢弃\""
             );
-            report.failures.push(FlowFailure {
-                kind: collection_reason_kind::INCOMPLETE_DATA,
-                subject: "flow_iface".to_string(),
-                detail: format!("丢弃 {lost} 条窗口记录：找不到对应网卡（网卡在窗口结束前消失）"),
-            });
+            // 按面各报一条：丢的是一整个窗口，哪个面少了得说清。
+            for plane in FlowPlane::ALL {
+                let count = lost[plane.index() as usize];
+                if count == 0 {
+                    continue;
+                }
+                report.failures.push(FlowFailure::capture(
+                    plane,
+                    collection_reason_kind::INCOMPLETE_DATA,
+                    "flow_iface",
+                    format!("丢弃 {count} 条窗口记录：找不到对应网卡（网卡在窗口结束前消失）"),
+                ));
+            }
         }
         if records.is_empty() {
             return;
@@ -1108,6 +1305,7 @@ impl FlowRuntime {
                         "FLOW 帧生成/取号失败：{err}（本批 {} 条无法重发）",
                         records.len()
                     ),
+                    plane: None,
                 });
                 return;
             }
@@ -1116,11 +1314,12 @@ impl FlowRuntime {
         self.flush_pending(sink, report).await;
         let (delivered, pending) = (report.delivered, self.pending.len());
         log::info!(
-            "event=HostFlowUplink records={} delivered={} pending={} ifaces={} late_dropped={}",
+            "event=HostFlowUplink records={} delivered={} pending={} ifaces={} planes={} late_dropped={}",
             records.len(),
             delivered,
             pending,
             watched.len(),
+            planes,
             report.late_dropped
         );
     }
@@ -1155,6 +1354,91 @@ impl FlowRuntime {
         }
         (None, WINDOW_SECONDS as u32)
     }
+}
+
+/// 本拍要采哪些网卡、每张卡出哪几个面（纯计算，单测直接盖）。
+struct CapturePlan {
+    captures: Vec<CaptureIface>,
+    /// 下发方指定了、但本机现在不存在的网卡（去重、保持下发顺序）——
+    /// 它们只影响自己那一面，不拖整个采集下水。
+    missing: Vec<String>,
+}
+
+/// 把两路授权折成「按网卡」的采集计划。
+///
+/// - `HostFlow:auto` → 本机选出的对外网卡，出 [`FlowScope::plane`]（生产 = internet 面）；
+/// - `InterfaceFlow:iface:<name>` → 指名的那张卡出 Full 面；
+/// - 同一张卡两边都要 → **一个采集单元、两个面**：每个包只解析一次，两份记录逐字同源。
+///
+/// 按 `ifindex` 归并（不是名字）：`ifindex` 才是内核侧的身份。
+fn plan_captures(
+    scope: FlowScope,
+    work: &AppliedWorkGrant,
+    snapshot: &[IfaceSnapshot],
+) -> CapturePlan {
+    let mut by_index: BTreeMap<u32, CaptureIface> = BTreeMap::new();
+    if !work.flow_grants().is_empty() {
+        for iface in select_observed(snapshot) {
+            by_index.insert(
+                iface.ifindex,
+                CaptureIface {
+                    iface: iface.clone(),
+                    planes: scope.plane().bit(),
+                },
+            );
+        }
+    }
+    let mut missing: Vec<String> = Vec::new();
+    for grant in work.interface_flow_grants() {
+        let Some(iface) = select_target(snapshot, &grant.ifname) else {
+            if !missing.contains(&grant.ifname) {
+                missing.push(grant.ifname);
+            }
+            continue;
+        };
+        by_index
+            .entry(iface.ifindex)
+            .and_modify(|capture| capture.planes |= FlowPlane::Full.bit())
+            .or_insert(CaptureIface {
+                iface: iface.clone(),
+                planes: FlowPlane::Full.bit(),
+            });
+    }
+    CapturePlan {
+        captures: by_index.into_values().collect(),
+        missing,
+    }
+}
+
+/// 指定了但不存在的网卡 → 每个面一条 `source_not_ready`（subject 带网卡名）。
+///
+/// 拆成自由函数便于单测：这条路径每拍都跑，不能被“启动那一拍才报”的写法绕过去。
+fn missing_iface_failures(missing: &[String]) -> Vec<FlowFailure> {
+    missing
+        .iter()
+        .map(|ifname| {
+            FlowFailure::from_unavailable_for(
+                FlowPlane::Full,
+                &Unavailable::RequestedInterfaceMissing {
+                    ifname: ifname.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+/// 本批记录覆盖了哪些面（稳定顺序、去重）：`internet` / `full` / `internet,full`。
+///
+/// 只给日志用：**分流口径是记录正文的 `record_schema`**，不是这里拼的字符串。
+fn planes_label(flows: &[flows::FlushedFlow]) -> String {
+    let mut seen: Vec<flows::FlowPlane> = flows.iter().map(|flow| flow.plane).collect();
+    // 按枚举顺序（`internet` 在前），不是按字面量排序 —— 日志里要和状态快照一个顺序。
+    seen.sort_unstable_by_key(|plane| plane.index());
+    seen.dedup();
+    seen.into_iter()
+        .map(flows::FlowPlane::as_str)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn window_ctx(host: &FlowHostContext<'_>, iface: &WatchedIface, kernel: &str) -> WindowCtx {
@@ -1217,13 +1501,26 @@ async fn encode_flow_frames(
 }
 
 /// 失败面 + 采集态的签名：变了就立刻落盘（不等 [`STATUS_INTERVAL`]）。
+///
+/// 失败面变**两侧**都要看：`kind`/`subject` 区分两个面（`iface:wt0` vs `iface:eth0`），
+/// `plane` 在快照里以 `planes=` 体现 —— 只换了面而失败面同样时也要重写。
 fn status_signature(collecting: bool, report: &FlowReport) -> String {
     let mut signature = format!("c={collecting}");
+    for plane in FlowPlane::ALL {
+        if report.planes[plane.index() as usize].collecting {
+            signature.push('+');
+            signature.push_str(plane.as_str());
+        }
+    }
     for failure in &report.failures {
         signature.push('|');
         signature.push_str(failure.kind);
         signature.push(':');
         signature.push_str(&failure.subject);
+        if let Some(plane) = failure.plane {
+            signature.push('@');
+            signature.push_str(plane.as_str());
+        }
     }
     signature
 }
@@ -1237,6 +1534,7 @@ mod tests {
     use super::*;
     use crate::state_store::work::{SCHEMA_VERSION_V1, StandingWorkRecord, WorkRecord};
     use crate::telemetry::flows::record::{Direction, FlowKey, PROTO_TCP, WindowAgg};
+    use crate::telemetry::flows::{FlowPlane, FlushedFlow};
     use crate::telemetry::warp_parse::{FileRecordSink, TcpFraming, TcpRecordSink};
     use std::net::{IpAddr, Ipv4Addr};
     use std::path::PathBuf;
@@ -1247,6 +1545,43 @@ mod tests {
     /// 测试用的队列边界：默认配置（16 MiB / 5 万条 / 30 分钟）。
     fn test_limits() -> FlowUplinkLimits {
         FlowUplinkLimits::from(&FlowsSection::default())
+    }
+
+    /// 日志里的 `planes=`：现场用它区分「没下发全流量面」与「下发了但没采到」。
+    ///
+    /// 只给日志用 —— 分流口径是正文 `record_schema`，不是这个字符串。
+    #[test]
+    fn planes_label_lists_each_plane_once_in_a_stable_order() {
+        let flushed = |plane: FlowPlane| FlushedFlow {
+            ifindex: 2,
+            key: FlowKey {
+                direction: Direction::Out,
+                protocol: PROTO_TCP,
+                src: "10.0.0.1".parse().expect("src"),
+                dst: "10.0.0.2".parse().expect("dst"),
+                src_port: 50123,
+                dst_port: 443,
+                icmp_type: None,
+                icmp_code: None,
+                port_unavailable: false,
+            },
+            window_bucket: 29_824_496,
+            agg: WindowAgg::default(),
+            plane,
+        };
+
+        assert_eq!(planes_label(&[]), "");
+        assert_eq!(planes_label(&[flushed(FlowPlane::Full)]), "full");
+        assert_eq!(planes_label(&[flushed(FlowPlane::Internet)]), "internet");
+        // 两个面同时出现时顺序稳定（与 `FlowPlane::ALL` 一致），且去重。
+        assert_eq!(
+            planes_label(&[
+                flushed(FlowPlane::Full),
+                flushed(FlowPlane::Internet),
+                flushed(FlowPlane::Full),
+            ]),
+            "internet,full"
+        );
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1264,6 +1599,11 @@ mod tests {
 
     /// 一份只含 `HostFlow:auto` 的授权（与网关实际下发的最小形状一致）。
     fn flow_grant() -> AppliedWorkGrant {
+        grant_with(&[("HostFlow", "auto")])
+    }
+
+    /// 任意来源组合的授权（`(kind, target)`）。
+    fn grant_with(sources: &[(&str, &str)]) -> AppliedWorkGrant {
         let record = WorkRecord {
             schema_version: SCHEMA_VERSION_V1.to_string(),
             recorded_at: "2026-11-27T00:00:00Z".to_string(),
@@ -1280,15 +1620,18 @@ mod tests {
                     capability: "collect_logs".to_string(),
                     rule_ref: "r".to_string(),
                     requires_privilege: "root".to_string(),
-                    sources: vec![WorkSpecSource {
-                        kind: "HostFlow".to_string(),
-                        target: "auto".to_string(),
-                        multiline: "none".to_string(),
-                        exclude_globs: Vec::new(),
-                        suffixes: Vec::new(),
-                        filters: Default::default(),
-                        drop_if_contains: Vec::new(),
-                    }],
+                    sources: sources
+                        .iter()
+                        .map(|(kind, target)| WorkSpecSource {
+                            kind: kind.to_string(),
+                            target: target.to_string(),
+                            multiline: "none".to_string(),
+                            exclude_globs: Vec::new(),
+                            suffixes: Vec::new(),
+                            filters: Default::default(),
+                            drop_if_contains: Vec::new(),
+                        })
+                        .collect(),
                 }],
                 tasks: Vec::new(),
             }],
@@ -1296,6 +1639,149 @@ mod tests {
             metrics_interval_seconds: None,
         };
         AppliedWorkGrant::restore(&record)
+    }
+
+    fn iface_snapshot(name: &str, ifindex: u32, addr: &str, default_egress: bool) -> IfaceSnapshot {
+        IfaceSnapshot {
+            name: name.to_string(),
+            ifindex,
+            mac: None,
+            addrs: vec![addr.parse().expect("addr")],
+            is_default_egress: default_egress,
+        }
+    }
+
+    /// 两路授权折成**按网卡**的计划：默认出口走 `auto` 面，`iface:` 指名的那张走全流量面，
+    /// 同一张卡两边都要时**归并成一个采集单元、两个面**。
+    #[test]
+    fn capture_plan_merges_both_grants_by_ifindex() {
+        let snapshot = [
+            iface_snapshot("eth0", 2, "10.0.0.5", true),
+            iface_snapshot("wt0", 7, "100.92.7.4", false),
+        ];
+        let internet = FlowPlane::Internet.bit();
+        let full = FlowPlane::Full.bit();
+
+        // 只有 `HostFlow`：默认出口，走 internet 面。
+        let plan = plan_captures(FlowScope::Internet, &flow_grant(), &snapshot);
+        assert_eq!(plan.captures.len(), 1);
+        assert_eq!(plan.captures[0].iface.ifindex, 2);
+        assert_eq!(plan.captures[0].planes, internet);
+        assert!(plan.missing.is_empty());
+
+        // 只有 `InterfaceFlow`：指名的那张卡，走全流量面（不看默认路由）。
+        let plan = plan_captures(
+            FlowScope::Internet,
+            &grant_with(&[("InterfaceFlow", "iface:wt0")]),
+            &snapshot,
+        );
+        assert_eq!(plan.captures.len(), 1);
+        assert_eq!(plan.captures[0].iface.ifindex, 7);
+        assert_eq!(plan.captures[0].planes, full);
+
+        // 同一张卡两个面都要 → 一个单元、两个位（不是两个单元）。
+        let plan = plan_captures(
+            FlowScope::Internet,
+            &grant_with(&[("HostFlow", "auto"), ("InterfaceFlow", "iface:eth0")]),
+            &snapshot,
+        );
+        assert_eq!(plan.captures.len(), 1, "同一张卡只能 attach 一次");
+        assert_eq!(plan.captures[0].planes, internet | full);
+
+        // 两张不同卡：各自一个单元。
+        let plan = plan_captures(
+            FlowScope::Internet,
+            &grant_with(&[("HostFlow", "auto"), ("InterfaceFlow", "iface:wt0")]),
+            &snapshot,
+        );
+        assert_eq!(plan.captures.len(), 2);
+        assert_eq!(plan.captures[0].iface.ifindex, 2);
+        assert_eq!(plan.captures[0].planes, internet);
+        assert_eq!(plan.captures[1].iface.ifindex, 7);
+        assert_eq!(plan.captures[1].planes, full);
+    }
+
+    /// 指定的网卡不在本机：只报那一面，不拖累其它网卡（覆盖网网卡比 agentd 起得晚是常态）。
+    #[test]
+    fn a_missing_explicit_interface_is_reported_without_blocking_the_rest() {
+        let snapshot = [iface_snapshot("eth0", 2, "10.0.0.5", true)];
+        let plan = plan_captures(
+            FlowScope::Internet,
+            &grant_with(&[
+                ("HostFlow", "auto"),
+                ("InterfaceFlow", "iface:wt0"),
+                ("InterfaceFlow", "iface:wt0"),
+            ]),
+            &snapshot,
+        );
+        assert_eq!(plan.captures.len(), 1, "eth0 照采");
+        assert_eq!(plan.missing, ["wt0".to_string()], "重复的缺失项只报一次");
+    }
+
+    /// 测试用的 `All` 口径把 `auto` 选出的网卡放进**全流量面**（生产恒为 `Internet`）。
+    #[test]
+    fn the_all_scope_puts_auto_ifaces_into_the_full_plane() {
+        let snapshot = [iface_snapshot("eth0", 2, "10.0.0.5", true)];
+        let plan = plan_captures(FlowScope::All, &flow_grant(), &snapshot);
+        assert_eq!(plan.captures[0].planes, FlowPlane::Full.bit());
+    }
+
+    /// 面级采集侧计数逐面累积（总览的 `counters` 同时也要长）。
+    #[test]
+    fn absorb_keeps_plane_counters_apart() {
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
+        let mut report = FlowReport::default();
+        report.planes[FlowPlane::Internet.index() as usize].flushed = 2;
+        report.planes[FlowPlane::Internet.index() as usize].late_dropped = 5;
+        report.planes[FlowPlane::Full.index() as usize].flushed = 3;
+        report.planes[FlowPlane::Full.index() as usize].truncated_windows = 1;
+        // 汇总量与面级值独立：既有路径继续看 total。
+        report.flushed = 5;
+        report.late_dropped = 5;
+        report.truncated_windows = 1;
+
+        runtime.absorb(&report);
+
+        assert_eq!(runtime.counters_by_plane[0].records_flushed, 2);
+        assert_eq!(runtime.counters_by_plane[0].late_dropped, 5);
+        assert_eq!(runtime.counters_by_plane[1].records_flushed, 3);
+        assert_eq!(runtime.counters_by_plane[1].truncated_windows, 1);
+        assert_eq!(
+            runtime.counters_by_plane[1].late_dropped, 0,
+            "公网面的迟到不能算到全流量面上"
+        );
+        assert_eq!(runtime.counters.records_flushed, 5);
+    }
+
+    /// 指定了但不存在的网卡：每个面一条、带网卡名、都是 `source_not_ready`。
+    #[test]
+    fn missing_interfaces_are_reported_per_iface() {
+        let failures = missing_iface_failures(&["wt0".to_string(), "wt1".to_string()]);
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0].subject, "iface:wt0");
+        assert_eq!(failures[0].kind, collection_reason_kind::SOURCE_NOT_READY);
+        assert_eq!(failures[0].plane, Some(FlowPlane::Full));
+        assert_eq!(failures[1].subject, "iface:wt1");
+        assert!(missing_iface_failures(&[]).is_empty());
+    }
+
+    /// 快照签名要看面：只换了“哪个面在采”也要立刻重写状态文件。
+    #[test]
+    fn the_status_signature_tracks_which_planes_are_collecting() {
+        let mut internet_only = FlowReport::default();
+        internet_only.planes[FlowPlane::Internet.index() as usize].collecting = true;
+        let mut both = FlowReport::default();
+        both.planes[FlowPlane::Internet.index() as usize].collecting = true;
+        both.planes[FlowPlane::Full.index() as usize].collecting = true;
+        assert_ne!(
+            status_signature(true, &internet_only),
+            status_signature(true, &both)
+        );
+        // 同一组面：签名稳定（否则会每拍重写）。
+        assert_eq!(
+            status_signature(true, &internet_only),
+            status_signature(true, &internet_only)
+        );
     }
 
     fn host_ctx<'a>(host_id: &'a str, host_name: &'a str) -> FlowHostContext<'a> {
@@ -1337,7 +1823,15 @@ mod tests {
             dropped: 0,
             truncated: false,
         };
-        record_from_window(&ctx, &key, start, WINDOW_SECONDS as u32, &agg, None)
+        record_from_window(
+            &ctx,
+            &key,
+            start,
+            WINDOW_SECONDS as u32,
+            &agg,
+            None,
+            FlowPlane::Internet,
+        )
     }
 
     async fn tcp_listener() -> Option<(TcpListener, u16)> {

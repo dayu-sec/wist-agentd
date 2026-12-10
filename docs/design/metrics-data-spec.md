@@ -592,9 +592,13 @@ process_state{state="running"} 1
 | `host.filesystem.info` | `system_filesystem_info` | gauge_i64 | 1 | — | `mountpoint`,`fstype`,`device`,`disk_kind` | — |
 | `host.net.internet_receive_bytes` | `system_network_internet_receive_bytes_total` | counter_i64 | By | — | `device` | `system.network.io`（direction=receive） |
 | `host.net.internet_transmit_bytes` | `system_network_internet_transmit_bytes_total` | counter_i64 | By | — | `device` | `system.network.io`（direction=transmit） |
+| `host.net.interface_receive_bytes` | `system_network_interface_receive_bytes_total` | counter_i64 | By | — | `device` | `system.network.io`（direction=receive） |
+| `host.net.interface_transmit_bytes` | `system_network_interface_transmit_bytes_total` | counter_i64 | By | — | `device` | `system.network.io`（direction=transmit） |
 | `host.info` | `system_host_info` | gauge_i64 | 1 | — | `host_name`,`host_ip`,`os`,`arch`,`kernel` | `host.name` / `host.ip` |
 
 - `system_cpu_usage_ratio` 不带 `cpu` / `mode`：核维度已在窗口内取平均，留下任一维度都会让「整机一个值」裂成多条序列。
+- `internet_*` 与 `interface_*` 两族**不是**可相加的分解项：同一张卡两面都授权时同一批字节两族各计一次
+  （见 [`host-flow-data-spec.md`](./host-flow-data-spec.md) §8.5）。做总量请用 `interface_*`（它不做地址过滤）。
 - `disk_role=system` 的磁盘序列**必须**存在；`disk_role=data` 仅在存在数据盘时出现。
 - `system_disk_*{disk_role}` 是角色汇总，`system_filesystem_*{mountpoint}` 是逐挂载点明细；两者对同一角色必须一致。
 - **CPU**：核数不上报，由 `count by (agent) (system_cpu_seconds_total{mode="idle"})` 派生。

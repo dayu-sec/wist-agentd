@@ -124,6 +124,44 @@ pub(crate) fn parse_default_routes_v6(text: &str) -> BTreeSet<String> {
     ifaces
 }
 
+/// `/sys/class/net/<if>/type` 的值里与记录口径有关的那两个（`ARPHRD_*`）。
+///
+/// 为什么按**设备类型**判而不是按名字（`wt0` / `tun0`）：名字是现场起的，类型是内核给的。
+/// `wt0` 到底是 `tun`（NetBird userspace wireguard）还是 `wireguard`（内核模式），
+/// 两者类型都是 `ARPHRD_NONE`，对解析的影响完全一样：**没有以太头**。
+pub(crate) const ARPHRD_ETHER: u32 = 1;
+pub(crate) const ARPHRD_NONE: u32 = 65534;
+
+/// 以太头长度（记录侧要减掉的 L2）。必须与 `flow.bpf.c` 的 `#define ETH_HLEN` 同一个数：
+/// 一边 14 一边不是，`bytes` 就会整段偏。
+pub(crate) const ETH_HLEN: u32 = 14;
+
+/// netdev 类型 → 这条链路上要减掉的 L2 长度（同时决定 BPF 用哪条解析路径）。
+///
+/// 只认两种：认不出就返回 `None`（由调用方如实报，**不猜**）—— 猜错的后果是静默的错数据。
+pub(crate) fn l2_len_for_netdev_type(netdev_type: u32) -> Option<u32> {
+    match netdev_type {
+        ARPHRD_ETHER => Some(ETH_HLEN),
+        ARPHRD_NONE => Some(0),
+        _ => None,
+    }
+}
+
+/// 按名字找一张网卡（`InterfaceFlow:iface:<name>`）。
+///
+/// 与 [`select_observed`] 的区别：这里**不做**默认路由/虚拟网卡/地址判定 ——
+/// 下发方明确指定了哪张卡就采哪张（`wt0` 这类覆盖网接口本来就没有默认路由，
+/// 也拿不到 `is_default_egress`）。只要求它**现在存在**。
+///
+/// 不存在时返回 `None`，由调用方报 `source_not_ready`（NetBird 还没把网卡建出来
+/// 是暂时状态，不是“不支持”）。
+pub(crate) fn select_target<'a>(
+    snapshot: &'a [IfaceSnapshot],
+    ifname: &str,
+) -> Option<&'a IfaceSnapshot> {
+    snapshot.iter().find(|iface| iface.name == ifname)
+}
+
 /// 从快照里选出要观测的网卡（按 `ifindex` 升序，保证输出稳定）。
 ///
 /// 默认出口正常只有一张；如果出现多张（多默认路由/ECMP），全部观测 —— 每条记录带
@@ -154,6 +192,38 @@ mod tests {
             addrs: addrs.iter().map(|a| a.parse().expect("addr")).collect(),
             is_default_egress: default_egress,
         }
+    }
+
+    #[test]
+    fn only_ether_and_l3_devices_get_a_link_layer_length() {
+        // 以太网：要剥 14 字节。
+        assert_eq!(l2_len_for_netdev_type(ARPHRD_ETHER), Some(ETH_HLEN));
+        // tun / wireguard：包从 IP 头开始，一个字节也不剥。
+        assert_eq!(l2_len_for_netdev_type(ARPHRD_NONE), Some(0));
+        // 其余链路层（loopback 772 / ppp 512 / …）本版不猜：交给调用方如实报。
+        for other in [0, 512, 772, 776, 778, 65535] {
+            assert_eq!(l2_len_for_netdev_type(other), None, "type={other}");
+        }
+    }
+
+    #[test]
+    fn an_explicit_target_is_found_by_name_without_the_default_route_checks() {
+        let snapshot = [
+            iface("eth0", 2, &["10.0.0.5"], true),
+            // 覆盖网接口：没有默认路由、名字也不像虚拟网卡。
+            iface("wt0", 7, &[], false),
+            iface("veth123", 9, &["172.17.0.2"], false),
+        ];
+        assert_eq!(select_target(&snapshot, "wt0").map(|i| i.ifindex), Some(7));
+        // 显式目标连虚拟网卡都不能替它排除：下发方要的是这张卡。
+        assert_eq!(
+            select_target(&snapshot, "veth123").map(|i| i.ifindex),
+            Some(9)
+        );
+        // 名字是严格匹配（大小写/前缀都不行），找不到就是 None。
+        assert!(select_target(&snapshot, "WT0").is_none());
+        assert!(select_target(&snapshot, "wt").is_none());
+        assert!(select_target(&snapshot, "").is_none());
     }
 
     #[test]

@@ -190,9 +190,36 @@
 
 > 尤其 `action`：主机侧无力判断云侧放行/拒绝，留空。若下游 `action` 枚举只有 `ACCEPT/REJECT`，**不要**塞 `observed` 进去——那会把非法状态写进数据。`observed` 的语义由 `source`/`coverage` 表达。
 
-### 6.7 示例
+### 6.7 第二个采集面：`InterfaceFlow`（网卡全流量）
 
-一条完整帧与几种正文形态见 [`host-flow-data-spec.md`](./host-flow-data-spec.md) §8——那份示例**由测试解析**
+`HostFlow` 只回答「这台机器跟公网谁通信」；知道**这张卡上全部流量**（含内网东西向、
+覆盖网 `wt0`）是另一个需求，所以它是**另一个采集面**，不是 `HostFlow` 的一个开关：
+
+| | `HostFlow:auto` | `InterfaceFlow:iface:<name>` |
+|---|---|---|
+| 观测对象 | 本机选出的对外网卡 | 平台指定的网卡（可以是 `wt0` 这类 L3 设备） |
+| 范围 | 只留「一端是公网」，东西向在聚合**前**丢弃 | **不做地址过滤** |
+| 记录闸门 | `wist.host_flow/v1` | `wist.nic_flow/v1` |
+| 指标 | `host.net.internet_*` | `host.net.interface_*` |
+| 授权 | `collect_logs` + `HostFlow:auto` | `collect_logs` + `InterfaceFlow:iface:<name>` |
+
+为什么不能合成一个 kind：口径、授权粒度、状态条目、聚合表都不相同 —— 也是
+`wist-contracts` 里「不同覆盖与计数口径不同，混在一个 kind 里会让数据无法解释」那条纪律。
+
+**记录形状完全相同**（同一份 `HostFlowRecord`），只有 `record_schema` 不同：下游**只看这个值**
+分流 —— 不看 `ifname`（主机本地事实）、不看信封（帧标记按载荷形态命名，两个面共用 ` FLOW: `）。
+
+### 6.8 覆盖与缺口（全流量面）
+
+- 「全流量」是「**不做地址范围过滤**」，不是「一包不丢」：多播/广播、IPv6 链路本地、
+  ICMPv6 ND/MLD 仍然丢弃，只在 `dropped` 里可见；不支持的协议（GRE/ESP…）同样不解析。
+- L3 设备（`tun` / `wireguard`，`/sys/class/net/<if>/type = 65534`）**没有以太头**：
+  `bytes` 就是 IP 总长；`if_mac` 在 sysfs 里不存在，按契约**省略**而不是写空串或全 0。
+- `coverage` 仍是 `host_partial`：两个面都看不到「到达网卡之前就被丢弃」的流量。
+
+### 6.9 示例
+
+一条完整帧与几种正文形态见 [`host-flow-data-spec.md`](./host-flow-data-spec.md) §9——那份示例**由测试解析**
 （`the_spec_document_examples_match_the_contract`），字段或长度前缀写错会当场变红；
 下例仅供快速过一眼（不参与测试）：
 
@@ -402,6 +429,7 @@ x86_64 与 aarch64 均为小端，**一个 `.o` 两架构共用**。
 | `clsact` qdisc | 需要 `CAP_NET_ADMIN` |
 | 容器部署 | **首版不支持**（需 hostNetwork + 高权限），避免做未验证的承诺 |
 | 降级 | 不满足基线 / 无权限 / qdisc 装不上 → **不采集并如实上报**（映射到 `collection-status.md` 的 `blocked` + `unsupported`/`permission`），不得退化成 conntrack 或 `ss` 轮询（口径不同，会制造不可解释的差异） |
+| BPF map 内存（`RLIMIT_MEMLOCK`） | **5.11 起不再把 map 内存计入 `RLIMIT_MEMLOCK`**；更老内核（含 5.4 基线）两张聚合表都会被计入：`flow_map` + `flow_map_full` 各 65536 × (60 B key + 48 B val) ≈ 6.8 MiB，加 hash/LRU 开销约 18 MiB。aya 0.16 在 map 创建报 memlock 错误时会把上限抬到 `RLIM_INFINITY` 并重试一次（agentd 以 root 跑，有不被降的 `CAP_SYS_RESOURCE` 就能抬）；抬不动时第二张表创建失败会以 `run_failed` + `subject="bpf_load"` 如实报出，**不会**静默变成「只有公网面在采」 |
 
 ### 10.1 两条 attach 路径的覆盖差异（重要）
 
@@ -480,6 +508,9 @@ netlink 路径挂在自己的 `pref`（不给别人抢位置），因此**只要
 - 写不进去时**按全采跑并 warn 一次**（宁可多采，不少采），不静默改成另一种口径；
 - 过滤后的流**区分不了「主动连出」与「回包」**（没有 TCP flags）；`instigated_by` / `tcp_flags` 留给 `wist.host_flow/v2`。
   `internet` 范围下保留「任一端是公网」，所以回包方向仍在，语义上仍然是「对端」口径而不是「我发起的连接」。
+- **全流量面不走 `keep_in_scope`**：`InterfaceFlow` 的包根本不进这个判定（§6.7）。
+  所以 `filtered` 只归公网面，`scope_mode` 也只影响公网面；两面共卡时，同一个包
+  在 `account()` 里先记全量表、再对公网表做范围判定 —— 一次解析，两次入账。
 
 ## 11. 失败模式与自观测
 
@@ -573,6 +604,7 @@ FLOW 帧曾经是「至多一次」：写失败就整批丢。现网代价是真
 | Q2 | 云侧 ICMP 记录的 `srcport`/`dstport` 填 `0` 还是 echo identifier？是否有 type/code 列？ | 决定 §7.5 的端口口径与 `icmp_*` 字段是否保留 |
 | Q3 | 云侧同一条长流多次上报时，`bytes`/`packets` 是**窗口增量**还是**累计值**？ | 决定是否需要额外的累计字段；issue 验收第 3 条卡在这 |
 | Q4 | 目标发行版的内核版本、`gso_segs`/`wire_len` 可用性、clsact 能否加载、所需 CAP | 决定 §10 的基线是否成立 |
+| Q5 | **5.4 内核上两张 65536 聚合表能否同时建起来**（`RLIMIT_MEMLOCK` 默认 64 KiB 量级） | 决定 §10 那条 memlock 结论；建不起来必须报 `run_failed`+`bpf_load`，不能静默只建一张 |
 
 测法：一个 tc 探针，把 `ifindex`、`skb->len`、`gso_segs`、`wire_len`、hook 前后地址各打一行；与同一窗口的云侧导出按五元组 join 比对。产物：`probe.log` + 云侧导出 CSV + 对照表。
 
@@ -589,9 +621,9 @@ FLOW 帧曾经是「至多一次」：写失败就整批丢。现网代价是真
 | 7 | 数据面 sink 名与保留期 | `agent-flows`，保留期独立于 `agent-logs` | 数据面 |
 | 8 | 拒绝类视图"不覆盖"的渲染 | 写成下游断言，不只是文档 | atlas / web |
 | 9 | 采集范围（只留涉公网 vs 全采）怎么定、要不要开关 | **已定**：行为固定为「只留一端是公网的流量」（§10.2）。**不做本机配置** —— 规模化下没人会改每台的 `agentd.toml`，本机旋钮等于假配置面 | 已实现 |
-| 10 | 采集范围要不要能按站点/主机下发 | 后续项：走**平台下发**（最近落点是 `discovery-policies:poll`），需 contracts + 网关 + 管理面配套；`FlowScope` / `scope_mode` map 已预留 | 契约变更 |
+| 10 | 采集范围要不要能按站点/主机下发 | **已被绕开（0.61.0）**：要全量就用独立采集面 `InterfaceFlow:iface:<name>`（§6.7），不需要给 `HostFlow` 加开关。剩下的（站点自定义内网段、下发选哪张卡）仍需 contracts + 网关 + 管理面配套，但不阻塞「看全量」 | 不阻塞 |
 | 11 | 站点自定义内网段（VPC 用公网段） | 后续项：BPF 侧改用 LPM trie；本轮只认标准段（漏判方向是多采） | 选型 / 配置面 |
-| 12 | 记录里的 `coverage` 怎么表达「东西向按口径不采」 | 现在只有 `host_partial`（语义是「看不到云侧策略提前丢的」），表达不了**故意的**范围缺口。下一班 contracts 火车新增一个取值（如 `host_public_peer`）并同步四侧渲染 | contracts + atlas/web 文案 |
+| 12 | 记录里的 `coverage` 怎么表达「东西向按口径不采」 | **已被绕开（0.61.0）**：全流量面本来就没这个缺口，要看东西向就授权它。`coverage` 两面都保留 `host_partial`（都看不到到卡之前被丢的），加新取值降为文案问题 | 不阻塞 |
 
 ## 14. 非目标
 
@@ -629,12 +661,29 @@ FLOW 帧曾经是「至多一次」：写失败就整批丢。现网代价是真
   的 `direct-action` 过滤器，就把这一面报成 `unsupported`/`run_failed`，而不是“在采但一条流都没有”；
 - 容器部署（若需要）。
 
+**slice 4（第二个采集面 `InterfaceFlow`，0.61.0）**
+
+- `wist-contracts`：`CollectionSourceKind::InterfaceFlow`（进 `ALL`，`is_executable_source` 放行）；
+  target 解析 `parse_interface_flow_target`（`iface:<name>`，**拒绝 `auto`/空**）；`nic_flow` 模块
+  （`RECORD_SCHEMA_NIC_V1` + 与 `HostFlowRecord` 同形的别名）；
+- agentd BPF：`iface_cfg` map（per-ifindex 观测计划：`l2_len` + `planes` 位掩码）、
+  `flow_map_full`（**独立 LRU，65536**）、L2/L3 双解析支、per-plane `drops`、`account()` 一次解析两面入账；
+- agentd 用户态：`plan_captures()` 按 `ifindex` 合并两面授权（**同卡只 attach 一次**）、
+  整体重挂（`partial_reason=interface_changed`）、面级计数器/指标、面级状态折叠；
+- 真机：`one_nic_produces_two_planes_with_identical_counters`、`veth_frames_are_parsed_with_an_ethernet_header`、
+  `l3_tun_frames_are_parsed_without_an_ethernet_header`。
+
 ## 16. 上线顺序与兼容
 
 1. **数据面先支持 ` FLOW: `**（WPL + sink），再放开 agentd 发帧；
 2. 旧数据面收到未知标记会进 `raw_log` 兜底或掉 miss → **静默丢**，所以顺序不能反；
 3. 旧 agentd 不认识 `HostFlow` kind → 必须如实报 `unsupported`，不能当无事发生（照 `log-source-exporters.md` §4 的降级规则）；
 4. 能力协商**不往既有 v1 报文加字段**：`deny_unknown_fields` 会让旧读取方整份拒收。用新端点或新版本号承载"对端是否支持 `FLOW`"。
+5. **新增采集面（0.61.0）的顺序**：`wist-contracts` →（`wist-api` / `wist-metrics` / `wist-validate`）
+   → **网关**（认新 kind，零代码改动，只需重新编译）→ **agentd**。
+   反过来（agentd 先发）不会崩，但网关会把 `InterfaceFlow` 授权当成未知 kind 存储/透传，
+   现场看到的是「授了全流量但没有记录」；agentd 侧有降级重发，所以不丢数据，只是白白跑一轮。
+   新旧 agentd 混跑时：新的报 `collecting`，旧的如实报 `unsupported`，两者都算合格形为。
 
 ## 17. 验收口径
 
