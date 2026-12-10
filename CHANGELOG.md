@@ -3,6 +3,20 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.60.1-alpha] - 2026-12-10
+
+**测试修复，制品与 0.60.0 功能一致。**
+
+为什么值得单独发一版：0.60.0 的 Linux e2e 在 CI 覆盖率作业上会误报 —— 镜像的 `/bin/sleep`
+是 **coreutils 单二进制**（按文件名选 applet），测试把副本改名后它直接以 1 退出，
+进程变成僵尸、`exe` 读出 `null`。看起来像功能坏了，其实是测试本身不兼容这种镜像。
+
+### 测试
+
+- `process` 的 Linux e2e：副本按 coreutils 单二进制的规则命名（文件名就叫 `sleep`，
+  唯一性由纳秒临时目录保证）；子进程 stderr 落盘，提前退出时直接报出退出状态与原因，
+  不再表现为「`exe` 是 null」的哑谜。
+
 ## [0.60.0-alpha] - 2026-12-10
 
 **`process.list` / `process.tree` 能回答「这个进程是不是冒名的、它底下有没有挂 shell」了。**
