@@ -335,18 +335,19 @@ static __always_inline int accumulate_full(struct flow_key *key, __u32 segments,
 /* 一次解析、按面入账。两个面共享同一份 skb 计数 —— 同一条公网流在两个面的记录里
  * `packets` / `bytes` 必须逐字段相同（下游不得相加，但可以互相校验）。
  *
- * `l2_len` 必须传进来：tc 上 `skb->len` 在**以太网**卡包含 L2（实测 57 = 14 + 43），
- * 而记录 `bytes` 的口径是 L3（设计 §8）；L3 设备上它是 0，原样使用。
+ * `l2_hdr_len` 是**解析出来的** L2 头长度（以太头 + 已剥的 VLAN tag），
+ * 不能传 `iface_cfg.l2_len`：那只是「这张卡有没有以太头」（14 / 0），
+ * 拿它减带 tag 的包会每层少减 4 字节，`bytes` 因此偏大（真机用例钉着这条）。
+ * L3 设备上它是 0，`skb->len` 本来就不含 L2，别硬减 14。
  * inline 函数最多 5 个参数（多了 clang 会退化成栈传参而拒绝编译），这里 4 个。 */
 static __always_inline int account(struct __sk_buff *skb, struct flow_key *key,
-                                   __u32 l2_len, __u32 planes)
+                                   __u32 l2_hdr_len, __u32 planes)
 {
     key->window_id = wall_window_id(planes);
     key->ifindex = skb->ifindex;
 
     __u32 segments = skb->gso_segs ? skb->gso_segs : 1;
-    /* L3 设备上 `skb->len` 本来就不含 L2（`l2_len = 0`），别硬减 14。 */
-    __u32 l3_len = skb->len > l2_len ? skb->len - l2_len : skb->len;
+    __u32 l3_len = skb->len > l2_hdr_len ? skb->len - l2_hdr_len : skb->len;
 
     if (planes & PLANE_FULL) {
         if (!accumulate_full(key, segments, l3_len))
@@ -480,7 +481,7 @@ static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
                 key.icmp_code = buf[port_at + 1];
             }
         }
-        return account(skb, &key, l2_len, planes);
+        return account(skb, &key, l3, planes);
     }
 
     if (eth_proto == ETH_P_IPV6 && version == 6) {
@@ -509,7 +510,7 @@ static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
         __u32 port_at = l3 + 40;
         if (port_at + 4 > have) {
             key.flags |= FLAG_PORT_UNAVAILABLE;
-            return account(skb, &key, l2_len, planes);
+            return account(skb, &key, l3, planes);
         }
         if (proto_has_ports(protocol)) {
             __builtin_memcpy(&key.src_port, &buf[port_at], 2);
@@ -523,7 +524,7 @@ static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
                 return TC_ACT_OK;
             }
         }
-        return account(skb, &key, l2_len, planes);
+        return account(skb, &key, l3, planes);
     }
 
     return TC_ACT_OK;

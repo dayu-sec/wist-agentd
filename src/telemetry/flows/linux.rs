@@ -1560,37 +1560,60 @@ mod tests {
         let src_mac = veth_src_mac();
         let peer_ip: Ipv4Addr = "198.51.100.7".parse().expect("peer ip");
         let src_ip = Ipv4Addr::new(192, 168, 99, 1);
-        for _ in 0..3 {
-            let frame = build_tagged_udp4(src_mac, &[], src_ip, peer_ip, 40000, 9999, payload_len);
-            send_raw(ifindex, &frame).expect("send across veth");
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        // 三种 L2 形状：不带 tag / 单层 802.1Q / QinQ。
+        //
+        // 为什么连 tag 一起钉：`account()` 用的 L2 头长度**必须是解析出来的**
+        // （以太头 + 已剥的 tag），不能拿 `iface_cfg.l2_len`（那只是「这张卡有没有
+        // 以太头」）—— 拿错了每层 tag 会多算 4 字节，`bytes` 静默偏大。
+        // 这条是 CI 上抓到的真回归，放在 veth 里是因为它不依赖 eth0 是否真能收到包。
+        let shapes: [(&str, &[(u16, u16)], u16, u64); 3] = [
+            ("无 tag", &[], 9999, 3),
+            ("单层 802.1Q", &[(0x8100, 100)], 9998, 2),
+            ("QinQ", &[(0x88a8, 100), (0x8100, 200)], 9997, 2),
+        ];
+        for (_name, tags, dst_port, count) in shapes.iter() {
+            for _ in 0..*count {
+                let frame = build_tagged_udp4(
+                    src_mac,
+                    tags,
+                    src_ip,
+                    peer_ip,
+                    40000,
+                    *dst_port,
+                    payload_len,
+                );
+                send_raw(ifindex, &frame).expect("send across veth");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
 
         let flows = collector.snapshot_all();
-        let flow = flows
-            .iter()
-            .find(|flow| {
-                flow.ifindex == ifindex
-                    && flow.key.protocol == 17
-                    && flow.key.direction == Direction::Out
-                    && flow.key.dst_port == 9999
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "没数到 veth 的出向 UDP；已看到 {:?}",
-                    flows
-                        .iter()
-                        .map(|f| (f.key.direction, f.key.protocol, f.key.dst_port, f.agg.bytes))
-                        .collect::<Vec<_>>()
-                )
-            });
-        assert_eq!(
-            flow.agg.bytes,
-            3 * (20 + 8 + payload_len) as u64,
-            "以太网卡上的 L3 字节必须排除 14 字节以太头"
-        );
-        assert_eq!(flow.agg.packets, 3, "三个包");
+        for (name, _tags, dst_port, count) in shapes.iter() {
+            let flow = flows
+                .iter()
+                .find(|flow| {
+                    flow.ifindex == ifindex
+                        && flow.key.protocol == 17
+                        && flow.key.direction == Direction::Out
+                        && flow.key.dst_port == *dst_port
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name} 没数到 veth 的出向 UDP；已看到 {:?}",
+                        flows
+                            .iter()
+                            .map(|f| (f.key.direction, f.key.protocol, f.key.dst_port, f.agg.bytes))
+                            .collect::<Vec<_>>()
+                    )
+                });
+            assert_eq!(flow.agg.packets, *count, "{name} 的包数");
+            assert_eq!(
+                flow.agg.bytes,
+                *count * (20 + 8 + payload_len) as u64,
+                "{name} 的 L3 字节（14 字节以太头与 tag 都不计入）"
+            );
+        }
     }
 
     /// veth 的兜底清理：测试提前 return / panic 都不会把设备留在机器上。

@@ -3,6 +3,30 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.61.1-alpha] - 2026-12-10
+
+**修复 0.61.0-alpha 的一个静默错误：带 VLAN tag 的包 `bytes` 偏大。**
+
+`account()` 当时拿的是 `iface_cfg.l2_len` —— 那只是「这张卡有没有以太头」（14 / 0），
+而 L2 头长度必须按**解析结果**算（以太头 + 已剥的 tag）。后果：802.1Q 每层多算 4 字节、
+QinQ 多算 8 字节，记录与 `host.net.*` 指标同比例偏大，**而且不报错**。
+CI 的 `Host flow (real eBPF)` 作业在 `counts_real_flows_on_a_live_interface` 上当场红了。
+
+### 修复
+
+- `flow.bpf.c`：`account()` 的三处调用改传**解析出的** L2 头长度（L3 设备仍为 0），
+  `iface_cfg.l2_len` 只用来选解析分支（以太 / L3）与判下界。
+
+### 测试
+
+- veth 真机用例扩成三种 L2 形状（无 tag / 单层 802.1Q / QinQ），逐个断言 `packets` 与
+  `bytes`（14 字节以太头与 tag 都不计入 L3）。这条**不依赖 eth0 真能收到包** ——
+  在虚拟化/多队列机器上也能跑，已验证「把 L2 长度改回 `iface_cfg.l2_len` 它就红」。
+
+### 兼容性
+
+- **0.61.0-alpha 的制品不要部署**（同一个问题）；其余行为与 0.61.0 一致。
+
 ## [0.61.0-alpha] - 2026-12-10
 
 **新增一个采集面：可以按网卡采「全量流量」了（`InterfaceFlow`）。**
