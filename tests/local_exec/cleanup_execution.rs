@@ -262,24 +262,20 @@ fn find_process_row(value: &serde_json::Value, pid: u32) -> serde_json::Value {
 
 /// issue dayu-sec/wist-agentd#58 的验收前三条：冒名的 `exe`、被删掉的二进制、子进程。
 ///
-/// 不拿 `kworker` 当测试名：本机几十个 `kworker/…` 内核线程也会命中 `name` 过滤，
-/// 测试进程会被默认条数挤掉。
+/// 每一行都靠 **pid** 从结果里挑（`name` 只是个粗筛）：这样即使镜像里有别的 `sleep`
+/// 也不会串行，也不用拿 `kworker` 这种会被几十条内核线程命中、把测试进程挤掉默认条数的名字。
 #[cfg(target_os = "linux")]
 #[test]
 fn process_ops_name_the_exe_and_flag_a_deleted_binary() {
     use std::fs;
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     let dir = temp_dir("process-exe");
-    // comm 只有 15 个字符：名字要短，否则按 name 过滤会命中不了。
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let name = format!("wtdel{}", &nanos.to_string()[..6]);
-    let binary = dir.join(&name);
+    // 文件名必须叫 `sleep`：CI 镜像的 `/bin/sleep` 是 **coreutils 单二进制**（multicall），
+    // 它按 argv[0] / 文件名的 basename 选 applet —— 改名成别的就会
+    // `coreutils: unknown program '...'` 立刻退出 1（本机是拆分版 coreutils，复现不出来）。
+    // 唯一性由目录保证（`temp_dir` 带纳秒），`exe` 断言看的是完整路径。
+    let binary = dir.join("sleep");
     fs::copy("/bin/sleep", &binary).expect("copy a real binary");
     #[cfg(unix)]
     {
@@ -291,10 +287,6 @@ fn process_ops_name_the_exe_and_flag_a_deleted_binary() {
         assert!(mode & 0o111 != 0, "复制出来的二进制不可执行：{mode:o}");
     }
     let mut child = Command::new(&binary)
-        // 只把 argv[0] 固定成 `sleep`（有些镜像的 `/bin/sleep` 是 applet 复用型二进制，
-        // 按 argv[0] 选 applet）。内核给 `comm` / `/proc/<pid>/exe` 用的是**文件名**，
-        // 不是 argv[0]，所以这行不影响本用例要断言的东西。
-        .arg0("sleep")
         .arg("60")
         .stdout(Stdio::null())
         // stderr 落盘：子进程要是提前退了，没这句话就只能看到「exe 是 null」的哑谜。
@@ -320,10 +312,11 @@ fn process_ops_name_the_exe_and_flag_a_deleted_binary() {
     ensure_alive(&mut child);
 
     // 1) 还活着：exe 指向 /tmp 下的副本（而不是 comm 里的名字）。
+    //    comm 现在是 `sleep`（文件名），所以按名字抓再用 pid 精确挑。
     let value = run_invoke(
         "proc-exe-live",
         "process.list",
-        serde_json::json!({ "name": name }),
+        serde_json::json!({ "name": "sleep", "top": 50 }),
     );
     ensure_alive(&mut child);
     let row = find_process_row(&value, child.id());
@@ -360,7 +353,7 @@ fn process_ops_name_the_exe_and_flag_a_deleted_binary() {
     let value = run_invoke(
         "proc-exe-deleted",
         "process.list",
-        serde_json::json!({ "name": name }),
+        serde_json::json!({ "name": "sleep", "top": 50 }),
     );
     let row = find_process_row(&value, child.id());
     assert_eq!(row["exe"], serde_json::json!(path), "删了也要给出原路径");
