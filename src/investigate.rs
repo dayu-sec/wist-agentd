@@ -211,11 +211,32 @@ impl InvestigateRequest {
 }
 
 /// 证据表里的一行：`label` 是路径 / 挂载点，`value` 是体量，`note` 是补充（占比、inode…）。
+///
+/// `source` / `mtime` / `ctime` 是**来源文件的时间证据**：安全调查要把“这个变化发生在告警之前
+/// 还是之后”对到时间线上，相对天数（`note` 里的“6 天前”）只够人看，拼不了机器时间线。
+/// 三个字段都可缺省 —— 没有具体来源文件的行（盘占用、监听端口…）不填，报告形状与旧版一致。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub label: String,
     pub value: String,
     pub note: String,
+    /// 这一行证据对应的来源文件（绝对路径）。
+    pub source: Option<String>,
+    /// 来源文件的 mtime（RFC 3339 UTC）。读不到就是 `None`，不编造。
+    pub mtime: Option<String>,
+    /// 来源文件的 ctime（RFC 3339 UTC）。Linux 上是 inode 变更时间，见 [`FileStamp`]。
+    pub ctime: Option<String>,
+}
+
+/// 一个来源文件的“时间证据”：路径 + mtime / ctime。
+///
+/// 走 `std::os::unix::fs::MetadataExt::ctime`，**不是** `Metadata::created()`：后者在 Linux 上是
+/// statx 的 btime（很多文件系统根本没有），和“`touch` 改不了 ctime”说的不是同一个东西。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) source: String,
+    pub(crate) mtime: Option<String>,
+    pub(crate) ctime: Option<String>,
 }
 
 impl Row {
@@ -228,7 +249,18 @@ impl Row {
             label: investigate_safety::sanitize_owned(label.into()),
             value: investigate_safety::sanitize_owned(value.into()),
             note: investigate_safety::sanitize_owned(note.into()),
+            source: None,
+            mtime: None,
+            ctime: None,
         }
+    }
+
+    /// 附上来源文件与它的时间戳。时间由 `investigate_probe` 统一取（`stat` 一次）。
+    pub(crate) fn stamped(mut self, stamp: FileStamp) -> Self {
+        self.source = Some(investigate_safety::sanitize_owned(stamp.source));
+        self.mtime = stamp.mtime.map(investigate_safety::sanitize_owned);
+        self.ctime = stamp.ctime.map(investigate_safety::sanitize_owned);
+        self
     }
 }
 
@@ -498,10 +530,16 @@ impl Report {
             let title = paint(BOLD, &finding.title);
             let _ = writeln!(out, "{tag} {title}\n       {}", finding.detail);
             for row in &finding.rows {
+                // 绝对时间跟随在行尾：JSON 里它是独立字段，人读输出也得看得到。
+                let stamp = row
+                    .mtime
+                    .as_deref()
+                    .map(|mtime| format!("   mtime {mtime}"))
+                    .unwrap_or_default();
                 let line = if row.note.is_empty() {
-                    format!("{:<52} {:>12}", row.label, row.value)
+                    format!("{:<52} {:>12}{stamp}", row.label, row.value)
                 } else {
-                    format!("{:<52} {:>12}   {}", row.label, row.value, row.note)
+                    format!("{:<52} {:>12}   {}{stamp}", row.label, row.value, row.note)
                 };
                 let _ = writeln!(out, "         {line}");
             }
@@ -551,11 +589,30 @@ impl Report {
                     "rows": finding
                         .rows
                         .iter()
-                        .map(|row| serde_json::json!({
-                            "label": row.label,
-                            "value": row.value,
-                            "note": row.note,
-                        }))
+                        .map(|row| {
+                            let mut cell = serde_json::json!({
+                                "label": row.label,
+                                "value": row.value,
+                                "note": row.note,
+                            });
+                            // 来源与时间只在有时才出现：没有具体来源文件的行（`disk` / `exposure`…）
+                            // 因此保持旧形状，与 `coverage` / `limits` 的加法同一条纪律。
+                            if let Some(object) = cell.as_object_mut() {
+                                for (key, value) in [
+                                    ("source", &row.source),
+                                    ("mtime", &row.mtime),
+                                    ("ctime", &row.ctime),
+                                ] {
+                                    if let Some(value) = value {
+                                        object.insert(
+                                            key.to_string(),
+                                            serde_json::Value::String(value.clone()),
+                                        );
+                                    }
+                                }
+                            }
+                            cell
+                        })
                         .collect::<Vec<_>>(),
                 });
                 // 覆盖三态只在有内容时出现：`disk` / `load` 没有“读不到”的节，报告形状不变。
@@ -1236,6 +1293,62 @@ mod tests {
         assert_eq!(value["findings"][0]["rows"][0]["label"], "/");
         // 落盘报告必须能再读回来（网关那份完整报告就是它）。
         let _: serde_json::Value = serde_json::from_str(&report.render_json()).expect("valid json");
+    }
+
+    #[test]
+    fn rows_without_a_stamp_keep_the_old_json_shape() {
+        // 没有具体来源文件的行不该凭空多出 `source` / `mtime` / `ctime`。
+        let report = Report {
+            topic: TOPIC_DISK.to_string(),
+            observed_at: "2026-10-30T00:00:00Z".to_string(),
+            findings: vec![
+                Finding::ok("disk.filesystems", "正常", "ok")
+                    .rows(vec![Row::new("/", "1.0 GiB", "占 1.0%")]),
+            ],
+        };
+        let value = report.to_json();
+        let row = &value["findings"][0]["rows"][0];
+        assert!(row.get("source").is_none(), "{row}");
+        assert!(row.get("mtime").is_none(), "{row}");
+        assert!(row.get("ctime").is_none(), "{row}");
+    }
+
+    #[test]
+    fn stamped_rows_carry_the_source_and_absolute_times() {
+        let row = Row::new("root", "SHA256:abc", "ssh-ed25519").stamped(FileStamp {
+            source: "/root/.ssh/authorized_keys".to_string(),
+            mtime: Some("2026-12-10T04:17:59Z".to_string()),
+            ctime: Some("2026-12-10T04:18:02Z".to_string()),
+        });
+        let report = Report {
+            topic: TOPIC_ACCOUNTS.to_string(),
+            observed_at: "2026-12-10T04:20:00Z".to_string(),
+            findings: vec![Finding::ok("accounts.keys", "ok", "ok").rows(vec![row])],
+        };
+        let value = report.to_json();
+        let row = &value["findings"][0]["rows"][0];
+        assert_eq!(row["source"], "/root/.ssh/authorized_keys");
+        assert_eq!(row["mtime"], "2026-12-10T04:17:59Z");
+        assert_eq!(row["ctime"], "2026-12-10T04:18:02Z");
+    }
+
+    #[test]
+    fn text_rendering_shows_the_source_mtime() {
+        let report = Report {
+            topic: TOPIC_ACCOUNTS.to_string(),
+            observed_at: "2026-12-10T04:20:00Z".to_string(),
+            findings: vec![
+                Finding::ok("accounts.keys", "授权密钥已列出", "共 1 条").rows(vec![
+                    Row::new("root", "SHA256:abc", "ssh-ed25519").stamped(FileStamp {
+                        source: "/root/.ssh/authorized_keys".to_string(),
+                        mtime: Some("2026-12-10T04:17:59Z".to_string()),
+                        ctime: None,
+                    }),
+                ]),
+            ],
+        };
+        let text = report.render_text(false);
+        assert!(text.contains("mtime 2026-12-10T04:17:59Z"), "{text}");
     }
 
     #[test]

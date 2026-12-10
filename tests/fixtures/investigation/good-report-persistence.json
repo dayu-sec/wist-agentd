@@ -1,0 +1,134 @@
+{
+  "command": "investigate",
+  "topic": "persistence",
+  "report_schema": "wist.investigation.persistence/v1",
+  "version": "0.59.1",
+  "observed_at": "2026-12-10T04:20:00Z",
+  "boot_id": "0f5d1f2e-9c4a-4a55-9b1e-6d2c3f7a8b10",
+  "boot_time": "2026-12-09T22:10:41Z",
+  "judged": true,
+  "limits": [
+    "只读 /etc/systemd/system 与包目录，不调用 systemctl",
+    "不判断单元现在是否 active/失败 —— 那是 service 题",
+    "已启用单元的时间来自 .wants 链接（启用时刻），不是单元文件内容的 mtime",
+    "定时任务只报程序（首个绝对路径），不报整行命令",
+    "非 root 读不到用户 crontab（/var/spool/cron*），那部分会记成 denied",
+    "只覆盖 ld.so.preload / rc.local / profile.d；shell rc 文件（~/.bashrc）未枚举"
+  ],
+  "findings": [
+    {
+      "id": "persistence.units",
+      "status": "warn",
+      "title": "近 7 天有单元被启用",
+      "detail": "启用单元 3 个；本地单元文件 1 个；masked 1 个",
+      "hint": "本地单元文件（/etc/systemd/system 下的实体文件）不是包管理器装的：确认每个的来源",
+      "rows": [
+        {
+          "label": "zz-backup.service",
+          "value": "multi-user.target",
+          "note": "本地单元文件；由 multi-user.target 启用",
+          "source": "/etc/systemd/system/multi-user.target.wants/zz-backup.service",
+          "mtime": "2026-12-06T09:00:00Z",
+          "ctime": "2026-12-06T09:00:00Z"
+        },
+        {
+          "label": "ssh.service",
+          "value": "multi-user.target",
+          "note": "打包单元；由 multi-user.target 启用",
+          "source": "/etc/systemd/system/multi-user.target.wants/ssh.service",
+          "mtime": "2026-10-01T00:00:00Z",
+          "ctime": "2026-10-01T00:00:00Z"
+        },
+        {
+          "label": "cups.service",
+          "value": "masked",
+          "note": "指向 /dev/null（禁止启动）",
+          "source": "/etc/systemd/system/multi-user.target.wants/cups.service",
+          "mtime": "2026-10-01T00:00:00Z",
+          "ctime": "2026-10-01T00:00:00Z"
+        }
+      ],
+      "coverage": { "checked": 2, "denied": 0, "skipped": 0 }
+    },
+    {
+      "id": "persistence.scheduled",
+      "status": "warn",
+      "title": "1 个定时任务会下载并执行",
+      "detail": "定时任务 2 个；其中 1 个是「下载并执行」",
+      "hint": "下载并执行的定时任务是最常见的驻留形态：核对每个的来源与 URL",
+      "rows": [
+        {
+          "label": "/usr/bin/curl",
+          "value": "/etc/cron.d/zz-backup",
+          "note": "下载并执行",
+          "source": "/etc/cron.d/zz-backup",
+          "mtime": "2026-12-07T08:00:00Z",
+          "ctime": "2026-12-07T08:00:00Z"
+        },
+        {
+          "label": "/etc/cron.daily/zz-backup",
+          "value": "periodic",
+          "note": "周期脚本；3 天前有变更",
+          "source": "/etc/cron.daily/zz-backup",
+          "mtime": "2026-12-07T08:00:00Z",
+          "ctime": "2026-12-07T08:00:00Z"
+        }
+      ],
+      "coverage": { "checked": 12, "denied": 0, "skipped": 0 }
+    },
+    {
+      "id": "persistence.hooks",
+      "status": "ok",
+      "title": "未发现异常的加载/登录钩子",
+      "detail": "ld.so.preload 0 条；其它钩子 2 项",
+      "hint": null,
+      "rows": [
+        {
+          "label": "/etc/rc.local",
+          "value": "开机执行",
+          "note": "证据",
+          "source": "/etc/rc.local",
+          "mtime": "2026-09-01T00:00:00Z",
+          "ctime": "2026-09-01T00:00:00Z"
+        },
+        {
+          "label": "/etc/profile.d/proxy.sh",
+          "value": "登录时执行",
+          "note": "",
+          "source": "/etc/profile.d/proxy.sh",
+          "mtime": "2026-08-01T00:00:00Z",
+          "ctime": "2026-08-01T00:00:00Z"
+        }
+      ],
+      "coverage": { "checked": 3, "denied": 0, "skipped": 0 }
+    },
+    {
+      "id": "persistence.recent",
+      "status": "warn",
+      "title": "近 7 天有新增持久化项",
+      "detail": "近 7 天新增/变更 2 项",
+      "hint": null,
+      "rows": [
+        {
+          "label": "/etc/cron.d/zz-backup",
+          "value": "3 天前",
+          "note": "scheduled",
+          "source": "/etc/cron.d/zz-backup",
+          "mtime": "2026-12-07T08:00:00Z",
+          "ctime": "2026-12-07T08:00:00Z"
+        },
+        {
+          "label": "/etc/systemd/system/multi-user.target.wants/zz-backup.service",
+          "value": "4 天前",
+          "note": "units",
+          "source": "/etc/systemd/system/multi-user.target.wants/zz-backup.service",
+          "mtime": "2026-12-06T09:00:00Z",
+          "ctime": "2026-12-06T09:00:00Z"
+        }
+      ],
+      "coverage": { "checked": 0, "denied": 0, "skipped": 0 }
+    }
+  ],
+  "summary": { "ok": 1, "warn": 3, "fail": 0, "unknown": 0, "overall": "warn" },
+  "verdict": "1 项正常 / 3 项警告 / 0 项失败 / 0 项无法判定"
+}

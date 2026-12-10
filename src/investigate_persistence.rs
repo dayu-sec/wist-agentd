@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 
 use crate::config::agent_config::AgentConfig;
 use crate::doctor::Status;
-use crate::investigate::{Finding, InvestigateRequest, Row};
-use crate::investigate_probe::{RECENT_DAYS, Tally, age_days, metadata_of, truncate_rows};
+use crate::investigate::{FileStamp, Finding, InvestigateRequest, Row};
+use crate::investigate_probe::{RECENT_DAYS, Tally, age_days, metadata_of, stamp, truncate_rows};
 
 const SYSTEMD_DIR: &str = "/etc/systemd/system";
 const PACKAGED_DIRS: &[&str] = &["/usr/lib/systemd/system", "/lib/systemd/system"];
@@ -43,11 +43,14 @@ const CRON_PERIODIC_DIRS: &[&str] = &[
 ];
 const HOOK_DIRS: &[&str] = &["/etc/profile.d"];
 
-/// 一个"近 N 天新增/变更"的持久化项（供 `persistence.recent` 汇总）。
+/// 一个“近 N 天新增/变更”的持久化项（供 `persistence.recent` 汇总）。
 struct Recent {
     section: &'static str,
     label: String,
     age_days: u64,
+    /// 这一项对应的**变更文件**（启用链接 / 单元文件 / cron 文件）
+    /// 与它的绝对时间：`recent` 行靠它和告警时间线拼。
+    stamp: FileStamp,
 }
 
 pub(crate) fn investigate(
@@ -147,13 +150,20 @@ fn units_finding(top: usize, recent: &mut Vec<Recent>) -> Finding {
             } else {
                 format!("来源未知；由 {target} 启用")
             };
-            let row = Row::new(unit.clone(), target.clone(), note);
+            // 已启用行的“变更项”是 `.wants` 里的链结（enable 动作），不是单元文件内容；
+            // 链接的 mtime 就是启用时刻。单元文件本身的 mtime 没在这里给（见 limits）。
+            let link_meta = metadata_of(link);
+            let mut row = Row::new(unit.clone(), target.clone(), note);
+            if let Some(metadata) = &link_meta {
+                row = row.stamped(stamp(link, metadata));
+            }
             if is_masked || is_local || !packaged(&unit) {
                 interesting.push(row);
             } else {
                 packaged_rows.push(row);
             }
-            if let Some(days) = metadata_of(link).as_ref().and_then(age_days)
+            if let Some(metadata) = &link_meta
+                && let Some(days) = age_days(metadata)
                 && days <= RECENT_DAYS
             {
                 push_recent(
@@ -162,6 +172,7 @@ fn units_finding(top: usize, recent: &mut Vec<Recent>) -> Finding {
                         section: "units",
                         label: unit,
                         age_days: days,
+                        stamp: stamp(link, metadata),
                     },
                 );
             }
@@ -175,7 +186,10 @@ fn units_finding(top: usize, recent: &mut Vec<Recent>) -> Finding {
         };
         if is_dev_null_link(entry) {
             masked += 1;
-            interesting.push(Row::new(name, "masked", "指向 /dev/null（禁止启动）"));
+            interesting.push(
+                Row::new(name, "masked", "指向 /dev/null（禁止启动）")
+                    .stamped(stamp(entry, &metadata)),
+            );
             continue;
         }
         // 已启用的会在上面 .wants 那一轮列过（不重复）；不是普通文件（目录/链接）就不猜。
@@ -183,11 +197,10 @@ fn units_finding(top: usize, recent: &mut Vec<Recent>) -> Finding {
             continue;
         }
         local_units.insert(name.clone());
-        interesting.push(Row::new(
-            name.clone(),
-            "local",
-            local_fragment_note(packaged(&name)),
-        ));
+        interesting.push(
+            Row::new(name.clone(), "local", local_fragment_note(packaged(&name)))
+                .stamped(stamp(entry, &metadata)),
+        );
         if let Some(days) = age_days(&metadata)
             && days <= RECENT_DAYS
         {
@@ -197,6 +210,7 @@ fn units_finding(top: usize, recent: &mut Vec<Recent>) -> Finding {
                     section: "units",
                     label: name,
                     age_days: days,
+                    stamp: stamp(entry, &metadata),
                 },
             );
         }
@@ -238,6 +252,7 @@ fn units_finding(top: usize, recent: &mut Vec<Recent>) -> Finding {
     finding
         .limit("只读 /etc/systemd/system 与包目录，不调用 systemctl")
         .limit("不判断单元现在是否 active/失败 —— 那是 service 题")
+        .limit("已启用单元的时间来自 .wants 链接（启用时刻），不是单元文件内容的 mtime")
 }
 
 fn packaged(unit: &str) -> bool {
@@ -271,6 +286,14 @@ fn is_plain_file(path: &Path) -> bool {
     metadata_of(path).is_some_and(|metadata| metadata.is_file() && !metadata.is_symlink())
 }
 
+/// 有来源就带上它的绝对时间；没有就保持旧形状。
+fn with_stamp(row: Row, stamp: Option<&FileStamp>) -> Row {
+    match stamp {
+        Some(stamp) => row.stamped(stamp.clone()),
+        None => row,
+    }
+}
+
 fn push_recent(recent: &mut Vec<Recent>, item: Recent) {
     if !recent
         .iter()
@@ -301,6 +324,22 @@ fn is_unit_fragment(name: &str) -> bool {
 // 定时任务：cron / at / 周期目录
 // ---------------------------------------------------------------------------
 
+/// 一个 cron 来源文件的时间信息：相对天数给 `recent` 用，绝对时间给行用。
+struct CronSource {
+    age_days: Option<u64>,
+    stamp: Option<FileStamp>,
+}
+
+impl CronSource {
+    fn of(path: &Path) -> Self {
+        let metadata = metadata_of(path);
+        Self {
+            age_days: metadata.as_ref().and_then(age_days),
+            stamp: metadata.as_ref().map(|metadata| stamp(path, metadata)),
+        }
+    }
+}
+
 fn scheduled_finding(top: usize, recent: &mut Vec<Recent>) -> Finding {
     let mut tally = Tally::default();
     let mut rows: Vec<Row> = Vec::new();
@@ -309,9 +348,19 @@ fn scheduled_finding(top: usize, recent: &mut Vec<Recent>) -> Finding {
 
     for file in CRON_FILES {
         let path = Path::new(file);
-        if let Some(text) = tally.read(path) {
-            scan_cron_text(&text, path, &mut rows, &mut downloads, &mut jobs, recent);
-        }
+        let Some(text) = tally.read(path) else {
+            continue;
+        };
+        let file_info = CronSource::of(path);
+        scan_cron_text(
+            &text,
+            path,
+            &mut rows,
+            &mut downloads,
+            &mut jobs,
+            recent,
+            &file_info,
+        );
     }
     for dir in CRON_DIRS {
         let dir = Path::new(dir);
@@ -324,9 +373,19 @@ fn scheduled_finding(top: usize, recent: &mut Vec<Recent>) -> Finding {
             .collect();
         files.sort();
         for path in files {
-            if let Some(text) = tally.read(&path) {
-                scan_cron_text(&text, &path, &mut rows, &mut downloads, &mut jobs, recent);
-            }
+            let Some(text) = tally.read(&path) else {
+                continue;
+            };
+            let file_info = CronSource::of(&path);
+            scan_cron_text(
+                &text,
+                &path,
+                &mut rows,
+                &mut downloads,
+                &mut jobs,
+                recent,
+                &file_info,
+            );
         }
     }
     for dir in CRON_PERIODIC_DIRS {
@@ -341,21 +400,28 @@ fn scheduled_finding(top: usize, recent: &mut Vec<Recent>) -> Finding {
         files.sort();
         for path in files {
             jobs += 1;
-            let note = match metadata_of(&path).and_then(|metadata| age_days(&metadata)) {
+            let file_info = CronSource::of(&path);
+            let note = match file_info.age_days {
                 Some(days) if days <= RECENT_DAYS => {
-                    push_recent(
-                        recent,
-                        Recent {
-                            section: "scheduled",
-                            label: path.display().to_string(),
-                            age_days: days,
-                        },
-                    );
+                    if let Some(stamp) = &file_info.stamp {
+                        push_recent(
+                            recent,
+                            Recent {
+                                section: "scheduled",
+                                label: path.display().to_string(),
+                                age_days: days,
+                                stamp: stamp.clone(),
+                            },
+                        );
+                    }
                     format!("周期脚本；{days} 天前有变更")
                 }
                 _ => "周期脚本".to_string(),
             };
-            rows.push(Row::new(path.display().to_string(), "periodic", note));
+            rows.push(with_stamp(
+                Row::new(path.display().to_string(), "periodic", note),
+                file_info.stamp.as_ref(),
+            ));
         }
     }
 
@@ -402,7 +468,9 @@ fn scan_cron_text(
     downloads: &mut Vec<String>,
     jobs: &mut usize,
     recent: &mut Vec<Recent>,
+    file_info: &CronSource,
 ) {
+    let jobs_before = *jobs;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -428,19 +496,26 @@ fn scan_cron_text(
         } else {
             "证据".to_string()
         };
-        rows.push(Row::new(program, source.display().to_string(), note));
-        if let Some(days) = metadata_of(source).and_then(|metadata| age_days(&metadata))
-            && days <= RECENT_DAYS
-        {
-            push_recent(
-                recent,
-                Recent {
-                    section: "scheduled",
-                    label: source.display().to_string(),
-                    age_days: days,
-                },
-            );
-        }
+        rows.push(with_stamp(
+            Row::new(program, source.display().to_string(), note),
+            file_info.stamp.as_ref(),
+        ));
+    }
+    // 一个文件里可能有多条任务：`recent` 只记一项（变更单位是文件，不是行）。
+    if *jobs > jobs_before
+        && let Some(days) = file_info.age_days
+        && days <= RECENT_DAYS
+        && let Some(stamp) = &file_info.stamp
+    {
+        push_recent(
+            recent,
+            Recent {
+                section: "scheduled",
+                label: source.display().to_string(),
+                age_days: days,
+                stamp: stamp.clone(),
+            },
+        );
     }
 }
 
@@ -480,14 +555,14 @@ fn hooks_finding(top: usize, recent: &mut Vec<Recent>) -> Finding {
             .filter(|line| !line.is_empty())
             .collect();
         preload_libs = libs.len();
+        let preload_stamp = stamp(preload, &metadata);
         if !libs.is_empty() {
             status = Status::Fail;
             for lib in libs.iter().take(top) {
-                rows.push(Row::new(
-                    (*lib).to_string(),
-                    "ld.so.preload",
-                    "所有进程启动时加载",
-                ));
+                rows.push(
+                    Row::new((*lib).to_string(), "ld.so.preload", "所有进程启动时加载")
+                        .stamped(preload_stamp.clone()),
+                );
             }
         }
         if let Some(days) = age_days(&metadata)
@@ -500,6 +575,7 @@ fn hooks_finding(top: usize, recent: &mut Vec<Recent>) -> Finding {
                     section: "hooks",
                     label: "/etc/ld.so.preload".to_string(),
                     age_days: days,
+                    stamp: preload_stamp,
                 },
             );
         }
@@ -509,7 +585,9 @@ fn hooks_finding(top: usize, recent: &mut Vec<Recent>) -> Finding {
     let rc_local = Path::new("/etc/rc.local");
     let mut other_hooks = 0usize;
     if let Some(metadata) = metadata_of(rc_local) {
-        let recent_change = age_days(&metadata).is_some_and(|days| days <= RECENT_DAYS);
+        let days = age_days(&metadata);
+        let recent_change = days.is_some_and(|days| days <= RECENT_DAYS);
+        let rc_stamp = stamp(rc_local, &metadata);
         if recent_change {
             status = worse(status, Status::Warn);
             push_recent(
@@ -517,23 +595,28 @@ fn hooks_finding(top: usize, recent: &mut Vec<Recent>) -> Finding {
                 Recent {
                     section: "hooks",
                     label: "/etc/rc.local".to_string(),
-                    age_days: age_days(&metadata).unwrap_or(0),
+                    age_days: days.unwrap_or(0),
+                    stamp: rc_stamp.clone(),
                 },
             );
         }
-        rows.push(Row::new(
-            "/etc/rc.local".to_string(),
-            "开机执行",
-            if recent_change {
-                format!("近 {RECENT_DAYS} 天有变更")
-            } else {
-                "证据".to_string()
-            },
-        ));
+        rows.push(
+            Row::new(
+                "/etc/rc.local".to_string(),
+                "开机执行",
+                if recent_change {
+                    format!("近 {RECENT_DAYS} 天有变更")
+                } else {
+                    "证据".to_string()
+                },
+            )
+            .stamped(rc_stamp),
+        );
         other_hooks += 1;
     }
 
     // /etc/profile.d：登录时执行（所有用户）。
+    // 每个脚本一行：目录聚合行没有“来源文件”，也就没有有意义的 mtime。
     for dir in HOOK_DIRS {
         let dir = Path::new(dir);
         let Some(entries) = tally.list(dir) else {
@@ -545,28 +628,31 @@ fn hooks_finding(top: usize, recent: &mut Vec<Recent>) -> Finding {
             .collect();
         files.sort();
         for path in &files {
-            let recent_change = metadata_of(path)
-                .and_then(|metadata| age_days(&metadata))
-                .is_some_and(|days| days <= RECENT_DAYS);
+            let metadata = metadata_of(path);
+            let age = metadata.as_ref().and_then(age_days);
+            let file_stamp = metadata.as_ref().map(|metadata| stamp(path, metadata));
+            let recent_change = age.is_some_and(|days| days <= RECENT_DAYS);
             if recent_change {
                 status = worse(status, Status::Warn);
-                push_recent(
-                    recent,
-                    Recent {
-                        section: "hooks",
-                        label: path.display().to_string(),
-                        age_days: metadata_of(path)
-                            .and_then(|metadata| age_days(&metadata))
-                            .unwrap_or(0),
-                    },
-                );
+                if let (Some(days), Some(file_stamp)) = (age, &file_stamp) {
+                    push_recent(
+                        recent,
+                        Recent {
+                            section: "hooks",
+                            label: path.display().to_string(),
+                            age_days: days,
+                            stamp: file_stamp.clone(),
+                        },
+                    );
+                }
             }
-        }
-        if !files.is_empty() {
-            rows.push(Row::new(
-                dir.display().to_string(),
-                format!("{} 个脚本", files.len()),
-                "登录时执行",
+            let note = match age {
+                Some(days) if days <= RECENT_DAYS => format!("{days} 天前有变更"),
+                _ => String::new(),
+            };
+            rows.push(with_stamp(
+                Row::new(path.display().to_string(), "登录时执行", note),
+                file_stamp.as_ref(),
             ));
             other_hooks += 1;
         }
@@ -608,6 +694,7 @@ fn recent_finding(recent: &[Recent], top: usize) -> Finding {
                 format!("{} 天前", item.age_days),
                 item.section.to_string(),
             )
+            .stamped(item.stamp.clone())
         })
         .collect();
     let (rows, omitted) = truncate_rows(rows, top);
@@ -707,6 +794,10 @@ mod tests {
             &mut downloads,
             &mut jobs,
             &mut recent,
+            &CronSource {
+                age_days: None,
+                stamp: None,
+            },
         );
         assert_eq!(jobs, 1);
         assert_eq!(rows[0].label, "/usr/bin/true");
@@ -726,6 +817,11 @@ mod tests {
             section: "units",
             label: "same.service".to_string(),
             age_days: 1,
+            stamp: FileStamp {
+                source: "/etc/systemd/system/same.service".to_string(),
+                mtime: Some("2026-12-09T00:00:00Z".to_string()),
+                ctime: None,
+            },
         };
         push_recent(&mut recent, item());
         push_recent(&mut recent, item());
@@ -735,6 +831,11 @@ mod tests {
                 section: "scheduled",
                 label: "same.service".to_string(),
                 age_days: 1,
+                stamp: FileStamp {
+                    source: "/etc/cron.d/same".to_string(),
+                    mtime: None,
+                    ctime: None,
+                },
             },
         );
         assert_eq!(recent.len(), 2, "同一节同一项只留一条，跨节不合并");

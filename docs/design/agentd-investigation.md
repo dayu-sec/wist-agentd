@@ -273,7 +273,9 @@
 ```
 
 `finding.id` 是**稳定标识**，脚本/AI 按 id 取用；`rows` 是证据（`label` 路径、`value` 体量、
-`note` 占比/设备/inode）；`report_schema` 是**带版本的契约 id**，网关按它选渲染/落库规则。
+`note` 占比/设备/inode）；有具体来源文件的行还会带**可选**的 `source` / `mtime` / `ctime`
+（RFC 3339 UTC）：安全证据靠它和告警/登录日志拼时间线，没有来源文件的行不填（旧形状不变）。
+`report_schema` 是**带版本的契约 id**，网关按它选渲染/落库规则。
 `boot_id` / `boot_time` 是**时间线锚点**：报告要与采集流拼到同一次开机上（见 §11.4），
 读不到时省略。
 
@@ -437,16 +439,20 @@ launchd 域与 `netstat` 走的是另一套“只读查询命令白名单”，�
 
 **`accounts`**：`uids`（uid 0 别名 → FAIL；系统账号带登录 shell → WARN）、
 `passwords`（空口令且可登录 → FAIL；只分类 `none/locked/set`，**哈希永不回传**）、
-`sudoers`（非 root 的 `NOPASSWD: ALL` → WARN；别名不展开要写进 limits）、
-`keys`（符号链接 / 近 7 天新增 → WARN；只给类型与条数）、
+`sudoers`（非 root 的 `NOPASSWD: ALL` → WARN；别名不展开要写进 limits；行带来源文件与 mtime）、
+`keys`（每把公钥一行：`SHA256:` 指纹与 `ssh-keygen -lf` / sshd 日志一致，附类型、注释、
+`command=` / `from=` 与来源文件的 mtime/ctime，**正文永不回传**；符号链接 / 近 7 天新增 → WARN）、
 `ssh`（`PermitEmptyPasswords yes` → FAIL；`PermitRootLogin yes` → WARN）。
 
 `sshd_config` 按 sshd_config(5) 的**首个取值生效**求值，`Include` 在原位置展开，`Match` 之后不求值。
 这一点极容易写反（大多数配置是后者覆盖），代码与单测都钉住了它。
 
 **`persistence`**：`units`（本地/非包管理单元优先列；enable 状态 = `.wants` 符号链接，
-不调 `systemctl`）、`scheduled`（cron/at；只报程序与是否“下载并执行”）、
-`hooks`（`ld.so.preload` 非空 → FAIL）、`recent`（近 7 天新增汇总）。
+不调 `systemctl`；已启用行的时间是链接的启用时刻，不是单元文件内容）、
+`scheduled`（cron/at；只报程序与是否“下载并执行”）、
+`hooks`（`ld.so.preload` 非空 → FAIL；`rc.local` 与 `profile.d` **每个脚本一行**）、
+`recent`（近 7 天新增汇总）。各节中能对到文件的证据行都带 `source` / `mtime` / `ctime`，
+超过 7 天的项也带绝对时间。
 
 **`exposure`**：`listeners`（`bind_scope` 分 `all` / `specific` / `loopback`）。
 它是 `EVIDENCE_ONLY_TOPICS` 里唯一的题：`0.0.0.0` 是好是坏取决于拓扑与漏洞，主机答不了。

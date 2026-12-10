@@ -78,6 +78,8 @@
     "ssh: 允许 root 登录",
     "inode 用量 12%",
     "ext4，剩余 23.1 GiB",
-    "wist-agentd investigate disk --path /var"
+    "wist-agentd investigate disk --path /var",
+    "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+    "ssh-ed25519"
   ]
 }

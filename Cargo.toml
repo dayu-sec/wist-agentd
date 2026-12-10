@@ -68,9 +68,11 @@ log = "0.4"
 hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 rustls-pemfile = "2"
-# SCRAM 运行时要用 SHA-256/512（不再只是测试夹具）。
+# SCRAM 运行时要用 SHA-256/512（不再只是测试夹具）；`accounts.keys` 的公钥指纹
+# （`SHA256:<base64>`，与 sshd 日志一致）也走它。
 sha2 = "0.10"
 # SCRAM 的 salt / nonce / proof 都是 base64；`/dev/urandom` 只提供随机字节。
+# 公钥指纹的正文解码与 base64 编码同理。
 base64 = "0.22"
 # 计划签发证明的**验签**（Ed25519）。只验不签 —— 私钥在签发方（网关，后续是 center），
 # agentd 永远只持有公钥。`ring` 本来就在依赖树里（rustls 的传递依赖），这里只是直依赖它。

@@ -42,17 +42,39 @@
     },
     {
       "id": "accounts.keys",
-      "status": "ok",
-      "title": "授权密钥已列出",
-      "detail": "2 个用户配置了授权密钥，共 3 条；近 7 天有变更 0 个",
-      "hint": null,
+      "status": "warn",
+      "title": "1 个 authorized_keys 近 7 天有变更",
+      "detail": "2 个用户配置了授权密钥，共 3 条；近 7 天有变更 1 个",
+      "hint": "新增 key 常是合法运维，也常是后门：确认每个新 key 的来源",
       "rows": [
-        { "label": "deploy", "value": "2 条", "note": "ssh-ed25519" },
-        { "label": "ops", "value": "1 条", "note": "ssh-rsa" }
+        {
+          "label": "deploy",
+          "value": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+          "note": "ssh-ed25519 · deploy@laptop",
+          "source": "/home/deploy/.ssh/authorized_keys",
+          "mtime": "2026-10-30T08:00:00Z",
+          "ctime": "2026-10-30T08:00:00Z"
+        },
+        {
+          "label": "deploy",
+          "value": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+          "note": "ssh-ed25519 · ci-runner · command= · from=",
+          "source": "/home/deploy/.ssh/authorized_keys",
+          "mtime": "2026-10-30T08:00:00Z",
+          "ctime": "2026-10-30T08:00:00Z"
+        },
+        {
+          "label": "ops",
+          "value": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+          "note": "ssh-rsa · ops@jump",
+          "source": "/home/ops/.ssh/authorized_keys",
+          "mtime": "2026-10-01T00:00:00Z",
+          "ctime": "2026-10-01T00:00:00Z"
+        }
       ],
       "coverage": { "checked": 2, "denied": 0, "skipped": 1 }
     }
   ],
-  "summary": { "ok": 2, "warn": 1, "fail": 0, "unknown": 1, "overall": "warn" },
-  "verdict": "2 项正常 / 1 项警告 / 0 项失败 / 1 项无法判定"
+  "summary": { "ok": 1, "warn": 2, "fail": 0, "unknown": 1, "overall": "warn" },
+  "verdict": "1 项正常 / 2 项警告 / 0 项失败 / 1 项无法判定"
 }

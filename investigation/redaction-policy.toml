@@ -22,7 +22,10 @@ schema_prefix = "wist.investigation"
 # 顶层只允许这些键（`deny_unknown_fields` 的运行时版本）。
 top_keys = ["command", "topic", "report_schema", "version", "observed_at", "boot_id", "boot_time", "judged", "limits", "findings", "summary", "verdict", "command_id", "rows_omitted"]
 finding_keys = ["id", "status", "title", "detail", "hint", "rows", "coverage"]
-row_keys = ["label", "value", "note"]
+# `source` / `mtime` / `ctime` 是证据行的**来源文件与时间**（RFC 3339 UTC）：
+# 安全调查要把“变化发生在告警之前还是之后”对到时间线上。没有具体来源文件的行
+# （盘占用、监听端口…）不填，因此这三个键只是可选追加，旧报告形状不变。
+row_keys = ["label", "value", "note", "source", "mtime", "ctime"]
 summary_keys = ["ok", "warn", "fail", "unknown", "overall"]
 report_schema_pattern = '^wist\.investigation\.[a-z0-9][a-z0-9-]*/v[0-9]+$'
 

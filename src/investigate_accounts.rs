@@ -22,11 +22,14 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::config::agent_config::AgentConfig;
 use crate::doctor::Status;
 use crate::investigate::{Finding, InvestigateRequest, Row};
-use crate::investigate_probe::{RECENT_DAYS, Tally, age_days, metadata_of, truncate_rows};
+use crate::investigate_probe::{
+    RECENT_DAYS, Tally, age_days, metadata_of, stamp, stamp_of, truncate_rows,
+};
 
 /// 单个 `authorized_keys` 最多读多少条（再多就截断并说明）。
 const MAX_KEY_ENTRIES: usize = 200;
@@ -355,6 +358,8 @@ struct SudoSpec {
     raw: String,
     nopasswd: bool,
     all_commands: bool,
+    /// 规则来自哪个文件（`/etc/sudoers` 或 `sudoers.d` 里的某个 drop-in）。
+    source: String,
 }
 
 #[derive(Debug, Default)]
@@ -367,7 +372,7 @@ struct SudoersDoc {
 }
 
 /// 解析 sudoers 文本。只做**词法级**识别：不展开别名、不做主机/命令匹配求值。
-fn parse_sudoers(text: &str) -> SudoersDoc {
+fn parse_sudoers(text: &str, source: &str) -> SudoersDoc {
     let mut doc = SudoersDoc::default();
     let mut joined = String::new();
     for line in text.lines() {
@@ -401,7 +406,7 @@ fn parse_sudoers(text: &str) -> SudoersDoc {
             continue;
         }
         let statement = std::mem::take(&mut joined);
-        parse_sudo_statement(&statement, &mut doc);
+        parse_sudo_statement(&statement, &mut doc, source);
     }
     doc
 }
@@ -419,7 +424,7 @@ fn directive_arg<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
     (!arg.is_empty()).then_some(arg)
 }
 
-fn parse_sudo_statement(statement: &str, doc: &mut SudoersDoc) {
+fn parse_sudo_statement(statement: &str, doc: &mut SudoersDoc, source: &str) {
     let Some((left, right)) = statement.split_once('=') else {
         return;
     };
@@ -466,6 +471,7 @@ fn parse_sudo_statement(statement: &str, doc: &mut SudoersDoc) {
         raw,
         nopasswd,
         all_commands,
+        source: source.to_string(),
     });
 }
 
@@ -506,17 +512,13 @@ fn sudoers_finding(top: usize) -> Finding {
 
     let mut rows: Vec<Row> = Vec::new();
     for spec in &risky {
-        rows.push(Row::new(
-            spec.raw.clone(),
-            "NOPASSWD: ALL",
-            "无需口令即可提权",
-        ));
+        rows.push(sudoers_row(spec, "NOPASSWD: ALL", "无需口令即可提权"));
     }
     for spec in all_specs
         .iter()
         .filter(|spec| !risky.iter().any(|r| std::ptr::eq(*r, **spec)))
     {
-        rows.push(Row::new(spec.raw.clone(), "ALL", "证据"));
+        rows.push(sudoers_row(spec, "ALL", "证据"));
     }
     let (rows, omitted) = truncate_rows(rows, top);
 
@@ -550,6 +552,15 @@ fn sudoers_finding(top: usize) -> Finding {
         ));
     }
     finding
+}
+
+/// 一条 sudo 规则 → 一行证据，附上它来自哪个文件与那个文件的绝对时间。
+fn sudoers_row(spec: &SudoSpec, value: &str, note: &str) -> Row {
+    let row = Row::new(spec.raw.clone(), value, note);
+    match stamp_of(Path::new(&spec.source)) {
+        Some(stamp) => row.stamped(stamp),
+        None => row,
+    }
 }
 
 fn merge_sudoers(into: &mut SudoersDoc, from: SudoersDoc) {
@@ -603,7 +614,7 @@ impl SudoersReader for FsSudoersReader<'_> {
 /// `seen` 同时防两件事：同一文件被 include 两次（规则重复）与**环**
 /// （`a` include `b`、`b` 又 include `a`）—— 后者会让一个只会读一次的实现永远停不下来。
 fn expand_sudoers(main: &str, reader: &mut dyn SudoersReader) -> SudoersDoc {
-    let mut merged = parse_sudoers(main);
+    let mut merged = parse_sudoers(main, "/etc/sudoers");
     let mut pending_includes: Vec<String> = std::mem::take(&mut merged.includes);
     let mut pending_dirs: Vec<String> = std::mem::take(&mut merged.includedirs);
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -618,7 +629,7 @@ fn expand_sudoers(main: &str, reader: &mut dyn SudoersReader) -> SudoersDoc {
             let Some(text) = reader.read(&path) else {
                 continue;
             };
-            let doc = parse_sudoers(&text);
+            let doc = parse_sudoers(&text, &path);
             pending_includes.extend(doc.includes.iter().cloned());
             pending_dirs.extend(doc.includedirs.iter().cloned());
             merge_sudoers(&mut merged, doc);
@@ -635,7 +646,7 @@ fn expand_sudoers(main: &str, reader: &mut dyn SudoersReader) -> SudoersDoc {
                 let Some(text) = reader.read(&file) else {
                     continue;
                 };
-                let doc = parse_sudoers(&text);
+                let doc = parse_sudoers(&text, &file);
                 pending_includes.extend(doc.includes.iter().cloned());
                 pending_dirs.extend(doc.includedirs.iter().cloned());
                 merge_sudoers(&mut merged, doc);
@@ -655,53 +666,147 @@ fn expand_sudoers(main: &str, reader: &mut dyn SudoersReader) -> SudoersDoc {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KeyEntry {
     key_type: String,
+    /// `SHA256:<base64>`，与 `ssh-keygen -lf` / sshd 日志一致；正文解码失败时是 `None`。
+    fingerprint: Option<String>,
     comment: String,
+    /// 选项里带了 `command=`（登录后只能跑指定命令）。
+    option_command: bool,
+    /// 选项里带了 `from=`（限制来源地址）。
+    option_from: bool,
 }
 
-/// 解析一行 `authorized_keys`。**只取类型与注释，正文一概不要**。
-///
-/// 行首可能有一串选项（`from="…",command="…"`），所以要先跳过 `选项=值` 的 token。
+/// key type 的共同前缀（含证书类型与 FIDO 的 `sk-` 类型）。
+const KEY_TYPE_PREFIXES: &[&str] = &["ssh-", "ecdsa-", "sk-"];
+/// 注释最多回传多少个字符（注释是文件里任意文本，可能是攻击者写的）。
+const MAX_COMMENT_CHARS: usize = 60;
+
+/// 解析 `authorized_keys`。**正文只在解析过程中存在**，算完指纹立刻丢弃。
 fn parse_authorized_keys(text: &str) -> Vec<KeyEntry> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut tokens = line.split_whitespace();
-        let mut key_type = None;
-        let mut body_seen = false;
-        let mut comment: Vec<&str> = Vec::new();
-        for token in tokens.by_ref() {
-            if !body_seen {
-                if token.starts_with("ssh-")
-                    || token.starts_with("ecdsa-")
-                    || token.starts_with("sk-")
-                {
-                    key_type = Some(token.to_string());
-                    body_seen = true;
+    text.lines().filter_map(parse_key_line).collect()
+}
+
+/// 解析一行：`[选项] <类型> <正文> [注释]`。
+///
+/// 为什么不用 `split_whitespace` 的下标：选项值里可以带空格（`command="/bin/sh -c …"`），
+/// 而正文是**类型之后第一个 token**（旧实现用“长度 > 20”猜正文，会把长注释当正文丢掉）。
+fn parse_key_line(line: &str) -> Option<KeyEntry> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let (options, key_type, rest) = split_key_line(line)?;
+    let (body, comment) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    if body.is_empty() {
+        return None;
+    }
+    Some(KeyEntry {
+        key_type: key_type.to_string(),
+        fingerprint: key_fingerprint(body),
+        comment: clean_comment(comment),
+        option_command: has_option(options, "command"),
+        option_from: has_option(options, "from"),
+    })
+}
+
+/// 切出 `(选项前缀, 类型, 类型之后的剩余)`。
+///
+/// 只在**引号外**的行首/空白之后认类型：选项值里可能出现 `ssh-…` 之类的字样。
+fn split_key_line(line: &str) -> Option<(&str, &str, &str)> {
+    let mut at_boundary = true;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, character) in line.char_indices() {
+        match character {
+            '\\' if quoted => {
+                escaped = true;
+                at_boundary = false;
+            }
+            '"' if !escaped => {
+                quoted = !quoted;
+                at_boundary = false;
+            }
+            _ if escaped => {
+                escaped = false;
+                at_boundary = false;
+            }
+            _ => {
+                if !quoted && at_boundary && !character.is_whitespace() {
+                    let rest = &line[index..];
+                    if KEY_TYPE_PREFIXES
+                        .iter()
+                        .any(|prefix| rest.starts_with(prefix))
+                    {
+                        // 类型后面必须还有正文；没有就不是一行合法的 key。
+                        let end = rest.find(char::is_whitespace)?;
+                        return Some((
+                            line[..index].trim(),
+                            &rest[..end],
+                            rest[end..].trim_start(),
+                        ));
+                    }
                 }
-                // 其余是选项 token（含 `=`），继续找类型。
-                continue;
+                at_boundary = character.is_whitespace();
             }
-            if token.len() > 20
-                && token
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "+/=._-".contains(c))
-            {
-                // 密钥正文：**刻意丢弃**（不回传）。
-                continue;
-            }
-            comment.push(token);
-        }
-        if let Some(key_type) = key_type {
-            out.push(KeyEntry {
-                key_type,
-                comment: comment.join(" "),
-            });
         }
     }
-    out
+    None
+}
+
+/// 公钥指纹：`SHA256:<base64(sha256(正文解码后的 blob))>`（无 padding）。
+///
+/// 与 `ssh-keygen -lf`、sshd 的 `Accepted publickey … SHA256:…` 完全一致。
+fn key_fingerprint(body: &str) -> Option<String> {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let blob = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(body))
+        .ok()?;
+    let digest = sha2::Sha256::digest(&blob);
+    Some(format!(
+        "SHA256:{}",
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
+    ))
+}
+
+/// 选项前缀里有没有 `name=…`。
+///
+/// 按**引号外的逗号**切选项，避免 `environment="X=command=…"` 这种值里的关键字被误判。
+fn has_option(options: &str, name: &str) -> bool {
+    let is_match = |piece: &str| {
+        piece
+            .trim()
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    };
+    let mut start = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, character) in options.char_indices() {
+        match character {
+            '\\' if quoted => escaped = true,
+            '"' if !escaped => quoted = !quoted,
+            _ if escaped => escaped = false,
+            ',' if !quoted => {
+                if is_match(&options[start..index]) {
+                    return true;
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    is_match(&options[start..])
+}
+
+/// 注释是文件里的任意文本（可能是攻击者写的）：截断并去掉控制字符，
+/// 否则会被原样写进终端（转义序列注入）。
+fn clean_comment(comment: &str) -> String {
+    comment
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_COMMENT_CHARS)
+        .collect()
 }
 
 /// 读一个 `authorized_keys`。`checked` 由“检查过的家目录数”计（见 [`keys_finding`]），
@@ -733,15 +838,16 @@ fn keys_finding(top: usize) -> Finding {
     };
     let users = parse_passwd(&passwd_text);
 
-    struct Summary {
-        user: String,
-        count: usize,
-        types: BTreeSet<String>,
-        recent: bool,
-        symlink: bool,
-    }
-    let mut summaries: Vec<Summary> = Vec::new();
+    // 每把公钥一行。`Option<SystemTime>` 只用来排序（不是回传值）：`authorized_keys`
+    // 没有逐条时间戳，同一文件里的 key 只能共享文件时间。
+    let mut rows: Vec<(Option<SystemTime>, Row)> = Vec::new();
     let mut homes = 0usize;
+    let mut users_with_keys = 0usize;
+    let mut total_keys = 0usize;
+    let mut capped = 0usize;
+    let mut recent_files = 0usize;
+    let mut symlinks = 0usize;
+
     for user in &users {
         if !user.home.starts_with('/') || user.home == "/" {
             continue;
@@ -754,13 +860,12 @@ fn keys_finding(top: usize) -> Finding {
         };
         if metadata.is_symlink() {
             // 符号链接本身是证据（可以指向别处，或成为跨用户的跳板）。
-            summaries.push(Summary {
-                user: user.name.clone(),
-                count: 0,
-                types: BTreeSet::new(),
-                recent: false,
-                symlink: true,
-            });
+            symlinks += 1;
+            rows.push((
+                None,
+                Row::new(user.name.clone(), "符号链接", "authorized_keys 是符号链接")
+                    .stamped(stamp(&path, &metadata)),
+            ));
             tally.checked += 1;
             continue;
         }
@@ -775,61 +880,45 @@ fn keys_finding(top: usize) -> Finding {
         if entries.is_empty() {
             continue;
         }
-        let recent = age_days(&metadata).is_some_and(|days| days <= RECENT_DAYS);
-        summaries.push(Summary {
-            user: user.name.clone(),
-            count: entries.len().min(MAX_KEY_ENTRIES),
-            types: entries.into_iter().map(|entry| entry.key_type).collect(),
-            recent,
-            symlink: false,
-        });
+        users_with_keys += 1;
+        total_keys += entries.len();
+        capped += entries.len().saturating_sub(MAX_KEY_ENTRIES);
+        if age_days(&metadata).is_some_and(|days| days <= RECENT_DAYS) {
+            recent_files += 1;
+        }
+        let modified = metadata.modified().ok();
+        let stamp = stamp(&path, &metadata);
+        for entry in entries.iter().take(MAX_KEY_ENTRIES) {
+            rows.push((modified, key_row(&user.name, entry, &stamp)));
+        }
     }
 
-    let total: usize = summaries.iter().map(|summary| summary.count).sum();
-    let recent: Vec<&Summary> = summaries.iter().filter(|summary| summary.recent).collect();
-    let symlinks: Vec<&Summary> = summaries.iter().filter(|summary| summary.symlink).collect();
+    // 追加一把 key 只会改文件 mtime：按时间倒序，`top` 截断时先保住“最近变化”。
+    rows.sort_by_key(|row| std::cmp::Reverse(row.0));
+    let rows: Vec<Row> = rows.into_iter().map(|(_, row)| row).collect();
+    let (rows, omitted_by_top) = truncate_rows(rows, top);
+    let omitted = capped + omitted_by_top;
 
-    let mut rows: Vec<Row> = Vec::new();
-    for summary in &summaries {
-        let note = if summary.symlink {
-            "authorized_keys 是符号链接".to_string()
-        } else if summary.recent {
-            format!("近 {RECENT_DAYS} 天有变更")
-        } else {
-            summary.types.iter().cloned().collect::<Vec<_>>().join(", ")
-        };
-        let value = if summary.symlink {
-            "符号链接".to_string()
-        } else {
-            format!("{} 条", summary.count)
-        };
-        rows.push(Row::new(summary.user.clone(), value, note));
-    }
-    let (rows, omitted) = truncate_rows(rows, top);
-
-    let (status, title) = if !symlinks.is_empty() {
+    let (status, title) = if symlinks > 0 {
         (
             Status::Warn,
-            format!("{} 个 authorized_keys 是符号链接", symlinks.len()),
+            format!("{symlinks} 个 authorized_keys 是符号链接"),
         )
-    } else if !recent.is_empty() {
+    } else if recent_files > 0 {
         (
             Status::Warn,
-            format!("{} 个用户近 {RECENT_DAYS} 天新增授权", recent.len()),
+            format!("{recent_files} 个 authorized_keys 近 {RECENT_DAYS} 天有变更"),
         )
-    } else if total > 0 {
+    } else if total_keys > 0 {
         (Status::Ok, "授权密钥已列出".to_string())
     } else {
         (Status::Ok, "未发现 authorized_keys".to_string())
     };
     let mut detail = format!(
-        "{} 个用户配置了授权密钥，共 {total} 条；近 {RECENT_DAYS} 天有变更 {} 个",
-        summaries.iter().filter(|summary| !summary.symlink).count(),
-        recent.len()
+        "{users_with_keys} 个用户配置了授权密钥，共 {total_keys} 条；近 {RECENT_DAYS} 天有变更 {recent_files} 个"
     );
     if omitted > 0 {
-        let _ =
-            std::fmt::Write::write_fmt(&mut detail, format_args!("；另有 {omitted} 个用户未列出"));
+        let _ = std::fmt::Write::write_fmt(&mut detail, format_args!("；另有 {omitted} 条未列出"));
     }
     let mut finding = Finding::new("accounts.keys", status, title, detail)
         .rows(rows)
@@ -838,13 +927,37 @@ fn keys_finding(top: usize) -> Finding {
             tally.denied,
             tally.skipped,
         ));
-    if !recent.is_empty() {
+    if recent_files > 0 {
         finding = finding.hint("新增 key 常是合法运维，也常是后门：确认每个新 key 的来源");
     }
     finding
         .limit("只读 `~/.ssh/authorized_keys`；sshd 的自定义 AuthorizedKeysFile 未覆盖")
-        .limit("密钥正文永不回传（只给类型与条数）")
-        .limit("单个文件超过 200 条已截断")
+        .limit("密钥正文永不回传（只给类型、注释与 `SHA256:` 指纹）")
+        .limit("`authorized_keys` 没有逐条时间戳：mtime/ctime 是文件的（追加一把 key 就会变）")
+        .limit(format!("单个文件超过 {MAX_KEY_ENTRIES} 条已截断"))
+}
+
+/// 一把公钥 → 一行证据：用户 / `SHA256:` 指纹 / 类型·注释·选项 / 来源文件与时间。
+fn key_row(user: &str, entry: &KeyEntry, stamp: &crate::investigate::FileStamp) -> Row {
+    let mut note = entry.key_type.clone();
+    if !entry.comment.is_empty() {
+        note.push_str(" · ");
+        note.push_str(&entry.comment);
+    }
+    if entry.option_command {
+        note.push_str(" · command=");
+    }
+    if entry.option_from {
+        note.push_str(" · from=");
+    }
+    let value = match &entry.fingerprint {
+        Some(fingerprint) => fingerprint.clone(),
+        None => {
+            note.push_str(" · 正文无法解码（指纹缺失）");
+            "unparsable".to_string()
+        }
+    };
+    Row::new(user, value, note).stamped(stamp.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -1108,6 +1221,7 @@ mod tests {
              deploy ALL=(ALL) NOPASSWD: ALL\n\
              alice ALL=(ALL) /usr/bin/systemctl\n\
              %wheel ALL=(ALL) ALL\n",
+            "/etc/sudoers",
         );
         assert_eq!(doc.aliases, 1);
         let risky: Vec<&SudoSpec> = doc
@@ -1126,25 +1240,74 @@ mod tests {
         let doc = parse_sudoers(
             "#includedir /etc/sudoers.d\n\
              deploy ALL=(ALL) \\\n   NOPASSWD: ALL\n",
+            "/etc/sudoers",
         );
         assert_eq!(doc.includedirs, vec!["/etc/sudoers.d".to_string()]);
         assert_eq!(doc.specs.len(), 1);
         assert!(doc.specs[0].nopasswd && doc.specs[0].all_commands);
     }
 
+    const TEST_KEY: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+    /// `ssh-keygen -lf` 对 `TEST_KEY` 的输出（去掉长度与注释）。
+    const TEST_FINGERPRINT: &str = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU";
+
     #[test]
-    fn authorized_keys_parsing_drops_the_body_but_keeps_type_and_comment() {
-        let text = "# comment\n\
-                    ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl dev@laptop\n\
-                    from=\"10.0.0.0/8\",command=\"/bin/true\" ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ== ops@jump\n";
-        let entries = parse_authorized_keys(text);
+    fn authorized_keys_rows_keep_type_comment_and_fingerprint_but_never_the_body() {
+        let text = format!(
+            "# comment\n\
+             ssh-ed25519 {TEST_KEY} dev@laptop\n\
+             from=\"10.0.0.0/8\",command=\"/bin/true\" ssh-ed25519 {TEST_KEY} ops@jump\n"
+        );
+        let entries = parse_authorized_keys(&text);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].key_type, "ssh-ed25519");
         assert_eq!(entries[0].comment, "dev@laptop");
-        assert_eq!(entries[1].key_type, "ssh-rsa");
+        assert_eq!(entries[0].fingerprint.as_deref(), Some(TEST_FINGERPRINT));
+        assert!(!entries[0].option_command && !entries[0].option_from);
+        assert!(entries[1].option_command && entries[1].option_from);
         assert_eq!(entries[1].comment, "ops@jump");
-        // 正文永远不进结构。
-        assert!(!format!("{entries:?}").contains("AAAAC3NzaC1lZDI1NTE5"));
+        // 正文永远不进结构（含 `Debug` 输出）。
+        assert!(!format!("{entries:?}").contains(TEST_KEY));
+    }
+
+    #[test]
+    fn fingerprint_matches_ssh_keygen_for_a_known_key() {
+        // `ssh-keygen -lf`：256 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU … (ED25519)
+        let entries = parse_authorized_keys(&format!("ssh-ed25519 {TEST_KEY} dev@laptop\n"));
+        assert_eq!(entries[0].fingerprint.as_deref(), Some(TEST_FINGERPRINT));
+    }
+
+    #[test]
+    fn long_single_word_comments_are_kept_and_truncated() {
+        // 旧实现用“长度 > 20 且全是正文合法字符”猜正文，会把这类注释当正文丢掉。
+        let comment = "deploy-key-for-ci-runner-".repeat(8);
+        let entries = parse_authorized_keys(&format!("ssh-ed25519 {TEST_KEY} {comment}\n"));
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].comment.starts_with("deploy-key-for-ci-runner-"));
+        assert_eq!(entries[0].comment.chars().count(), MAX_COMMENT_CHARS);
+    }
+
+    #[test]
+    fn undecodable_bodies_keep_the_row_without_a_fingerprint() {
+        let entries = parse_authorized_keys("ssh-rsa !!!not-base64!!! ops@jump\n");
+        assert_eq!(entries.len(), 1, "解析不了的正文也是证据，不能静默丢行");
+        assert_eq!(entries[0].fingerprint, None);
+        assert_eq!(entries[0].comment, "ops@jump");
+    }
+
+    #[test]
+    fn options_are_split_outside_quotes_only() {
+        let text = format!(
+            "command=\"/bin/sh -c 'a,b'\",from=\"10.0.0.0/8\" ssh-ed25519 {TEST_KEY} ops@jump\n"
+        );
+        let entries = parse_authorized_keys(&text);
+        assert!(entries[0].option_command, "引号里的逗号不能把选项切开");
+        assert!(entries[0].option_from);
+
+        // 选项值里的关键字不是选项本身。
+        let text = format!("environment=\"X=command=y\" ssh-ed25519 {TEST_KEY} ops@jump\n");
+        let entries = parse_authorized_keys(&text);
+        assert!(!entries[0].option_command);
     }
 
     #[test]
