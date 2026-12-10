@@ -855,4 +855,85 @@ mod tests {
         assert!(!is_plain_file(&link));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn cron_source_of_a_file_carries_age_and_stamp() {
+        let path = std::env::temp_dir().join(format!("wist-cron-src-{}", std::process::id()));
+        std::fs::write(&path, "* * * * * root /usr/bin/true\n").expect("write temp file");
+
+        let info = CronSource::of(&path);
+        assert_eq!(info.age_days, Some(0));
+        let stamp = info.stamp.expect("读到文件就必须有来源与时间");
+        assert_eq!(stamp.source, path.display().to_string());
+        assert!(stamp.mtime.is_some(), "Linux 上 mtime 必须给");
+        assert!(stamp.ctime.is_some(), "Linux 上 ctime 必须给");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cron_source_of_a_missing_file_has_no_time() {
+        let info = CronSource::of(Path::new("/nonexistent/zz-wist-cron"));
+        assert_eq!(info.age_days, None);
+        assert_eq!(info.stamp, None);
+    }
+
+    #[test]
+    fn cron_rows_are_stamped_and_one_recent_entry_per_file() {
+        let source = "/etc/cron.d/zz-backup";
+        let info = CronSource {
+            age_days: Some(1),
+            stamp: Some(FileStamp {
+                source: source.to_string(),
+                mtime: Some("2026-12-09T00:00:00Z".to_string()),
+                ctime: None,
+            }),
+        };
+        let mut rows = Vec::new();
+        let mut downloads = Vec::new();
+        let mut jobs = 0;
+        let mut recent = Vec::new();
+        scan_cron_text(
+            "*/5 * * * * root /usr/bin/true\n0 1 * * * root /usr/bin/false\n",
+            Path::new(source),
+            &mut rows,
+            &mut downloads,
+            &mut jobs,
+            &mut recent,
+            &info,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(jobs, 2);
+        for row in &rows {
+            assert_eq!(row.source.as_deref(), Some(source));
+            assert_eq!(row.mtime.as_deref(), Some("2026-12-09T00:00:00Z"));
+        }
+        assert_eq!(recent.len(), 1, "一个文件多条任务只记一项");
+        assert_eq!(recent[0].section, "scheduled");
+        assert_eq!(recent[0].stamp.source, source);
+    }
+
+    #[test]
+    fn recent_rows_carry_the_source_and_absolute_time() {
+        let recent = vec![Recent {
+            section: "units",
+            label: "/etc/systemd/system/zz-backup.service".to_string(),
+            age_days: 3,
+            stamp: FileStamp {
+                source: "/etc/systemd/system/multi-user.target.wants/zz-backup.service".to_string(),
+                mtime: Some("2026-12-07T00:00:00Z".to_string()),
+                ctime: None,
+            },
+        }];
+        let finding = recent_finding(&recent, 10);
+        assert_eq!(finding.rows.len(), 1);
+        assert_eq!(finding.rows[0].value, "3 天前");
+        assert_eq!(
+            finding.rows[0].source.as_deref(),
+            Some("/etc/systemd/system/multi-user.target.wants/zz-backup.service")
+        );
+        assert_eq!(
+            finding.rows[0].mtime.as_deref(),
+            Some("2026-12-07T00:00:00Z")
+        );
+    }
 }

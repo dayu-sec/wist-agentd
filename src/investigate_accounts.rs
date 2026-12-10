@@ -825,6 +825,34 @@ fn read_key_file(path: &Path, tally: &mut Tally) -> Option<String> {
     }
 }
 
+/// `accounts.keys` 的一行 + 排序键。
+struct KeyRow {
+    /// 符号链接本身是 WARN 证据：不能因为 `top` 截断而排在普通 key 后面被丢掉。
+    symlink: bool,
+    /// 文件 mtime（同一文件里的 key 相同）；`authorized_keys` 没有逐条时间戳。
+    mtime: Option<SystemTime>,
+    row: Row,
+}
+
+impl KeyRow {
+    /// 符号链接优先，其余按文件 mtime 倒序（追加 key 会改文件 mtime）。
+    fn sort_key(
+        &self,
+    ) -> (
+        std::cmp::Reverse<bool>,
+        std::cmp::Reverse<Option<SystemTime>>,
+    ) {
+        (
+            std::cmp::Reverse(self.symlink),
+            std::cmp::Reverse(self.mtime),
+        )
+    }
+}
+
+fn sort_key_rows(rows: &mut [KeyRow]) {
+    rows.sort_by_key(KeyRow::sort_key);
+}
+
 fn keys_finding(top: usize) -> Finding {
     let mut tally = Tally::default();
     let Some(passwd_text) = tally.read(Path::new("/etc/passwd")) else {
@@ -838,9 +866,9 @@ fn keys_finding(top: usize) -> Finding {
     };
     let users = parse_passwd(&passwd_text);
 
-    // 每把公钥一行。`Option<SystemTime>` 只用来排序（不是回传值）：`authorized_keys`
+    // 每把公钥一行。`mtime` 只用来排序（不是回传值）：`authorized_keys`
     // 没有逐条时间戳，同一文件里的 key 只能共享文件时间。
-    let mut rows: Vec<(Option<SystemTime>, Row)> = Vec::new();
+    let mut rows: Vec<KeyRow> = Vec::new();
     let mut homes = 0usize;
     let mut users_with_keys = 0usize;
     let mut total_keys = 0usize;
@@ -861,11 +889,12 @@ fn keys_finding(top: usize) -> Finding {
         if metadata.is_symlink() {
             // 符号链接本身是证据（可以指向别处，或成为跨用户的跳板）。
             symlinks += 1;
-            rows.push((
-                None,
-                Row::new(user.name.clone(), "符号链接", "authorized_keys 是符号链接")
+            rows.push(KeyRow {
+                symlink: true,
+                mtime: None,
+                row: Row::new(user.name.clone(), "符号链接", "authorized_keys 是符号链接")
                     .stamped(stamp(&path, &metadata)),
-            ));
+            });
             tally.checked += 1;
             continue;
         }
@@ -889,13 +918,16 @@ fn keys_finding(top: usize) -> Finding {
         let modified = metadata.modified().ok();
         let stamp = stamp(&path, &metadata);
         for entry in entries.iter().take(MAX_KEY_ENTRIES) {
-            rows.push((modified, key_row(&user.name, entry, &stamp)));
+            rows.push(KeyRow {
+                symlink: false,
+                mtime: modified,
+                row: key_row(&user.name, entry, &stamp),
+            });
         }
     }
 
-    // 追加一把 key 只会改文件 mtime：按时间倒序，`top` 截断时先保住“最近变化”。
-    rows.sort_by_key(|row| std::cmp::Reverse(row.0));
-    let rows: Vec<Row> = rows.into_iter().map(|(_, row)| row).collect();
+    sort_key_rows(&mut rows);
+    let rows: Vec<Row> = rows.into_iter().map(|item| item.row).collect();
     let (rows, omitted_by_top) = truncate_rows(rows, top);
     let omitted = capped + omitted_by_top;
 
@@ -1250,6 +1282,10 @@ mod tests {
     const TEST_KEY: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
     /// `ssh-keygen -lf` 对 `TEST_KEY` 的输出（去掉长度与注释）。
     const TEST_FINGERPRINT: &str = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU";
+    /// 另一把 RSA 公钥：指纹格式对非 ed25519 类型同样成立。
+    const TEST_RSA_KEY: &str = "AAAAB3NzaC1yc2EAAAADAQABAAABAQDXg9bG1WjkYn411sPBpxVh3m096a7JOakwkFcE9Wq69vDU5OYvut6chmjKgBHTl7bTTznCB349fkyWpgvZzVRuCnOaiQNbc4StZhHzoButLL9na51t2D7ECRP37ng6S6lM+ee9AVZ1bUgdw8YTd/TioArvg0BapgUNNT64lvaGsOEysKQDVR6iuhY5lzqKD2kfYQhTZIlCU+j3rDRZcKSakQSoU27403/Pwz5QACXs21wcpMy2tfc2qMUUoJuqX3+7RVdiftDP3qBxBqRPIsjRmJNFmn0/1bviFqjaExCYlU2GQB6gCmV2Dxx45DscVmfs3nkk3MPcMrxLoWj4Av+L";
+    /// `ssh-keygen -lf` 对 `TEST_RSA_KEY` 的输出。
+    const TEST_RSA_FINGERPRINT: &str = "SHA256:ewx1p2xXcU73Jy+ghoOFGGPpd6dTmj42w3d/Wg1Q+ao";
 
     #[test]
     fn authorized_keys_rows_keep_type_comment_and_fingerprint_but_never_the_body() {
@@ -1275,6 +1311,17 @@ mod tests {
         // `ssh-keygen -lf`：256 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU … (ED25519)
         let entries = parse_authorized_keys(&format!("ssh-ed25519 {TEST_KEY} dev@laptop\n"));
         assert_eq!(entries[0].fingerprint.as_deref(), Some(TEST_FINGERPRINT));
+    }
+
+    #[test]
+    fn fingerprint_works_for_rsa_keys_too() {
+        // `ssh-keygen -lf`：2048 SHA256:ewx1p2xXcU73Jy+ghoOFGGPpd6dTmj42w3d/Wg1Q+ao … (RSA)
+        let entries = parse_authorized_keys(&format!("ssh-rsa {TEST_RSA_KEY} rsa@test\n"));
+        assert_eq!(entries[0].key_type, "ssh-rsa");
+        assert_eq!(
+            entries[0].fingerprint.as_deref(),
+            Some(TEST_RSA_FINGERPRINT)
+        );
     }
 
     #[test]
@@ -1308,6 +1355,141 @@ mod tests {
         let text = format!("environment=\"X=command=y\" ssh-ed25519 {TEST_KEY} ops@jump\n");
         let entries = parse_authorized_keys(&text);
         assert!(!entries[0].option_command);
+    }
+
+    #[test]
+    fn option_names_must_match_exactly() {
+        // `no-from` 不是 `from`；关键字与 `=` 之间有空格仍算这个选项。
+        let text = format!("no-pty,no-from=1,command =\"/bin/true\" ssh-ed25519 {TEST_KEY} a\n");
+        let entries = parse_authorized_keys(&text);
+        assert!(entries[0].option_command);
+        assert!(!entries[0].option_from);
+    }
+
+    #[test]
+    fn comments_drop_control_characters() {
+        // 注释是文件里的任意文本：ESC / tab 不能原样进终端。
+        let text = format!("ssh-ed25519 {TEST_KEY} good\u{1b}[31mbad\tend\n");
+        let entries = parse_authorized_keys(&text);
+        assert_eq!(entries[0].comment, "good[31mbadend");
+    }
+
+    #[test]
+    fn a_key_without_a_comment_or_body_boundary_is_handled() {
+        let entries = parse_authorized_keys(&format!("ssh-ed25519 {TEST_KEY}\n"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].comment, "");
+
+        // 只有类型、没有正文：不是一行合法 key，不能凭空造一条。
+        assert!(parse_authorized_keys("ssh-ed25519\n").is_empty());
+        assert!(parse_authorized_keys("ssh-ed25519   \n").is_empty());
+    }
+
+    #[test]
+    fn key_rows_carry_fingerprint_options_and_stamp() {
+        let stamp = crate::investigate::FileStamp {
+            source: "/root/.ssh/authorized_keys".to_string(),
+            mtime: Some("2026-12-10T04:17:59Z".to_string()),
+            ctime: None,
+        };
+        let entry = KeyEntry {
+            key_type: "ssh-ed25519".to_string(),
+            fingerprint: Some(TEST_FINGERPRINT.to_string()),
+            comment: "ops@laptop".to_string(),
+            option_command: true,
+            option_from: false,
+        };
+        let row = key_row("root", &entry, &stamp);
+        assert_eq!(row.label, "root");
+        assert_eq!(row.value, TEST_FINGERPRINT);
+        assert!(row.note.contains("ssh-ed25519 · ops@laptop"));
+        assert!(row.note.contains("command="));
+        assert!(!row.note.contains("from="));
+        assert_eq!(row.source.as_deref(), Some("/root/.ssh/authorized_keys"));
+        assert_eq!(row.mtime.as_deref(), Some("2026-12-10T04:17:59Z"));
+        assert_eq!(row.ctime, None);
+    }
+
+    #[test]
+    fn undecodable_keys_are_marked_in_the_row() {
+        let entry = KeyEntry {
+            key_type: "ssh-rsa".to_string(),
+            fingerprint: None,
+            comment: String::new(),
+            option_command: false,
+            option_from: false,
+        };
+        let stamp = crate::investigate::FileStamp {
+            source: "/home/ops/.ssh/authorized_keys".to_string(),
+            mtime: None,
+            ctime: None,
+        };
+        let row = key_row("ops", &entry, &stamp);
+        assert_eq!(row.value, "unparsable");
+        assert!(row.note.contains("正文无法解码（指纹缺失）"));
+        assert_eq!(
+            row.source.as_deref(),
+            Some("/home/ops/.ssh/authorized_keys")
+        );
+        assert_eq!(row.mtime, None);
+    }
+
+    #[test]
+    fn symlink_rows_sort_before_keys_and_newer_files_first() {
+        fn row(label: &str) -> Row {
+            Row::new(label, "v", "n")
+        }
+        let at = |secs: u64| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        let mut rows = vec![
+            KeyRow {
+                symlink: false,
+                mtime: None,
+                row: row("no-time"),
+            },
+            KeyRow {
+                symlink: true,
+                mtime: None,
+                row: row("link"),
+            },
+            KeyRow {
+                symlink: false,
+                mtime: at(10),
+                row: row("new"),
+            },
+            KeyRow {
+                symlink: false,
+                mtime: at(5),
+                row: row("old"),
+            },
+        ];
+        sort_key_rows(&mut rows);
+        let labels: Vec<&str> = rows.iter().map(|item| item.row.label.as_str()).collect();
+        assert_eq!(labels, ["link", "new", "old", "no-time"]);
+    }
+
+    #[test]
+    fn sudoers_rules_keep_the_file_they_came_from() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "/etc/sudoers.d/10-deploy".to_string(),
+            "deploy ALL=(ALL) NOPASSWD: ALL\n".to_string(),
+        );
+        let mut dirs = BTreeMap::new();
+        dirs.insert(
+            "/etc/sudoers.d".to_string(),
+            vec!["/etc/sudoers.d/10-deploy".to_string()],
+        );
+        let mut reader = MapReader { files, dirs };
+        let doc = expand_sudoers("#includedir /etc/sudoers.d\n", &mut reader);
+        let spec = doc
+            .specs
+            .iter()
+            .find(|spec| spec.who == "deploy")
+            .expect("include 里的规则必须被展开");
+        assert_eq!(spec.source, "/etc/sudoers.d/10-deploy");
+
+        let doc = parse_sudoers("deploy ALL=(ALL) ALL\n", "/etc/sudoers");
+        assert_eq!(doc.specs[0].source, "/etc/sudoers");
     }
 
     #[test]

@@ -157,4 +157,11 @@ mod tests {
         assert_ne!(stamp.mtime, stamp.ctime);
         let _ = fs::remove_file(&path);
     }
+
+    #[test]
+    fn stamp_of_a_missing_path_is_none() {
+        let path = std::env::temp_dir().join(format!("wist-missing-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        assert!(stamp_of(&path).is_none(), "读不到就不该造一个时间");
+    }
 }

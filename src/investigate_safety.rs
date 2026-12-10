@@ -562,4 +562,64 @@ mod tests {
         assert_eq!(sanitize_value(&mut value), 2);
         assert_eq!(scan(&value), Vec::new());
     }
+
+    /// 行的新增字段（`source` / `mtime` / `ctime`）必须在白名单里：
+    /// 否则每个带时间的报告都会被判成“未知字段”。
+    #[test]
+    fn rows_with_source_and_times_pass_the_whitelist() {
+        let value = json!({
+            "topic": "accounts",
+            "report_schema": "wist.investigation.accounts/v1",
+            "judged": true,
+            "findings": [{
+                "id": "accounts.keys",
+                "status": "warn",
+                "title": "t",
+                "detail": "d",
+                "hint": null,
+                "rows": [{
+                    "label": "root",
+                    "value": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+                    "note": "ssh-ed25519 · root@laptop · command= · from=",
+                    "source": "/root/.ssh/authorized_keys",
+                    "mtime": "2026-12-10T04:17:59Z",
+                    "ctime": "2026-12-10T04:18:02Z"
+                }]
+            }],
+            "summary": { "ok": 0, "warn": 1, "fail": 0, "unknown": 0, "overall": "warn" },
+            "verdict": "1 项警告"
+        });
+        let violations = scan(&value);
+        assert!(violations.is_empty(), "{violations:?}");
+    }
+
+    #[test]
+    fn unknown_row_key_is_rejected() {
+        let value = json!({
+            "topic": "accounts",
+            "report_schema": "wist.investigation.accounts/v1",
+            "findings": [{
+                "id": "accounts.keys",
+                "rows": [{ "label": "x", "value": "v", "note": "n", "surprise": true }]
+            }]
+        });
+        let rules: Vec<String> = scan(&value).into_iter().map(|v| v.rule).collect();
+        assert!(
+            rules.iter().any(|rule| rule == "schema.unknown_key"),
+            "{rules:?}"
+        );
+    }
+
+    /// 指纹是公钥的单向摘要：它进了报告也不能被当成“密钥正文”掩盖。
+    #[test]
+    fn fingerprints_are_not_mistaken_for_secrets() {
+        let mut value = json!({
+            "rows": [{ "value": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU" }]
+        });
+        assert_eq!(sanitize_value(&mut value), 0);
+        assert_eq!(
+            value["rows"][0]["value"],
+            "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+        );
+    }
 }

@@ -1333,6 +1333,26 @@ mod tests {
     }
 
     #[test]
+    fn stamped_rows_omit_times_that_could_not_be_read() {
+        // 读不到就缺省，不能编一个时间；`source` 有、`ctime` 没有时只出现前者。
+        let row = Row::new("root", "SHA256:abc", "ssh-ed25519").stamped(FileStamp {
+            source: "/root/.ssh/authorized_keys".to_string(),
+            mtime: Some("2026-12-10T04:17:59Z".to_string()),
+            ctime: None,
+        });
+        let report = Report {
+            topic: TOPIC_ACCOUNTS.to_string(),
+            observed_at: "2026-12-10T04:20:00Z".to_string(),
+            findings: vec![Finding::ok("accounts.keys", "ok", "ok").rows(vec![row])],
+        };
+        let value = report.to_json();
+        let row = &value["findings"][0]["rows"][0];
+        assert_eq!(row["source"], "/root/.ssh/authorized_keys");
+        assert_eq!(row["mtime"], "2026-12-10T04:17:59Z");
+        assert!(row.get("ctime").is_none(), "{row}");
+    }
+
+    #[test]
     fn text_rendering_shows_the_source_mtime() {
         let report = Report {
             topic: TOPIC_ACCOUNTS.to_string(),
