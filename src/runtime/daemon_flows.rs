@@ -2597,6 +2597,118 @@ mod tests {
         assert!(udp.contains("\"host_id\":\"host-real\""), "{udp}");
     }
 
+    /// 真机端到端（需 root + 默认路由 + clang）：**同一张卡上的两个面**都要把真流量变成帧。
+    ///
+    /// 发往**公网**地址（TEST-NET-2，不要求回应）：公网面与全流量面都得留下这条流，
+    /// 且两个面的 `packets` / `bytes` 必须逐字段相同 —— 这是「一次解析、按面入账」的直接后果。
+    /// 取帧的时机与上一条一样（停采 `flush_all` 把在途窗口取出来），区别只在授权多了
+    /// `InterfaceFlow:iface:<网卡>`。
+    #[cfg(all(target_os = "linux", have_flow_bpf))]
+    #[ignore = "needs root + a default route + a real NIC; run with --ignored on a Linux host"]
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_real_udp_lands_in_both_planes_with_one_shared_parse() {
+        let _exclusive = flows::REAL_NIC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 观测网卡就是 `HostFlow:auto` 会选的那张（默认可路由出口），拿它的名字构造 `iface:<name>`。
+        let Some(ifname) = flows::interfaces()
+            .into_iter()
+            .find(|iface| iface.is_default_egress && !iface.addrs.is_empty())
+            .map(|iface| iface.name)
+        else {
+            eprintln!("skip: 本机没有默认出口网卡");
+            return;
+        };
+        let Some((listener, port)) = tcp_listener().await else {
+            eprintln!("skip: 不允许监听本地端口");
+            return;
+        };
+        let server = drain(listener);
+        let mut sink = TelemetryRecordSink::Tcp(TcpRecordSink::new(
+            "127.0.0.1".to_string(),
+            port,
+            TcpFraming::Line,
+        ));
+        let state_dir = temp_dir("flow-two-planes");
+        let mut next_seq = 0u64;
+        // 生产口径是 `Internet`（`All` 只给真机调试用，它会把 `auto` 选中的网卡也扔进全流量面 ——
+        // 那样就看不出两个面各出一份了）。
+        let mut runtime = FlowRuntime::new(FlowScope::Internet, test_limits());
+        let target = format!("iface:{ifname}");
+        let work = grant_with(&[("HostFlow", "auto"), ("InterfaceFlow", target.as_str())]);
+
+        let started = runtime
+            .tick(
+                &work,
+                &host_ctx("host-real", "vm-real"),
+                &mut sink,
+                &mut next_seq,
+                &state_dir,
+            )
+            .await;
+        if !started.collecting {
+            eprintln!("skip: 采集器没起来（需要 root/CAP 与可用内核）：{started:?}");
+            return;
+        }
+
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind udp");
+        let src_port = socket.local_addr().expect("udp local addr").port();
+        // 公网对端：网段不可达不影响断言，包一定要经这张卡出去（两端都不是私网 = 公网面也留）。
+        let peer: Ipv4Addr = "198.51.100.7".parse().expect("peer ip");
+        for _ in 0..3 {
+            socket
+                .send_to(b"wist-flow-probe", (peer, 9))
+                .expect("send udp");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let stopped = runtime
+            .tick(
+                &AppliedWorkGrant::default(),
+                &host_ctx("host-real", "vm-real"),
+                &mut sink,
+                &mut next_seq,
+                &state_dir,
+            )
+            .await;
+        assert!(!stopped.collecting, "撤授权后必须卸掉采集器");
+        drop(sink);
+
+        let body = await_frames(server).await;
+        let mine: Vec<&str> = body
+            .lines()
+            .filter(|line| line.contains(" FLOW: "))
+            .filter(|line| line.contains(&format!("\"srcport\":\"{src_port}\"")))
+            .collect();
+        let frame_for = |schema: &str| -> &str {
+            mine.iter()
+                .copied()
+                .find(|line| line.contains(&format!("\"record_schema\":\"{schema}\"")))
+                .unwrap_or_else(|| panic!("{schema} 没出现（同一个五元组）：{body}"))
+        };
+        let internet = frame_for("wist.host_flow/v1");
+        let full = frame_for("wist.nic_flow/v1");
+        for line in [internet, full] {
+            assert!(line.contains(&format!("\"ifname\":\"{ifname}\"")), "{line}");
+            assert!(line.contains("\"direction\":\"out\""), "{line}");
+            assert!(line.contains("\"protocol\":\"17\""), "{line}");
+        }
+
+        // 共享解析的判据：两面的报文数与字节数逐字段相同（差一个字节就说明有面重复扣/重复算）。
+        let json = |line: &str| -> serde_json::Value {
+            let (_, flow_body) = line.split_once(" FLOW: ").expect("frame");
+            serde_json::from_str(flow_body).expect("flow body json")
+        };
+        let (a, b) = (json(internet), json(full));
+        assert_eq!(a["src"], b["src"]);
+        assert_eq!(a["dst"], b["dst"]);
+        assert_eq!(a["packets"], b["packets"], "{internet}\n{full}");
+        assert_eq!(a["bytes"], b["bytes"], "{internet}\n{full}");
+        // `--nocapture` 时把两条记录打出来：现场核对「同一批包、两个面」最直接。
+        eprintln!("two-plane frames:\n{internet}\n{full}");
+    }
+
     /// 真机端到端（需 root + 默认路由 + clang）：停机收尾要把在途窗口标 `shutdown` 发出去。
     ///
     /// 这是 SIGTERM 路径下半段（信号本身由 `ShutdownSignal` 负责，不好在单测里自杀）。
