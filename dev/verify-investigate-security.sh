@@ -127,6 +127,19 @@ JSON
 # ---- 注入/清理（root 一轮专用） --------------------------------------------
 
 PRELOAD_TEST=0
+# 脚本会用一份最小的 sshd_config 验 Include 语义：覆盖前先备份，结束时**恢复原文件**，
+# 不能像以前那样直接 `rm -f` —— 在真机上那等于把宿主机的 sshd 配置删了。
+SSHD_TEST=0
+SSHD_BACKUP=""
+cleanup_sshd_test() {
+  [ "$SSHD_TEST" = 1 ] || return 0
+  rm -f /etc/ssh/sshd_config
+  if [ -n "$SSHD_BACKUP" ] && [ -f "$SSHD_BACKUP" ]; then
+    mv -f "$SSHD_BACKUP" /etc/ssh/sshd_config
+  fi
+  SSHD_BACKUP=""
+  SSHD_TEST=0
+}
 cleanup_state() {
   # `userdel` 会以“user is currently used by process 1”拒绝删除 uid 0 的账号
   # （pid 1 是 root，按 uid 命中）；`-f` 才能真的删掉。
@@ -141,7 +154,7 @@ cleanup_state() {
   rm -f /etc/systemd/system/zz-wist-not-enabled.service
   rm -f /etc/cron.d/zz-wist-link
   rm -rf /etc/ssh/sshd_config.d/zz-wist
-  rm -f /etc/ssh/sshd_config
+  cleanup_sshd_test
   if [ "$PRELOAD_TEST" = 1 ]; then
     rm -f /etc/ld.so.preload
     PRELOAD_TEST=0
@@ -242,6 +255,8 @@ UNIT
     '.findings[] | select(.id == "persistence.recent") | .status == "warn"'
 
   # 3.1) 变更项必须带绝对 mtime：cron 行、最近汇总、已启用单元都是。
+  # 繁忙机器上 cron/单元条目远超默认 `top`：这里拉满 `--top 50`，否则待验行会被截掉。
+  out=$("$BIN" investigate persistence --top 50 --json 2>/dev/null)
   assert_jq "cron 行带来源文件与绝对 mtime" "$out" \
     '[.findings[] | select(.id == "persistence.scheduled") | .rows[] | select(.source == "/etc/cron.d/zz-wist-verify") | select(.mtime | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T"))] | length > 0'
   assert_jq "最近变更汇总行也带 mtime" "$out" \
@@ -251,7 +266,7 @@ UNIT
 
   # 超过 7 天的项不能“没有时间”：touch 到 30 天前后，mtime 仍必须在。
   touch -d '30 days ago' /etc/cron.d/zz-wist-verify
-  out=$(investigate persistence)
+  out=$("$BIN" investigate persistence --top 50 --json 2>/dev/null)
   assert_jq "超过 7 天的 cron 仍带 mtime" "$out" \
     '[.findings[] | select(.id == "persistence.scheduled") | .rows[] | select(.source == "/etc/cron.d/zz-wist-verify") | select(.mtime | test("^[0-9]{4}-"))] | length > 0'
 
@@ -267,6 +282,12 @@ UNIT
 
   # 3.5) sshd 的相对 Include：`sshd_config.d/*.conf` 要按 /etc/ssh 解析，且“首个取值生效”。
   mkdir -p /etc/ssh/sshd_config.d
+  SSHD_BACKUP=""
+  if [ -f /etc/ssh/sshd_config ]; then
+    SSHD_BACKUP=$(mktemp /tmp/wist-sshd-config.XXXXXX)
+    cp -p /etc/ssh/sshd_config "$SSHD_BACKUP"
+  fi
+  SSHD_TEST=1
   cat >/etc/ssh/sshd_config <<'SSHD'
 Include sshd_config.d/*.conf
 PermitRootLogin yes
@@ -277,7 +298,8 @@ DROPIN
   out=$(investigate accounts)
   assert_jq "相对 Include 被展开，且 drop-in 优先" "$out" \
     '[.findings[] | select(.id == "accounts.ssh") | .rows[] | select(.label == "PermitRootLogin" and .value == "no" and .note == "/etc/ssh/sshd_config.d/10-hardening.conf")] | length > 0'
-  rm -f /etc/ssh/sshd_config /etc/ssh/sshd_config.d/10-hardening.conf
+  rm -f /etc/ssh/sshd_config.d/10-hardening.conf
+  cleanup_sshd_test
 
   # 4) exposure：起一个 0.0.0.0 监听，确认它出现在证据表里，且这题明确“不做判定”。
   local listener=""
