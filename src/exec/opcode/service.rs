@@ -429,6 +429,9 @@ mod tests {
             state: "S".to_string(),
             run_time: 60,
             agent: false,
+            thread: false,
+            exe: Some("/usr/sbin/nginx".to_string()),
+            exe_deleted: Some(false),
             service: unit.to_string(),
             service_source: source,
         }

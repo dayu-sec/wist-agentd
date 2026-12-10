@@ -234,6 +234,111 @@ fn process_list_reports_real_rows() {
     assert!(rows[0].get("cmdline").is_none());
 }
 
+#[cfg(target_os = "linux")]
+fn run_invoke(name: &str, op: &str, args: serde_json::Value) -> serde_json::Value {
+    let outcome = run_plan(
+        name,
+        plan_with(name, RiskLevel::R0, vec![invoke("s1", op, args)]),
+    );
+    assert_eq!(
+        outcome.report.result.final_status,
+        FinalStatus::Succeeded,
+        "{:?}",
+        outcome.report.result
+    );
+    outcome.report.result.outputs.items[0].value.clone()
+}
+
+#[cfg(target_os = "linux")]
+fn find_process_row(value: &serde_json::Value, pid: u32) -> serde_json::Value {
+    value["processes"]
+        .as_array()
+        .expect("process rows")
+        .iter()
+        .find(|row| row["pid"].as_u64() == Some(u64::from(pid)))
+        .unwrap_or_else(|| panic!("pid {pid} 不在结果里：{value}"))
+        .clone()
+}
+
+/// issue dayu-sec/wist-agentd#58 的验收前三条：冒名的 `exe`、被删掉的二进制、子进程。
+///
+/// 不拿 `kworker` 当测试名：本机几十个 `kworker/…` 内核线程也会命中 `name` 过滤，
+/// 测试进程会被默认条数挤掉。
+#[cfg(target_os = "linux")]
+#[test]
+fn process_ops_name_the_exe_and_flag_a_deleted_binary() {
+    use std::fs;
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = temp_dir("process-exe");
+    // comm 只有 15 个字符：名字要短，否则按 name 过滤会命中不了。
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let name = format!("wtdel{}", &nanos.to_string()[..6]);
+    let binary = dir.join(&name);
+    fs::copy("/bin/sleep", &binary).expect("copy a real binary");
+    let mut child = Command::new(&binary)
+        .arg("60")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the copied binary");
+    let path = binary.to_string_lossy().to_string();
+
+    // 1) 还活着：exe 指向 /tmp 下的副本（而不是 comm 里的名字）。
+    let value = run_invoke(
+        "proc-exe-live",
+        "process.list",
+        serde_json::json!({ "name": name }),
+    );
+    let row = find_process_row(&value, child.id());
+    assert_eq!(row["exe"], serde_json::json!(path), "{row}");
+    assert_eq!(row["exe_deleted"], serde_json::json!(false), "{row}");
+    assert!(row["service"].is_string(), "{row}");
+    assert!(
+        ["cgroup", "exe", "name"].contains(&row["service_source"].as_str().unwrap_or("")),
+        "{row}"
+    );
+
+    // 2) 子进程：一次采样展开子树就能看到它（不用逐层翻 ppid），而且是 depth=1。
+    let value = run_invoke(
+        "proc-exe-tree",
+        "process.tree",
+        serde_json::json!({ "pid": std::process::id(), "descendants": true, "depth": 2 }),
+    );
+    assert_eq!(value["descendants_requested"], serde_json::json!(true));
+    let found = value["descendants"]
+        .as_array()
+        .expect("descendants")
+        .iter()
+        .find(|row| row["pid"].as_u64() == Some(u64::from(child.id())))
+        .unwrap_or_else(|| panic!("pid {} 不在子树里：{value}", child.id()));
+    assert_eq!(
+        found["depth"],
+        serde_json::json!(1),
+        "直接子进程就是第 1 层"
+    );
+    assert_eq!(found["thread"], serde_json::json!(false), "线程不该进子树");
+
+    // 3) 把文件删掉：进程还在，但 exe_deleted 必须变成 true（路径仍是原路径）。
+    fs::remove_file(&binary).expect("remove the binary");
+    let value = run_invoke(
+        "proc-exe-deleted",
+        "process.list",
+        serde_json::json!({ "name": name }),
+    );
+    let row = find_process_row(&value, child.id());
+    assert_eq!(row["exe"], serde_json::json!(path), "删了也要给出原路径");
+    assert_eq!(row["exe_deleted"], serde_json::json!(true), "{row}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn file_stat_denies_without_an_allow_list() {

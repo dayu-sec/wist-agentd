@@ -135,9 +135,28 @@ pub(crate) struct ProcessSample {
     pub run_time: u64,
     /// 是不是我们自己的进程。
     pub agent: bool,
+    /// 这一行是不是**同一进程的线程**（不是独立进程）。
+    ///
+    /// `refresh_processes` 开了 `with_tasks()`，所以 `/proc/<pid>/task/*` 的线程也会各占一行；
+    /// sysinfo 把线程的 `ppid` 设成**所属进程**（与 `ps` 的 `ppid` 不同）。`load` 需要线程
+    /// （D 状态常常只出在某个 worker 线程上），但「子进程」这个概念里不能把线程当孩子
+    /// —— `process.tree` 的子树会跳过它们，否则一个 nginx 底下就是几十个「子进程」。
+    ///
+    /// 内核线程（`kworker` 之类）不算：它们有自己的 pid / tgid，是真正的进程。
+    pub thread: bool,
+    /// 可执行文件的**原始**指向（`/proc/<pid>/exe` 的内容，去掉 ` (deleted)` 后缀）。
+    ///
+    /// 读不到时为 `None`：内核线程本来就没有 `exe`，非 root 读别人的进程也会被拒。
+    /// **不回退到 comm** —— 「名字叫 `kworker`」和「二进制真的叫 kworker」是两件事。
+    /// macOS 上这个值来自 sysinfo（`proc_pidpath` 口径），可能不是绝对路径。
+    pub exe: Option<String>,
+    /// 可执行文件是否已经被删除（内核在 readlink 结果后面追加 ` (deleted)`）。
+    ///
+    /// `None` = 不知道：`exe` 读不到，或本平台没有这个标记（macOS）。
+    pub exe_deleted: Option<bool>,
     /// **服务归属**：Linux 取 cgroup（unit / daemon / docker / k8s），其它平台按可执行名。
     pub service: String,
-    /// 归属来源：`cgroup` / `exe`。
+    /// 归属来源：`cgroup` / `exe` / `name`。
     pub service_source: &'static str,
 }
 
@@ -259,17 +278,69 @@ fn sample_window(max_seconds: u64) -> Duration {
 /// 必须走 `refresh_processes_specifics` 而不是 `refresh_processes`：后者**不刷 user**，
 /// 于是 `uid` 永远是 `None`，而 `process.list` 的 `uid` 过滤会静默地一个都不命中。
 fn refresh_processes(system: &mut System) {
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_memory()
-            .with_cpu()
-            .with_disk_usage()
-            .with_exe(UpdateKind::OnlyIfNotSet)
-            .with_user(UpdateKind::OnlyIfNotSet)
-            .with_tasks(),
-    );
+    let mut kind = ProcessRefreshKind::nothing()
+        .with_memory()
+        .with_cpu()
+        .with_disk_usage()
+        .with_user(UpdateKind::OnlyIfNotSet)
+        .with_tasks();
+    // Linux 的 `exe` 交给 [`exe_of`] 自己读：sysinfo 会把 `/proc/<pid>/exe` 末尾的
+    // ` (deleted)` 剥掉（sysinfo#1585），而「二进制已经被删/被顶替」恰恰是冒名进程
+    // 最关键的信号。其它平台没有 `/proc`，仍然用 sysinfo 的结果。
+    //
+    // 用 `cfg!` 而不是 `#[cfg]`：否则 Linux 上 `mut` 会变成多余的，
+    // 而 CI 就是 Linux（构建告警也该是 0）。
+    if cfg!(not(target_os = "linux")) {
+        kind = kind.with_exe(UpdateKind::OnlyIfNotSet);
+    }
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+}
+
+/// 内核在 `/proc/<pid>/exe` 后面追加的删除标记。
+#[cfg(any(target_os = "linux", test))]
+const EXE_DELETED_SUFFIX: &str = " (deleted)";
+
+/// 把 readlink 的原始结果拆成「真实路径」和「是否已删除」。
+#[cfg(any(target_os = "linux", test))]
+fn split_deleted(raw: &str) -> (String, bool) {
+    match raw.strip_suffix(EXE_DELETED_SUFFIX) {
+        Some(path) => (path.to_string(), true),
+        None => (raw.to_string(), false),
+    }
+}
+
+/// 可执行文件的原始指向 + 是否已经删除。
+///
+/// 不直接用 `process.exe()`：sysinfo 会把末尾的 ` (deleted)` 去掉（sysinfo#1585），
+/// 「二进制被删掉 / 被顶替」这个信号就消失了。也不能用 `Path::exists()` 反推：
+/// 二进制被**替换**时旧 inode 已 unlink（带 ` (deleted)`），但路径又被新文件占着，
+/// `exists()` 会返回 true —— 恰好把最需要发现的那种情况漏掉。
+///
+/// 读不到就 `None`，不拿 comm 顶替；其它平台没有这个标记，`exe_deleted` 只能是 `None`。
+fn exe_of(pid: u32, fallback: Option<&std::path::Path>) -> (Option<String>, Option<bool>) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = fallback;
+        let Ok(path) = fs::read_link(format!("/proc/{pid}/exe")) else {
+            return (None, None);
+        };
+        let (path, deleted) = split_deleted(&path.to_string_lossy());
+        (Some(path), Some(deleted))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        let path = fallback.map(|path| path.to_string_lossy().to_string());
+        (path, None)
+    }
+}
+
+/// 服务归属有没有被读取预算截断：`Some(预算)` = 有进程只能按可执行名 / 进程名归属。
+///
+/// 进程数超过预算时，超出那部分的 `service_source` 不再是 `cgroup` —— 输出里必须说出来，
+/// 否则「归属来自 exe」会被读成「这个进程没有 cgroup」。
+pub(crate) fn service_attribution_degraded(process_count: usize) -> Option<usize> {
+    (process_count > CGROUP_PID_LIMIT).then_some(CGROUP_PID_LIMIT)
 }
 
 /// 把一轮 `sysinfo` 快照映射成进程样本（**不含 argv**），并返回 D 状态计数。
@@ -289,8 +360,10 @@ fn collect_processes(system: &System, config: Option<&AgentConfig>) -> (Vec<Proc
         ) {
             d_state += 1;
         }
-        let agent = is_agent_process(&name, process.exe(), config);
-        let (service, service_source) = labels.get(pid.as_u32(), &name, process.exe());
+        let (exe, exe_deleted) = exe_of(pid.as_u32(), process.exe());
+        let exe_path = exe.as_deref().map(std::path::Path::new);
+        let agent = is_agent_process(&name, exe_path, config);
+        let (service, service_source) = labels.get(pid.as_u32(), &name, exe_path);
         processes.push(ProcessSample {
             pid: pid.as_u32(),
             name: if name.is_empty() {
@@ -305,6 +378,9 @@ fn collect_processes(system: &System, config: Option<&AgentConfig>) -> (Vec<Proc
             state: state.to_string(),
             run_time: process.run_time(),
             agent,
+            thread: matches!(process.thread_kind(), Some(sysinfo::ThreadKind::Userland)),
+            exe,
+            exe_deleted,
             service,
             service_source,
         });
@@ -509,8 +585,10 @@ fn exe_service(name: &str, exe: Option<&std::path::Path>) -> (String, &'static s
         .filter(|value| !value.is_empty());
     match from_exe {
         Some(value) => (value, "exe"),
-        None if !name.is_empty() => (name.to_string(), "exe"),
-        None => ("(unknown)".to_string(), "exe"),
+        // 没有 exe（内核线程 / 读不到）时只能拿 comm 顶，来源就得写 `name`：
+        // 否则输出里会出现「`exe` 为 null，归属却来自 exe」这种自相矛盾。
+        None if !name.is_empty() => (name.to_string(), "name"),
+        None => ("(unknown)".to_string(), "name"),
     }
 }
 
@@ -1657,6 +1735,9 @@ mod tests {
             state: "R".to_string(),
             run_time: 90,
             agent: false,
+            thread: false,
+            exe: Some(format!("/usr/sbin/{name}")),
+            exe_deleted: Some(false),
             service: name.to_string(),
             service_source: "exe",
         }
@@ -2231,7 +2312,48 @@ mod tests {
         };
         let (label, source) = cache.get(7, "nginx", None);
         assert_eq!(label, "nginx");
-        assert_eq!(source, "exe", "超预算后必须退回可执行名，不能继续读");
+        assert_eq!(source, "name", "超预算后必须退回 comm，不能继续读 /proc");
+    }
+
+    #[test]
+    fn a_deleted_exe_is_recognised_and_stripped() {
+        assert_eq!(
+            split_deleted("/tmp/wtdel123 (deleted)"),
+            ("/tmp/wtdel123".to_string(), true)
+        );
+        assert_eq!(
+            split_deleted("/usr/sbin/nginx"),
+            ("/usr/sbin/nginx".to_string(), false)
+        );
+        // 路径里本来就有 “deleted” 字样但不是后缀：不能误判。
+        assert_eq!(
+            split_deleted("/opt/deleted/bin/app"),
+            ("/opt/deleted/bin/app".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn the_attribution_source_says_when_it_fell_back_to_comm() {
+        // 有 exe：来源是 exe（basename 比 15 字符的 comm 更像服务名）。
+        assert_eq!(
+            exe_service("nginx", Some(std::path::Path::new("/usr/sbin/nginx"))),
+            ("nginx".to_string(), "exe")
+        );
+        // 没有 exe（内核线程 / 读不到）：来源必须是 name，不能谎称来自 exe。
+        assert_eq!(
+            exe_service("kthreadd", None),
+            ("kthreadd".to_string(), "name")
+        );
+        assert_eq!(exe_service("", None), ("(unknown)".to_string(), "name"));
+    }
+
+    #[test]
+    fn the_attribution_budget_is_only_degraded_past_the_limit() {
+        assert_eq!(service_attribution_degraded(CGROUP_PID_LIMIT), None);
+        assert_eq!(
+            service_attribution_degraded(CGROUP_PID_LIMIT + 3),
+            Some(CGROUP_PID_LIMIT)
+        );
     }
 
     #[test]

@@ -3,6 +3,48 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.60.0-alpha] - 2026-12-10
+
+**`process.list` / `process.tree` 能回答「这个进程是不是冒名的、它底下有没有挂 shell」了。**
+
+为什么：安全调查里 `name` 是最不可信的一列 —— `comm` 是进程自己可以随便设的，挖矿木马常起名
+`kworker`、`systemd-cache`，但二进制落在 `/tmp`、`/dev/shm`，或者跑起来之后就把文件删了。
+而 `investigate_load` 早就读过 `exe`、算过服务归属，只是没写进 opcode 输出。仍是 **R0**，不读 argv。
+
+### 新增
+
+- `process.list` / `process.tree` 的行增加：
+  - `exe`：`/proc/<pid>/exe` 的**原始**指向；读不到时为 `null`，**不回退 comm**
+    （内核线程本来就没有 exe，非 root 读别人的进程也会被拒）；
+  - `exe_deleted`：可执行文件是否已被删除（内核在 readlink 结果后追加 ` (deleted)`）；
+    `null` = 不知道（读不到，或本平台没有这个标记）；
+  - `service` / `service_source`：服务归属，与 `load` / `service.status` 同一份口径。
+- `process.tree` 新增 `descendants`（+ `depth` / `limit`）：**一次采样**把子树展开，
+  `depth` 默认 4、上限 32，`limit` 默认 100、上限 256；`descendants` 为 `null` 表示没要求展开，
+  `[]` 表示要求了但确实没有子进程。**子树只走进程，不列线程**（sysinfo 把线程的 `ppid`
+  设成所属进程，收进来就把同一进程的线程当成子进程了，会把「nginx 底下有没有 sh」淹掉）。
+- 两条 opcode 的输出都带 `exe_visible` 与 `notes`：非 root 看不到别人的 `exe`、平台拿不到
+  「已删除」标记、服务归属因读取预算退化、父链/子树被截断——都会**说出来**，不让 `null` 被读成「没有」。
+- 行上增加 `thread`：`true` = 同一进程的线程。进程表里本来就混着线程行（`with_tasks()`），
+  以前看不出来；现在调用方可以自己筛，`process.tree` 已默认不把线程当子进程。
+
+### 变更
+
+- 服务归属来源多一个取值 `name`：进程没有 `exe`（内核线程 / 读不到）时按 comm 兜底，
+  不再谎称来源是 `exe`（`load` 报告里按 `source == "cgroup"` 判定的地方不受影响）。
+- Linux 上不再让 sysinfo 读 `exe`（它会把 ` (deleted)` 后缀剥掉，sysinfo#1585），
+  改由 agentd 自己 readlink，一个 pid 一次。
+- `process.tree` 的条数预算从 32 提到 256；向上追父链仍然是 32 层上限，行为不变。
+- `process.list` 的 `total` / `matched` 计的是**行数**（含线程行）。以前就是这样，只是没人看得出来；
+  现在有 `thread` 字段与 `notes` 把这件事说清楚。
+
+### 兼容性
+
+- 只增字段与参数，`schema` 不变（`wist.opcode.process_list/v1` / `process_tree/v1`）：
+  旧读取方按字段有无降级即可。
+- args 仍是 `deny_unknown_fields`：把新参数（`descendants` / `depth` / `limit`）发给旧版 agentd
+  会得到 `INVALID_ARGS`，不会静默少数据；`depth` / `limit` 不带 `descendants: true` 同样 `INVALID_ARGS`。
+
 ## [0.59.1-alpha] - 2026-12-09
 
 **`agentd diagnose` 可以在网关上跑了：新增调查题目 `diagnose`。**
