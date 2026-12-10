@@ -285,6 +285,101 @@ fn socket_list_reads_the_real_socket_table() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn socket_list_connections_carry_the_remote_endpoint() {
+    let plan = plan_with(
+        "socket-list-connections",
+        RiskLevel::R0,
+        vec![invoke(
+            "s1",
+            "socket.list",
+            serde_json::json!({ "listening_only": false, "limit": 200 }),
+        )],
+    );
+
+    let outcome = run_plan("socket-list-connections", plan);
+    let reason = outcome.report.result.exit_reason.as_deref();
+    assert_ne!(reason, Some("unknown_op"), "socket.list 必须已登记");
+
+    if outcome.report.result.final_status == FinalStatus::Succeeded {
+        let value = &outcome.report.result.outputs.items[0].value;
+        assert_eq!(value["listening_only"], false);
+        assert!(value["remote"].is_null(), "没给 remote 时回显 null");
+        for row in value["listeners"].as_array().expect("listeners") {
+            let state = row["state"].as_str().unwrap_or_default();
+            if matches!(state, "listen" | "unconnected") {
+                assert!(row["remote_addr"].is_null(), "监听行没有对端：{row}");
+                continue;
+            }
+            // 连接行必须带得出对端（本地与对端用同一套 `/proc` 解码）。
+            assert!(
+                row["remote_addr"].as_str().is_some(),
+                "连接行缺少 remote_addr：{row}"
+            );
+            assert!(row["remote_port"].is_u64(), "连接行缺少 remote_port：{row}");
+        }
+    } else {
+        assert_eq!(reason, Some("op_failed"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn socket_list_rejects_a_malformed_remote_filter() {
+    let plan = plan_with(
+        "socket-list-bad-remote",
+        RiskLevel::R0,
+        vec![invoke(
+            "s1",
+            "socket.list",
+            serde_json::json!({ "remote": "not-an-ip" }),
+        )],
+    );
+    let outcome = run_plan("socket-list-bad-remote", plan);
+    let reason = outcome.report.result.exit_reason.as_deref();
+    assert_ne!(reason, Some("unknown_op"), "socket.list 必须已登记");
+    assert_eq!(
+        reason,
+        Some("invalid_args"),
+        "非法 remote 必须是 INVALID_ARGS"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn socket_list_remote_filter_only_returns_matching_peers() {
+    let plan = plan_with(
+        "socket-list-remote",
+        RiskLevel::R0,
+        vec![invoke(
+            "s1",
+            "socket.list",
+            serde_json::json!({ "remote": "127.0.0.1", "limit": 200 }),
+        )],
+    );
+
+    let outcome = run_plan("socket-list-remote", plan);
+    let reason = outcome.report.result.exit_reason.as_deref();
+    assert_ne!(reason, Some("unknown_op"), "socket.list 必须已登记");
+
+    if outcome.report.result.final_status == FinalStatus::Succeeded {
+        let value = &outcome.report.result.outputs.items[0].value;
+        assert_eq!(value["remote"], "127.0.0.1/32", "回显归一化后的过滤条件");
+        assert_eq!(value["listening_only"], false, "只给 remote 时只看连接");
+        // 「只返回对端命中的连接」：每一行都必须对得上（含双栈下的 v4-mapped 形式）。
+        for row in value["listeners"].as_array().expect("listeners") {
+            let remote = row["remote_addr"].as_str().unwrap_or_default();
+            assert!(
+                remote == "127.0.0.1" || remote == "::ffff:127.0.0.1",
+                "remote 过滤放行了别的对端：{row}"
+            );
+        }
+    } else {
+        assert_eq!(reason, Some("op_failed"));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn file_hash_reports_the_digest_of_the_real_file() {

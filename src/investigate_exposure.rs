@@ -47,9 +47,14 @@ fn listeners_finding(top: usize) -> Finding {
     let mut tally = Tally::default();
     let mut sockets: Vec<Socket> = Vec::new();
     let mut unreadable = 0usize;
+    let mut unparsable = 0usize;
     for (path, proto) in sys_sockets::SOURCES {
         match tally.read(Path::new(path)) {
-            Some(text) => sockets.extend(sys_sockets::parse_proc_net(&text, proto)),
+            Some(text) => {
+                let table = sys_sockets::parse_proc_net(&text, proto);
+                sockets.extend(table.sockets);
+                unparsable += table.unparsable;
+            }
             None => unreadable += 1,
         }
     }
@@ -158,6 +163,12 @@ fn listeners_finding(top: usize) -> Finding {
         let _ =
             std::fmt::Write::write_fmt(&mut detail, format_args!("；{unreadable} 个来源不可读"));
     }
+    if unparsable > 0 {
+        let _ = std::fmt::Write::write_fmt(
+            &mut detail,
+            format_args!("；{unparsable} 行套接字表结构不认识"),
+        );
+    }
 
     let coverage = crate::investigate::Coverage::new(
         tally.checked,
@@ -179,6 +190,11 @@ fn listeners_finding(top: usize) -> Finding {
         finding = finding.limit(format!(
             "进程表超过扫描预算（{} 个 fd）：部分端口没有属主",
             sys_sockets::MAX_FDS
+        ));
+    }
+    if unparsable > 0 {
+        finding = finding.limit(format!(
+            "套接字表有 {unparsable} 行结构不认识（内核格式变了？），已跳过 —— 监听端口可能不止这些"
         ));
     }
     if Path::new("/var/run/docker.sock").exists()

@@ -25,8 +25,13 @@ pub(crate) const SOURCES: &[(&str, &str)] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Socket {
     pub proto: String,
+    /// 本地地址（监听行是绑定地址，连接行是本端地址）。
     pub addr: String,
     pub port: u16,
+    /// 对端地址。监听 / 未连接的行是通配（`0.0.0.0:0` / `[::]:0`），由调用方按
+    /// [`is_listening`] 决定要不要展示 —— 解析层不替它丢信息。
+    pub remote_addr: String,
+    pub remote_port: u16,
     pub uid: u32,
     pub inode: u64,
     /// 内核状态码（`0A` = LISTEN，`07` = UDP 未连接…）。
@@ -72,23 +77,47 @@ pub(crate) fn is_listening(socket: &Socket) -> bool {
     }
 }
 
-/// `/proc/net/tcp{,6}` / `udp{,6}` 的一行：只取本地地址、状态、uid、inode。
+/// `/proc/net/*` 的一次解析结果。
+///
+/// `unparsable` 必须能被调用方看到：正常内核下它恒为 0，一旦不为 0 就说明
+/// 「表里还有东西，但我们不认识它的形状」（字段不够 / 地址解不出）。
+/// 静默丢掉会让报告把「没解析」说成「没有」。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SocketTable {
+    pub sockets: Vec<Socket>,
+    /// 结构不认识而整行跳过的行数。
+    pub unparsable: usize,
+}
+
+/// `/proc/net/tcp{,6}` / `udp{,6}` 的一行：取本地地址、**对端地址**、状态、uid、inode。
 ///
 /// 字段顺序（Linux 稳定）：`sl local rem st tx:rx tr:tm retrnsmt uid timeout inode ...`。
-pub(crate) fn parse_proc_net(text: &str, proto: &str) -> Vec<Socket> {
-    let mut out = Vec::new();
+///
+/// 两端地址都解析不出来就整行跳过（计入 [`SocketTable::unparsable`]）：半行（读的时候正被
+/// 内核改写）不可信，宁可当这一行没读到，也不产出一条键不全的记录 —— 那会让上层的分组和
+/// `remote` 过滤得出错误的「没有这条连接」；但它也不能静默消失，所以跳了多少行要报给调用方。
+pub(crate) fn parse_proc_net(text: &str, proto: &str) -> SocketTable {
+    let mut out = SocketTable::default();
     for line in text.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() < 10 {
+            out.unparsable += 1;
             continue;
         }
-        let Some((addr, port)) = parse_local(fields[1], proto) else {
+        let Some((addr, port)) = parse_endpoint(fields[1], proto) else {
+            out.unparsable += 1;
             continue;
         };
-        out.push(Socket {
+        let Some((remote_addr, remote_port)) = parse_endpoint(fields[2], proto) else {
+            out.unparsable += 1;
+            continue;
+        };
+        out.sockets.push(Socket {
             proto: proto.to_string(),
             addr,
             port,
+            remote_addr,
+            remote_port,
             uid: fields[7].parse::<u32>().unwrap_or(0),
             inode: fields[9].parse::<u64>().unwrap_or(0),
             state: fields[3].to_string(),
@@ -97,7 +126,8 @@ pub(crate) fn parse_proc_net(text: &str, proto: &str) -> Vec<Socket> {
     out
 }
 
-fn parse_local(field: &str, proto: &str) -> Option<(String, u16)> {
+/// `local_address` / `rem_address` 都是 `地址:端口`（端口十六进制）。两端用同一套解码。
+fn parse_endpoint(field: &str, proto: &str) -> Option<(String, u16)> {
     let (addr_hex, port_hex) = field.split_once(':')?;
     let port = u16::from_str_radix(port_hex, 16).ok()?;
     let addr = if proto.ends_with('6') {
@@ -241,26 +271,93 @@ mod tests {
         let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
                     0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 111 1\n\
                     1: 0100007F:9C40 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 222 1\n";
-        let sockets = parse_proc_net(text, "tcp");
+        let table = parse_proc_net(text, "tcp");
+        assert_eq!(table.unparsable, 0);
+        let sockets = table.sockets;
         assert_eq!(sockets.len(), 2, "解析层不做过滤");
         assert_eq!(sockets[0].port, 8080);
         assert_eq!(sockets[0].addr, "127.0.0.1");
         assert_eq!(sockets[0].state, "0A");
         assert!(is_listening(&sockets[0]));
+        assert_eq!(sockets[0].remote_addr, "0.0.0.0");
+        assert_eq!(sockets[0].remote_port, 0);
         assert_eq!(sockets[1].state, "01");
         assert!(!is_listening(&sockets[1]));
         assert_eq!(sockets[1].uid, 1000);
+        // 对端与本地用同一套解码：`0100007F:1F90` = 127.0.0.1:8080。
+        assert_eq!(sockets[1].remote_addr, "127.0.0.1");
+        assert_eq!(sockets[1].remote_port, 8080);
+    }
+
+    #[test]
+    fn v6_remote_endpoints_decode_like_local_ones() {
+        // 本地 `::1`:8080 与对端 `2001:db8::1`:443（四组各自小端）。
+        let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+                    0: 00000000000000000000000001000000:1F90 B80D0120000000000000000001000000:01BB 01 00000000:00000000 00:00000000 00000000     0        0 333 1\n";
+        let table = parse_proc_net(text, "tcp6");
+        assert_eq!(table.unparsable, 0);
+        let sockets = table.sockets;
+        assert_eq!(sockets.len(), 1);
+        assert_eq!(sockets[0].addr, "::1");
+        assert_eq!(sockets[0].remote_addr, "2001:db8::1");
+        assert_eq!(sockets[0].remote_port, 443);
+    }
+
+    #[test]
+    fn a_real_kernel_row_with_extra_trailing_columns_still_parses() {
+        // 真实内核（Linux 6.x）/proc/net/tcp 的一行：`08` = CLOSE_WAIT，
+        // `127.0.0.1:42421 -> 127.0.0.1:18080`（netstat 对得上），后面还挂着一串可选列。
+        let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+                    0: 0100007F:A5B5 0100007F:46A0 08 00000000:00000000 00:00000000 00000000     0        0 25120944 2 00000000c2a0298b 20 4 0 10 -1\n";
+        let table = parse_proc_net(text, "tcp");
+        assert_eq!(table.unparsable, 0);
+        let sockets = table.sockets;
+        assert_eq!(sockets.len(), 1);
+        let socket = &sockets[0];
+        assert_eq!((socket.addr.as_str(), socket.port), ("127.0.0.1", 42421));
+        assert_eq!(
+            (socket.remote_addr.as_str(), socket.remote_port),
+            ("127.0.0.1", 18080)
+        );
+        assert_eq!(state_name(&socket.state, "tcp"), "close_wait");
+        assert_eq!(socket.inode, 25120944);
+    }
+
+    #[test]
+    fn a_line_with_an_undecodable_endpoint_is_dropped_but_counted() {
+        let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+                    0: 0100007F:1F90 ZZZZZZZZ:0000 0A 00000000:00000000 00:00000000 00000000     0        0 111 1\n\
+                    1: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 222 1\n";
+        let table = parse_proc_net(text, "tcp");
+        assert_eq!(
+            table.unparsable, 1,
+            "键不全的行不许进结果，但要计入 unparsable"
+        );
+        assert_eq!(table.sockets.len(), 1, "好的行照常留下");
+    }
+
+    #[test]
+    fn a_row_with_too_few_fields_is_counted_as_unparsable() {
+        // 内核加/去列、或读到截断的半行：形状不认识 → 跳过，但不能静默。
+        let text = "  sl  local_address rem_address   st\n\
+                    0: 0100007F:1F90 00000000:0000 0A\n";
+        let table = parse_proc_net(text, "tcp");
+        assert!(table.sockets.is_empty());
+        assert_eq!(table.unparsable, 1);
     }
 
     #[test]
     fn udp_treats_unconnected_as_its_listening_state() {
         let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
                     0: 00000000:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 333 1\n";
-        let sockets = parse_proc_net(text, "udp");
+        let table = parse_proc_net(text, "udp");
+        assert_eq!(table.unparsable, 0);
+        let sockets = table.sockets;
         assert_eq!(sockets.len(), 1);
         assert_eq!(sockets[0].port, 53);
         assert_eq!(state_name(&sockets[0].state, "udp"), "unconnected");
         assert!(is_listening(&sockets[0]));
+        assert_eq!(sockets[0].remote_port, 0, "未连接的 UDP 没有对端");
     }
 
     #[test]
