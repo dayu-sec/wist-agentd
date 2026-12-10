@@ -437,7 +437,7 @@ x86_64 与 aarch64 均为小端，**一个 `.o` 两架构共用**。
 |---|---|---|
 | 载体 | BPF link | `clsact` 上的 `SchedClassifier` filter |
 | 异常退出 | 进程死 fd 关，内核自动摘 | 会把 prog 与 map 钉在内核里（所以挂前按程序名清残留） |
-| **与别人的 tc 过滤器共存** | 不受影响 | **受限**：`tc filter` 按 `pref` 升序执行，先返回非 `PIPE` 的那个终止整条链 |
+| **与别人的 tc 过滤器共存** | **也受限**（见下）：TCX 链接与 clsact 过滤器走同一套分类判定，前序程序返回**最终判定**（`TC_ACT_OK` 就是）后，后续程序不再执行 | **受限**：`tc filter` 按 `pref` 升序执行，先返回非 `PIPE` 的那个终止整条链 |
 
 netlink 路径挂在自己的 `pref`（不给别人抢位置），因此**只要这台机器上已有更小 `pref` 的
 `direct-action` 过滤器（很多 CNI / 安全 agent / 云厂商镜像会装），我们的 filter 就永远不会
@@ -447,14 +447,28 @@ netlink 路径挂在自己的 `pref`（不给别人抢位置），因此**只要
 `tc_egress_traffic` / `tc_ingress_traffic`，我们挂的 `pref 49152` 被完全遮蔽；同一台
 机器改走 TCX 就能采到。
 
+**TCX 不是免疫的**（2026-12-10 在 6.8 真机上确认）：同一台机器上已经有一个 **老的 agentd
+在采这张卡**（`bpftool link show` 里能看到 `tcx egress/ingress`），新起的采集器就会
+“在采但一条流都没有”——因为先挂的那个返回了 `TC_ACT_OK`，整条判定到此结束。
+停掉老服务、同样的用例立刻通过（三条 eth0 真机用例全绿）；`veth` / `tun` 不受影响
+（那两张卡上没有别的程序）。两个采集器同卡共存本就不是支持形态，但它的现场表现与
+“内核/权限问题”完全一样 —— **查“零流量”时先看一眼这条链上还有谁**：
+
+```bash
+bpftool link show | rg -A2 tcx          # TCX 链接（tc filter show 看不到它们）
+tc -d filter show dev <if> egress      # netlink 形态的过滤器（看 pref）
+```
+
 因此：
 
-- **能用 TCX 就用 TCX**（6.6+ 默认），现网 6.6+ 的机器不受这条限制影响；
+- **能用 TCX 就用 TCX**（6.6+ 默认），它比 netlink 少一层 `pref` 抢位问题；
+- 但**同卡上已经有采集器时两者都采不到**：升级 / 灰度时同一张卡上只能有一份；
 - 老内核上要确认这张网卡的 clsact 上没有比我们更早的 `direct-action` 过滤器
   （`tc -d filter show dev <if> egress`）；
 - **已知短板**：运行期还不会自动识别这种“被遮蔽”状态（没有计数器能证明“本该有包却没进来”），
-  只能靠现场对账（对比云侧流日志或 `ss`/`nstat`）发现。彻底解决要自己 dump tc 过滤器做 pref 比对，
-  属于后续项（§15 slice 3）。
+  只能靠现场对账（对比云侧流日志或 `ss`/`nstat`）发现。彻底解决要自己 dump tc / link 做
+  共存比对，属于后续项（§15 slice 3）；让本程序对后续程序友好（返回 `TC_ACT_UNSPEC` /
+  `TCX_NEXT` 而不是终结链）同样在后续项里 —— 它会改变数据面的判定语义，要单独验证。
 
 ### 10.2 采集范围过滤：只留「一端是公网」的流量
 
@@ -523,6 +537,7 @@ netlink 路径挂在自己的 `pref`（不给别人抢位置），因此**只要
 | clsact 装不上或与既有 qdisc 冲突 | `ready` | `failure` | `{kind:"run_failed", subject:"qdisc:eth0", detail:…}` |
 | verifier 拒绝 | `ready` | `failure` | `{kind:"run_failed", subject:"bpf_load", detail:<截断的 verifier 日志>}` |
 | 聚合表持续淘汰 | `ready` | `partial` | `{kind:"truncated", subject:"flow_map"}` |
+| **同一张卡上已有别的采集器**（老 agentd / 第三方 agent 的 `direct-action` 过滤器或 TCX 链接） | `ready` | `success`（但零记录） | 无 —— 这是**已知的不可观测短板**（§10.1）：链在前序程序就结了，本程序根本没被调用。现场先看 `bpftool link show` / `tc -d filter show` |
 | 未授权 / 工作暂停 / 上送关闸 | —— | `cancelled` | `{kind:"paused"}` / `{kind:"standby"}` |
 
 分层要求：
