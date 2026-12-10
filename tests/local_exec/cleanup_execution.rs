@@ -268,6 +268,7 @@ fn find_process_row(value: &serde_json::Value, pid: u32) -> serde_json::Value {
 #[test]
 fn process_ops_name_the_exe_and_flag_a_deleted_binary() {
     use std::fs;
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -280,7 +281,21 @@ fn process_ops_name_the_exe_and_flag_a_deleted_binary() {
     let name = format!("wtdel{}", &nanos.to_string()[..6]);
     let binary = dir.join(&name);
     fs::copy("/bin/sleep", &binary).expect("copy a real binary");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&binary)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert!(mode & 0o111 != 0, "复制出来的二进制不可执行：{mode:o}");
+    }
     let mut child = Command::new(&binary)
+        // 只把 argv[0] 固定成 `sleep`：有的镜像里 `/bin/sleep` 是 applet 复用型二进制
+        // （busybox），它按 argv[0] 选 applet，被复制改名后就会直接退出（`applet not found`）。
+        // 内核给 `comm` / `/proc/<pid>/exe` 用的是**文件名**，不是 argv[0]，
+        // 所以这行不影响本用例要断言的东西。
+        .arg0("sleep")
         .arg("60")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -288,12 +303,22 @@ fn process_ops_name_the_exe_and_flag_a_deleted_binary() {
         .expect("spawn the copied binary");
     let path = binary.to_string_lossy().to_string();
 
+    // 子进程要是提前退了，「exe 是 null」会变成一个看不懂的哑谜（僵尸进程读不到 exe）。
+    // 先把退出状态说出来。
+    let ensure_alive = |child: &mut std::process::Child| {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            panic!("复制出来的二进制提前退出了：{status}（exec 失败、applet 复用或被杀）");
+        }
+    };
+    ensure_alive(&mut child);
+
     // 1) 还活着：exe 指向 /tmp 下的副本（而不是 comm 里的名字）。
     let value = run_invoke(
         "proc-exe-live",
         "process.list",
         serde_json::json!({ "name": name }),
     );
+    ensure_alive(&mut child);
     let row = find_process_row(&value, child.id());
     assert_eq!(row["exe"], serde_json::json!(path), "{row}");
     assert_eq!(row["exe_deleted"], serde_json::json!(false), "{row}");
