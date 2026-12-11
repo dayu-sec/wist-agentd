@@ -7,6 +7,8 @@
 //! - 失败目标不上送样本。
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +27,28 @@ use super::self_obs;
 use super::spec::find_metric_spec;
 
 static METRICS_BATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 已经报过「注册表里没有这个 fact_key」的键。
+///
+/// 采集端与注册表分属两个 crate：采集侧新增一个 fact 而注册表忘了登记时，
+/// `find_metric_spec` 会返回 `None`，样本被**静默丢弃** —— 2026-12-11 的
+/// `host.net.interface_*` 就是这样丢了一个面的网络指标（记录正常、指标一条没有）。
+/// 每个键只警告一次：这是配置/发版错位，不是运行时噪声，15s 一拍刷屏反而没人看。
+static UNREGISTERED_FACT_KEYS: OnceLock<Mutex<std::collections::BTreeSet<String>>> =
+    OnceLock::new();
+
+/// 注册表里找不到 spec 时留一条痕迹（同一个键只报一次）。
+fn warn_unregistered_fact(collection_kind: &str, fact_key: &str) {
+    let seen = UNREGISTERED_FACT_KEYS.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()));
+    let mut seen = seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !seen.insert(fact_key.to_string()) {
+        return;
+    }
+    log::warn!(
+        "event=MetricsFactUnregistered kind={collection_kind} fact_key={fact_key} \
+         detail=\"注册表里没有这个 fact：样本被丢弃（采集端与 wist-metrics 发版错位？）\""
+    );
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ::jumo_derive::Jumo)]
 #[serde(deny_unknown_fields)]
@@ -523,6 +547,7 @@ fn push_metric_sample(
     fact_labels: &[StringKeyValue],
 ) {
     let Some(spec) = find_metric_spec(collection_kind, fact_key) else {
+        warn_unregistered_fact(collection_kind, fact_key);
         return;
     };
 
@@ -625,7 +650,7 @@ mod tests {
 
     use super::{
         MetricsSampleGroup, MetricsSampleRecord, MetricsSamplesSnapshot, build_samples_snapshot,
-        build_vm_metric_lines_with,
+        build_vm_metric_lines_with, push_metric_sample,
     };
     use crate::telemetry::metrics::runtime::{
         MetricsCollectionOutcome, MetricsCollectionTargetSample, MetricsLabeledFact,
@@ -693,6 +718,63 @@ mod tests {
                 sample_targets: targets,
             }],
         }
+    }
+
+    /// 两个流面的 fact 都必须变成样本（一条注册表漏登记 = 一整个面无指标）。
+    /// 与 `runtime::tests::flow_plane_fact_keys_are_registered` 成对：那条钉死键已注册，
+    /// 这条钉死「注册了就会真的变成序列」，免得只改注册表、采集侧却拼错名字。
+    #[test]
+    fn flow_plane_facts_become_per_device_samples() {
+        for (fact_key, name) in [
+            (
+                "host.net.internet_receive_bytes",
+                "system_network_internet_receive_bytes_total",
+            ),
+            (
+                "host.net.interface_receive_bytes",
+                "system_network_interface_receive_bytes_total",
+            ),
+            (
+                "host.net.interface_transmit_bytes",
+                "system_network_interface_transmit_bytes_total",
+            ),
+        ] {
+            let mut samples = Vec::new();
+            push_metric_sample(
+                &mut samples,
+                "host_metrics",
+                fact_key,
+                "4096",
+                &[StringKeyValue::new("device", "wt0")],
+            );
+            assert_eq!(samples.len(), 1, "{fact_key} 应当产出一条样本");
+            assert_eq!(samples[0].name, name);
+            assert_eq!(samples[0].value_type, "counter_i64");
+            assert_eq!(
+                samples[0].labels,
+                vec![StringKeyValue::new("device", "wt0")],
+                "`device` 维度不能丢（丢了会把多张卡塌成一条）"
+            );
+        }
+    }
+
+    /// 注册表里没有的 fact：**不产样本**，而且不能 panic（重复调用还要能正常去重）。
+    #[test]
+    fn an_unregistered_fact_produces_no_sample() {
+        let mut samples = Vec::new();
+        for _ in 0..2 {
+            push_metric_sample(
+                &mut samples,
+                "host_metrics",
+                "host.net.not_a_registered_metric",
+                "1",
+                &[],
+            );
+        }
+        assert!(
+            samples.is_empty(),
+            "未注册的 fact 不得静默变成一条名字不明的序列"
+        );
     }
 
     #[test]

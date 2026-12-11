@@ -3,6 +3,27 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.61.3-alpha] - 2026-12-11
+
+**让「注册表漏登记」不再静默：找不到 spec 的 fact 至少留一条日志，并补上回归测试。**
+
+2026-12-11 现场：`wt0` 上的全流量面已经在采（`planes=[internet,full]`），
+`wist.nic_flow/v1` 记录也正常上送，但 VictoriaMetrics 里一条
+`system_network_interface_*` 序列都没有。原因是 `wist-metrics` 0.24.1 的注册表只有
+`host.net.internet_*`，没有 `host.net.interface_*`，`push_metric_sample` 找不到 spec
+就直接 `return` —— 样本被**静默丢弃**。
+
+- `samples.rs`：注册表里找不到 fact 时打一条 `event=MetricsFactUnregistered`（每个键只报一次），
+  把「采集端与 wist-metrics 发版错位」从无声变成可查。
+- `runtime.rs`：新增 `flow_plane_fact_keys_are_registered`。原有的
+  `every_emitted_fact_is_registered_or_explicitly_ignored` 看不到流量 fact ——
+  `traffic::snapshot` 在采集器未运行时返回空表，单测里永远没这两个键。
+
+### 依赖
+
+- `wist-metrics` **0.24.2**（补上两条 `host.net.interface_*` spec）。
+  发版顺序：先发 `wist-metrics 0.24.2` → 本仓 `cargo update -p wist-metrics` → 再发本版本。
+
 ## [0.61.2-alpha] - 2026-12-11
 
 **防御性一步：网关漏了替换的 `platform` 会直接指向网关，而不是静默不采。**

@@ -1518,6 +1518,32 @@ mod tests {
         );
     }
 
+    /// 两个采集面的流量 fact **只在采集器跑起来后才进快照**（`traffic::snapshot` 在
+    /// `collecting=false` 时返回空表），所以上面那条「每个 fact 都已注册」的守卫在单测里
+    /// 看不到它们。2026-12-11 现场就是这样漏掉的：`host.net.interface_*` 采集端一直在产，
+    /// 注册表里没有 → 样本被静默丢弃，VM 里一条序列都没有。
+    ///
+    /// 这里直接钉住四个键：两个面、两个方向。注册表少一条就失败。
+    ///
+    /// 本用例依赖 `wist-metrics ≥ 0.24.2`（补上 `host.net.interface_*` 两条 spec）。
+    /// 发版顺序：先发 `wist-metrics 0.24.2` → `cargo update -p wist-metrics` → 再发本仓。
+    #[test]
+    fn flow_plane_fact_keys_are_registered() {
+        use crate::telemetry::metrics::spec::find_metric_spec;
+
+        for key in [
+            "host.net.internet_receive_bytes",
+            "host.net.internet_transmit_bytes",
+            "host.net.interface_receive_bytes",
+            "host.net.interface_transmit_bytes",
+        ] {
+            assert!(
+                find_metric_spec("host_metrics", key).is_some(),
+                "`{key}` 没有在 wist-metrics 注册：样本会被静默丢弃（记录有、指标没有）"
+            );
+        }
+    }
+
     /// 采集侧产出的 fact 必须能落到注册表，或在 ignore 表里明确登记。
     /// 这条测试是 §7.5「覆盖完整性」的可执行版本：新增 fact 忘了加注册表会在这里失败。
     #[test]
