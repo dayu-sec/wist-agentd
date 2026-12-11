@@ -1,6 +1,6 @@
 [package]
 name = "wist-agentd"
-version = "0.61.1" #@gxl:set(version)
+version = "0.61.2" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 
@@ -160,6 +160,9 @@ path = "src/bin/wist-upgrader.rs"
 # 2026-12-10（issue #61）：`CollectionSourceKind::InterfaceFlow` / `parse_interface_flow_target`
 # / `nic_flow` 是 contracts 的新增内容 —— **0.17.5 已发布**，patch 已切回 registry
 # （保留注释，否则 CI 报 `patch location ... does not contain packages`）。
+# 2026-12-11（issue #61 第二轮）：`InterfaceFlow:platform`（网卡按主机指定）—— contracts
+# **0.17.6 已发布**，patch 已切回 registry（保留注释，否则 CI 报
+# `patch location ... does not contain packages`）。
 # wist-contracts = { path = "../wist-contracts" }
 # wist-api = { path = "../wist-api" }
 # wist-validate = { path = "../wist-validate" }

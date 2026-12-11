@@ -1261,6 +1261,19 @@ fn unsupported_reason(source: &WorkSpecSource) -> String {
             source.target
         ),
         // 网卡全流量：与 `HostFlow` 相反 —— 必须写明网卡。
+        INTERFACE_FLOW_SOURCE_KIND
+            if wist_contracts::work::is_platform_interface_flow_target(&source.target) =>
+        {
+            // 目录里写 `platform` 是「网卡由平台按主机指定」的声明。它本应在网关派活前
+            // 被替换成 `iface:<name>` —— 收到这个值就是网关漏了那一步，必须响亮地报出来，
+            // **不能**自己猜一张网卡（猜错了只有静默的错数据）。
+            format!(
+                "InterfaceFlow target {:?} was not resolved: the gateway must replace \
+                 the platform-assigned placeholder with `iface:<name>` before dispatching \
+                 (this machine has no configured interface for the full-traffic plane)",
+                source.target
+            )
+        }
         INTERFACE_FLOW_SOURCE_KIND => format!(
             "InterfaceFlow target {:?} is not supported \
              (expected `iface:<name>`, e.g. `iface:wt0`; `auto` is not a name)",
@@ -1992,6 +2005,32 @@ mod tests {
             "{}",
             unsupported[0].detail
         );
+    }
+
+    /// 目录里的 `platform` 如果**未经网关替换**就落到本机，必须报成「网关漏了那一步」。
+    ///
+    /// 这条不是“参数写法不对”，而是派发链路的 bug 信号；文案要指向网关，
+    /// 不能让人去查网卡名，更不能自己猜一张卡采下去。
+    #[test]
+    fn an_unresolved_platform_target_points_at_the_gateway() {
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![standing(
+                "w-nic",
+                "NetworkTraffic",
+                1,
+                "active",
+                &spec(&[("nic", "collect_logs", "InterfaceFlow:platform")]),
+            )],
+        ));
+
+        assert!(applied.interface_flow_grants().is_empty());
+        let unsupported = applied.unsupported_units();
+        assert_eq!(unsupported.len(), 1, "{unsupported:?}");
+        let detail = &unsupported[0].detail;
+        assert!(detail.contains("gateway"), "{detail}");
+        assert!(detail.contains("iface:<name>"), "{detail}");
     }
 
     /// 两个面合起来才是「这个 work 要哪几个面」：同一个 work 里两种来源各写一条，

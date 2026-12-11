@@ -3,6 +3,22 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.61.2-alpha] - 2026-12-11
+
+**防御性一步：网关漏了替换的 `platform` 会直接指向网关，而不是静默不采。**
+
+采集目录里写 `InterfaceFlow` 的 `target = "platform"` 表示「网卡由平台按主机指定」，
+正常的派发链路会在网关侧把它替换成 `iface:<name>`（contracts 0.17.6 起）。
+万一这个值原样落到本机：
+
+- 采集面**不会被授权**（`interface_flow_grants()` 仍然只认具体网卡名）；
+- 采集状态把它报成 `unsupported`，文案明确写「gateway must replace the platform-assigned
+  placeholder with `iface:<name>`」—— 这是派发链路的 bug 信号，**不猜网卡**。
+
+### 兼容性
+
+- 行为与 0.61.1 相同（正常链路上 agentd 收不到 `platform`）；依赖 `wist-contracts` 0.17.6。
+
 ## [0.61.1-alpha] - 2026-12-10
 
 **修复 0.61.0-alpha 的一个静默错误：带 VLAN tag 的包 `bytes` 偏大。**
