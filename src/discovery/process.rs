@@ -1,5 +1,9 @@
 //! Process discovery probe skeleton.
 
+#[cfg(windows)]
+#[path = "process_windows.rs"]
+mod process_windows;
+
 #[cfg(target_os = "linux")]
 use std::fs;
 use std::io;
@@ -43,7 +47,7 @@ impl DiscoveryProbe for ProcessDiscoveryProbe {
         let source = self.source().as_str().to_string();
         let observed_at = discovered_at.clone();
         let origin_id = format!("{}:{}:{}", source, self.name(), observed_at);
-        let processes = list_processes().map_err(|err| {
+        let (processes, extras) = list_processes_with_extras().map_err(|err| {
             super::probe_failed(
                 self.name(),
                 self.source(),
@@ -56,7 +60,7 @@ impl DiscoveryProbe for ProcessDiscoveryProbe {
         for process in processes {
             let resource_id = process.resource_id(&host_id);
             let target_id = process.target_id(&host_id);
-            let attributes = process_attributes(&process);
+            let attributes = process_attributes(&process, extras.get(&process.pid));
             let mut execution_hints = BTreeMap::new();
             execution_hints.insert("process.pid".to_string(), process.pid.to_string());
             if let Some(identity) = &process.identity {
@@ -112,6 +116,27 @@ impl DiscoveryProbe for ProcessDiscoveryProbe {
     }
 }
 
+/// 进程表里**额外**取到的字段（目前只有 Windows 填）。
+///
+/// 为什么不并进 [`ObservedProcess`]：那是跨平台的实体结构，unix 两个实现没有这些字段；
+/// 为它们造一堆 `None` 常量只会让每个构造点都变长。这里做成"可选的一层"，属性拼装时
+/// 有就带上。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProcessExtras {
+    pub ppid: Option<u32>,
+    /// 映像的**绝对路径**（Windows 上 `sysinfo` 已把 `\??\C:\...` 规范成 `C:\...`）。
+    pub executable_path: Option<String>,
+    pub command_line: Option<String>,
+    pub start_time: Option<u64>,
+    /// 账户 SID（`S-1-5-21-...`）；取不到时见 `account_status`。
+    pub account_sid: Option<String>,
+    /// 账户查询结果：`ok` / `denied`（PPL 等） / `failed`。
+    pub account_status: Option<&'static str>,
+}
+
+/// 命令行上送的**上限**：一条超长命令行能把记录撑爆，且这层只需要"看得出在跑什么"。
+const MAX_COMMAND_LINE_CHARS: usize = 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, ::jumo_derive::Jumo)]
 #[jumo(kind = "struct", domain = "Observed", module = "Observed.Entity")]
 struct ObservedProcess {
@@ -153,9 +178,35 @@ impl ObservedProcess {
 ///
 /// 抽成纯函数有两个原因：一是能在非 Linux 上单测，二是中心侧依赖这些 key 的**准确拼写**
 /// （`container.id` 必须与 container 探针同名，否则进程永远挂不上容器）。
-fn process_attributes(process: &ObservedProcess) -> BTreeMap<String, String> {
+fn process_attributes(
+    process: &ObservedProcess,
+    extras: Option<&ProcessExtras>,
+) -> BTreeMap<String, String> {
     let mut attributes = BTreeMap::new();
     attributes.insert("process.pid".to_string(), process.pid.to_string());
+    if let Some(extras) = extras {
+        if let Some(ppid) = extras.ppid {
+            attributes.insert("process.ppid".to_string(), ppid.to_string());
+        }
+        if let Some(path) = &extras.executable_path {
+            attributes.insert("process.executable.path".to_string(), path.clone());
+        }
+        if let Some(cmdline) = &extras.command_line {
+            let text: String = cmdline.chars().take(MAX_COMMAND_LINE_CHARS).collect();
+            attributes.insert("process.command_line".to_string(), text);
+        }
+        if let Some(start) = extras.start_time {
+            attributes.insert("process.start_time".to_string(), start.to_string());
+        }
+        if let Some(sid) = &extras.account_sid {
+            // 账号契约：kind + id（SID），与 `docs/design/windows-account-identity.md` 一致。
+            attributes.insert("process.account.kind".to_string(), "windows-sid".to_string());
+            attributes.insert("process.account.id".to_string(), sid.clone());
+        }
+        if let Some(status) = extras.account_status {
+            attributes.insert("process.account.status".to_string(), status.to_string());
+        }
+    }
     if let Some(name) = &process.name {
         attributes.insert("process.executable.name".to_string(), name.clone());
     }
@@ -372,9 +423,76 @@ fn list_processes() -> io::Result<Vec<ObservedProcess>> {
         .collect())
 }
 
+/// 列进程 + 额外字段。非 Windows 平台没有额外字段这一层。
+#[cfg(not(windows))]
+fn list_processes_with_extras() -> io::Result<(Vec<ObservedProcess>, BTreeMap<u32, ProcessExtras>)> {
+    Ok((list_processes()?, BTreeMap::new()))
+}
+
 #[cfg(not(unix))]
 fn list_processes() -> io::Result<Vec<ObservedProcess>> {
     Ok(Vec::new())
+}
+
+
+/// Windows 进程表：`sysinfo` 一次刷新同时拿基础字段与额外字段。
+///
+/// 为什么**同一趟**里把 SID 一起取：两次刷新等于把进程表枚举两遍，而 SID 要逐进程开令牌，
+/// 真正贵的是后者；分开写只会让人以为"列进程很便宜"。
+#[cfg(windows)]
+fn list_processes_with_extras()
+-> io::Result<(Vec<ObservedProcess>, BTreeMap<u32, ProcessExtras>)> {
+    use sysinfo::{ProcessesToUpdate, System};
+
+    let mut system = System::new();
+    system.refresh_processes(ProcessesToUpdate::All, true);
+
+    let mut processes = Vec::with_capacity(system.processes().len());
+    let mut extras = BTreeMap::new();
+    for (pid, process) in system.processes() {
+        let pid = pid.as_u32();
+        if pid == 0 {
+            // pid 0 是"空闲进程"，不是实体。
+            continue;
+        }
+        let start_time = process.start_time();
+        let name = process.name().to_string_lossy().to_string();
+        processes.push(ObservedProcess {
+            pid,
+            // 身份令牌用启动时刻：pid 会被复用，启动时刻不会。
+            identity: (start_time > 0).then(|| start_time.to_string()),
+            name: (!name.is_empty()).then_some(name),
+            identity_unavailable: start_time == 0,
+            container_id: None,
+            // 服务归属由 P4 的服务面单独采；这里不猜。
+            service_unit: None,
+            jvm_main: None,
+            jvm_jar: None,
+        });
+
+        let cmd: Vec<String> = process
+            .cmd()
+            .iter()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        let (account_sid, account_status) = match process_windows::process_sid(pid) {
+            Ok(sid) => (Some(sid), Some("ok")),
+            // 打不开不是错误：PPL / 系统进程本来就不允许查令牌。
+            Err(err) => (None, Some(err.as_str())),
+        };
+        extras.insert(
+            pid,
+            ProcessExtras {
+                ppid: process.parent().map(|parent| parent.as_u32()),
+                executable_path: process.exe().map(|exe| exe.display().to_string()),
+                command_line: (!cmd.is_empty()).then(|| cmd.join(" ")),
+                start_time: (start_time > 0).then_some(start_time),
+                account_sid,
+                account_status,
+            },
+        );
+    }
+    Ok((processes, extras))
 }
 
 #[cfg(test)]
@@ -415,12 +533,61 @@ mod tests {
             jvm_main: Some("kafka.Kafka".to_string()),
             jvm_jar: None,
         };
-        let attributes = process_attributes(&observed);
+        let attributes = process_attributes(&observed, None);
         assert_eq!(
             attributes.get("process.jvm.main").map(String::as_str),
             Some("kafka.Kafka")
         );
         assert!(!attributes.contains_key("process.jvm.jar"));
+    }
+
+    /// Windows 的额外字段要落到约定的 key 上；命令行超长要截断（一条命令行能撑爆记录）。
+    #[test]
+    fn windows_extras_land_on_the_agreed_keys() {
+        let observed = ObservedProcess {
+            pid: 1234,
+            identity: Some("1700000000".to_string()),
+            name: Some("svchost.exe".to_string()),
+            identity_unavailable: false,
+            container_id: None,
+            service_unit: None,
+            jvm_main: None,
+            jvm_jar: None,
+        };
+        let extras = super::ProcessExtras {
+            ppid: Some(900),
+            executable_path: Some(r"C:\Windows\System32\svchost.exe".to_string()),
+            command_line: Some("x".repeat(super::MAX_COMMAND_LINE_CHARS + 500)),
+            start_time: Some(1_700_000_000),
+            account_sid: Some("S-1-5-18".to_string()),
+            account_status: Some("ok"),
+        };
+        let attributes = process_attributes(&observed, Some(&extras));
+        assert_eq!(attributes.get("process.ppid").map(String::as_str), Some("900"));
+        assert_eq!(
+            attributes.get("process.executable.path").map(String::as_str),
+            Some(r"C:\Windows\System32\svchost.exe")
+        );
+        assert_eq!(
+            attributes.get("process.account.kind").map(String::as_str),
+            Some("windows-sid")
+        );
+        assert_eq!(
+            attributes.get("process.account.id").map(String::as_str),
+            Some("S-1-5-18")
+        );
+        assert_eq!(
+            attributes.get("process.account.status").map(String::as_str),
+            Some("ok")
+        );
+        let cmd = attributes
+            .get("process.command_line")
+            .expect("command_line");
+        assert_eq!(
+            cmd.chars().count(),
+            super::MAX_COMMAND_LINE_CHARS,
+            "超长命令行必须截断"
+        );
     }
 
     #[test]
@@ -436,7 +603,7 @@ mod tests {
             jvm_jar: None,
         };
 
-        let attributes = process_attributes(&observed);
+        let attributes = process_attributes(&observed, None);
         // 中心侧按这两个 key 把进程挂到容器上；改名必须在这里挂掉。
         assert_eq!(
             attributes.get("container.id").map(String::as_str),
@@ -467,7 +634,7 @@ mod tests {
             jvm_jar: None,
         };
 
-        let attributes = process_attributes(&observed);
+        let attributes = process_attributes(&observed, None);
         // 宿主进程不能写出空的容器引用：中心侧会把空串当成「采到了但为空」。
         assert!(!attributes.contains_key("container.id"));
         assert!(!attributes.contains_key("container.ref"));
