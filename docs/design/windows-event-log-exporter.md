@@ -1,0 +1,142 @@
+# Windows 事件日志 exporter 设计
+
+> 文档状态：**设计稿**，2026-12-12。
+> 配套：[windows-server-v1-scope.md](./windows-server-v1-scope.md)（§5 事实语义、§6 exporter 要点）。
+> 范围：Windows Server v1 的 P2 采集面——事件日志（System / Application / Security）。
+
+## 1. 结论
+
+1. **不沿用现有 exporter 的"外部命令 + stdout"形态**（`journalctl-*`）。Windows 侧做成**进程序内**的 EvtApi 源，理由见 §2。
+2. **取字段用 `EvtRender(EvtRenderEventValues)` 而不是 `EvtRenderEventXml`**：前者直接给结构化字段（记录号、Provider、EventID、级别、时间、Computer、UserSid、参数数组），后者要么引 XML 依赖、要么手写解析，两种都是自找的脆弱点。
+3. **游标是 `(通道, EventRecordID)`**，只按数字推进；**通道被清空后记录号会回退**，必须识别成"缺口"并上报，不能当成"没有新事件"。
+4. **Security 通道的"空"有三种原因**（没权限 / 没开审计 / 已转发走），必须能分开；审计基线体检是 Security 采集的**前置**，不是可选项。
+5. **新增 4 个原因码是契约变更**（`wist-contracts`），当前发版流程下**不能**先落 agent；本设计给出过渡映射，见 §6。
+
+## 2. 为什么不做成外部命令
+
+| 维度 | `wevtutil`（外部命令） | EvtApi（进程内） |
+|---|---|---|
+| 断点续采 | 只支持按时间/条数，**不支持 bookmark**；`EventRecordID` 要靠 `qe` 输出再解析 | query 直接带 `RecordId > N` 条件 |
+| 启动成本 | 每次进程创建 + .NET/CLR 加载，百毫秒级 | 一次 query 调用 |
+| 编码 | 输出受控制台代码页影响（`chcp`），中文通道名/消息会乱 | 宽字符直接取，无中间编码 |
+| 错误区分 | 只能看退出码与本地化 stderr 文本（随语言变） | 拿得到 `ERROR_ACCESS_DENIED(5)` / `ERROR_EVT_CHANNEL_NOT_FOUND(15007)` 等具体错误 |
+| 权限 | 仍需 `SeSecurityPrivilege` | 同 |
+
+所以：**新增一种 exporter 源**，而不是给 `wevtutil` 写 argv。
+
+## 3. 数据模型
+
+一条记录对应一个事件。字段与现有记录体的对齐（`records_from_output` 产出的是"一行一条 JSON"）：
+
+| 字段 | 来源（EvtRenderEventValues） | 说明 |
+|---|---|---|
+| `channel` | `EvtSystemChannel` | `System` / `Application` / `Security` / 自建通道 |
+| `record_id` | `EvtSystemEventRecordId` | **游标就靠它**，u64 |
+| `provider` | `EvtSystemProviderName` | 例如 `Microsoft-Windows-Security-Auditing` |
+| `provider_guid` | `EvtSystemProviderGuid` | Provider 改名/本地化时仍可对 |
+| `event_id` | `EvtSystemEventID` | 如 4624 / 4688 |
+| `level` | `EvtSystemLevel` | 映射到 `info` / `warning` / `error`（0-5，含义见下） |
+| `time_created` | `EvtSystemTimeCreated` | FILETIME(100ns) → RFC3339 **UTC** |
+| `computer` | `EvtSystemComputer` | **WEC 场景的归属主机**，必须带 |
+| `user_sid` | `EvtSystemUserID` | SID 字符串（§5.1 的 `account` 契约） |
+| `process_id` / `thread_id` | `EvtSystemProcessID` / `ThreadID` | 只对"产生事件的进程"有意义 |
+| `data` | `EVT_VARIANT` 数组第 18 项（UserData XML） | 见下 |
+
+`level` 映射（Windows 的 `EVT_LEVEL`）：
+
+```
+0 LogAlways / 1 Critical / 2 Error → error
+3 Warning                          → warning
+4 Information                      → info
+5 Verbose                          → debug
+```
+
+`data`（事件参数）：`EvtRenderEventValues` 的第 18 个变体是**该事件的 UserData XML**。这一段必须解析才能拿到 4624 的 `TargetUserSid`、4688 的 `CommandLine` 等参数。取舍：
+
+* **保留原始片段**（`data.raw`）+ **抽取 `Data Name="X"` 的键值对**（`data.fields`）；
+* 抽取用最小扫描器，不做完整 XML 解析；失败时只给 `raw`，**不丢事件**；
+* 参数缺失（老系统没这个字段）与解析失败要能区分：前者无键、后者带 `data.parse_error`。
+
+## 4. 游标与缺口
+
+```text
+state/exporters/<run_id>.cursor  ← 文本，内容 = 十进制 EventRecordID
+```
+
+规则：
+
+1. 查询条件 `*[System[(EventRecordID > N)]]`，按 `EventRecordID` 升序，单次最多 `MAX_BATCH`（默认 500）条；
+2. **只有这一段真的交付出去**才推进游标（与 journalctl exporter 同一条纪律：宁可下一轮重读，不能丢）；
+3. 首次运行（无游标）走**窗口回看**（默认 5 分钟 / 最多 500 条），避免把整本日志灌进网关；
+4. **清空检测**：若本轮读到的第一条 `record_id` **小于**游标，说明通道被 `wevtutil cl` 清过 → 上报一条缺口（`gap`）并把游标重置到当前值。没有这条，现场看到的是"日志突然不来了"；
+5. 通道被禁用（`EvtGetChannelConfigProperty` 的 `EvtChannelConfigEnabled = false`）→ 与"没有事件"区分。
+
+## 5. 采集面与能力位
+
+| 能力位 | 通道 | 默认 | 前提 |
+|---|---|---|---|
+| `win.eventlog.system` | System | 开 | 无 |
+| `win.eventlog.application` | Application | 开 | 无 |
+| `win.eventlog.security` | Security | 开（见下） | `SeSecurityPrivilege` + 审计策略已开 |
+| `win.eventlog.extra` | 配置追加（显式通道名，**不允许通配**） | 关 | 按通道 |
+
+Security 通道的三个前提缺一不可，且必须分别报：
+
+1. **权限**：`ERROR_ACCESS_DENIED(5)` → `permission`；
+2. **审计策略**：读得到通道、但目标事件根本不会被产生 → `audit_policy_off`（见 §7）；
+3. **通道存在性**：`ERROR_EVT_CHANNEL_NOT_FOUND(15007)` → `channel_missing`（角色未装 / 镜像裁剪）。
+
+## 6. 失败与原因码（含契约约束）
+
+v1 需要的 4 个新 kind（`audit_policy_off` / `channel_missing` / `protected_process` / `sharing_violation`）都在 `wist-contracts` 里，**本仓不能先行落地**。在契约发版之前，用现有闭集 + `detail` 前缀过渡：
+
+| 语义 | 过渡映射（当前） | 契约发版后 |
+|---|---|---|
+| 审计策略未开 | `no_content` + `detail="audit_policy_off: ..."` | `audit_policy_off` |
+| 通道不存在 | `unsupported` + `detail="channel_missing: <channel>"` | `channel_missing` |
+| PPL 进程 | `permission` + `detail="protected_process: <pid>"` | `protected_process` |
+| 共享冲突 | `permission` + `detail="sharing_violation: <path>"` | `sharing_violation` |
+
+**这不是偷懒**：`detail` 前缀是可被网关/页面认出来的稳定约定（与 `collection_reason_kind` 的闭集不冲突），发版时按前缀回填新 kind 即可。风险写进 §10。
+
+## 7. 审计基线体检（Security 的前置）
+
+读两样东西：
+
+| 项 | 取法 | 用来回答 |
+|---|---|---|
+| 子类审计设置 | `AuditQuerySystemPolicy`（LSA，子类 GUID：Logon/Logoff、Process Creation、Account Management、Audit Policy Change、Object Access） | "登录/提权事件会不会被产生" |
+| 通道开关 | `EvtGetChannelConfigProperty(EvtChannelConfigEnabled)` | "通道是不是被管理员关了" |
+
+输出为**主机事实**（`host.audit.*`），例如：
+
+```
+host.audit.logon              = success_and_failure | success | failure | none
+host.audit.process_creation   = none
+host.audit.channel.security   = enabled | disabled
+```
+
+`none` 是**关键取值**：它意味着"这里的空不是故障，是策略"。没有它，Security 通道的 `no_content` 会被当成"这台机很干净"。
+
+## 8. 分片
+
+| 片 | 内容 | 退出标准 |
+|---|---|---|
+| **A. 记录映射与游标（纯函数）** | `RawEvent → JSON 行`、游标推进、缺口检测（记录号回退） | 单测覆盖：字段映射、level 映射、清空回退、首次窗口 |
+| **B. EvtApi 查询（System/Application）** | `EvtQuery` + `EvtNext` + `EvtRender(Values)`；接进 exporter 运行循环 | 真机跑出记录；游标断点续采不重不漏；通道禁用与"空"可区分 |
+| **C. Security + 审计基线** | 权限/策略/通道三分；`host.audit.*` 事实 | 无权限、未开审计、已转发三种情形分别有原因；WEC 记录的 `computer` 正确 |
+| **D. 附加通道与限额** | 配置化通道白名单、批量上限、单通道失败不影响其它通道 | 配置不存在/通道不存在/超时各自有原因 |
+
+## 9. 测试计划
+
+* **纯函数**（A）：`RawEvent` 合成数据 → JSON 形状；`level` 边界；`record_id` 回退（缺口）；游标首次窗口；`data` 参数抽取（含缺失字段 / 坏 XML → 只给 raw）。
+* **实机**（B/C，`#[ignore]` 或 Windows-only）：读真实 System 通道至少 1 条；重复跑两次不重复交付（游标生效）；`wevtutil cl System` 后能识别缺口（**破坏性，只在专用测试机跑**）。
+* **反例**：通道不存在；Security 无权限；审计策略全关；缺 message DLL（`EvtFormatMessage` 失败）→ 只给 EventID + 参数。
+
+## 10. 未决与风险
+
+1. **契约发版顺序**：4 个新 kind 必须先进 `wist-contracts` 并发网关；否则 `detail` 前缀方案要一直保留。
+2. **`EvtRenderEventValues` 的 `UserData` 解析**：不同 Provider 的 XML 结构差异大，抽取器只保证"常见 `Data Name=...`"；解析失败不能丢事件。
+3. **WEC**：网关已有多日志源接入（§4.6），本 exporter 只保证 `computer` 字段正确，不做 WEC 订阅。
+4. **性能**：单通道一次最多 500 条；`EvtNext` 是批量的，但要防止"首次运行整本日志"——用窗口回看兜住。
+5. **审计基线的 LSA 调用**：`AuditQuerySystemPolicy` 需要打开 LSA 策略句柄（`LsaOpenPolicy`），失败要降级为"未知"而不是"未开"。
