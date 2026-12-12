@@ -364,11 +364,22 @@ B 类残下的 log 测试是**测试夹具**问题：它们用"第二个 process
 
 基线：**2097 passed / 0 failed**。
 
+**第二批：日志源兜底搜索（8 个门控测试转为真跑）**
+
+`log_source::search` 的 L3 兜底（roots 由控制面下发）用 `root.starts_with('/')` 判断
+"绝对路径且不是根目录"。Windows 的绝对路径是 `C:\...` → **每一条 roots 都被跳过**：
+搜索返回空，看起来像"搜了但没找到"，实际一次都没进去。
+
+修法：抽出 `is_searchable_root`（`Path::is_absolute` + 父目录非空，排除 `/` 与 `C:\` 这类
+"扫全盘"的根）。修完后 8 个原本门控的测试**在 Windows 上真跑**（不再用 `cfg` 盖住差异），
+另加 `searchable_root_is_platform_aware` 钉住两个平台各自的形态。
+
+基线：**2106 passed / 0 failed**。
+
 剩下要补的门控替代品（按价值）：
 
 1. `investigate` 的 Linux-only 题在 Windows 上**发起**时的错误码（现在只断言"不上报"）；
-2. `discovery` 的日志源检索（`log_source`）在 Windows 上的行为；
-3. 事件日志 exporter（P2 实现后自带断言）。
+2. 事件日志 exporter（P2 实现后自带断言）。
 
 ## 9. 验收反例（server 侧，Linux 上写不出来）
 
