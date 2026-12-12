@@ -53,12 +53,17 @@ impl DiscoveryProbe for NetworkDiscoveryProbe {
         let mut resources = Vec::new();
         let mut targets = Vec::new();
         for iface in inventory {
-            let iface_id = format!("{host_id}:if:{}", iface.name);
+            // 稳定键优先用 interface GUID：显示名会被本地化 / 被管理员改名。
+            let iface_key = iface.guid.clone().unwrap_or_else(|| iface.name.clone());
+            let iface_id = format!("{host_id}:if:{iface_key}");
             let mut iface_attrs = BTreeMap::from([
                 ("host.id".to_string(), host_id.clone()),
                 ("host.name".to_string(), host_name.clone()),
                 ("net.if.name".to_string(), iface.name.clone()),
             ]);
+            if let Some(guid) = &iface.guid {
+                iface_attrs.insert("net.if.guid".to_string(), guid.clone());
+            }
             if let Some(mac) = &iface.mac {
                 iface_attrs.insert("net.if.mac".to_string(), mac.clone());
             }
@@ -153,6 +158,9 @@ impl DiscoveryProbe for NetworkDiscoveryProbe {
 #[jumo(kind = "struct", domain = "Observed", module = "Observed.Entity")]
 struct ObservedNetworkInterface {
     name: String,
+    /// 稳定键：Windows 的 interface GUID（`IP_ADAPTER_ADDRESSES_LH.NetworkGuid`）。
+    /// `name` 只是显示名，会被本地化、会被管理员改名，不能做键。unix 上没有这个概念，恒为 None。
+    guid: Option<String>,
     mac: Option<String>,
     state: Option<String>,
     addresses: Vec<ObservedIpAddress>,
@@ -394,6 +402,7 @@ fn unix_interfaces_from_getifaddrs(
                     .entry(name.clone())
                     .or_insert_with(|| ObservedNetworkInterface {
                         name: name.clone(),
+                        guid: None,
                         mac: None,
                         state: Some(if flags & (libc::IFF_UP as u32) != 0 {
                             "up".to_string()
@@ -480,9 +489,313 @@ fn ipv6_scope(ip: &str) -> Option<&'static str> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn discover_network_inventory() -> io::Result<Vec<ObservedNetworkInterface>> {
+    windows_net::interfaces()
+}
+
+/// 既不是 unix 也不是 windows（目前不存在）：保持诚实空集，由上层决定如何呈现。
+#[cfg(all(not(unix), not(windows)))]
 fn discover_network_inventory() -> io::Result<Vec<ObservedNetworkInterface>> {
     Ok(Vec::new())
+}
+
+/// Windows 网卡枚举：`GetAdaptersAddresses`（一次调用拿全部适配器 + 单播地址 + 网关）。
+///
+/// 为什么不用 WMI / `GetIfTable2`：前者慢且可能挂死，后者只有计数、拿不到地址与网关。
+#[cfg(windows)]
+mod windows_net {
+    // edition 2024 要求 unsafe fn 体内再包一层 unsafe 块；这个模块整个就是 FFI 封装，
+    // 逐句加三行缩进只会让指针链更难读。安全边界由函数的 SAFETY 注释统一交代。
+    #![allow(unsafe_op_in_unsafe_fn)]
+
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
+        GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+        IP_ADAPTER_GATEWAY_ADDRESS_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
+
+    use super::{ipv6_scope, ObservedIpAddress, ObservedNetworkInterface};
+
+    /// `IF_TYPE_SOFTWARE_LOOPBACK`：回环适配器与其它平台一样不进清单。
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    /// `IfOperStatusUp`
+    const IF_OPER_STATUS_UP: i32 = 1;
+    const INITIAL_BUFFER: u32 = 16 * 1024;
+    const MAX_ATTEMPTS: usize = 8;
+
+    pub(super) fn interfaces() -> std::io::Result<Vec<ObservedNetworkInterface>> {
+        // SAFETY: 所有指针都来自 Win32 在同一缓冲区上填好的链表，遍历期间不释放缓冲区。
+        unsafe { interfaces_inner() }
+    }
+
+    unsafe fn interfaces_inner() -> std::io::Result<Vec<ObservedNetworkInterface>> {
+        let mut size: u32 = INITIAL_BUFFER;
+        // `IP_ADAPTER_ADDRESSES_LH` 里有指针与 u64，缓冲区必须 8 字节对齐；
+        // `Vec<u8>` 只保证 1 字节对齐，所以用 `Vec<u64>` 申请、再当字节缓冲用。
+        let mut buffer: Vec<u64> = Vec::new();
+        let flags = GAA_FLAG_INCLUDE_GATEWAYS
+            | GAA_FLAG_SKIP_ANYCAST
+            | GAA_FLAG_SKIP_MULTICAST
+            | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut attempt = 0;
+        loop {
+            buffer.resize((size as usize).div_ceil(8), 0);
+            let base = buffer.as_mut_ptr() as *mut u8;
+            let rc = GetAdaptersAddresses(
+                AF_UNSPEC as u32,
+                flags,
+                std::ptr::null(),
+                base as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            );
+            if rc == ERROR_BUFFER_OVERFLOW {
+                attempt += 1;
+                if attempt >= MAX_ATTEMPTS {
+                    return Err(std::io::Error::other(
+                        "GetAdaptersAddresses: buffer kept overflowing",
+                    ));
+                }
+                // 适配器在两次调用之间被增删时也会 overflow：size 已被 API 填成新需求。
+                size = size
+                    .max((buffer.len() * 8) as u32)
+                    .saturating_add(4096);
+                continue;
+            }
+            if rc != ERROR_SUCCESS {
+                return Err(std::io::Error::from_raw_os_error(rc as i32));
+            }
+            break;
+        }
+
+        let mut out = Vec::new();
+        let mut cursor = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !cursor.is_null() {
+            let adapter = &*cursor;
+            cursor = adapter.Next;
+            if adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+                continue;
+            }
+
+            let name = wstr(adapter.FriendlyName)
+                .or_else(|| str_from_cstr(adapter.AdapterName))
+                .unwrap_or_else(|| "unknown".to_string());
+            // 注意：`NetworkGuid` 是**网络**的 GUID，一台机器上所有适配器都一样；
+            // 接口自己的 GUID 在 `AdapterName` 里（形如 `\\Device\\{4ED09975-...}` 或 `{...}`）。
+            let guid = guid_from_adapter_name(adapter.AdapterName)
+                .or_else(|| Some(format!("luid:{:x}", adapter.Luid.Value)));
+            let state = Some(
+                if adapter.OperStatus as i32 == IF_OPER_STATUS_UP {
+                    "up"
+                } else {
+                    "down"
+                }
+                .to_string(),
+            );
+            let mac = mac_string(&adapter.PhysicalAddress, adapter.PhysicalAddressLength);
+            let gateway_v4 = gateway_ipv4(adapter.FirstGatewayAddress);
+
+            let mut addresses = Vec::new();
+            let mut unicast = adapter.FirstUnicastAddress;
+            while !unicast.is_null() {
+                let item = &*unicast;
+                unicast = item.Next;
+                if let Some((ip, prefix)) = sockaddr_ip(&item.Address, item.OnLinkPrefixLength) {
+                    let (gateway_ip, scope) = if ip.contains(':') {
+                        (None, ipv6_scope(&ip).map(str::to_string))
+                    } else {
+                        (gateway_v4.clone(), None)
+                    };
+                    addresses.push(ObservedIpAddress {
+                        ip,
+                        prefix,
+                        gateway_ip,
+                        scope,
+                    });
+                }
+            }
+
+            // 一个地址都没有的适配器（如已拔网线、未绑定的虚拟网卡）不算资产。
+            if addresses.is_empty() {
+                continue;
+            }
+            out.push(ObservedNetworkInterface {
+                name,
+                guid,
+                mac,
+                state,
+                addresses,
+            });
+        }
+        Ok(out)
+    }
+
+    /// `SOCKET_ADDRESS` → 文本 IP + 前缀长度。只认 IPv4 / IPv6。
+    ///
+    /// 除了 `sa_family`，还要校验 `iSockaddrLength`：API 正常会给对，但一旦拿到被截断的
+    /// sockaddr，按 family 强转就会越界读——宁可少一条地址，也不读越界。
+    unsafe fn sockaddr_ip(
+        address: &windows_sys::Win32::Networking::WinSock::SOCKET_ADDRESS,
+        prefix: u8,
+    ) -> Option<(String, u8)> {
+        if address.lpSockaddr.is_null() {
+            return None;
+        }
+        let length = address.iSockaddrLength.max(0) as usize;
+        let family = (*address.lpSockaddr).sa_family;
+        if family == AF_INET {
+            if length < std::mem::size_of::<SOCKADDR_IN>() {
+                return None;
+            }
+            let v4 = &*(address.lpSockaddr as *const SOCKADDR_IN);
+            let octets = v4.sin_addr.S_un.S_addr.to_ne_bytes();
+            return Some((Ipv4Addr::from(octets).to_string(), prefix.min(32)));
+        }
+        if family == AF_INET6 {
+            if length < std::mem::size_of::<SOCKADDR_IN6>() {
+                return None;
+            }
+            let v6 = &*(address.lpSockaddr as *const SOCKADDR_IN6);
+            let octets = v6.sin6_addr.u.Byte;
+            return Some((Ipv6Addr::from(octets).to_string(), prefix.min(128)));
+        }
+        None
+    }
+
+    /// 第一个 IPv4 网关（有网关 = 该适配器承担默认路由，与 Linux `/proc/net/route` 的口径对齐）。
+    unsafe fn gateway_ipv4(
+        first: *mut IP_ADAPTER_GATEWAY_ADDRESS_LH,
+    ) -> Option<String> {
+        let mut cursor = first;
+        while !cursor.is_null() {
+            let item = &*cursor;
+            cursor = item.Next;
+            if let Some((ip, _)) = sockaddr_ip(&item.Address, 0) {
+                if !ip.contains(':') {
+                    return Some(ip);
+                }
+            }
+        }
+        None
+    }
+
+    fn mac_string(bytes: &[u8; 8], len: u32) -> Option<String> {
+        let len = (len as usize).min(bytes.len());
+        // 长度 0 或全零 = 没有 MAC。不能把 `00:00:00:00:00:00` 当值上报：
+        // 中心侧会把它当成"真实 MAC"，多台虚拟机会因此归并冲突。
+        if len == 0 || bytes[..len].iter().all(|b| *b == 0) {
+            return None;
+        }
+        let parts: Vec<String> = bytes[..len].iter().map(|b| format!("{b:02X}")).collect();
+        Some(parts.join(":"))
+    }
+
+    /// 接口 GUID：从 `AdapterName` 里取，去花括号、转小写。
+    fn guid_from_adapter_name(name: *const u8) -> Option<String> {
+        // SAFETY: `AdapterName` 由 API 填成以 NUL 结尾的 ASCII 串，缓冲在本次调用内有效。
+        let raw = unsafe { str_from_cstr(name) }?;
+        parse_adapter_guid(&raw)
+    }
+
+    /// 纯解析：`{GUID}` 与 `\DEVICE\{GUID}` 两种形态都认（不同 Windows 版本 / 驱动给的不一样）。
+    ///
+    /// 只接受 8-4-4-4-12 的十六进制形状：`AdapterName` 还可能是不带 GUID 的别名，
+    /// 那就返回 None，由调用方退回 LUID。
+    fn parse_adapter_guid(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        let candidate = trimmed
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+            .or_else(|| {
+                let start = trimmed.rfind('{')?;
+                let end = trimmed.rfind('}')?;
+                (end > start).then(|| &trimmed[start + 1..end])
+            })?;
+        let shape_ok = candidate.len() == 36
+            && candidate.chars().enumerate().all(|(index, ch)| match index {
+                8 | 13 | 18 | 23 => ch == '-',
+                _ => ch.is_ascii_hexdigit(),
+            });
+        shape_ok.then(|| candidate.to_ascii_lowercase())
+    }
+
+    unsafe fn wstr(ptr: *const u16) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+            if len > 1024 {
+                break;
+            }
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let value = String::from_utf16_lossy(slice);
+        (!value.trim().is_empty()).then_some(value)
+    }
+
+    unsafe fn str_from_cstr(ptr: *const u8) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+            if len > 1024 {
+                break;
+            }
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let value = String::from_utf8_lossy(slice).into_owned();
+        (!value.trim().is_empty()).then_some(value)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{mac_string, parse_adapter_guid};
+
+        #[test]
+        fn adapter_guid_accepts_both_windows_shapes() {
+            // 同一台机器上不同驱动给 `AdapterName` 的形态不同：带花括号、带 `\DEVICE\` 前缀。
+            assert_eq!(
+                parse_adapter_guid("{4ED09975-8711-4BE3-8690-D1E33F26C4EC}").as_deref(),
+                Some("4ed09975-8711-4be3-8690-d1e33f26c4ec")
+            );
+            assert_eq!(
+                parse_adapter_guid(r"\DEVICE\{4ED09975-8711-4BE3-8690-D1E33F26C4EC}").as_deref(),
+                Some("4ed09975-8711-4be3-8690-d1e33f26c4ec")
+            );
+        }
+
+        #[test]
+        fn adapter_guid_rejects_non_guids() {
+            assert_eq!(parse_adapter_guid(""), None);
+            assert_eq!(parse_adapter_guid("Ethernet"), None);
+            assert_eq!(parse_adapter_guid("{not-a-guid-with-36-characters-xx}"), None);
+            // 少一位：形状对但长度不对，必须拒绝（否则会拿半个 GUID 当键）。
+            assert_eq!(
+                parse_adapter_guid("{4ED09975-8711-4BE3-8690-D1E33F26C4E}"),
+                None
+            );
+        }
+
+        #[test]
+        fn mac_string_skips_absent_and_zero_macs() {
+            let mut bytes = [0u8; 8];
+            bytes[..6].copy_from_slice(&[0xA0, 0xAD, 0x9F, 0xC1, 0xE0, 0x16]);
+            assert_eq!(mac_string(&bytes, 6).as_deref(), Some("A0:AD:9F:C1:E0:16"));
+            // 没有 MAC（隧道 / 未绑定）和全零 MAC 都不能上报，否则中心侧会拿它当归并键。
+            assert_eq!(mac_string(&bytes, 0), None);
+            assert_eq!(mac_string(&[0u8; 8], 6), None);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -498,6 +811,7 @@ mod tests {
     fn iface(name: &str, addresses: &[(&str, u8)]) -> ObservedNetworkInterface {
         ObservedNetworkInterface {
             name: name.to_string(),
+            guid: None,
             mac: None,
             state: Some("up".to_string()),
             addresses: addresses

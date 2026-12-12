@@ -1,5 +1,7 @@
 //! Host discovery probe skeleton.
 
+// `fs` 只被 unix 的 machine-id / product_uuid 读取用到；Windows 走注册表与 SMBIOS。
+#[cfg(unix)]
 use std::fs;
 
 use std::collections::BTreeMap;
@@ -8,6 +10,9 @@ use wist_contracts::discovery::{DiscoveredResource, DiscoveredTarget, DiscoveryO
 use wist_shared::time::now_rfc3339;
 
 use super::cloud_meta;
+#[cfg(windows)]
+#[path = "host_windows.rs"]
+mod windows;
 use super::{DiscoveryError, DiscoveryProbe, DiscoverySourceKind, ProbeOutput};
 
 #[derive(::jumo_derive::Jumo)]
@@ -53,6 +58,25 @@ impl DiscoveryProbe for HostDiscoveryProbe {
         // `wist-api` 契约并遵守「网关先发」的升级顺序，而 atlas 归并用不到它。
         //
         // 拿不到就**不写**这个键（缺键比空串好）。
+        // 硬件身份与机型。Windows 一次 SMBIOS 读取同时给三样东西，不重复读。
+        #[cfg(windows)]
+        {
+            if let Some(facts) = windows::system_facts() {
+                if let Some(uuid) = sanitize_hardware_uuid(facts.uuid.as_deref()) {
+                    attributes.insert("host.hardware_uuid".to_string(), uuid);
+                }
+                if let Some(serial) = facts.serial {
+                    attributes.insert("host.serial".to_string(), serial);
+                }
+                if let Some(vendor) = facts.vendor {
+                    attributes.insert("host.vendor".to_string(), vendor);
+                }
+                if let Some(product) = facts.product {
+                    attributes.insert("host.model".to_string(), product);
+                }
+            }
+        }
+        #[cfg(not(windows))]
         if let Some(hardware_uuid) = hardware_uuid_from_known_locations() {
             attributes.insert("host.hardware_uuid".to_string(), hardware_uuid);
         }
@@ -145,6 +169,7 @@ fn platform_attributes() -> BTreeMap<String, String> {
 /// 进程 / 软件 / 容器全断关联。这里只作为附加属性上报，由中心侧当归并证据用。
 ///
 /// 取不到的值不写：缺键比空串好，空串会被下游当成「已知为空」。
+#[cfg(not(windows))]
 fn hardware_uuid_from_known_locations() -> Option<String> {
     if let Some(uuid) = sanitize_hardware_uuid(
         fs::read_to_string("/sys/class/dmi/id/product_uuid")
@@ -313,7 +338,14 @@ fn machine_id_from_known_locations() -> Option<String> {
         .find_map(|path| fs::read_to_string(path).ok())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn machine_id_from_known_locations() -> Option<String> {
+    // Windows has no /etc/machine-id; the registry MachineGuid is the equivalent
+    // (generated at install, copied by image cloning, reset by sysprep).
+    windows::machine_guid()
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn machine_id_from_known_locations() -> Option<String> {
     None
 }

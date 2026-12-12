@@ -254,16 +254,164 @@ fn endpoint_authority(endpoint: &str) -> Option<String> {
     ))
 }
 
+#[cfg(windows)]
+mod windows_disks {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+    };
+
+    use super::{push_disk_capacity_facts, push_fact_if_absent, StringKeyValue};
+
+    const DRIVE_FIXED: u32 = 3;
+
+    /// 枚举逻辑驱动器并回报容量。
+    ///
+    /// 只认**固定盘**（`DRIVE_FIXED`）：
+    /// * 网络映射盘会让"容量"变成远端共享的容量，算进主机容量会直接误导容量告警；
+    /// * 光驱 / RAM 盘同理跳过；
+    /// * 可移动盘（U 盘）不纳入主机容量——它随时插拔，会把 `data` 的容量和告警搅成噪声。
+    pub(super) fn collect(facts: &mut Vec<StringKeyValue>) {
+        // SAFETY: 无参数的位掩码查询。
+        let mask = unsafe { GetLogicalDrives() };
+        if mask == 0 {
+            return;
+        }
+        let system_drive = std::env::var("SystemDrive")
+            .ok()
+            .map(|value| value.trim_end_matches('\\').to_ascii_uppercase())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "C:".to_string());
+
+        let mut volumes: Vec<(char, u64, u64)> = Vec::new();
+        for index in 0..26u32 {
+            if mask & (1 << index) == 0 {
+                continue;
+            }
+            let letter = (b'A' + index as u8) as char;
+            let root = format!("{letter}:\\");
+            let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `wide` 是以 NUL 结尾的驱动器根路径。
+            let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
+            if drive_type != DRIVE_FIXED {
+                continue;
+            }
+            let Some((total, available)) = free_space(&wide) else {
+                continue;
+            };
+            if total == 0 {
+                continue;
+            }
+            volumes.push((letter, total, available));
+        }
+
+        let summary = summarize(&volumes, &system_drive);
+        if let Some((total, available)) = summary.system {
+            push_disk_capacity_facts(facts, "system", total, available);
+        }
+        if summary.data_volumes > 0 {
+            push_disk_capacity_facts(facts, "data", summary.data_total, summary.data_available);
+            push_fact_if_absent(
+                facts,
+                StringKeyValue::new("host.disk.data.volumes", summary.data_volumes.to_string()),
+            );
+        }
+    }
+
+    /// 按"系统盘 / 其余固定盘"两个角色汇总卷容量。纯函数，便于单测。
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct VolumeSummary {
+        system: Option<(u64, u64)>,
+        data_total: u64,
+        data_available: u64,
+        data_volumes: usize,
+    }
+
+    fn summarize(volumes: &[(char, u64, u64)], system_drive: &str) -> VolumeSummary {
+        let mut summary = VolumeSummary::default();
+        for (letter, total, available) in volumes {
+            if format!("{letter}:").eq_ignore_ascii_case(system_drive) {
+                // 同一盘符不该出现两次；真出现也以第一条为准，避免重复计数。
+                if summary.system.is_none() {
+                    summary.system = Some((*total, *available));
+                }
+                continue;
+            }
+            summary.data_total = summary.data_total.saturating_add(*total);
+            summary.data_available = summary.data_available.saturating_add(*available);
+            summary.data_volumes += 1;
+        }
+        summary
+    }
+
+    fn free_space(root: &[u16]) -> Option<(u64, u64)> {
+        let mut available_to_caller: u64 = 0;
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        // SAFETY: 三个输出指针都指向本栈上的 u64。
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(root.as_ptr(), &mut available_to_caller, &mut total, &mut free)
+        };
+        (ok != 0).then_some((total, free))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::summarize;
+
+        #[test]
+        fn system_volume_is_split_out_and_the_rest_aggregated() {
+            let volumes = [('C', 200, 80), ('D', 500, 100), ('E', 300, 300)];
+            let summary = summarize(&volumes, "C:");
+            assert_eq!(summary.system, Some((200, 80)));
+            assert_eq!(summary.data_total, 800);
+            assert_eq!(summary.data_available, 400);
+            assert_eq!(summary.data_volumes, 2);
+        }
+
+        #[test]
+        fn system_drive_match_is_case_insensitive() {
+            let summary = summarize(&[('C', 10, 5)], "c:");
+            assert_eq!(summary.system, Some((10, 5)));
+            assert_eq!(summary.data_volumes, 0);
+        }
+
+        #[test]
+        fn unknown_system_drive_leaves_system_facts_empty() {
+            // `SystemDrive` 指向一个不存在的盘符时**不能**猜：宁可不报 system，
+            // 也不要把某个数据盘当成系统盘（那会让容量告警指向错误的盘）。
+            let summary = summarize(&[('D', 100, 50)], "C:");
+            assert_eq!(summary.system, None);
+            assert_eq!(summary.data_volumes, 1);
+        }
+
+        #[test]
+        fn empty_inventory_reports_nothing() {
+            assert_eq!(summarize(&[], "C:"), super::VolumeSummary::default());
+        }
+    }
+}
+
 pub(super) fn collect_host_disk_usage(disks: &Disks, facts: &mut Vec<StringKeyValue>) {
-    if cfg!(target_os = "linux") {
-        collect_linux_disk_usage(disks, facts);
-    } else {
-        collect_primary_disk_usage(disks, facts);
+    #[cfg(windows)]
+    {
+        // Windows 的「盘」是卷（盘符），不是挂载点：sysinfo 的挂载表在这里拿不到可靠结果，
+        // 直接枚举逻辑驱动器，按「系统盘 / 其余固定盘」两个角色报，键名与 Linux 保持一致。
+        let _ = disks;
+        windows_disks::collect(facts);
+    }
+    #[cfg(not(windows))]
+    {
+        if cfg!(target_os = "linux") {
+            collect_linux_disk_usage(disks, facts);
+        } else {
+            collect_primary_disk_usage(disks, facts);
+        }
     }
 }
 
 /// 非 Linux 平台只报「主盘」：macOS APFS 把用户数据放在 Data 卷（`/` 只是只读系统快照），
 /// 所以优先取 Data、回落到 `/`；其它 Unix 取 `/`。
+#[cfg(not(windows))]
 pub(super) fn collect_primary_disk_usage(disks: &Disks, facts: &mut Vec<StringKeyValue>) {
     let mounts: &[&str] = if cfg!(target_os = "macos") {
         &["/System/Volumes/Data", "/"]
@@ -290,6 +438,7 @@ pub(super) fn collect_primary_disk_usage(disks: &Disks, facts: &mut Vec<StringKe
 ///   同一设备被 bind mount 到多个路径时只算一次。
 ///
 /// 原有的 `host.disk.*` 保持为系统盘，兼容既有网关接口与页面。
+#[cfg(not(windows))]
 pub(super) fn collect_linux_disk_usage(disks: &Disks, facts: &mut Vec<StringKeyValue>) {
     let Some(root) = disks
         .list()

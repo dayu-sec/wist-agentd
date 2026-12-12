@@ -1,11 +1,13 @@
 //! Runtime service endpoint discovery probe.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(target_os = "linux")]
 mod endpoint_linux;
 #[cfg(target_os = "macos")]
 mod endpoint_macos;
+#[cfg(windows)]
+mod endpoint_windows;
 
 use wist_contracts::discovery::{DiscoveredResource, DiscoveredTarget, DiscoveryOrigin};
 use wist_shared::time::now_rfc3339;
@@ -195,10 +197,84 @@ fn discover_service_endpoints() -> std::io::Result<Vec<ObservedServiceEndpoint>>
     endpoint_macos::discover_service_endpoints()
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
 fn discover_service_endpoints() -> std::io::Result<Vec<ObservedServiceEndpoint>> {
-    // 其它平台既没有 `/proc` 也没有 libproc，暂时没有实现。
+    // Windows 的端点表直接给 PID；"同一 (proto, ip, port) 有几个所有者"由这里统一判，
+    // 与 Linux 的 `shared_socket` 口径保持一致。
+    Ok(apply_owner_groups(endpoint_windows::discover()?))
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn discover_service_endpoints() -> std::io::Result<Vec<ObservedServiceEndpoint>> {
+    // 既没有 `/proc`、也没有 libproc，也没有 IP Helper 的平台：诚实空集。
     Ok(Vec::new())
+}
+
+/// 按 `(协议, 本机地址, 端口)` 分组，给每条端点标"几个进程在听"和置信度。
+///
+/// * `single_owner`：唯一所有者，归属可信；
+/// * `shared_socket`：多进程 bind 同一端口（Windows 上 `SO_REUSEADDR` 很常见），
+///   调用方必须把多个候选都当"可能的服务"，不能只取第一条。
+///
+/// `pid` 未知（0）的端点不猜：`owner_count` / `binding_confidence` 留空。
+#[cfg(any(windows, test))]
+pub(super) fn apply_owner_groups(
+    endpoints: Vec<ObservedServiceEndpoint>,
+) -> Vec<ObservedServiceEndpoint> {
+    // 同一进程可以用 `SO_REUSEADDR` 在同一个 (协议, 地址, 端口) 上开多个 socket
+    // （mDNS 的 5353 很典型）。对资产来说这是**一个**端点，先按资源身份去重，
+    // 否则同一个 resource_id 会在快照里出现多次。
+    let mut seen: BTreeSet<(String, String, u16, String)> = BTreeSet::new();
+    let endpoints: Vec<_> = endpoints
+        .into_iter()
+        .filter(|endpoint| {
+            seen.insert((
+                endpoint.protocol.clone(),
+                endpoint.local_ip.clone(),
+                endpoint.local_port,
+                endpoint.socket_inode.clone(),
+            ))
+        })
+        .collect();
+
+    let mut owners: BTreeMap<(String, String, u16), BTreeSet<u32>> = BTreeMap::new();
+    for endpoint in &endpoints {
+        if let Some(pid) = endpoint.pid {
+            owners
+                .entry((
+                    endpoint.protocol.clone(),
+                    endpoint.local_ip.clone(),
+                    endpoint.local_port,
+                ))
+                .or_default()
+                .insert(pid);
+        }
+    }
+    endpoints
+        .into_iter()
+        .map(|mut endpoint| {
+            let Some(pid) = endpoint.pid else {
+                return endpoint;
+            };
+            let key = (
+                endpoint.protocol.clone(),
+                endpoint.local_ip.clone(),
+                endpoint.local_port,
+            );
+            let count = owners.get(&key).map(BTreeSet::len).unwrap_or(1);
+            endpoint.owner_count = Some(count);
+            endpoint.binding_confidence = Some(
+                if count == 1 {
+                    "single_owner"
+                } else {
+                    "shared_socket"
+                }
+                .to_string(),
+            );
+            let _ = pid;
+            endpoint
+        })
+        .collect()
 }
 
 /// 单个 pid 的 TCP 监听端点（地址, 端口）—— 给数据库自探用。
@@ -214,6 +290,8 @@ pub(crate) fn listening_tcp_for_pid(pid: u32) -> Vec<(String, u16)> {
 #[cfg(test)]
 mod tests {
     use super::ObservedServiceEndpoint;
+    #[cfg(any(windows, test))]
+    use super::apply_owner_groups;
 
     #[test]
     fn endpoint_resource_id_contains_socket_identity() {
@@ -302,5 +380,78 @@ mod tests {
             attrs.get("runtime.binding.confidence").map(String::as_str),
             Some("shared_socket")
         );
+    }
+
+    fn endpoint_row(
+        protocol: &str,
+        ip: &str,
+        port: u16,
+        pid: Option<u32>,
+    ) -> ObservedServiceEndpoint {
+        ObservedServiceEndpoint {
+            protocol: protocol.to_string(),
+            local_ip: ip.to_string(),
+            local_port: port,
+            socket_inode: format!("pid:{}", pid.unwrap_or(0)),
+            pid,
+            process_identity: None,
+            process_name: None,
+            cgroup_path: None,
+            container_id: None,
+            owner_count: None,
+            binding_confidence: None,
+        }
+    }
+
+    #[test]
+    fn shared_port_is_marked_shared_socket() {
+        let rows = vec![
+            endpoint_row("tcp", "0.0.0.0", 8080, Some(100)),
+            endpoint_row("tcp", "0.0.0.0", 8080, Some(200)),
+            endpoint_row("tcp", "0.0.0.0", 9090, Some(300)),
+        ];
+        let out = apply_owner_groups(rows);
+        assert_eq!(out[0].owner_count, Some(2));
+        assert_eq!(out[0].binding_confidence.as_deref(), Some("shared_socket"));
+        assert_eq!(out[2].owner_count, Some(1));
+        assert_eq!(out[2].binding_confidence.as_deref(), Some("single_owner"));
+    }
+
+    #[test]
+    fn protocol_and_address_partition_the_owner_groups() {
+        // 同端口不同协议、同端口不同地址都不是"共享 socket"——把它们并成一组会
+        // 让每台机器都变成 shared_socket，置信度就失去意义。
+        let rows = vec![
+            endpoint_row("tcp", "0.0.0.0", 53, Some(100)),
+            endpoint_row("udp", "0.0.0.0", 53, Some(100)),
+            endpoint_row("tcp", "127.0.0.1", 53, Some(200)),
+        ];
+        let out = apply_owner_groups(rows);
+        for endpoint in &out {
+            assert_eq!(endpoint.owner_count, Some(1), "{endpoint:?}");
+            assert_eq!(endpoint.binding_confidence.as_deref(), Some("single_owner"));
+        }
+    }
+
+    #[test]
+    fn unknown_pid_keeps_binding_fields_empty() {
+        // PID 0（系统 / 读不到）不猜：既不说单所有者，也不说共享。
+        let out = apply_owner_groups(vec![endpoint_row("tcp", "0.0.0.0", 445, None)]);
+        assert_eq!(out[0].owner_count, None);
+        assert_eq!(out[0].binding_confidence, None);
+    }
+
+    #[test]
+    fn one_process_with_several_sockets_on_a_port_is_one_endpoint() {
+        // mDNS 这类进程会在同一个 5353 上开多个 socket（SO_REUSEADDR）。
+        // 资产视图里它是**一个**端点，快照里不能出现四条同 id 的资源。
+        let rows = vec![
+            endpoint_row("udp", "0.0.0.0", 5353, Some(14196)),
+            endpoint_row("udp", "0.0.0.0", 5353, Some(14196)),
+            endpoint_row("udp", "0.0.0.0", 5353, Some(14196)),
+        ];
+        let out = apply_owner_groups(rows);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].binding_confidence.as_deref(), Some("single_owner"));
     }
 }

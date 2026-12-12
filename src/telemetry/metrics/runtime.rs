@@ -1489,6 +1489,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn host_provider_carries_labeled_facts_to_outcome_and_sample_targets() {
         use super::MetricProvider;
@@ -1553,6 +1554,9 @@ mod tests {
 
         const IGNORED: &[&str] = &[
             // 身份信息：进 instance，不进指标
+            // Windows 的卷口径：`volumes` 是"数据盘有几块"，与 `mounts` 同属结构性事实，
+            // 进资产不进指标（指标侧只有容量三件套）。
+            "host.disk.data.volumes",
             "process.identity",
             "discovery.identity_strength",
             "discovery.identity_status",

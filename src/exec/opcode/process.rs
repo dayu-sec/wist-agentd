@@ -75,6 +75,9 @@ struct ListArgs {
     name: Option<String>,
     #[serde(default)]
     uid: Option<u32>,
+    /// 账号过滤（新形态）：按 `account.id` 精确匹配，例如 `S-1-5-18` / `1000`。
+    #[serde(default)]
+    account: Option<String>,
     #[serde(default)]
     state: Option<String>,
 }
@@ -82,6 +85,39 @@ struct ListArgs {
 fn sample_all() -> Result<(Vec<ProcessSample>, u64), OpError> {
     investigate_load::sample_processes_for_opcode(None)
         .map_err(|detail| OpError::new(codes::OP_FAILED, detail))
+}
+
+
+/// 账号字段（v1 定稿形态）。
+///
+/// `kind` 区分平台；`id` 是外部键（Windows=SID，一律大写；Linux=uid）；
+/// `name` 解析不出来就是 null —— 不填 "unknown"（那会把"确实不知道"和"没去解析"混在一起）。
+///
+/// P0：Windows 侧还没有 SID 取数（`GetTokenInformation` + `ConvertSidToStringSidW` 在
+/// 采集层落地前），这里如实给 null，而不是编一个值。
+pub(crate) fn account_value(kind: &'static str, id: Option<String>, name: Option<String>) -> Value {
+    match id {
+        Some(id) => json!({ "kind": kind, "id": id, "name": name }),
+        None => Value::Null,
+    }
+}
+
+fn row_account(process: &ProcessSample) -> Value {
+    #[cfg(unix)]
+    {
+        return account_value(
+            "unix-uid",
+            process.uid.map(|uid| uid.to_string()),
+            None,
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows 上还没有 SID 取数（P2 事件日志之后），如实给 null；
+        // 走同一个构造函数是为了让"空值也是 account 形状"这件事留在代码里。
+        let _ = process;
+        account_value("windows-sid", None, None)
+    }
 }
 
 fn row(process: &ProcessSample) -> Value {
@@ -98,7 +134,9 @@ fn row(process: &ProcessSample) -> Value {
         "service": process.service,
         "service_source": process.service_source,
         "state": process.state,
+        // 一个版本内与 `account` 双写；下一版删 `uid`（见设计文档 §5.1）。
         "uid": process.uid,
+        "account": row_account(process),
         "cpu_percent": process.cpu,
         "rss_bytes": process.rss,
         "run_time_seconds": process.run_time,
@@ -188,6 +226,14 @@ fn list(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
     if let Some(name) = args.name.as_deref() {
         let needle = name.to_lowercase();
         processes.retain(|process| process.name.to_lowercase().contains(&needle));
+    }
+    if let Some(account) = args.account.as_deref() {
+        processes.retain(|process| {
+            row_account(process)
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id == account)
+        });
     }
     if let Some(uid) = args.uid {
         processes.retain(|process| process.uid == Some(uid));
