@@ -2274,14 +2274,15 @@ fn resolve_exec_bin_from(
         return validate_exec_bin(path.to_path_buf(), "WARP_INSIGHT_EXEC_BIN");
     }
 
-    let sibling = current_exe.with_file_name("wist-exec");
+    // P0（Windows）：同目录三件套要带可执行后缀（unix 上 EXE_SUFFIX 为空串，行为不变）。
+    let sibling = current_exe.with_file_name(format!("wist-exec{}", std::env::consts::EXE_SUFFIX));
     if sibling.exists() {
         return validate_exec_bin(sibling, "current executable sibling");
     }
 
     if let Some(path_env) = path_env {
         for dir in std::env::split_paths(path_env) {
-            let candidate = dir.join("wist-exec");
+            let candidate = dir.join(format!("wist-exec{}", std::env::consts::EXE_SUFFIX));
             if candidate.exists() {
                 return validate_exec_bin(candidate, "PATH");
             }

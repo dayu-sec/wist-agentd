@@ -7,6 +7,9 @@ use super::{
     ConfigReason, default_config_template, ensure_default_config, load_from_path, load_or_init,
     resolve_config_path, rewritten_text_without_obsolete_keys,
 };
+// 三个系统级目录是**按平台**定义的常量（unix `/etc/...`，Windows `C:\ProgramData\...`）。
+// 测试跟着常量走，才能两个平台都跑，而不是把 POSIX 路径写成期望值。
+use crate::config::config_runtime::{SYSTEM_CONFIG_DIR, SYSTEM_DATA_ROOT, SYSTEM_LOG_DIR};
 
 fn temp_dir(name: &str) -> PathBuf {
     let suffix = SystemTime::now()
@@ -120,6 +123,7 @@ fn default_config_template_does_not_teach_local_file_inputs() {
     assert!(!template.contains("instance_name = \"local\""));
 }
 
+#[cfg(unix)]
 #[test]
 fn load_from_path_expands_env_and_resolves_paths() {
     let root = temp_dir("load");
@@ -224,6 +228,7 @@ multiline_mode = "indented"
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn load_from_path_expands_tcp_output_env_without_path_resolution() {
     let root = temp_dir("load-tcp-output");
@@ -331,11 +336,11 @@ path = "log/out.ndjson"
 
 #[test]
 fn default_paths_separate_data_from_system_config_dir() {
-    let system = default_paths_for(Path::new("/etc/wist-agentd"));
-    assert_eq!(system.root_dir, "/var/lib/wist-agentd");
+    let system = default_paths_for(Path::new(SYSTEM_CONFIG_DIR));
+    assert_eq!(system.root_dir, SYSTEM_DATA_ROOT);
     assert_eq!(system.run_dir, "run");
     assert_eq!(system.state_dir, "state");
-    assert_eq!(system.log_dir, "/var/log/wist-agentd");
+    assert_eq!(system.log_dir, SYSTEM_LOG_DIR);
 
     // 非系统位置（开发机 / 自定义配置目录）保持“数据就在配置目录下”。
     let local = default_paths_for(Path::new("/home/dev/wist-agentd-conf"));
@@ -343,6 +348,7 @@ fn default_paths_separate_data_from_system_config_dir() {
     assert_eq!(local.log_dir, "log");
 }
 
+#[cfg(unix)]
 #[test]
 fn apply_path_defaults_routes_collected_output_to_data_dir() {
     let text = "schema_version = \"v1\"\n";
@@ -350,8 +356,8 @@ fn apply_path_defaults_routes_collected_output_to_data_dir() {
 
     let mut system: crate::config::agent_config::AgentConfig =
         toml::from_str(text).expect("parse config");
-    apply_path_defaults(&mut system, Path::new("/etc/wist-agentd/agentd.toml"), &raw);
-    assert_eq!(system.paths.log_dir, "/var/log/wist-agentd");
+    apply_path_defaults(&mut system, &std::path::Path::new(SYSTEM_CONFIG_DIR).join("agentd.toml"), &raw);
+    assert_eq!(system.paths.log_dir, SYSTEM_LOG_DIR);
     // 采集输出是数据，不属于日志。
     assert_eq!(
         system.telemetry.logs.output.file.path,
@@ -380,20 +386,20 @@ root_dir = "/srv/wist"
     let mut config: crate::config::agent_config::AgentConfig =
         toml::from_str(text).expect("parse config");
 
-    apply_path_defaults(&mut config, Path::new("/etc/wist-agentd/agentd.toml"), &raw);
+    apply_path_defaults(&mut config, &std::path::Path::new(SYSTEM_CONFIG_DIR).join("agentd.toml"), &raw);
 
     // 显式声明的 root_dir 保留；未声明的 run/state 相对 root、log 仍按系统级绝对路径。
     assert_eq!(config.paths.root_dir, "/srv/wist");
     assert_eq!(config.paths.run_dir, "run");
     assert_eq!(config.paths.state_dir, "state");
-    assert_eq!(config.paths.log_dir, "/var/log/wist-agentd");
+    assert_eq!(config.paths.log_dir, SYSTEM_LOG_DIR);
 }
 
 #[test]
 fn is_system_config_dir_only_matches_the_system_tree() {
-    assert!(is_system_config_dir(Path::new("/etc/wist-agentd")));
-    assert!(is_system_config_dir(Path::new("/etc/wist-agentd/sub")));
-    assert!(!is_system_config_dir(Path::new("/etc/wist-agentd-dev")));
+    assert!(is_system_config_dir(Path::new(SYSTEM_CONFIG_DIR)));
+    assert!(is_system_config_dir(&Path::new(SYSTEM_CONFIG_DIR).join("sub")));
+    assert!(!is_system_config_dir(Path::new(&format!("{SYSTEM_CONFIG_DIR}-dev"))));
     assert!(!is_system_config_dir(Path::new("/tmp/etc/wist-agentd")));
     assert!(!is_system_config_dir(Path::new(
         "/home/dev/wist-agentd-conf"
@@ -412,11 +418,11 @@ state_dir = "custom-state"
     let mut config: crate::config::agent_config::AgentConfig =
         toml::from_str(text).expect("parse config");
 
-    apply_path_defaults(&mut config, Path::new("/etc/wist-agentd/agentd.toml"), &raw);
+    apply_path_defaults(&mut config, &std::path::Path::new(SYSTEM_CONFIG_DIR).join("agentd.toml"), &raw);
 
-    assert_eq!(config.paths.root_dir, "/var/lib/wist-agentd");
+    assert_eq!(config.paths.root_dir, SYSTEM_DATA_ROOT);
     assert_eq!(config.paths.run_dir, "run");
-    assert_eq!(config.paths.log_dir, "/var/log/wist-agentd");
+    assert_eq!(config.paths.log_dir, SYSTEM_LOG_DIR);
     // 显式声明的键不被覆盖。
     assert_eq!(config.paths.state_dir, "custom-state");
 }
@@ -517,6 +523,7 @@ fn resolve_config_path_prefers_new_name_over_legacy_name() {
     assert_eq!(resolve_config_path(&root), preferred);
 }
 
+#[cfg(unix)]
 #[test]
 fn load_from_path_loads_file_inputs_from_external_task_file() {
     let root = temp_dir("ext-task-file");

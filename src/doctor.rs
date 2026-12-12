@@ -928,7 +928,7 @@ fn binary_checks() -> Vec<Check> {
         return checks;
     };
 
-    let exec = dir.join("wist-exec");
+    let exec = dir.join(format!("wist-exec{}", std::env::consts::EXE_SUFFIX));
     if exec.is_file() {
         checks.push(Check::ok(
             "version.tools",
@@ -946,7 +946,7 @@ fn binary_checks() -> Vec<Check> {
         );
     }
 
-    let upgrader = dir.join("wist-upgrader");
+    let upgrader = dir.join(format!("wist-upgrader{}", std::env::consts::EXE_SUFFIX));
     if !upgrader.is_file() {
         checks.push(
             Check::warn(
@@ -3064,6 +3064,7 @@ mod tests {
         std::fs::write(state_dir.join("work.json"), body).expect("write work view");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn log_inputs_check_reports_missing_files_and_accepts_readable_ones() {
         let root = std::env::temp_dir().join(format!("doctor-inputs-{}", std::process::id()));
@@ -3099,6 +3100,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn log_inputs_check_treats_an_empty_glob_as_healthy() {
         let root = std::env::temp_dir().join(format!("doctor-inputs-glob-{}", std::process::id()));
@@ -3760,6 +3762,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn diagnose_offline_keeps_local_uplink_spool_and_work() {
         let root = std::env::temp_dir().join(format!("doctor-offline-{}", std::process::id()));
@@ -4036,6 +4039,7 @@ mod tests {
     }
 
     /// 端到端：一份「升级器已失联」的记录要能穿过整个 `diagnose` 报成 FAIL（而不只是函数单测）。
+    #[cfg(unix)]
     #[tokio::test]
     async fn diagnose_surfaces_a_dead_upgrader_as_a_failure() {
         let root = std::env::temp_dir().join(format!(

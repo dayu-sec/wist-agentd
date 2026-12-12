@@ -21,11 +21,22 @@ use support::{
 };
 
 /// 系统级部署的配置目录：普通运行、`init-config`、`service install` 的默认值。
+#[cfg(not(windows))]
 pub const SYSTEM_CONFIG_DIR: &str = "/etc/wist-agentd";
 /// 系统级部署的数据根目录：配置在 [`SYSTEM_CONFIG_DIR`] 下时，`run/state/spool` 默认落在这里。
+#[cfg(not(windows))]
 pub const SYSTEM_DATA_ROOT: &str = "/var/lib/wist-agentd";
 /// 系统级部署的日志目录：配置在 [`SYSTEM_CONFIG_DIR`] 下时，agent 日志与采集输出默认落在这里。
+#[cfg(not(windows))]
 pub const SYSTEM_LOG_DIR: &str = "/var/log/wist-agentd";
+
+/// P0（Windows）：等价位置换成 `%ProgramData%`（服务账户可写、随系统保留、不随用户漫游）。
+#[cfg(windows)]
+pub const SYSTEM_CONFIG_DIR: &str = r"C:\ProgramData\wist-agentd\conf";
+#[cfg(windows)]
+pub const SYSTEM_DATA_ROOT: &str = r"C:\ProgramData\wist-agentd";
+#[cfg(windows)]
+pub const SYSTEM_LOG_DIR: &str = r"C:\ProgramData\wist-agentd\log";
 
 #[derive(Debug, Clone, PartialEq, Eq, ::jumo_derive::Jumo)]
 #[jumo(kind = "struct", domain = "Discovery", module = "Discovery.Config")]
