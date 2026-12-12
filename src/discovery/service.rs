@@ -111,6 +111,21 @@ impl DiscoveryProbe for ServiceDiscoveryProbe {
 mod tests {
     use super::*;
 
+    /// `service` 方向与 `windows` 平台都必须在契约闭集里，否则网关侧策略挂不上。
+    #[test]
+    fn the_service_aspect_and_windows_platform_are_in_the_contract_vocabulary() {
+        use crate::discovery::DiscoveryProbe;
+        assert!(
+            wist_contracts::discovery_policy::DISCOVERY_ASPECTS.contains(&"service"),
+            "service 不是契约里的方向"
+        );
+        assert!(
+            wist_contracts::discovery_policy::DISCOVERY_PLATFORMS.contains(&"windows"),
+            "windows 不在契约的平台闭集里：策略会静默落空"
+        );
+        assert_eq!(ServiceDiscoveryProbe.name(), "service");
+    }
+
     /// 真机：探针要能产出 service 资源，且属性键齐全。
     #[test]
     fn live_probe_yields_service_resources() {

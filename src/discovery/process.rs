@@ -541,6 +541,25 @@ mod tests {
         assert!(!attributes.contains_key("process.jvm.jar"));
     }
 
+    /// 探针名就是契约里的"方向"（aspect）：拼错了网关侧策略表就永远挂不上。
+    #[test]
+    fn probe_names_are_contract_aspects() {
+        use crate::discovery::DiscoveryProbe;
+        let names: [&str; 5] = [
+            crate::discovery::host::HostDiscoveryProbe.name(),
+            crate::discovery::network::NetworkDiscoveryProbe.name(),
+            crate::discovery::endpoint::EndpointDiscoveryProbe.name(),
+            super::ProcessDiscoveryProbe.name(),
+            crate::discovery::container::ContainerDiscoveryProbe.name(),
+        ];
+        for name in names {
+            assert!(
+                wist_contracts::discovery_policy::DISCOVERY_ASPECTS.contains(&name),
+                "{name} 不是契约里的方向"
+            );
+        }
+    }
+
     /// Windows 的额外字段要落到约定的 key 上；命令行超长要截断（一条命令行能撑爆记录）。
     #[test]
     fn windows_extras_land_on_the_agreed_keys() {

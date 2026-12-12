@@ -5026,6 +5026,31 @@ mod tests {
         );
     }
 
+    /// 探针表必须包含服务面（Windows），且每个探针名都是契约里的方向。
+    ///
+    /// 这条防的是"探针写好了、忘了注册"——那种漏法在页面上表现为"这个面永远没数据"，
+    /// 而且不会有任何报错。
+    #[test]
+    fn the_probe_list_registers_the_service_face_on_windows() {
+        let names: Vec<&str> = super::discovery_probes()
+            .iter()
+            .map(|probe| probe.name())
+            .collect();
+        #[cfg(windows)]
+        assert!(names.contains(&"service"), "Windows 上必须注册服务面：{names:?}");
+        #[cfg(not(windows))]
+        assert!(
+            !names.contains(&"service"),
+            "非 Windows 不该注册服务面：{names:?}"
+        );
+        for name in &names {
+            assert!(
+                wist_contracts::discovery_policy::DISCOVERY_ASPECTS.contains(name),
+                "探针 {name} 不是契约里的方向"
+            );
+        }
+    }
+
     /// 旧形状本来就能过：不降级（避免无意义的第二次请求）。
     #[test]
     fn a_legacy_shaped_body_is_not_downgraded() {

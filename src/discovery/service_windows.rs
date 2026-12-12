@@ -47,15 +47,17 @@ pub(crate) fn list_services() -> io::Result<Vec<ServiceRow>> {
 unsafe fn enumerate(scm: windows_sys::Win32::System::Services::SC_HANDLE) -> io::Result<Vec<ServiceRow>> {
     let mut needed: u32 = 0;
     let mut returned: u32 = 0;
-    let mut buffer: Vec<u8> = Vec::new();
+    // 8 字节对齐：ENUM_SERVICE_STATUS_PROCESSW 里有指针；`Vec<u8>` 是 1 字节对齐，
+    // 强转后解引用是 UB（x86_64 上通常"能跑"，但不该依赖这个）。
+    let mut buffer: Vec<u64> = Vec::new();
     loop {
         let ok = EnumServicesStatusExW(
             scm,
             SC_ENUM_PROCESS_INFO,
             SERVICE_WIN32,
             SERVICE_STATE_ALL,
-            buffer.as_mut_ptr(),
-            buffer.len() as u32,
+            buffer.as_mut_ptr() as *mut u8,
+            (buffer.len() * 8) as u32,
             &mut needed,
             &mut returned,
             std::ptr::null_mut(),
@@ -69,7 +71,7 @@ unsafe fn enumerate(scm: windows_sys::Win32::System::Services::SC_HANDLE) -> io:
         if err.raw_os_error() != Some(ERROR_MORE_DATA as i32) || needed == 0 {
             return Err(err);
         }
-        buffer.resize(needed as usize, 0);
+        buffer.resize((needed as usize).div_ceil(8), 0);
     }
 
     let rows = std::slice::from_raw_parts(
@@ -108,12 +110,13 @@ unsafe fn query_config(
         return (None, None, None);
     }
     let mut needed: u32 = 0;
-    let mut buffer: Vec<u8> = Vec::new();
+    // 同上：QUERY_SERVICE_CONFIGW 里的字符串指针要求 8 字节对齐。
+    let mut buffer: Vec<u64> = Vec::new();
     let config = loop {
         let ok = QueryServiceConfigW(
             service,
             buffer.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW,
-            buffer.len() as u32,
+            (buffer.len() * 8) as u32,
             &mut needed,
         );
         if ok != 0 {
@@ -125,7 +128,7 @@ unsafe fn query_config(
             CloseHandle(service);
             return (None, None, None);
         }
-        buffer.resize(needed as usize, 0);
+        buffer.resize((needed as usize).div_ceil(8), 0);
     };
 
     let config = &*config;
@@ -249,6 +252,27 @@ mod tests {
         // 至少有一条能读到配置（权限允许时）。
         let with_config = services.iter().filter(|s| s.start_type.is_some()).count();
         assert!(with_config > 0, "服务配置一条都读不到：{services:?}");
+        // 每一行的形态都要稳：名字非空、状态是稳定 token（页面按它着色）。
+        for service in &services {
+            assert!(!service.name.trim().is_empty(), "服务名不能为空");
+            assert!(
+                [
+                    "running", "stopped", "paused", "unknown", "start_pending", "stop_pending",
+                    "continue_pending", "pause_pending"
+                ]
+                .contains(&service.state),
+                "{}: 状态 `{}` 不是稳定 token",
+                service.name,
+                service.state
+            );
+            if let Some(start) = service.start_type {
+                assert!(
+                    ["boot", "system", "auto", "demand", "disabled"].contains(&start),
+                    "{}: 启动类型 `{start}` 不是稳定 token",
+                    service.name
+                );
+            }
+        }
         for service in services.iter().take(3) {
             println!(
                 "service={} display={:?} state={} start={:?} path={:?}",

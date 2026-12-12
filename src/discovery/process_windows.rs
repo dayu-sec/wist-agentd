@@ -32,26 +32,19 @@ impl SidError {
 
 /// 查 `pid` 的账户 SID（形如 `S-1-5-18`）。
 pub(crate) fn process_sid(pid: u32) -> Result<String, SidError> {
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, LocalFree};
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     unsafe {
         let process: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
-            let err = io::Error::last_os_error();
-            return Err(classify(err));
+            return Err(classify(io::Error::last_os_error()));
         }
         let mut token: HANDLE = std::ptr::null_mut();
-        let opened = windows_sys::Win32::System::Threading::OpenProcessToken(
-            process,
-            TOKEN_QUERY,
-            &mut token,
-        );
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
         CloseHandle(process);
         if opened == 0 {
             return Err(classify(io::Error::last_os_error()));
@@ -65,7 +58,10 @@ pub(crate) fn process_sid(pid: u32) -> Result<String, SidError> {
             CloseHandle(token);
             return Err(classify(err));
         }
-        let mut buffer = vec![0u8; needed as usize];
+        // **按 8 字节对齐**：TOKEN_USER 里有指针，`Vec<u8>` 是 1 字节对齐，
+        // 把它的指针强转成 `*const TOKEN_USER` 再解引用是未定义行为（x86_64 上通常
+        // "能跑"，换架构/优化级别就会出事）。
+        let mut buffer: Vec<u64> = vec![0; (needed as usize).div_ceil(8)];
         let ok = GetTokenInformation(
             token,
             TokenUser,
@@ -79,21 +75,16 @@ pub(crate) fn process_sid(pid: u32) -> Result<String, SidError> {
         }
 
         let user: &TOKEN_USER = &*(buffer.as_ptr() as *const TOKEN_USER);
-        sid_to_string(user.User.Sid).map_err(|err| {
-            if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-                SidError::Denied
-            } else {
-                SidError::Failed(err.to_string())
-            }
-        })
-        .map(|sid| {
-            // 字符串由 LocalAlloc 分配，用完要 LocalFree（见 sid_to_string 内部）。
-            sid
-        })
-        .map(|sid| {
-            let _ = LocalFree as unsafe extern "system" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void;
-            sid
-        })
+        sid_to_string(user.User.Sid).map_err(classify_sid_string_error)
+    }
+}
+
+/// `ConvertSidToStringSidW` 的失败：5（拒绝访问）归"读不到"，其余归失败。
+fn classify_sid_string_error(err: io::Error) -> SidError {
+    if err.raw_os_error() == Some(5) {
+        SidError::Denied
+    } else {
+        SidError::Failed(err.to_string())
     }
 }
 
