@@ -1516,6 +1516,33 @@ mod tests {
         }
     }
 
+    /// 平台闸的**第二个方向**：能力表说"不做"之外，真发起时也必须**明确失败**。
+    ///
+    /// 如果这里返回一份空报告，网关和现场都会把"没实现"读成"这台机器没问题"——
+    /// 空集冒充"查过了、没有"，正是本仓一直在防的那类失败。
+    #[tokio::test]
+    async fn unsupported_topics_fail_loudly_instead_of_returning_an_empty_report() {
+        for topic in [TOPIC_ACCOUNTS, TOPIC_PERSISTENCE, TOPIC_EXPOSURE] {
+            let request = InvestigateRequest::for_topic(topic).expect("known topic");
+            match execute(&request, None, None).await {
+                Ok(_report) => assert!(
+                    topic_supported_here(topic),
+                    "{topic} 在本平台没实现，却返回了一份报告（空报告会被读成「没问题」）"
+                ),
+                Err(err) => {
+                    assert!(
+                        !topic_supported_here(topic),
+                        "{topic} 在本平台是支持的，却报了错：{err}"
+                    );
+                    assert!(
+                        err.contains("Linux"),
+                        "{topic} 的错误里要说清平台边界，现场才看得懂：{err}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_pathological_detail_degrades_all_the_way_down_to_the_cap() {
         // 一级退化（去 rows）救不了“单条 detail 就 80 KB”这种病态输入：
