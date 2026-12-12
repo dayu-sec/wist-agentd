@@ -184,6 +184,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_System_Services",
     "Win32_System_Threading",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

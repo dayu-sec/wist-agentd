@@ -392,6 +392,32 @@ B 类残下的 log 测试是**测试夹具**问题：它们用"第二个 process
 
 剩下的是功能缺口本身：**事件日志 exporter（P2）**——它会自带断言，不需要再靠门控。
 
+### 8.9 P4 进程表与服务清单
+
+**进程表**（`process` 探针，Windows 上原来返回空表）：
+
+* `sysinfo` 一次刷新拿 pid / 父 pid / 映像路径 / 命令行 / 启动时刻；
+* 同一趟里逐进程取**账户 SID**（`OpenProcess` → `OpenProcessToken` → `GetTokenInformation`
+  → `ConvertSidToStringSidW`）——真正贵的是开令牌，不是枚举；
+* 身份令牌用**启动时刻**（pid 会被复用，启动时刻不会）；
+* 账户按契约落 `process.account.kind=windows-sid` / `.id=S-1-5-…`；读不到令牌
+  （PPL / 系统进程）记 `.status=denied|failed`，这是**正常状态**不是错误；
+* 命令行 1024 字符截断（一条超长命令行能撑爆记录）。
+
+**服务清单**（新 `service` 面）：契约 `0.17.10` 加了两处闭集：
+
+* `DISCOVERY_ASPECTS` 加 `"service"`（7→8）——服务是独立实体面（启动类型/账户/
+  可执行路径），不是进程的属性；
+* `DISCOVERY_PLATFORMS` 加 `"windows"`（2→3）——网关按平台过滤策略，闭集里没有它，
+  Windows 机器的策略会**全部静默落空**。
+
+探针：`OpenSCManagerW` → `EnumServicesStatusExW`（名字/显示名/运行状态）→
+逐个 `QueryServiceConfigW`（启动类型/可执行路径/服务账户）。属性键：
+`service.name` / `.display_name` / `.state` / `.start_type` / `.executable.path` / `.account`。
+
+已知限制：服务账户记的是**名字**（`LocalSystem` / `NT AUTHORITY\NetworkService`），
+不是 SID——按名反查 SID 需要 `LookupAccountNameW`，留到需要"服务账户与进程账户对账"时再加。
+
 ## 9. 验收反例（server 侧，Linux 上写不出来）
 
 | 面 | 反例 |

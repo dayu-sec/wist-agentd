@@ -4328,6 +4328,9 @@ fn discovery_probes() -> Vec<Box<dyn DiscoveryProbe + Send + Sync>> {
         Box::new(EndpointDiscoveryProbe),
         Box::new(ProcessDiscoveryProbe),
         Box::new(ContainerDiscoveryProbe),
+        // 服务清单只在 Windows 上注册：unix 的 systemd 单元已经挂在 process.service_unit 上。
+        #[cfg(windows)]
+        Box::new(crate::discovery::service::ServiceDiscoveryProbe),
     ]
 }
 

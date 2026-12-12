@@ -27,6 +27,13 @@ pub mod pg_source;
 pub mod doris_source;
 pub mod policy;
 pub mod process;
+// Windows 服务清单（独立实体面：启动类型/账户/可执行路径）。
+#[cfg(windows)]
+pub mod service;
+#[cfg(windows)]
+#[path = "service_windows.rs"]
+mod service_windows;
+
 pub mod runtime;
 // 触发规则（倒计时 / 重启归零 / 策略表覆盖周期）：纯决策，不做 I/O，便于单测。
 pub(crate) mod schedule;
