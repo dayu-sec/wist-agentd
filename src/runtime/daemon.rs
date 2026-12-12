@@ -26,8 +26,8 @@ use wist_contracts::local_work::{
 };
 use wist_contracts::telemetry_record::DataFrame;
 use wist_contracts::work::{
-    CONTAINER_FILTERS, DROP_IF_CONTAINS_MODES, EXPORTER_IDS, FILE_INPUT_ABSOLUTE_PATH,
-    FILE_INPUT_GLOB, MULTILINE_MODES, SUFFIX_MODES,
+    CONTAINER_FILTERS, DROP_IF_CONTAINS_MODES, FILE_INPUT_ABSOLUTE_PATH, FILE_INPUT_GLOB,
+    MULTILINE_MODES, SUFFIX_MODES,
 };
 use wist_shared::time::{now_rfc3339, now_ts_ms};
 

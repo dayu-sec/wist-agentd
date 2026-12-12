@@ -1,0 +1,335 @@
+//! 审计策略体检（Windows）：回答「Security 通道为什么是空的」。
+//!
+//! ## 为什么需要它
+//!
+//! Security 通道的"空"有两种完全不同的含义：
+//!
+//! * **这一段时间没有事件**（通道安静）；
+//! * **审计策略没开，这类事件永远不会被产生**（`no_content` 的假象）。
+//!
+//! 后者在默认策略的 Windows Server 上很常见：通道存在、权限也够，但"登录/进程创建"
+//! 一条都不会记。不把两者分开，现场会把"没人开审计"读成"这台机器很干净"。
+//!
+//! ## 取数方式
+//!
+//! 用 `auditpol /get /category:* /r`（in-box，CSV 报告模式），解析：
+//!
+//! ```text
+//! Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value
+//! ,System,Logon,{0CCE9215-69AE-11D9-BED3-505054503030},Success and Failure,,3
+//! ```
+//!
+//! 只看两列：**Subcategory GUID**（稳定，不随语言变）与**Setting Value**（数字，稳定）。
+//! `Inclusion Setting` 那一列是本地化文本，不用它。
+//!
+//! ## 为什么不用 LSA
+//!
+//! `AuditQuerySystemPolicy` 才是"正统"接口，但 windows-sys 没提供，自声明 advapi32 绑定
+//! 要自己保证 `AUDIT_POLICY_INFORMATION` 的布局——这和事件日志那边避开 `EVT_VARIANT`
+//! 手算偏移是同一个理由：**体检是低频探针，不值得为它引入一次结构体布局风险**。
+//!
+//! ## 读不到时绝不猜
+//!
+//! `auditpol /get` 需要 `SeSecurityPrivilege`：非提权进程会返回 `1314`
+//! （`ERROR_PRIVILEGE_NOT_HELD`）。这时结论是 **未知**，不是"没开"——把"我没有权限看"
+//! 报成"你没开审计"，就是另一种谎报。
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// 一个子类的审计设置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditSetting {
+    /// 不审计：这类事件**永远不会产生**。
+    None,
+    Success,
+    Failure,
+    SuccessAndFailure,
+    /// 读不出来（无权限 / 命令不可用 / 解析不了）：**不作任何断言**。
+    Unknown,
+}
+
+impl AuditSetting {
+    /// 稳定的字符串取值（写进主机事实，不随语言变）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuditSetting::None => "none",
+            AuditSetting::Success => "success",
+            AuditSetting::Failure => "failure",
+            AuditSetting::SuccessAndFailure => "success_and_failure",
+            AuditSetting::Unknown => "unknown",
+        }
+    }
+
+    fn from_code(code: i64) -> Self {
+        match code {
+            0 => AuditSetting::None,
+            1 => AuditSetting::Success,
+            2 => AuditSetting::Failure,
+            3 => AuditSetting::SuccessAndFailure,
+            _ => AuditSetting::Unknown,
+        }
+    }
+
+    /// 这一类是不是**一条都不会产生**。
+    pub fn is_off(self) -> bool {
+        matches!(self, AuditSetting::None)
+    }
+}
+
+/// 我们关心的三个子类（决定"登录/提权/账号变更"事件会不会被记录）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditBaseline {
+    /// 登录/注销（4624 / 4625 / 4634）。
+    pub logon: AuditSetting,
+    /// 进程创建（4688）。
+    pub process_creation: AuditSetting,
+    /// 账号管理（4720 / 4726 ...）。
+    pub account_management: AuditSetting,
+}
+
+impl AuditBaseline {
+    fn unknown() -> Self {
+        Self {
+            logon: AuditSetting::Unknown,
+            process_creation: AuditSetting::Unknown,
+            account_management: AuditSetting::Unknown,
+        }
+    }
+
+    /// 这几类里**有没有一个明确是关着的**——有才敢说"Security 空是因为策略没开"。
+    pub fn any_explicitly_off(self) -> bool {
+        self.logon.is_off() || self.process_creation.is_off() || self.account_management.is_off()
+    }
+
+    /// 三个都没开（最典型：全新装的服务器）。
+    pub fn all_off(self) -> bool {
+        self.logon.is_off() && self.process_creation.is_off() && self.account_management.is_off()
+    }
+}
+
+/// 体检失败的两类原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditProbeError {
+    /// `1314`：当前进程没有 `SeSecurityPrivilege`（非提权）。
+    PrivilegeNotHeld,
+    /// 其它原因（命令不存在、输出不认识……）。
+    Unavailable(String),
+}
+
+impl AuditProbeError {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AuditProbeError::PrivilegeNotHeld => "privilege_not_held",
+            AuditProbeError::Unavailable(_) => "unavailable",
+        }
+    }
+}
+
+// 子类 GUID（微软审计策略表里的固定值；不随系统语言变）。
+const GUID_LOGON: &str = "0cce9215-69ae-11d9-bed3-505054503030";
+const GUID_PROCESS_CREATION: &str = "0cce922b-69ae-11d9-bed3-505054503030";
+const GUID_ACCOUNT_MANAGEMENT: &str = "0cce9235-69ae-11d9-bed3-505054503030";
+
+/// 解析 `auditpol /get /category:* /r` 的 CSV。
+///
+/// 只要两列：**Subcategory GUID**（第 4 列）与 **Setting Value**（最后一列）。
+/// `Subcategory` 与 `Inclusion Setting` 都是本地化文本，不参与判断。
+pub fn parse_report(report: &str) -> Result<AuditBaseline, String> {
+    let mut baseline = AuditBaseline::unknown();
+    let mut matched = 0usize;
+    for line in report.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("Machine Name") || line.starts_with('\u{feff}') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+        if fields.len() < 7 {
+            continue;
+        }
+        let guid = fields[3].trim_matches(|ch| ch == '{' || ch == '}').to_ascii_lowercase();
+        let Some(code) = fields.last().and_then(|value| value.trim().parse::<i64>().ok()) else {
+            continue;
+        };
+        let setting = AuditSetting::from_code(code);
+        match guid.as_str() {
+            GUID_LOGON => {
+                baseline.logon = setting;
+                matched += 1;
+            }
+            GUID_PROCESS_CREATION => {
+                baseline.process_creation = setting;
+                matched += 1;
+            }
+            GUID_ACCOUNT_MANAGEMENT => {
+                baseline.account_management = setting;
+                matched += 1;
+            }
+            _ => {}
+        }
+    }
+    if matched == 0 {
+        return Err("报告里没有任何已知子类 GUID（命令不可用或输出格式变了）".to_string());
+    }
+    Ok(baseline)
+}
+
+/// 跑一次体检。**失败不猜**：调用方据此把结论标成未知。
+pub fn snapshot() -> Result<AuditBaseline, AuditProbeError> {
+    let output = std::process::Command::new("auditpol")
+        .args(["/get", "/category:*", "/r"])
+        .output()
+        .map_err(|err| AuditProbeError::Unavailable(format!("无法运行 auditpol：{err}")))?;
+    if !output.status.success() {
+        // 1314 = ERROR_PRIVILEGE_NOT_HELD：非提权进程读不了审计策略。
+        if output.status.code() == Some(1314) {
+            return Err(AuditProbeError::PrivilegeNotHeld);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            stderr.trim().to_string()
+        };
+        return Err(AuditProbeError::Unavailable(format!(
+            "auditpol 退出码 {:?}：{detail}",
+            output.status.code()
+        )));
+    }
+    let text = decode_console(&output.stdout);
+    parse_report(&text).map_err(AuditProbeError::Unavailable)
+}
+
+/// 控制台输出可能是 UTF-16LE（auditpol 在部分系统上就是），也可能是 OEM/UTF-8。
+fn decode_console(bytes: &[u8]) -> String {
+    // UTF-16LE 的 ASCII 文本特征：偶数长度 + 大量 `\0` 在奇数位。
+    if bytes.len() >= 2
+        && bytes.len() % 2 == 0
+        && bytes
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .take(64)
+            .all(|byte| *byte == 0)
+    {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// 最近一次体检结果（1 小时缓存）。
+///
+/// 为什么缓存：体检要起一个进程，而 exporter 每 60s 就可能需要它来判"为什么是空的"。
+/// 审计策略不是分钟级变化的东西，一小时一次足够，且不会让 tick 变慢。
+pub fn cached() -> AuditBaseline {
+    static CACHE: Mutex<Option<(Instant, AuditBaseline)>> = Mutex::new(None);
+    const TTL: Duration = Duration::from_secs(3600);
+
+    if let Ok(guard) = CACHE.lock()
+        && let Some((at, baseline)) = guard.as_ref()
+        && at.elapsed() < TTL
+    {
+        return *baseline;
+    }
+    let baseline = snapshot().unwrap_or_else(|err| {
+        log::info!(
+            "event=AuditBaselineUnavailable reason={} detail=\"{}\"",
+            err.as_str(),
+            match &err {
+                AuditProbeError::Unavailable(detail) => detail.as_str(),
+                AuditProbeError::PrivilegeNotHeld => "当前进程没有 SeSecurityPrivilege",
+            }
+        );
+        AuditBaseline::unknown()
+    });
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((Instant::now(), baseline));
+    }
+    baseline
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REPORT: &str = "\u{feff}Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value\r\n\
+,System,Logon,{0CCE9215-69AE-11D9-BED3-505054503030},Success and Failure,,3\r\n\
+,System,Logoff,{0CCE9216-69AE-11D9-BED3-505054503030},Success and Failure,,3\r\n\
+,System,Process Creation,{0CCE922B-69AE-11D9-BED3-505054503030},No Auditing,,0\r\n\
+,System,Account Management,{0CCE9235-69AE-11D9-BED3-505054503030},Success,,1\r\n";
+
+    #[test]
+    fn a_normal_report_is_parsed_by_guid_and_numeric_value() {
+        let baseline = parse_report(REPORT).expect("parse");
+        assert_eq!(baseline.logon, AuditSetting::SuccessAndFailure);
+        assert_eq!(baseline.process_creation, AuditSetting::None);
+        assert_eq!(baseline.account_management, AuditSetting::Success);
+        assert!(baseline.any_explicitly_off());
+        assert!(!baseline.all_off());
+    }
+
+    #[test]
+    fn a_fully_off_policy_is_detected() {
+        let report = "\u{feff}Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value\r\n\
+,System,Logon,{0CCE9215-69AE-11D9-BED3-505054503030},No Auditing,,0\r\n\
+,System,Process Creation,{0CCE922B-69AE-11D9-BED3-505054503030},No Auditing,,0\r\n\
+,System,Account Management,{0CCE9235-69AE-11D9-BED3-505054503030},No Auditing,,0\r\n";
+        let baseline = parse_report(report).expect("parse");
+        assert!(baseline.all_off(), "三个子类全关才是「全关」");
+    }
+
+    #[test]
+    fn a_localized_report_still_works_because_only_guid_and_number_are_read() {
+        // 中文系统：Subcategory / Inclusion Setting 都是中文，但 GUID 与数字不变。
+        let report = "计算机名,策略目标,子类别,子类别 GUID,包含设置,排除设置,设置值\r\n\
+,System,登录,{0CCE9215-69AE-11D9-BED3-505054503030},成功,,1\r\n\
+,System,进程创建,{0CCE922B-69AE-11D9-BED3-505054503030},无审核,,0\r\n";
+        let baseline = parse_report(report).expect("parse");
+        assert_eq!(baseline.logon, AuditSetting::Success);
+        assert_eq!(baseline.process_creation, AuditSetting::None);
+        assert_eq!(baseline.account_management, AuditSetting::Unknown);
+    }
+
+    #[test]
+    fn unknown_guids_alone_are_a_parse_failure_not_a_guess() {
+        let report = "Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value\r\n\
+,System,Something,{11111111-2222-3333-4444-555555555555},No Auditing,,0\r\n";
+        assert!(parse_report(report).is_err(), "一个已知子类都没有 = 解析失败");
+    }
+
+    #[test]
+    fn out_of_range_setting_values_become_unknown_instead_of_off() {
+        let report = "Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value\r\n\
+,System,Logon,{0CCE9215-69AE-11D9-BED3-505054503030},Weird,,9\r\n";
+        let baseline = parse_report(report).expect("parse");
+        assert_eq!(baseline.logon, AuditSetting::Unknown);
+        assert!(!baseline.any_explicitly_off(), "读不懂的值不能当成「没开」");
+    }
+
+    #[test]
+    fn utf16_console_output_is_decoded() {
+        let text = "Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value\r\n";
+        let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode_console(&bytes), text);
+    }
+
+    /// 真机：非提权进程必须得到「无权限」，而不是「没开审计」。
+    #[test]
+    #[ignore = "依赖当前进程是否提权"]
+    fn live_snapshot_never_lies_about_privilege() {
+        match snapshot() {
+            Ok(baseline) => {
+                println!("baseline = {baseline:?}");
+            }
+            Err(AuditProbeError::PrivilegeNotHeld) => {
+                println!("非提权：如实体检不了（不是「没开」）");
+            }
+            Err(AuditProbeError::Unavailable(detail)) => panic!("不可用：{detail}"),
+        }
+    }
+}

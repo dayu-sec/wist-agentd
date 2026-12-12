@@ -450,5 +450,6 @@ B 类残下的 log 测试是**测试夹具**问题：它们用"第二个 process
 * **切片 C（失败分类）**：`permission` / `channel_missing` / 通道被关三类各自成码，
   经 `eventlog:<tag>:` 前缀传给 daemon，再映射到 `collection_health` 的原因码；
   通道开关用 `EvtGetChannelConfigProperty` 实测（关掉的通道只回空集，与"安静"不可区分）。
-* 待做（切片 C 剩余）：`audit_policy_off` —— 审计策略体检；Windows 侧要么自声明
-  advapi32 的 `AuditQuerySystemPolicy`，要么解析 `auditpol /get /category:* /r` 的 CSV。
+* **切片 C 收尾（审计策略）**：`auditpol /get /category:* /r` 解析（只读 GUID 与数字两列，
+  不依赖本地化文本）；Security 空批 + 子类明确为「无审核」→ `audit_policy_off`；
+  读不出来（非提权 1314）一律**不下结论**。结果缓存 1 小时。

@@ -444,6 +444,18 @@ fn assess_inner(
                     ),
                 );
             }
+            ExporterFailureKind::AuditPolicyOff => {
+                exporter_failed_ids.insert(failure.input_id.as_str());
+                hard += 1;
+                push_reason(
+                    &mut reasons,
+                    reason(
+                        collection_reason_kind::AUDIT_POLICY_OFF,
+                        failure.exporter_id.clone(),
+                        failure.detail.clone(),
+                    ),
+                );
+            }
             ExporterFailureKind::ChannelDisabled => {
                 exporter_failed_ids.insert(failure.input_id.as_str());
                 hard += 1;

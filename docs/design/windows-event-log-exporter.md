@@ -200,8 +200,33 @@ daemon 用 `eventlog::failure_tag` 归类——**不依赖本地化文本**。`f
 * `channel_enabled("System") == true`；不存在的通道 → `channel_missing`；
 * 非提权进程查 Security → `permission`（提权后走成功分支，测试两边都接受）。
 
-**仍未做**：`audit_policy_off`（审计策略体检需要 LSA `AuditQuerySystemPolicy`，windows-sys
-未提供，下一片要么自声明 advapi32 绑定、要么用 `auditpol /get /category:* /r` 解析 CSV）；
-附加通道白名单；WEC 的 `computer` 已在记录体里，但"多日志源归属"仍由网关决定。
+### 12.1 审计策略体检（`audit_policy_off`，已落地）
+
+取数是 `auditpol /get /category:* /r`（in-box，CSV 报告模式），解析**两列**：
+`Subcategory GUID`（稳定，不随语言变）与 `Setting Value`（数字：0 不审计 / 1 成功 /
+2 失败 / 3 成功+失败）。`Subcategory`、`Inclusion Setting` 是本地化文本，**不参与判断**。
+
+关心的三个子类（决定"登录/提权/账号变更"会不会被记录）：
+
+| 子类 | GUID | 事件 |
+|---|---|---|
+| Logon | `0CCE9215-…` | 4624 / 4625 / 4634 |
+| Process Creation | `0CCE922B-…` | 4688 |
+| Account Management | `0CCE9235-…` | 4720 / 4726 … |
+
+判定（只在 **Security 空批**时做）：
+
+* 三个子类里**明确有一个是 0** → 报 `audit_policy_off`（"永远不会有"，不是"这轮没有"）；
+* **读不出来 → 不下结论**：`auditpol /get` 需要 `SeSecurityPrivilege`，非提权进程返回
+  `1314`。把"我没有权限看"报成"你没开审计"是另一种谎报。
+
+结果缓存 1 小时：体检要起一个进程，而 exporter 每 60s 就可能问一次；审计策略不是分钟级变化。
+
+为什么不用 LSA：`AuditQuerySystemPolicy` 是正统接口，但 windows-sys 没提供，自声明 advapi32
+要自己保证 `AUDIT_POLICY_INFORMATION` 布局——与事件日志那边避开手算 `EVT_VARIANT` 偏移
+是同一个理由：低频探针不值得引入一次结构体布局风险。
+
+**仍未做**：附加通道白名单；WEC 的 `computer` 已在记录体里，但"多日志源归属"仍由网关决定；
+`channel_disabled` 尚缺契约取值（现用 `unsupported` + 前缀）。
 
 ## 13. 仍未做（切片 D）

@@ -1,6 +1,8 @@
 //! Telemetry runtime building blocks.
 
 pub mod buffer;
+#[cfg(windows)]
+pub mod audit_policy_windows;
 pub mod container_ref;
 /// Windows 事件日志的记录映射与游标推进（纯函数层；FFI 在 `cfg(windows)` 模块里）。
 pub mod eventlog;

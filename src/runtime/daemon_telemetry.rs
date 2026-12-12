@@ -369,6 +369,8 @@ pub(super) enum ExporterFailureKind {
     ChannelMissing,
     /// 通道存在但被管理员关闭。
     ChannelDisabled,
+    /// 审计策略没开：事件永远不会被产生（不是"没有事件"）。
+    AuditPolicyOff,
 }
 
 /// 一次导出器运行的失败（本轮没采成 / 没送达）。
@@ -468,6 +470,7 @@ pub(super) async fn process_exporters(
                     Some("permission") => ExporterFailureKind::Permission,
                     Some("channel_missing") => ExporterFailureKind::ChannelMissing,
                     Some("channel_disabled") => ExporterFailureKind::ChannelDisabled,
+                    Some("audit_policy_off") => ExporterFailureKind::AuditPolicyOff,
                     _ => ExporterFailureKind::Run,
                 };
                 report.failures.push(ExporterFailure {

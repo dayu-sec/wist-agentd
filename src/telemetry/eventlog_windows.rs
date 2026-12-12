@@ -43,6 +43,8 @@ pub(crate) enum EvtFailure {
     ChannelMissing(String),
     /// 通道存在但被管理员关闭：`EvtChannelConfigEnabled = false`。
     ChannelDisabled(String),
+    /// 通道读得到，但**审计策略没开**：这类事件永远不会被产生。
+    AuditPolicyOff(String),
     Other(io::Error),
 }
 
@@ -52,6 +54,7 @@ impl EvtFailure {
             EvtFailure::Permission(_) => "permission",
             EvtFailure::ChannelMissing(_) => "channel_missing",
             EvtFailure::ChannelDisabled(_) => "channel_disabled",
+            EvtFailure::AuditPolicyOff(_) => "audit_policy_off",
             EvtFailure::Other(_) => "run_failed",
         }
     }
@@ -60,7 +63,8 @@ impl EvtFailure {
         match self {
             EvtFailure::Permission(msg)
             | EvtFailure::ChannelMissing(msg)
-            | EvtFailure::ChannelDisabled(msg) => msg.clone(),
+            | EvtFailure::ChannelDisabled(msg)
+            | EvtFailure::AuditPolicyOff(msg) => msg.clone(),
             EvtFailure::Other(err) => err.to_string(),
         }
     }
@@ -215,6 +219,22 @@ pub(crate) fn collect(
 
     events.sort_by_key(|event| event.record_id);
     events.dedup_by_key(|event| event.record_id);
+
+    // Security 空批：先分清"这轮没有"和"永远不会有"。
+    // 只在这几类审计**明确关着**时才下结论；读不出来（无权限）一律不下结论。
+    if events.is_empty()
+        && channel.eq_ignore_ascii_case("Security")
+    {
+        let baseline = crate::telemetry::audit_policy_windows::cached();
+        if baseline.any_explicitly_off() {
+            return Err(EvtFailure::AuditPolicyOff(format!(
+                "Security: 审计策略未开启（logon={} process_creation={} account_management={}）",
+                baseline.logon.as_str(),
+                baseline.process_creation.as_str(),
+                baseline.account_management.as_str()
+            )));
+        }
+    }
     let ids: Vec<u64> = events.iter().map(|event| event.record_id).collect();
     let step = eventlog::advance_cursor(after, &ids);
     Ok(Batch {
