@@ -53,6 +53,8 @@ wist-agentd（edge daemon）实现时最重要的设计文档。
 ## 平台支持评估
 
 - [windows-support-assessment.md](./windows-support-assessment.md) — **Windows 支持评估（评估稿）**：当前支持边界与证据、为什么"能编译"≠"能用"、采集技术难点（进程身份 / 文件身份 / 端点归属 / 事件日志 / 流量 / 本机指标）、必须先定的五条跨平台事实语义、分阶段计划与验收反例
+- [windows-server-v1-scope.md](./windows-server-v1-scope.md) — **Windows Server v1 采集范围与能力清单（范围稿）**：v1 只交付服务器；采什么（资产 / 卷与容量 / 网络库存 / 主机指标 / 事件日志 / 审计基线 / 进程与服务 / 端点 / 软件补丁）、要哪些能力（OS 权限、客户侧前提、产品能力位三组）、Windows 侧七条事实语义（含 SID 与 svchost）、事件日志 exporter 要点、新增原因码、P0–P4 与验收反例；含对评估稿的实测更正
+- [windows-account-identity.md](./windows-account-identity.md) — **账号字段决策记录（SID）**：为什么用 SID 而不是名字/uid、v1 不做什么（AID / 映射 / 别名 / ACL）、什么条件下再引入 AID
 
 ## 模块对照（src 目录化后）
 
