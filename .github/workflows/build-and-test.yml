@@ -70,6 +70,103 @@ jobs:
           export WIST_REQUIRE_FLOW_BPF=1
           cargo test --release --all
 
+  # Windows 冒烟：**打包后的三件套在"干净目录"里能不能起来**。
+  #
+  # 为什么单独一条（不并进 test）：test 跑的是 cargo 产物、cwd 就在仓库里；
+  # 这里模拟客户解包——只搬三个 .exe + compat.json 到一个空目录，从那里跑。
+  # 编译通过 ≠ 制品能跑：静态 CRT 没生效、少了 wist-exec、配置初始化退化，
+  # 这三种在 cargo test 里一条都抓不到。
+  windows-smoke:
+    name: Windows smoke (packaged binaries start)
+    runs-on: windows-2022
+    # 构建 + 三轮命令，正常 5 分钟内；兜底防挂。
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release (windows-msvc)
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Run the packaged binaries in an empty directory
+        run: |
+          set -euo pipefail
+          REPO="$(cygpath -u "${GITHUB_WORKSPACE}")"
+          BIN_DIR="target/x86_64-pc-windows-msvc/release"
+          STAGE="$(mktemp -d)"
+          echo "stage: ${STAGE}"
+
+          # 模拟客户解包：只有三件 exe + compat.json，没有源码、没有 target 目录。
+          for bin in wist-agentd wist-exec wist-upgrader; do
+            cp "${BIN_DIR}/${bin}.exe" "${STAGE}/"
+          done
+          cp "${REPO}/compat.json" "${STAGE}/compat.json"
+          cd "${STAGE}"
+
+          VERSION="$(sed -n 's/^version = "\(.*\)".*/\1/p' "${REPO}/Cargo.toml" | head -1)"
+          echo "expected version: ${VERSION}"
+
+          # 1) 能起来、版本号对（起不来的典型症状是 0xc000007b / 直接 127）
+          out="$(./wist-agentd.exe --version)"
+          echo "version output: ${out}"
+          if [ "${out}" != "wist-agentd ${VERSION}" ]; then
+            echo "::error::版本输出不对：${out}（期望 wist-agentd ${VERSION}）"; exit 1
+          fi
+
+          # 2) 默认配置能生成
+          ./wist-agentd.exe init-config --stdout > default.toml
+          grep -q '^schema_version' default.toml || { echo "::error::默认配置缺 schema_version"; exit 1; }
+
+          # 3) 配置目录能初始化（真正上手的第一步）
+          ./wist-agentd.exe init-config --config-dir "${STAGE}/conf" > /dev/null
+          test -f "${STAGE}/conf/agentd.toml" || { echo "::error::没写出 agentd.toml"; exit 1; }
+
+          # 4) diagnose --offline --json：未注册时**退出码必须是 1**（有 FAIL），
+          #    0 说明什么都没查、134/其它说明崩了；同时用它自己核对三件套齐不齐。
+          set +e
+          ./wist-agentd.exe diagnose --offline --json --config-dir "${STAGE}/conf" > diag.json 2> diag.err
+          rc=$?
+          set -e
+          echo "diagnose exit: ${rc}"
+          if [ "${rc}" != "1" ]; then
+            echo "::error::diagnose 退出码异常（期望 1，实际 ${rc}）"; cat diag.err; exit 1
+          fi
+          grep -q '"command":"diagnose"' diag.json || { echo "::error::diagnose 输出不是预期 JSON"; head -c 300 diag.json; exit 1; }
+          grep -q '"id":"version.tools","status":"ok"' diag.json || { echo "::error::diagnose 没认出 wist-exec（三件套不齐？）"; exit 1; }
+
+          # 5) 平台不支持的子命令必须**明确拒绝**，不能崩、也不能假装成功
+          set +e
+          ./wist-agentd.exe service print > svc.out 2> svc.err
+          svc_rc=$?
+          set -e
+          echo "service print exit: ${svc_rc}"
+          head -3 svc.err || true
+          if [ "${svc_rc}" != "1" ]; then
+            echo "::error::service print 退出码异常（期望 1）"; exit 1
+          fi
+          grep -q 'supported on Linux' svc.err || { echo "::error::拒绝时没说清平台边界"; exit 1; }
+
+          # 6) 静态 CRT 自证：导入表里不得出现 VC 运行库
+          WIN_EXE="$(cygpath -w ./wist-agentd.exe)"
+          for lib in vcruntime140.dll ucrtbase.dll api-ms-win-crt-runtime-l1-1-0.dll; do
+            if powershell -NoProfile -Command "\$t=[Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes('${WIN_EXE}')); if (\$t.Contains('${lib}')) { exit 1 } else { exit 0 }"; then
+              echo "no ${lib} OK"
+            else
+              echo "::error::制品依赖 ${lib}：静态 CRT 没生效"; exit 1
+            fi
+          done
+          echo "SMOKE OK"
+
   # 主机流记录（eBPF/tc）的**真内核**验收：需要 root + tc + 一张有默认路由的网卡。
   # 单测证明不了的那一层：BPF 对象在真内核上能过 verifier、tc 挂得上、真流量能被聚合，
   # 停采/撤授权能把在途窗口按 `partial` 发出去。
