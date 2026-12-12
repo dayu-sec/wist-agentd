@@ -4,6 +4,8 @@ pub mod buffer;
 pub mod container_ref;
 /// Windows 事件日志的记录映射与游标推进（纯函数层；FFI 在 `cfg(windows)` 模块里）。
 pub mod eventlog;
+#[cfg(windows)]
+pub mod eventlog_windows;
 pub mod exporters;
 pub mod flows;
 pub mod logs;
