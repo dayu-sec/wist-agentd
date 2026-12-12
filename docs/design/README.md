@@ -56,6 +56,7 @@ wist-agentd（edge daemon）实现时最重要的设计文档。
 - [windows-server-v1-scope.md](./windows-server-v1-scope.md) — **Windows Server v1 采集范围与能力清单（范围稿）**：v1 只交付服务器；采什么（资产 / 卷与容量 / 网络库存 / 主机指标 / 事件日志 / 审计基线 / 进程与服务 / 端点 / 软件补丁）、要哪些能力（OS 权限、客户侧前提、产品能力位三组）、Windows 侧七条事实语义（含 SID 与 svchost）、事件日志 exporter 要点、新增原因码、P0–P4 与验收反例；含对评估稿的实测更正
 - [windows-account-identity.md](./windows-account-identity.md) — **账号字段决策记录（SID）**：为什么用 SID 而不是名字/uid、v1 不做什么（AID / 映射 / 别名 / ACL）、什么条件下再引入 AID
 - [windows-event-log-exporter.md](./windows-event-log-exporter.md) — **Windows 事件日志 exporter 设计**：为什么用进程内 EvtApi 而不是 `wevtutil`、记录字段与 `EvtRenderEventValues` 的对应、游标 =（通道, EventRecordID）与清空/滚动的缺口判定、Security 的三种"空"、审计基线体检、分片 A–D 与测试计划
+- [windows-gateway-migration.md](./windows-gateway-migration.md) — **网关侧 Migration 清单**：网关仍停在 contracts 0.9.9（agentd 0.17.10），`service`/`windows` 两处闭集要一起动；含逐文件行号、合并顺序与验证清单
 
 ## 模块对照（src 目录化后）
 
