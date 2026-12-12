@@ -145,7 +145,8 @@ fn is_searchable_root(root: &str) -> bool {
 }
 
 /// 一次解析的搜索预算（条目数 + 墙钟）。
-pub struct Budget {    entries: usize,
+pub struct Budget {
+    entries: usize,
     deadline: Instant,
 }
 

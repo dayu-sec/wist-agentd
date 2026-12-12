@@ -163,10 +163,7 @@ pub fn parse_report(report: &str) -> Result<AuditBaseline, String> {
         let fields: Vec<&str> = line.split(',').map(str::trim).collect();
         // 不用固定列号：子类名里带逗号时会整体错位（本地位/带引号的 CSV 都见过）。
         // 改为按"GUID 形状"找子类，按"最后一个能解析成整数的字段"取设置值。
-        let Some(guid) = fields
-            .iter()
-            .find_map(|field| guid_token(field))
-        else {
+        let Some(guid) = fields.iter().find_map(|field| guid_token(field)) else {
             continue;
         };
         let Some(code) = fields
@@ -328,7 +325,10 @@ mod tests {
     fn unknown_guids_alone_are_a_parse_failure_not_a_guess() {
         let report = "Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value\r\n\
 ,System,Something,{11111111-2222-3333-4444-555555555555},No Auditing,,0\r\n";
-        assert!(parse_report(report).is_err(), "一个已知子类都没有 = 解析失败");
+        assert!(
+            parse_report(report).is_err(),
+            "一个已知子类都没有 = 解析失败"
+        );
     }
 
     #[test]

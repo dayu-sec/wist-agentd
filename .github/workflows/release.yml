@@ -67,6 +67,14 @@ jobs:
             target: aarch64-unknown-linux-musl
           - os: macos-15
             target: aarch64-apple-darwin
+          # Windows Server v1：msvc + 静态 CRT（见 .cargo/config.toml），
+          # 与 Linux 的 musl 同一承诺——解包即跑，不依赖客户机装 vcredist。
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+    # 三个平台的步骤都按 bash 写（Windows runner 自带 Git Bash）。
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -208,6 +216,7 @@ jobs:
           echo '熵源回退 OK：没有 getrandom(2) 也能完成 TLS 初始化'
 
       - name: Package artifacts
+        if: runner.os != 'Windows'
         env:
           # 只有 musl 目标要求静态；macOS 制品按系统 dylib 动态链接是正常的。
           TARGET_IS_MUSL: ${{ contains(matrix.target, 'musl') }}
@@ -261,10 +270,73 @@ jobs:
           printf '%s\n' "${LISTED}"   # 把包内清单打进 CI 日志（复用上面已取回的那份，不再跑一遍 tar）
           ls -lh "${ARTIFACT}.tar.gz"
 
+      - name: Package artifacts (windows)
+        if: runner.os == 'Windows'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          ARTIFACT="wist-agentd-${GITHUB_REF_NAME}-${TARGET}"
+          BIN_DIR="target/${TARGET}/release"
+          mkdir -p "${ARTIFACT}"
+          # 三件必须一起发（与 unix 同一口径）：缺 wist-upgrader 的制品会被
+          # 网关的安装脚本当场拒收（agent package is missing wist-upgrader）。
+          for bin in wist-agentd wist-exec wist-upgrader; do
+            if [ ! -f "${BIN_DIR}/${bin}.exe" ]; then
+              echo "::error::拒绝打包：${BIN_DIR}/${bin}.exe 缺失或未构建"; exit 1
+            fi
+            cp "${BIN_DIR}/${bin}.exe" "${ARTIFACT}/"
+          done
+          cp compat.json "${ARTIFACT}/compat.json"
+          # 制品自证：能起来、能报版本号
+          "${BIN_DIR}/wist-agentd.exe" --version
+          # 静态 CRT 断言（相当于 Linux 侧的 musl 静态断言）：
+          # 客户机不一定装 vcredist；缺了表现为"服务启动失败 0xc000007b"，现场极难判断。
+          # 断言方式是"能拿到就精确问、拿不到就退化成字符串扫描"：
+          # runner 镜像里 VS 的安装路径（2022 Enterprise / Build Tools / 2019）并不统一。
+          DUMPBIN=""
+          for root in "/c/Program Files/Microsoft Visual Studio" "/c/Program Files (x86)/Microsoft Visual Studio"; do
+            candidate="$(ls "${root}"/*/*/VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe 2>/dev/null | head -1 || true)"
+            if [ -n "${candidate}" ]; then DUMPBIN="${candidate}"; break; fi
+          done
+          if [ -n "${DUMPBIN}" ]; then
+            deps="$("${DUMPBIN}" -nologo -dependents "${BIN_DIR}/wist-agentd.exe")"
+            echo "${deps}"
+            for lib in vcruntime140.dll ucrtbase.dll; do
+              if echo "${deps}" | grep -qi "${lib}"; then
+                echo "::error::制品依赖 ${lib}：静态 CRT 没生效（见 .cargo/config.toml）"; exit 1
+              fi
+            done
+          else
+            # 退化路径：导入表里的 DLL 名以 ASCII 存在二进制中，直接扫。
+            # 路径要先转成 Windows 形式：PowerShell 不认 Git Bash 的 /d/... 写法。
+            echo "dumpbin 不可用，退化为二进制字符串扫描"
+            WIN_EXE="$(cygpath -w "${BIN_DIR}/wist-agentd.exe")"
+            for lib in "vcruntime140.dll" "ucrtbase.dll"; do
+              if powershell -NoProfile -Command \
+                "$t=[Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes('${WIN_EXE}')); if ($t.Contains('${lib}')) { exit 1 } else { exit 0 }"; then
+                :
+              else
+                echo "::error::制品字符串里出现 ${lib}：静态 CRT 可能没生效"; exit 1
+              fi
+            done
+          fi
+          powershell -NoProfile -Command "Compress-Archive -Path '${ARTIFACT}' -DestinationPath '${ARTIFACT}.zip' -Force"
+          ls -lh "${ARTIFACT}.zip"
+
       - uses: actions/upload-artifact@v7
+        if: runner.os != 'Windows'
         with:
           name: wist-agentd-${{ github.ref_name }}-${{ matrix.target }}
           path: wist-agentd-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          name: wist-agentd-${{ github.ref_name }}-${{ matrix.target }}
+          path: wist-agentd-${{ github.ref_name }}-${{ matrix.target }}.zip
           if-no-files-found: error
           retention-days: 7
 
@@ -292,7 +364,9 @@ jobs:
           # alpha/beta 通道标为 prerelease（不占 “latest”）；stable 才是正式版。
           prerelease: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') }}
           generate_release_notes: true
-          files: artifacts/*.tar.gz
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
 
   # 可选：把本仓制品推到腾讯云 COS（对象存储），供中心 / CDN / 客户端按稳定 URL 拉取。
   # 未配置 Variables（COS_BUCKET 为空）时整段自动跳过，不会让发布失败；

@@ -291,7 +291,12 @@ fn crlf_lines_are_normalized_to_lf() {
     let mut processor = FileInputProcessor::new(config(&root, &source_path), TestSink::default());
     let outcome = processor.process_once().expect("process");
     assert_eq!(outcome.records_processed, 2);
-    let bodies: Vec<String> = processor.sink.records.iter().map(|r| r.body.clone()).collect();
+    let bodies: Vec<String> = processor
+        .sink
+        .records
+        .iter()
+        .map(|r| r.body.clone())
+        .collect();
     assert_eq!(bodies, vec!["first\n".to_string(), "second\n".to_string()]);
 }
 
@@ -310,7 +315,12 @@ fn utf16le_logs_are_decoded_not_skipped_as_binary() {
     let mut processor = FileInputProcessor::new(config(&root, &source_path), TestSink::default());
     let outcome = processor.process_once().expect("process");
     assert_eq!(outcome.records_processed, 2, "UTF-16 文本不是二进制");
-    let bodies: Vec<String> = processor.sink.records.iter().map(|r| r.body.clone()).collect();
+    let bodies: Vec<String> = processor
+        .sink
+        .records
+        .iter()
+        .map(|r| r.body.clone())
+        .collect();
     assert_eq!(bodies, vec!["第一条\n".to_string(), "第二条\n".to_string()]);
 }
 
@@ -328,7 +338,12 @@ fn gbk_logs_are_decoded_to_readable_chinese() {
     let mut processor = FileInputProcessor::new(config(&root, &source_path), TestSink::default());
     let outcome = processor.process_once().expect("process");
     assert_eq!(outcome.records_processed, 1);
-    let bodies: Vec<String> = processor.sink.records.iter().map(|r| r.body.clone()).collect();
+    let bodies: Vec<String> = processor
+        .sink
+        .records
+        .iter()
+        .map(|r| r.body.clone())
+        .collect();
     assert_eq!(bodies, vec!["中文日志\n".to_string()]);
 }
 

@@ -13,9 +13,9 @@ use std::io;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA};
 use windows_sys::Win32::System::Services::{
-    ENUM_SERVICE_STATUS_PROCESSW, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
-    QueryServiceConfigW, SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_QUERY_CONFIG,
-    SERVICE_STATE_ALL, SERVICE_WIN32, EnumServicesStatusExW,
+    ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW,
+    QUERY_SERVICE_CONFIGW, QueryServiceConfigW, SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE,
+    SERVICE_QUERY_CONFIG, SERVICE_STATE_ALL, SERVICE_WIN32,
 };
 
 /// 一个服务在发现面里的样子。
@@ -34,7 +34,11 @@ pub(crate) struct ServiceRow {
 
 pub(crate) fn list_services() -> io::Result<Vec<ServiceRow>> {
     unsafe {
-        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ENUMERATE_SERVICE);
+        let scm = OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            SC_MANAGER_ENUMERATE_SERVICE,
+        );
         if scm.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -44,7 +48,9 @@ pub(crate) fn list_services() -> io::Result<Vec<ServiceRow>> {
     }
 }
 
-unsafe fn enumerate(scm: windows_sys::Win32::System::Services::SC_HANDLE) -> io::Result<Vec<ServiceRow>> {
+unsafe fn enumerate(
+    scm: windows_sys::Win32::System::Services::SC_HANDLE,
+) -> io::Result<Vec<ServiceRow>> {
     let mut needed: u32 = 0;
     let mut returned: u32 = 0;
     // 8 字节对齐：ENUM_SERVICE_STATUS_PROCESSW 里有指针；`Vec<u8>` 是 1 字节对齐，
@@ -257,8 +263,14 @@ mod tests {
             assert!(!service.name.trim().is_empty(), "服务名不能为空");
             assert!(
                 [
-                    "running", "stopped", "paused", "unknown", "start_pending", "stop_pending",
-                    "continue_pending", "pause_pending"
+                    "running",
+                    "stopped",
+                    "paused",
+                    "unknown",
+                    "start_pending",
+                    "stop_pending",
+                    "continue_pending",
+                    "pause_pending"
                 ]
                 .contains(&service.state),
                 "{}: 状态 `{}` 不是稳定 token",
@@ -276,7 +288,11 @@ mod tests {
         for service in services.iter().take(3) {
             println!(
                 "service={} display={:?} state={} start={:?} path={:?}",
-                service.name, service.display_name, service.state, service.start_type, service.executable_path
+                service.name,
+                service.display_name,
+                service.state,
+                service.start_type,
+                service.executable_path
             );
         }
     }

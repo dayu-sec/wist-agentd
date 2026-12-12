@@ -320,7 +320,9 @@ mod tests {
             user_sid: Some("S-1-5-18".into()),
             process_id: Some(0x1234),
             thread_id: Some(0x5678),
-            data_raw: Some("<EventData><Data Name=\"TargetUserSid\">S-1-5-21-1</Data></EventData>".into()),
+            data_raw: Some(
+                "<EventData><Data Name=\"TargetUserSid\">S-1-5-21-1</Data></EventData>".into(),
+            ),
             data_fields: BTreeMap::from([("TargetUserSid".to_string(), "S-1-5-21-1".to_string())]),
             data_parse_error: None,
         }
@@ -358,7 +360,10 @@ mod tests {
                    <Data>ignored</Data></EventData>";
         let (fields, error) = parse_user_data(xml);
         assert_eq!(error, None);
-        assert_eq!(fields.get("SubjectUserSid").map(String::as_str), Some("S-1-5-18"));
+        assert_eq!(
+            fields.get("SubjectUserSid").map(String::as_str),
+            Some("S-1-5-18")
+        );
         assert_eq!(
             fields.get("CommandLine").map(String::as_str),
             Some("powershell -c x")
@@ -441,13 +446,18 @@ mod tests {
             ..RawEvent::default()
         };
         event.data_raw = Some(big.clone());
-        event.data_fields.insert("CommandLine".into(), "whoami".into());
+        event
+            .data_fields
+            .insert("CommandLine".into(), "whoami".into());
 
         let body: serde_json::Value = serde_json::from_str(&record_json(&event)).expect("json");
         let raw = body["data_raw"].as_str().expect("data_raw");
         assert!(raw.len() <= MAX_DATA_RAW_BYTES, "截断后不能超上限");
         assert_eq!(body["data_truncated"], true, "截断要如实标注");
-        assert_eq!(body["data"]["CommandLine"], "whoami", "参数键值不受截断影响");
+        assert_eq!(
+            body["data"]["CommandLine"], "whoami",
+            "参数键值不受截断影响"
+        );
     }
 
     #[test]
@@ -501,7 +511,11 @@ mod tests {
         assert_eq!(cursor_to_record_id(Some("42")), Some(42));
         assert_eq!(cursor_to_record_id(Some(" 42 ")), Some(42));
         for bad in ["", "  ", "-1", "1e9", "0x10", "abc", "18446744073709551616"] {
-            assert_eq!(cursor_to_record_id(Some(bad)), None, "`{bad}` 不该被当成游标");
+            assert_eq!(
+                cursor_to_record_id(Some(bad)),
+                None,
+                "`{bad}` 不该被当成游标"
+            );
         }
         assert_eq!(cursor_to_record_id(None), None);
     }
@@ -528,7 +542,10 @@ mod tests {
             failure_tag("eventlog:channel_missing:Acme/Operational: 通道不存在"),
             Some("channel_missing")
         );
-        assert_eq!(failure_tag("eventlog:channel_disabled:System"), Some("channel_disabled"));
+        assert_eq!(
+            failure_tag("eventlog:channel_disabled:System"),
+            Some("channel_disabled")
+        );
         // 不是事件日志的错误：不能误归类。
         assert_eq!(failure_tag("journalctl exited with 1"), None);
         assert_eq!(failure_tag("eventlog:"), None);

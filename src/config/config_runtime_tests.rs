@@ -356,7 +356,11 @@ fn apply_path_defaults_routes_collected_output_to_data_dir() {
 
     let mut system: crate::config::agent_config::AgentConfig =
         toml::from_str(text).expect("parse config");
-    apply_path_defaults(&mut system, &std::path::Path::new(SYSTEM_CONFIG_DIR).join("agentd.toml"), &raw);
+    apply_path_defaults(
+        &mut system,
+        &std::path::Path::new(SYSTEM_CONFIG_DIR).join("agentd.toml"),
+        &raw,
+    );
     assert_eq!(system.paths.log_dir, SYSTEM_LOG_DIR);
     // 采集输出是数据，不属于日志。
     assert_eq!(
@@ -386,7 +390,11 @@ root_dir = "/srv/wist"
     let mut config: crate::config::agent_config::AgentConfig =
         toml::from_str(text).expect("parse config");
 
-    apply_path_defaults(&mut config, &std::path::Path::new(SYSTEM_CONFIG_DIR).join("agentd.toml"), &raw);
+    apply_path_defaults(
+        &mut config,
+        &std::path::Path::new(SYSTEM_CONFIG_DIR).join("agentd.toml"),
+        &raw,
+    );
 
     // 显式声明的 root_dir 保留；未声明的 run/state 相对 root、log 仍按系统级绝对路径。
     assert_eq!(config.paths.root_dir, "/srv/wist");
@@ -398,8 +406,12 @@ root_dir = "/srv/wist"
 #[test]
 fn is_system_config_dir_only_matches_the_system_tree() {
     assert!(is_system_config_dir(Path::new(SYSTEM_CONFIG_DIR)));
-    assert!(is_system_config_dir(&Path::new(SYSTEM_CONFIG_DIR).join("sub")));
-    assert!(!is_system_config_dir(Path::new(&format!("{SYSTEM_CONFIG_DIR}-dev"))));
+    assert!(is_system_config_dir(
+        &Path::new(SYSTEM_CONFIG_DIR).join("sub")
+    ));
+    assert!(!is_system_config_dir(Path::new(&format!(
+        "{SYSTEM_CONFIG_DIR}-dev"
+    ))));
     assert!(!is_system_config_dir(Path::new("/tmp/etc/wist-agentd")));
     assert!(!is_system_config_dir(Path::new(
         "/home/dev/wist-agentd-conf"
@@ -418,7 +430,11 @@ state_dir = "custom-state"
     let mut config: crate::config::agent_config::AgentConfig =
         toml::from_str(text).expect("parse config");
 
-    apply_path_defaults(&mut config, &std::path::Path::new(SYSTEM_CONFIG_DIR).join("agentd.toml"), &raw);
+    apply_path_defaults(
+        &mut config,
+        &std::path::Path::new(SYSTEM_CONFIG_DIR).join("agentd.toml"),
+        &raw,
+    );
 
     assert_eq!(config.paths.root_dir, SYSTEM_DATA_ROOT);
     assert_eq!(config.paths.run_dir, "run");

@@ -111,7 +111,7 @@ impl OpenLogFile {
             // 让 permission / sharing_violation 分不出来。
             let std_file = std::fs::File::open(path)?;
             let (device_id, inode) = identity_from_file(&std_file);
-return Ok(Self {
+            return Ok(Self {
                 file: File::from_std(std_file),
                 device_id,
                 inode,

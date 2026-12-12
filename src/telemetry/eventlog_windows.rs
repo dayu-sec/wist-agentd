@@ -86,7 +86,9 @@ impl EvtFailure {
 
 fn classify(err: io::Error, channel: &str) -> EvtFailure {
     match err.raw_os_error() {
-        Some(5) => EvtFailure::Permission(format!("{channel}: 拒绝访问（需要 SeSecurityPrivilege）")),
+        Some(5) => {
+            EvtFailure::Permission(format!("{channel}: 拒绝访问（需要 SeSecurityPrivilege）"))
+        }
         Some(15007) => EvtFailure::ChannelMissing(format!("{channel}: 通道不存在")),
         _ => EvtFailure::Other(err),
     }
@@ -222,9 +224,7 @@ pub(crate) fn collect(
 
     // Security 空批：先分清"这轮没有"和"永远不会有"。
     // 只在这几类审计**明确关着**时才下结论；读不出来（无权限）一律不下结论。
-    if events.is_empty()
-        && channel.eq_ignore_ascii_case("Security")
-    {
+    if events.is_empty() && channel.eq_ignore_ascii_case("Security") {
         let baseline = crate::telemetry::audit_policy_windows::cached();
         if baseline.any_explicitly_off() {
             return Err(EvtFailure::AuditPolicyOff(format!(
@@ -394,8 +394,7 @@ mod tests {
         assert_eq!(event.computer.as_deref(), Some("SRV01.corp.example"));
         assert_eq!(event.user_sid.as_deref(), Some("S-1-5-18"));
         assert_eq!(
-            event.provider,
-            "Microsoft-Windows-Security-Auditing",
+            event.provider, "Microsoft-Windows-Security-Auditing",
             "Provider 名是归并键，不能被本地化"
         );
         assert_eq!(
@@ -433,7 +432,10 @@ mod tests {
     fn missing_optional_fields_degrade_to_none_instead_of_defaults() {
         let xml = r#"<Event><System><EventID>6005</EventID><EventRecordID>7</EventRecordID></System></Event>"#;
         let event = parse_event_xml(xml, "System").expect("parse");
-        assert_eq!(event.channel, "System", "没有 Channel 元素时用查询的通道兜底");
+        assert_eq!(
+            event.channel, "System",
+            "没有 Channel 元素时用查询的通道兜底"
+        );
         assert_eq!(event.level, 0);
         assert_eq!(event.computer, None);
         assert_eq!(event.user_sid, None);
@@ -499,9 +501,13 @@ mod tests {
     #[test]
     fn render_is_one_json_per_line_without_a_trailing_newline() {
         let mut batch = Batch::default();
-        batch.events.push(parse_event_xml(SECURITY_LOGON, "Security").expect("parse"));
+        batch
+            .events
+            .push(parse_event_xml(SECURITY_LOGON, "Security").expect("parse"));
         let xml = r#"<Event><System><EventID>6005</EventID><EventRecordID>2</EventRecordID><Channel>System</Channel></System></Event>"#;
-        batch.events.push(parse_event_xml(xml, "System").expect("parse"));
+        batch
+            .events
+            .push(parse_event_xml(xml, "System").expect("parse"));
         let rendered = batch.render();
         assert_eq!(rendered.lines().count(), 2);
         assert!(!rendered.ends_with('\n'), "不要尾随换行：宿主按行切");
@@ -527,7 +533,10 @@ mod tests {
         // 同名参数在个别 Provider 上会出现；BTreeMap 后写覆盖，行为要固定下来。
         let xml = r#"<Event><System><EventRecordID>4</EventRecordID><Channel>System</Channel></System><EventData><Data Name="X">first</Data><Data Name="X">second</Data></EventData></Event>"#;
         let event = parse_event_xml(xml, "System").expect("parse");
-        assert_eq!(event.data_fields.get("X").map(String::as_str), Some("second"));
+        assert_eq!(
+            event.data_fields.get("X").map(String::as_str),
+            Some("second")
+        );
     }
 
     /// WEC 转发场景：`Computer` 是**事件来源主机**，不是本机。
@@ -540,7 +549,10 @@ mod tests {
         let event = parse_event_xml(xml, "Security").expect("parse");
         assert_eq!(event.computer.as_deref(), Some("WEB01.corp.example"));
         let body = eventlog::record_json(&event);
-        assert!(body.contains("WEB01.corp.example"), "记录体必须带上来源主机");
+        assert!(
+            body.contains("WEB01.corp.example"),
+            "记录体必须带上来源主机"
+        );
         // 本机名不应该被注入：本机是谁由 host 事实单独上报。
         let local = std::env::var("COMPUTERNAME").unwrap_or_default();
         if !local.is_empty() && !local.eq_ignore_ascii_case("WEB01") {
@@ -555,7 +567,10 @@ mod tests {
     #[test]
     #[ignore = "需要真实事件日志服务"]
     fn live_channel_enabled_reports_the_real_state() {
-        assert!(channel_enabled("System").expect("System exists"), "System 默认是开的");
+        assert!(
+            channel_enabled("System").expect("System exists"),
+            "System 默认是开的"
+        );
         assert!(channel_enabled("Application").expect("Application exists"));
         // 不存在的通道 → 分类成 channel_missing，而不是"关着"或"读不到"。
         match channel_enabled("wist-no-such-channel") {
@@ -608,7 +623,10 @@ mod tests {
             "System 通道应该有事件（空通道在这台机上不成立）"
         );
         let ids: Vec<u64> = batch.events.iter().map(|event| event.record_id).collect();
-        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "必须按记录号升序");
+        assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "必须按记录号升序"
+        );
         assert_eq!(batch.next, ids.last().copied());
         println!(
             "live System: {} events in {:?}, first={:?} level={}",

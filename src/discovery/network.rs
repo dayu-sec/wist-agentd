@@ -513,15 +513,15 @@ mod windows_net {
 
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
-        GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+        GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
         IP_ADAPTER_GATEWAY_ADDRESS_LH,
     };
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
     };
 
-    use super::{ipv6_scope, ObservedIpAddress, ObservedNetworkInterface};
+    use super::{ObservedIpAddress, ObservedNetworkInterface, ipv6_scope};
 
     /// `IF_TYPE_SOFTWARE_LOOPBACK`：回环适配器与其它平台一样不进清单。
     const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
@@ -563,9 +563,7 @@ mod windows_net {
                     ));
                 }
                 // 适配器在两次调用之间被增删时也会 overflow：size 已被 API 填成新需求。
-                size = size
-                    .max((buffer.len() * 8) as u32)
-                    .saturating_add(4096);
+                size = size.max((buffer.len() * 8) as u32).saturating_add(4096);
                 continue;
             }
             if rc != ERROR_SUCCESS {
@@ -669,9 +667,7 @@ mod windows_net {
     }
 
     /// 第一个 IPv4 网关（有网关 = 该适配器承担默认路由，与 Linux `/proc/net/route` 的口径对齐）。
-    unsafe fn gateway_ipv4(
-        first: *mut IP_ADAPTER_GATEWAY_ADDRESS_LH,
-    ) -> Option<String> {
+    unsafe fn gateway_ipv4(first: *mut IP_ADAPTER_GATEWAY_ADDRESS_LH) -> Option<String> {
         let mut cursor = first;
         while !cursor.is_null() {
             let item = &*cursor;
@@ -718,10 +714,13 @@ mod windows_net {
                 (end > start).then(|| &trimmed[start + 1..end])
             })?;
         let shape_ok = candidate.len() == 36
-            && candidate.chars().enumerate().all(|(index, ch)| match index {
-                8 | 13 | 18 | 23 => ch == '-',
-                _ => ch.is_ascii_hexdigit(),
-            });
+            && candidate
+                .chars()
+                .enumerate()
+                .all(|(index, ch)| match index {
+                    8 | 13 | 18 | 23 => ch == '-',
+                    _ => ch.is_ascii_hexdigit(),
+                });
         shape_ok.then(|| candidate.to_ascii_lowercase())
     }
 
@@ -778,7 +777,10 @@ mod windows_net {
         fn adapter_guid_rejects_non_guids() {
             assert_eq!(parse_adapter_guid(""), None);
             assert_eq!(parse_adapter_guid("Ethernet"), None);
-            assert_eq!(parse_adapter_guid("{not-a-guid-with-36-characters-xx}"), None);
+            assert_eq!(
+                parse_adapter_guid("{not-a-guid-with-36-characters-xx}"),
+                None
+            );
             // 少一位：形状对但长度不对，必须拒绝（否则会拿半个 GUID 当键）。
             assert_eq!(
                 parse_adapter_guid("{4ED09975-8711-4BE3-8690-D1E33F26C4E}"),

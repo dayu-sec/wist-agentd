@@ -785,7 +785,11 @@ async fn resolve_glob(
 fn native_path(text: &str) -> PathBuf {
     let mut out = String::with_capacity(text.len() + 1);
     for ch in text.chars() {
-        out.push(if ch == '/' { std::path::MAIN_SEPARATOR } else { ch });
+        out.push(if ch == '/' {
+            std::path::MAIN_SEPARATOR
+        } else {
+            ch
+        });
     }
     PathBuf::from(out)
 }
@@ -794,7 +798,10 @@ fn split_pattern(pattern: &str) -> (PathBuf, Vec<String>) {
     // pattern 的分隔符语义一律按 `/`；但配置里 Windows 路径常写 `D:\\logs\\*.log`，
     // 所以先归一化，否则整条 pattern 会变成一个"含通配符的组件"，前缀变成根目录 → 扫不到任何东西。
     let normalized = pattern.replace('\\', "/");
-    let components: Vec<&str> = normalized.split('/').filter(|part| !part.is_empty()).collect();
+    let components: Vec<&str> = normalized
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
     let first_glob = components
         .iter()
         .position(|component| has_glob(component))
@@ -1980,7 +1987,10 @@ mod tests {
         // 元字符出现在中间段时，前缀仍必须是绝对路径（不能被拼成相对路径）。
         let (base, rest) = split_pattern("/var/lib/docker/containers/[0-9a-f]*/*-json.log");
         assert_eq!(base, PathBuf::from("/var/lib/docker/containers"));
-        assert_eq!(rest, vec!["[0-9a-f]*".to_string(), "*-json.log".to_string()]);
+        assert_eq!(
+            rest,
+            vec!["[0-9a-f]*".to_string(), "*-json.log".to_string()]
+        );
 
         // 没有元字符：整条都是固定前缀，剩余为空（调用方走显式路径分支）。
         let (base, rest) = split_pattern("/var/log/app.log");

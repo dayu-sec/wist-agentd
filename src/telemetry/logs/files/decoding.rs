@@ -59,7 +59,12 @@ pub fn detect(prefix: &[u8]) -> LogEncoding {
     // 只按"有一个 NUL"就判 UTF-16，会把**含偶发 NUL 的 UTF-8 文本**整段解坏；
     // 而真正的 UTF-16 文本（ASCII 为主）几乎每个码元都有一个 NUL。
     if sample.len() >= 8 && sample.contains(&0) {
-        let odd_nuls = sample.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
+        let odd_nuls = sample
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .filter(|b| **b == 0)
+            .count();
         let even_nuls = sample.iter().step_by(2).filter(|b| **b == 0).count();
         let pairs = sample.len() / 2;
         if odd_nuls * 4 >= pairs && odd_nuls > even_nuls {
@@ -121,9 +126,7 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
     let mut text = String::from_utf16_lossy(&units);
     // UTF-16 的 BOM 在解码后是 U+FEFF，去掉；行首的 NUL 是"高字节被切到下一行"的
     // 兜底（正常情况下 read_chunk 已经把它们一起带走了）。
-    text = text
-        .trim_start_matches(['\u{FEFF}', '\0'])
-        .to_string();
+    text = text.trim_start_matches(['\u{FEFF}', '\0']).to_string();
     text
 }
 
@@ -208,7 +211,6 @@ mod tests {
         }
         assert_eq!(detect(b"ab"), LogEncoding::Utf8);
     }
-
 
     #[test]
     fn invalid_utf8_degrades_to_replacement_not_a_dropped_line() {

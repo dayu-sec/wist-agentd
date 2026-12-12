@@ -201,8 +201,7 @@ pub fn validate_channel_name(name: &str) -> Result<&str, String> {
 
 /// 进程内导出器（目前只有 Windows 事件日志）不跑外部命令。
 pub fn is_in_process(id: &str) -> bool {
-    in_process_channel(id, None).is_some()
-        || id == wist_contracts::work::WIN_EVTX_CHANNEL
+    in_process_channel(id, None).is_some() || id == wist_contracts::work::WIN_EVTX_CHANNEL
 }
 
 /// 按 ID 找定义。
@@ -735,7 +734,10 @@ pub async fn run_with_cursor_fallback(
             None => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("eventlog:invalid_spec:无法识别的通道名：{}", arg.unwrap_or("<空>")),
+                    format!(
+                        "eventlog:invalid_spec:无法识别的通道名：{}",
+                        arg.unwrap_or("<空>")
+                    ),
                 ));
             }
         };
@@ -1007,7 +1009,11 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(seq, 2);
         // body 原样保留（journald_json=false 时不做任何改写）。
-        assert!(records[0].body.contains("\"record_id\":100"), "{}", records[0].body);
+        assert!(
+            records[0].body.contains("\"record_id\":100"),
+            "{}",
+            records[0].body
+        );
         assert!(records[1].body.contains("\"record_id\":101"));
     }
 
@@ -1016,9 +1022,19 @@ mod tests {
     fn extra_channel_names_must_be_explicit() {
         assert!(validate_channel_name("Application").is_ok());
         assert!(validate_channel_name("Microsoft-Windows-TaskScheduler/Operational").is_ok());
-        assert_eq!(validate_channel_name(" Application ").unwrap(), "Application");
+        assert_eq!(
+            validate_channel_name(" Application ").unwrap(),
+            "Application"
+        );
 
-        for bad in ["", "   ", "*", "Acme/*", "Acme?Operational", "Acme:Operational"] {
+        for bad in [
+            "",
+            "   ",
+            "*",
+            "Acme/*",
+            "Acme?Operational",
+            "Acme:Operational",
+        ] {
             assert!(
                 validate_channel_name(bad).is_err(),
                 "`{bad}` 必须被拒绝（通配/空/带分隔符）"
@@ -1032,16 +1048,25 @@ mod tests {
     fn the_extra_exporter_resolves_the_channel_from_its_arg() {
         if cfg!(windows) {
             assert_eq!(
-                in_process_channel(wist_contracts::work::WIN_EVTX_CHANNEL, Some("Acme/Operational")),
+                in_process_channel(
+                    wist_contracts::work::WIN_EVTX_CHANNEL,
+                    Some("Acme/Operational")
+                ),
                 Some("Acme/Operational")
             );
-            assert_eq!(in_process_channel(wist_contracts::work::WIN_EVTX_CHANNEL, None), None);
+            assert_eq!(
+                in_process_channel(wist_contracts::work::WIN_EVTX_CHANNEL, None),
+                None
+            );
             assert_eq!(
                 in_process_channel(wist_contracts::work::WIN_EVTX_CHANNEL, Some("Acme/*")),
                 None
             );
             assert_eq!(
-                in_process_channel(wist_contracts::work::WIN_EVTX_SYSTEM, Some("Acme/Operational")),
+                in_process_channel(
+                    wist_contracts::work::WIN_EVTX_SYSTEM,
+                    Some("Acme/Operational")
+                ),
                 Some("System"),
                 "固定通道不接受 arg 覆盖"
             );

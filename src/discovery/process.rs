@@ -200,7 +200,10 @@ fn process_attributes(
         }
         if let Some(sid) = &extras.account_sid {
             // 账号契约：kind + id（SID），与 `docs/design/windows-account-identity.md` 一致。
-            attributes.insert("process.account.kind".to_string(), "windows-sid".to_string());
+            attributes.insert(
+                "process.account.kind".to_string(),
+                "windows-sid".to_string(),
+            );
             attributes.insert("process.account.id".to_string(), sid.clone());
         }
         if let Some(status) = extras.account_status {
@@ -425,7 +428,8 @@ fn list_processes() -> io::Result<Vec<ObservedProcess>> {
 
 /// 列进程 + 额外字段。非 Windows 平台没有额外字段这一层。
 #[cfg(not(windows))]
-fn list_processes_with_extras() -> io::Result<(Vec<ObservedProcess>, BTreeMap<u32, ProcessExtras>)> {
+fn list_processes_with_extras() -> io::Result<(Vec<ObservedProcess>, BTreeMap<u32, ProcessExtras>)>
+{
     Ok((list_processes()?, BTreeMap::new()))
 }
 
@@ -434,14 +438,13 @@ fn list_processes() -> io::Result<Vec<ObservedProcess>> {
     Ok(Vec::new())
 }
 
-
 /// Windows 进程表：`sysinfo` 一次刷新同时拿基础字段与额外字段。
 ///
 /// 为什么**同一趟**里把 SID 一起取：两次刷新等于把进程表枚举两遍，而 SID 要逐进程开令牌，
 /// 真正贵的是后者；分开写只会让人以为"列进程很便宜"。
 #[cfg(windows)]
-fn list_processes_with_extras()
--> io::Result<(Vec<ObservedProcess>, BTreeMap<u32, ProcessExtras>)> {
+fn list_processes_with_extras() -> io::Result<(Vec<ObservedProcess>, BTreeMap<u32, ProcessExtras>)>
+{
     use sysinfo::{ProcessesToUpdate, System};
 
     let mut system = System::new();
@@ -582,9 +585,14 @@ mod tests {
             account_status: Some("ok"),
         };
         let attributes = process_attributes(&observed, Some(&extras));
-        assert_eq!(attributes.get("process.ppid").map(String::as_str), Some("900"));
         assert_eq!(
-            attributes.get("process.executable.path").map(String::as_str),
+            attributes.get("process.ppid").map(String::as_str),
+            Some("900")
+        );
+        assert_eq!(
+            attributes
+                .get("process.executable.path")
+                .map(String::as_str),
             Some(r"C:\Windows\System32\svchost.exe")
         );
         assert_eq!(

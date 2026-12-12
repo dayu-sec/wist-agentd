@@ -26,9 +26,10 @@ mod support;
 
 use support::{
     build_file_input_config_with_cap, capacity_failure, catchup_stall_failure,
-    effective_max_files_for, headless_lines_failure, invalid_output_failure, missing_input_failure,
-    io_failure, noise_dropped_failure, processing_failure, replay_spool_only, selection_filtered_failure,
-    spool_paused_reason, truncated_failure, unsupported_target, uplink_failure, withheld_failure,
+    effective_max_files_for, headless_lines_failure, invalid_output_failure, io_failure,
+    missing_input_failure, noise_dropped_failure, processing_failure, replay_spool_only,
+    selection_filtered_failure, spool_paused_reason, truncated_failure, unsupported_target,
+    uplink_failure, withheld_failure,
 };
 
 // 生效输出解析要给主循环用（它在短路前算），所以在同一层再导出一次；
@@ -467,7 +468,9 @@ pub(super) async fn process_exporters(
         };
         // 进程内 exporter（Windows 事件日志）没有外部命令：用一个标签代替工具路径，
         // 既跳过 argv / 工具预检，又让下面的 `resolved` 与 diagnose 看得出走的是 EvtApi。
-        let tool = if let Some(channel) = exporters::in_process_channel(&run.exporter_id, run.arg.as_deref()) {
+        let tool = if let Some(channel) =
+            exporters::in_process_channel(&run.exporter_id, run.arg.as_deref())
+        {
             format!("evtapi:{channel}")
         } else {
             let argv = match exporters::argv_for_run(
@@ -478,23 +481,23 @@ pub(super) async fn process_exporters(
                 Ok(argv) => argv,
                 Err(err) => {
                     // 事件日志的三类失败各自保留原因，不要都塌成"运行失败"：
-                // 归类靠稳定前缀（`eventlog:<tag>:`），不依赖本地化文本。
-                let kind = match crate::telemetry::eventlog::failure_tag(&err.to_string()) {
-                    Some("permission") => ExporterFailureKind::Permission,
-                    Some("channel_missing") => ExporterFailureKind::ChannelMissing,
-                    Some("channel_disabled") => ExporterFailureKind::ChannelDisabled,
-                    Some("audit_policy_off") => ExporterFailureKind::AuditPolicyOff,
-                    Some("invalid_spec") => ExporterFailureKind::InvalidSpec,
-                    _ => ExporterFailureKind::Run,
-                };
-                report.failures.push(ExporterFailure {
-                    work_id: run.work_id.clone(),
-                    input_id: run.input_id.clone(),
-                    exporter_id: run.exporter_id.clone(),
-                    kind,
-                    detail: err.to_string(),
-                });
-                log::error!("wist-agentd exporter {} failed: {err}", run.exporter_id);
+                    // 归类靠稳定前缀（`eventlog:<tag>:`），不依赖本地化文本。
+                    let kind = match crate::telemetry::eventlog::failure_tag(&err.to_string()) {
+                        Some("permission") => ExporterFailureKind::Permission,
+                        Some("channel_missing") => ExporterFailureKind::ChannelMissing,
+                        Some("channel_disabled") => ExporterFailureKind::ChannelDisabled,
+                        Some("audit_policy_off") => ExporterFailureKind::AuditPolicyOff,
+                        Some("invalid_spec") => ExporterFailureKind::InvalidSpec,
+                        _ => ExporterFailureKind::Run,
+                    };
+                    report.failures.push(ExporterFailure {
+                        work_id: run.work_id.clone(),
+                        input_id: run.input_id.clone(),
+                        exporter_id: run.exporter_id.clone(),
+                        kind,
+                        detail: err.to_string(),
+                    });
+                    log::error!("wist-agentd exporter {} failed: {err}", run.exporter_id);
                     report.failures.push(ExporterFailure {
                         work_id: run.work_id,
                         input_id: run.input_id,
@@ -967,9 +970,7 @@ async fn process_telemetry_input<S: RecordSink>(
                     // 回放阶段的出口失败也要归到出口失败类（而不是含混的「处理失败」）：
                     // 靠 `UplinkWriteError` 标记分辨（`warp_parse`），不靠错误文本。
                     Some(detail) => tick.failures.push(uplink_failure(input, detail, None)),
-                    None => tick
-                        .failures
-                        .push(io_failure(input, &err)),
+                    None => tick.failures.push(io_failure(input, &err)),
                 }
                 break;
             }

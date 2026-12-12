@@ -115,7 +115,12 @@ fn udp6() -> io::Result<Vec<ObservedServiceEndpoint>> {
         .collect())
 }
 
-fn endpoint(protocol: &str, local_ip: String, local_port: u16, pid: u32) -> Option<ObservedServiceEndpoint> {
+fn endpoint(
+    protocol: &str,
+    local_ip: String,
+    local_port: u16,
+    pid: u32,
+) -> Option<ObservedServiceEndpoint> {
     // 端口 0 不是"服务在听"，是未绑定 / 保留。
     if local_port == 0 {
         return None;
@@ -175,10 +180,7 @@ fn rows<T: Copy>(buffer: &[u8]) -> Vec<T> {
         // SAFETY: 已按缓冲区容量夹过，索引不会越界；逐行 `read_unaligned` 拷贝。
         let row = unsafe {
             std::ptr::read_unaligned(
-                buffer
-                    .as_ptr()
-                    .add(4 + index * std::mem::size_of::<T>())
-                    as *const T,
+                buffer.as_ptr().add(4 + index * std::mem::size_of::<T>()) as *const T
             )
         };
         out.push(row);

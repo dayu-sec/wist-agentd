@@ -10,10 +10,10 @@
 
 #[cfg(unix)]
 use std::fs;
-#[cfg(not(unix))]
-use std::os::windows::fs::OpenOptionsExt;
 #[cfg(windows)]
 use std::fs;
+#[cfg(not(unix))]
+use std::os::windows::fs::OpenOptionsExt;
 #[cfg(windows)]
 use std::path::Path;
 
@@ -75,13 +75,17 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 /// Unix 上只 `stat`；Windows 上**必须开一次句柄**（没有句柄就没有文件索引）。
 /// 日志链路本身就是 IO 密集，这一次 `CreateFile` 相比后面的读取可以忽略。
 #[cfg(unix)]
-pub(super) fn identity_from_path(path: &std::path::Path) -> std::io::Result<(Option<u64>, Option<u64>)> {
+pub(super) fn identity_from_path(
+    path: &std::path::Path,
+) -> std::io::Result<(Option<u64>, Option<u64>)> {
     let metadata = fs::metadata(path)?;
     Ok(identity_from_metadata(&metadata))
 }
 
 #[cfg(not(unix))]
-pub(super) fn identity_from_path(path: &std::path::Path) -> std::io::Result<(Option<u64>, Option<u64>)> {
+pub(super) fn identity_from_path(
+    path: &std::path::Path,
+) -> std::io::Result<(Option<u64>, Option<u64>)> {
     // 目录也要能取身份：Windows 的 `File::open(目录)` 直接报"拒绝访问"（os error 5），
     // 必须带 `FILE_FLAG_BACKUP_SEMANTICS` 才能打开目录句柄。
     // 谁会传目录进来：目录签名/目录身份（发现层用它判断"这个目录变过没有"）。

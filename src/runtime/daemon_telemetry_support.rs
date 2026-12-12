@@ -581,10 +581,8 @@ mod tests {
         #[test]
         fn an_exclusively_opened_file_yields_sharing_violation() {
             use std::os::windows::fs::OpenOptionsExt;
-            let dir = std::env::temp_dir().join(format!(
-                "wist-agentd-sharing-{}",
-                std::process::id()
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("wist-agentd-sharing-{}", std::process::id()));
             std::fs::create_dir_all(&dir).expect("dir");
             let path = dir.join("exclusive.log");
             std::fs::write(&path, b"x\n").expect("write");

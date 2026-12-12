@@ -139,7 +139,6 @@ mod tests {
         }
     }
 
-
     /// 人工核对用：打印前几行（`--ignored --nocapture`）。
     #[test]
     #[ignore = "需要真实进程表，仅用于人工核对"]
@@ -192,9 +191,7 @@ mod tests {
             }
         }
         assert!(ok > 0, "至少自己的进程能读到账户");
-        let own_status = extras
-            .get(&own)
-            .and_then(|extra| extra.account_status);
+        let own_status = extras.get(&own).and_then(|extra| extra.account_status);
         assert_eq!(own_status, Some("ok"), "自己的 SID 必须读得到");
         let _ = unreadable;
     }

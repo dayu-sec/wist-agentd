@@ -13,9 +13,7 @@
 use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-use windows_sys::Win32::System::Registry::{
-    RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
-};
+use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::SystemInformation::GetSystemFirmwareTable;
 
 /// SMBIOS 结构里的系统信息（Type 1）。
@@ -75,12 +73,7 @@ unsafe fn raw_smbios_table() -> Option<Vec<u8>> {
         return None;
     }
     let mut buffer = vec![0u8; needed as usize];
-    let written = GetSystemFirmwareTable(
-        provider,
-        0,
-        buffer.as_mut_ptr(),
-        needed,
-    );
+    let written = GetSystemFirmwareTable(provider, 0, buffer.as_mut_ptr(), needed);
     if written == 0 || written > needed {
         return None;
     }
@@ -156,7 +149,9 @@ fn string_at(strings: &[u8], index: u8) -> Option<String> {
         if *byte == 0 {
             seen += 1;
             if seen == index {
-                let text = String::from_utf8_lossy(&strings[start..i]).trim().to_string();
+                let text = String::from_utf8_lossy(&strings[start..i])
+                    .trim()
+                    .to_string();
                 return (!text.is_empty()).then_some(text);
             }
             start = i + 1;
@@ -199,11 +194,22 @@ fn smbios_uuid(raw: &[u8]) -> String {
     debug_assert!(raw.len() >= 16);
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        raw[3], raw[2], raw[1], raw[0],
-        raw[5], raw[4],
-        raw[7], raw[6],
-        raw[8], raw[9],
-        raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]
+        raw[3],
+        raw[2],
+        raw[1],
+        raw[0],
+        raw[5],
+        raw[4],
+        raw[7],
+        raw[6],
+        raw[8],
+        raw[9],
+        raw[10],
+        raw[11],
+        raw[12],
+        raw[13],
+        raw[14],
+        raw[15]
     )
 }
 
@@ -278,7 +284,10 @@ mod tests {
     #[test]
     fn oem_placeholders_are_dropped() {
         assert_eq!(clean_placeholder(Some("System Serial Number".into())), None);
-        assert_eq!(clean_placeholder(Some("  to be filled by o.e.m. ".into())), None);
+        assert_eq!(
+            clean_placeholder(Some("  to be filled by o.e.m. ".into())),
+            None
+        );
         assert_eq!(clean_placeholder(Some("".into())), None);
         assert_eq!(clean_placeholder(None), None);
         // 真值保留（并去掉首尾空白）。

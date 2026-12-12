@@ -260,7 +260,7 @@ mod windows_disks {
         GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
     };
 
-    use super::{push_disk_capacity_facts, push_fact_if_absent, StringKeyValue};
+    use super::{StringKeyValue, push_disk_capacity_facts, push_fact_if_absent};
 
     const DRIVE_FIXED: u32 = 3;
 
@@ -349,7 +349,12 @@ mod windows_disks {
         let mut free: u64 = 0;
         // SAFETY: 三个输出指针都指向本栈上的 u64。
         let ok = unsafe {
-            GetDiskFreeSpaceExW(root.as_ptr(), &mut available_to_caller, &mut total, &mut free)
+            GetDiskFreeSpaceExW(
+                root.as_ptr(),
+                &mut available_to_caller,
+                &mut total,
+                &mut free,
+            )
         };
         (ok != 0).then_some((total, free))
     }

@@ -87,7 +87,6 @@ fn sample_all() -> Result<(Vec<ProcessSample>, u64), OpError> {
         .map_err(|detail| OpError::new(codes::OP_FAILED, detail))
 }
 
-
 /// 账号字段（v1 定稿形态）。
 ///
 /// `kind` 区分平台；`id` 是外部键（Windows=SID，一律大写；Linux=uid）；
@@ -105,11 +104,7 @@ pub(crate) fn account_value(kind: &'static str, id: Option<String>, name: Option
 fn row_account(process: &ProcessSample) -> Value {
     #[cfg(unix)]
     {
-        return account_value(
-            "unix-uid",
-            process.uid.map(|uid| uid.to_string()),
-            None,
-        );
+        return account_value("unix-uid", process.uid.map(|uid| uid.to_string()), None);
     }
     #[cfg(not(unix))]
     {

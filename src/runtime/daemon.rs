@@ -5037,7 +5037,10 @@ mod tests {
             .map(|probe| probe.name())
             .collect();
         #[cfg(windows)]
-        assert!(names.contains(&"service"), "Windows 上必须注册服务面：{names:?}");
+        assert!(
+            names.contains(&"service"),
+            "Windows 上必须注册服务面：{names:?}"
+        );
         #[cfg(not(windows))]
         assert!(
             !names.contains(&"service"),

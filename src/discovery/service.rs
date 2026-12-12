@@ -142,7 +142,8 @@ mod tests {
                 .get("service.state")
                 .expect("service.state");
             assert!(
-                ["running", "stopped", "paused", "unknown", "start_pending"].contains(&state.as_str()),
+                ["running", "stopped", "paused", "unknown", "start_pending"]
+                    .contains(&state.as_str()),
                 "{state}"
             );
         }

@@ -23,7 +23,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        # Windows 从 Windows Server v1 起进矩阵：产物是 .exe、静态 CRT，
+        # 与 Linux 的 musl 静态产物同一个承诺——解包即跑，不依赖客户机上的运行库。
+        os: [ubuntu-24.04, macos-15, windows-2022]
+    # Windows runner 默认 shell 是 pwsh；三个平台统一走 bash（Windows 上自带 Git Bash），
+    # 这样 `export X=…` / `$(cat …)` 这些写法不用分叉。
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
