@@ -350,6 +350,26 @@ B 类残下的 log 测试是**测试夹具**问题：它们用"第二个 process
 
 基线：**2094 passed / 0 failed**。
 
+### 8.6 门控的替代品：平台闸断言（第一批）
+
+把"门控"变成"真覆盖"的第一步，是给**平台闸**本身补断言。三个新测试，且都在所有平台跑（Linux 验证"该有的有"，Windows 验证"不该有的没有"）：
+
+| 测试 | 断言 |
+|---|---|
+| `exec::opcode::unsupported_platform_advertises_nothing_and_rejects_every_op` | 无执行面的平台：`current_platform()` 为 `None`、能力表为空、任何 op 的 `execute` 都返回 `unsupported_platform` |
+| `exec::plan_review::plans_requiring_an_op_are_rejected_where_there_is_no_exec` | 要求具体 op 的计划在**排队前**被拒（`capability_missing`） |
+| `investigate::platform_only_topics_are_advertised_only_where_supported` | 只做 Linux 的三类安全题不得在其它平台上报；Linux 上必须上报 |
+
+**顺带修了一个真缺陷**：`plan_review` 原本只检查"op 注册过"，不检查"这台机器能不能跑"。在没有执行面的平台上，计划会被接受、几秒后才回 `unsupported_platform`——现场只看到一条"下发成功但失败"的回执，正是能力上报想避免的那种体验。现在审查与执行共用 `opcode::platform_supported` 判据，`capabilities()` 也改用同一判据，消除了"上报能跑、执行拒绝"的分叉。
+
+基线：**2097 passed / 0 failed**。
+
+剩下要补的门控替代品（按价值）：
+
+1. `investigate` 的 Linux-only 题在 Windows 上**发起**时的错误码（现在只断言"不上报"）；
+2. `discovery` 的日志源检索（`log_source`）在 Windows 上的行为；
+3. 事件日志 exporter（P2 实现后自带断言）。
+
 ## 9. 验收反例（server 侧，Linux 上写不出来）
 
 | 面 | 反例 |
