@@ -372,7 +372,12 @@ fn collect_processes(system: &System, config: Option<&AgentConfig>) -> (Vec<Proc
                 name
             },
             ppid: process.parent().map(|parent| parent.as_u32()),
+            // P0（Windows）：`uid` 字段是 POSIX 概念（u32），Windows 身份是 SID 字符串。
+            // 首版 investigate 不进 Windows 能力位；契约改成 `account { kind, id }` 后统一处理。
+            #[cfg(unix)]
             uid: process.user_id().map(|uid| **uid),
+            #[cfg(not(unix))]
+            uid: None,
             cpu: process.cpu_usage(),
             rss: process.memory(),
             state: state.to_string(),

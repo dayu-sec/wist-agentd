@@ -253,10 +253,19 @@ pub fn resolve_tool(bin: &str) -> String {
 /// 此刻 stat 失败几乎只可能是瞬时竞态。反过来（按可写算）会让一个合法工具凭空被跳过，
 /// 最后报成“缺件”—— 用一个假故障换一个不存在的安全收益。
 fn is_group_or_world_writable(path: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|meta| meta.permissions().mode() & 0o022 != 0)
-        .unwrap_or(false)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o022 != 0)
+            .unwrap_or(false)
+    }
+    // P0（Windows）：判"他人可改写"要读 ACL，首版不做；v1 的 Windows 采集面不启用导出器。
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// ID → 可执行文件名。
@@ -739,10 +748,20 @@ pub fn clear_cursor(state_dir: &Path, run_id: &str) -> io::Result<()> {
 /// 为什么要预检：缺件是**部署缺口**（如忘装 `smartmontools`），拿「进程启动失败」去表达
 /// 既难归因又不能区别「没装」与「跑了但退出非 0」。预检只碰文件系统，不进子进程。
 pub fn tool_present(tool: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(tool)
-        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(tool)
+            .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    // P0（Windows）：可执行位不存在；Windows 导出器尚未实现（v1 之外），这里只判存在。
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(tool)
+            .map(|meta| meta.is_file())
+            .unwrap_or(false)
+    }
 }
 
 /// argv 里的二进制路径（argv[0]）。
@@ -951,6 +970,7 @@ mod tests {
         assert_eq!(seq, 10);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn running_a_fixed_command_captures_stdout() {
         // 用 `/bin/echo` 做等价命令：跑得通、收得到 stdout。真实导出器命令需要真机核对。
@@ -1082,6 +1102,7 @@ mod tests {
         assert_eq!(value["MESSAGE"].as_str(), Some("ABC"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_nonzero_exit_is_an_error_not_a_silent_success() {
         let err = run_argv(
@@ -1188,6 +1209,7 @@ mod tests {
         assert!(!should_reset_cursor(Some("s=1"), &cursor_error));
     }
 
+    #[cfg(unix)]
     #[test]
     fn tool_presence_preflight_distinguishes_missing_from_present() {
         // 跑前预检：存在的可执行文件为真，不存在的为假。
@@ -1262,6 +1284,7 @@ mod tests {
     }
 
     /// 候选目录里第一个可执行的文件胜出；都不在时返回最标准的位置（交给缺件预检）。
+    #[cfg(unix)]
     #[test]
     fn resolve_in_dirs_prefers_the_first_executable_candidate() {
         use std::os::unix::fs::PermissionsExt;
@@ -1342,6 +1365,7 @@ mod tests {
     }
 
     /// 组/世界可写的候选要跳过（root 跑一个任人可写的二进制 = 本地提权）。
+    #[cfg(unix)]
     #[test]
     fn a_group_or_world_writable_candidate_is_skipped() {
         use std::os::unix::fs::PermissionsExt;
@@ -1385,6 +1409,7 @@ mod tests {
     /// 这条钉住“宁可带风险地采，也不要假装没装”：后者会让这一路采集静默停摆，
     /// 而停摆本身没人会察觉（缺件预检会报“没装”，运维去装一个已经装了的工具）。
     /// 风险由 `event=ExporterToolWritable` 暴露，不由静默兜。
+    #[cfg(unix)]
     #[test]
     fn an_all_writable_candidate_set_still_resolves_to_the_present_tool() {
         use std::os::unix::fs::PermissionsExt;

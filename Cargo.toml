@@ -176,3 +176,15 @@ path = "src/bin/wist-upgrader.rs"
 # （留着会让 CI 报 `patch location ... does not contain packages`）。
 #wist-metrics = { version = "0.24", path = "../wist-metrics" }
 
+# Windows 平台层：网卡枚举（GetAdaptersAddresses）、文件身份（GetFileInformationByHandle）、
+# 主机身份（SMBIOS / MachineGuid）、卷容量与监听端点。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+] }

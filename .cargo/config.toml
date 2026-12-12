@@ -1,0 +1,14 @@
+# Windows 发布形态：静态 CRT（相当于 Linux 侧的 musl 静态制品）。
+#
+# 为什么：客户机不一定装了 vcredist（VC++ 运行库），而 agentd 是服务，
+# 装不上的运行库表现为"服务启动失败 0xc000007b"，现场极难判定。
+# 静态 CRT 后二进制只依赖系统自带 DLL，解包即可运行。
+#
+# 已验证：`+crt-static` 构建的 reqwest+rustls 探针运行时不再导入
+# vcruntime140.dll / ucrtbase.dll / api-ms-win-crt-*（详见
+# docs/design/windows-server-v1-scope.md §4.4）。
+#
+# 用 `[target.*]` 而不是全局 RUSTFLAGS：前者只作用于目标产物，
+# 不会把 host 侧的 build script 一起改成静态 CRT。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

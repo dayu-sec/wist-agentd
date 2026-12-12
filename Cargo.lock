@@ -2997,6 +2997,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "windows-sys 0.61.2",
  "wist-api",
  "wist-artifact",
  "wist-contracts",

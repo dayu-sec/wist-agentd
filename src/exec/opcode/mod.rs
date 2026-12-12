@@ -23,11 +23,17 @@ use wist_contracts::action_plan::RiskLevel;
 
 use crate::config::agent_config::AgentConfig;
 
+#[cfg(not(windows))]
 pub mod cleanup;
+#[cfg(not(windows))]
 pub mod config;
+#[cfg(not(windows))]
 pub mod db_provision;
+#[cfg(not(windows))]
 pub mod file;
+#[cfg(not(windows))]
 pub mod log_rotate;
+#[cfg(not(windows))]
 pub mod logs;
 pub mod process;
 pub mod service;
@@ -176,14 +182,21 @@ pub struct OpSpec {
 
 /// 生产名册。**唯一一份**：测试用的 op 另放一个切片，由 [`lookup`] 合并 ——
 /// 两份完整名单一定会漂，而 “test 构建里少一个 op” 这种错在 CI 上很难看出来。
+///
+/// P0（Windows）：依赖 POSIX 语义（unix perms / uid-gid / `O_NONBLOCK`）的 op 单独成表，
+/// Windows 构建里为空 —— 平台闸本来就是 `current_platform() -> None`，这里只是让它们不参与编译。
 const PROD_REGISTRY: &[OpSpec] = &[
-    cleanup::PREVIEW_SPEC,
-    cleanup::APPLY_SPEC,
     process::LIST_SPEC,
     process::TREE_SPEC,
     process::OPEN_FILES_SPEC,
     service::STATUS_SPEC,
     socket::LIST_SPEC,
+];
+
+#[cfg(not(windows))]
+const UNIX_REGISTRY: &[OpSpec] = &[
+    cleanup::PREVIEW_SPEC,
+    cleanup::APPLY_SPEC,
     file::STAT_SPEC,
     file::READ_RANGE_SPEC,
     file::FIND_SPEC,
@@ -200,13 +213,23 @@ const PROD_REGISTRY: &[OpSpec] = &[
     log_rotate::ROTATE_SPEC,
 ];
 
+#[cfg(windows)]
+const UNIX_REGISTRY: &[OpSpec] = &[];
+
 #[cfg(test)]
 const TEST_REGISTRY: &[OpSpec] = &[test_ops::ECHO_SPEC];
 #[cfg(not(test))]
 const TEST_REGISTRY: &[OpSpec] = &[];
 
 fn registry() -> impl Iterator<Item = &'static OpSpec> {
-    PROD_REGISTRY.iter().chain(TEST_REGISTRY.iter())
+    PROD_REGISTRY
+        .iter()
+        .chain(UNIX_REGISTRY.iter())
+        .chain(TEST_REGISTRY.iter())
+}
+
+fn prod_registry() -> impl Iterator<Item = &'static OpSpec> {
+    PROD_REGISTRY.iter().chain(UNIX_REGISTRY.iter())
 }
 
 /// 本机**执行能力**：注册表里**当前平台能跑**的 op（与 `investigate::capabilities` 同一条纪律：
@@ -222,8 +245,7 @@ fn registry() -> impl Iterator<Item = &'static OpSpec> {
 pub fn capabilities() -> wist_contracts::capability_report::ExecCapabilities {
     let platform = current_platform();
     wist_contracts::capability_report::ExecCapabilities {
-        opcodes: PROD_REGISTRY
-            .iter()
+        opcodes: prod_registry()
             .filter(|spec| platform.is_some_and(|current| spec.platforms.contains(&current)))
             .map(|spec| spec.id.to_string())
             .collect(),
@@ -332,6 +354,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn registry_contains_both_cleanup_ops() {
         for id in ["disk.cleanup.preview", "disk.cleanup.apply"] {
@@ -346,6 +369,7 @@ mod tests {
     /// * **不能少报**：支持当前平台的 op 没报 → 网关会拒一条本可以跑的计划；
     /// * **不能多报**（曾经的 bug）：不支持当前平台的 op 也报 → 网关放行，
     ///   机器执行时才回 `unsupported_platform`，现场只看到一条“看不懂的失败回执”。
+    #[cfg(unix)]
     #[test]
     fn capabilities_report_exactly_what_this_platform_can_run() {
         let platform = current_platform().expect("tests run on linux or macos");
@@ -378,6 +402,7 @@ mod tests {
 
     /// 具体到那条踩过的 op：`disk.cleanup.apply` 的占用检查两端都实现了
     /// （Linux `/proc` / macOS libproc），所以两端都必须上报。
+    #[cfg(unix)]
     #[test]
     fn cleanup_apply_is_advertised_on_every_supported_platform() {
         let reported = capabilities().opcodes;
@@ -405,6 +430,7 @@ mod tests {
         assert!(lookup("nope.nope").is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn budget_larger_than_step_timeout_is_rejected_before_the_handler_runs() {
         let spec = lookup("test.echo").expect("echo spec");
@@ -414,6 +440,7 @@ mod tests {
         assert_eq!(err.code, codes::BUDGET_EXCEEDS_STEP_TIMEOUT);
     }
 
+    #[cfg(unix)]
     #[test]
     fn execute_passes_args_through_and_records_the_caller() {
         let spec = lookup("test.echo").expect("echo spec");

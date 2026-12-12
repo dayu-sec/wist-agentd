@@ -144,7 +144,12 @@ fn requires_attestation(risk: RiskLevel) -> bool {
 ///
 /// 这些 op 的副作用不可撤销（在数据库里创建/轮换特权账号、落盘密码）。验签现在已全局
 /// 强制，但把这条写成 op 级硬编码仍然有价值：它不能因为将来任何策略调整而变松。
+#[cfg(not(windows))]
 const ATTESTATION_ALWAYS_REQUIRED_OPS: &[&str] = &[opcode::db_provision::APPLY_SPEC.id];
+
+/// P0（Windows）：`db_provision` 不在 Windows 构建里（首版无执行面），这条名单同为空。
+#[cfg(windows)]
+const ATTESTATION_ALWAYS_REQUIRED_OPS: &[&str] = &[];
 
 /// 计划里是否包含「必须验签」的 op（见 [`ATTESTATION_ALWAYS_REQUIRED_OPS`]）。
 fn plan_requires_attestation(plan: &ActionPlan) -> bool {
@@ -466,6 +471,7 @@ mod tests {
     // 2026-06-01T00:00:00Z
     const NOW_MS: i64 = 1_780_272_000_000;
 
+    #[cfg(unix)]
     #[test]
     fn a_well_formed_plan_passes() {
         let outcome = review(&plan("2030-01-01T00:00:00Z"), &config(), NOW_MS).expect("valid");
@@ -494,6 +500,7 @@ mod tests {
         assert_eq!(err.code, codes::CAPABILITY_MISSING);
     }
 
+    #[cfg(unix)]
     #[test]
     fn required_approval_must_carry_a_ref() {
         let mut plan = plan("2030-01-01T00:00:00Z");
@@ -615,6 +622,8 @@ mod tests {
     }
 
     /// 把计划改成「创建数据库账号」的 op（R2，需要审批）。
+    #[cfg(unix)]
+    #[cfg(unix)]
     fn provision_plan() -> ActionPlan {
         let mut plan = plan("2030-01-01T00:00:00Z");
         plan.constraints.risk_level = RiskLevel::R2;
@@ -632,6 +641,7 @@ mod tests {
     }
 
     /// 创建数据库账号的计划：`enforced` 开关已经删除，这仍然是 op 级兜底（必须验签）。
+    #[cfg(unix)]
     #[test]
     fn provisioning_is_rejected_without_attestation() {
         let err = review(&provision_plan(), &config(), NOW_MS).expect_err("must reject");
@@ -640,6 +650,7 @@ mod tests {
     }
 
     /// 签名坏了同样拒——不管它是不是开通 op。
+    #[cfg(unix)]
     #[test]
     fn provisioning_with_a_bad_signature_is_rejected() {
         let signer = Signer::new("provision-bad-signature");
@@ -661,6 +672,7 @@ mod tests {
         assert_eq!(err.code, codes::SIGNATURE_INVALID);
     }
 
+    #[cfg(unix)]
     #[test]
     fn provisioning_with_a_valid_attestation_passes() {
         let signer = Signer::new("provision-ok");
@@ -683,6 +695,7 @@ mod tests {
     }
 
     /// R2 没有签发证明：**永远拒绝**（不再有“只记录”模式）。
+    #[cfg(unix)]
     #[test]
     fn r2_without_attestation_is_always_rejected() {
         let signer = Signer::new("r2-missing");
@@ -693,6 +706,7 @@ mod tests {
         assert_eq!(err.code, codes::ATTESTATION_MISSING);
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_attestation_stricter_than_the_plan_is_accepted() {
         let signer = Signer::new("stricter");
@@ -710,6 +724,7 @@ mod tests {
     }
 
     /// 边界：`expires_at == now` 就是过期（与计划过期同一口径，`>=`）。
+    #[cfg(unix)]
     #[test]
     fn an_attestation_expiring_exactly_now_is_rejected() {
         let signer = Signer::new("edge-expiry");
@@ -725,6 +740,7 @@ mod tests {
         assert_eq!(err.code, codes::ATTESTATION_EXPIRED);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_correctly_signed_r2_plan_passes() {
         let signer = Signer::new("ok");
@@ -737,6 +753,7 @@ mod tests {
         assert_eq!(outcome.attestation.approval_id.as_deref(), Some("apv-1"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn tampering_with_the_plan_breaks_the_digest() {
         let signer = Signer::new("tamper");
@@ -748,6 +765,7 @@ mod tests {
         assert_eq!(err.code, codes::PLAN_DIGEST_MISMATCH);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_forged_signature_is_rejected() {
         let signer = Signer::new("forge");
@@ -760,6 +778,7 @@ mod tests {
         assert_eq!(err.code, codes::SIGNATURE_INVALID);
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_unknown_signing_key_is_rejected() {
         let signer = Signer::new("unknown");
@@ -772,6 +791,8 @@ mod tests {
         assert_eq!(err.code, codes::UNKNOWN_SIGNING_KEY);
     }
 
+    #[cfg(unix)]
+    #[cfg(unix)]
     #[test]
     fn approval_understated_risk_is_rejected() {
         let signer = Signer::new("understated");
@@ -804,6 +825,7 @@ mod tests {
         assert_eq!(err.code, codes::APPROVAL_RISK_MISMATCH);
     }
 
+    #[cfg(unix)]
     #[test]
     fn r3_needs_only_one_approver_under_the_single_approval_policy() {
         let signer = Signer::new("r3-single");
@@ -816,6 +838,7 @@ mod tests {
         assert_eq!(policy_min_approvers(RiskLevel::R3), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn r3_with_two_approvers_passes() {
         let signer = Signer::new("r3-ok");
@@ -841,6 +864,7 @@ mod tests {
         assert_eq!(err.code, "approval_ref_mismatch");
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_attestation_without_an_approval_ref_is_rejected() {
         let signer = Signer::new("no-ref");
@@ -857,6 +881,7 @@ mod tests {
         assert_eq!(err.code, codes::APPROVAL_MISMATCH);
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_expired_attestation_is_rejected() {
         let signer = Signer::new("expired");
@@ -873,6 +898,8 @@ mod tests {
     }
 
     /// 签名坏了就拦：没有“只记录”模式。
+    #[cfg(unix)]
+    #[cfg(unix)]
     #[test]
     fn a_bad_signature_blocks_an_r2_plan() {
         let signer = Signer::new("bad-signature");
@@ -885,6 +912,7 @@ mod tests {
         assert_eq!(err.code, codes::SIGNATURE_INVALID);
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_empty_trust_store_cannot_verify_anything() {
         let signer = Signer::new("empty-store");
