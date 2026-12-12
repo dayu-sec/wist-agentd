@@ -355,4 +355,29 @@ mod tests {
         assert_eq!(step.next, Some(8));
         assert_eq!(step.gap, None);
     }
+
+    /// 契约兼容性：Windows 采集面靠这四个原因码把「为什么没有数据」分开。
+    ///
+    /// 常量缺失时这里**编译期**就失败，比等网关收到未知 kind 再排查早得多。
+    /// 同时确认它们进了闭集（`ALL`）——网关/页面按闭集渲染，漏登记等于白加。
+    #[test]
+    fn contracts_expose_the_windows_reason_kinds() {
+        use wist_contracts::local_work::collection_reason_kind as kind;
+        for value in [
+            kind::AUDIT_POLICY_OFF,
+            kind::CHANNEL_MISSING,
+            kind::PROTECTED_PROCESS,
+            kind::SHARING_VIOLATION,
+        ] {
+            assert!(
+                kind::ALL.contains(&value),
+                "`{value}` 不在 contracts 的闭集里：加了常量却漏登记 ALL"
+            );
+            assert_eq!(
+                value,
+                value.to_ascii_lowercase(),
+                "kind 必须是 snake_case：{value}"
+            );
+        }
+    }
 }
