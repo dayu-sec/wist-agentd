@@ -50,6 +50,10 @@ wist-agentd（edge daemon）实现时最重要的设计文档。
 - [linux-security-audit-log-sources.md](./linux-security-audit-log-sources.md) — Linux 采集源清单（计算/数据服务器；**未核对**，规则/样本为零）
 - [host-ebpf-flow-collection.md](./host-ebpf-flow-collection.md) — 主机流记录（eBPF `FLOW:` 帧）采集：三层契约 / 窗口聚合 / 统计口径 / 选型与基线
 
+## 平台支持评估
+
+- [windows-support-assessment.md](./windows-support-assessment.md) — **Windows 支持评估（评估稿）**：当前支持边界与证据、为什么"能编译"≠"能用"、采集技术难点（进程身份 / 文件身份 / 端点归属 / 事件日志 / 流量 / 本机指标）、必须先定的五条跨平台事实语义、分阶段计划与验收反例
+
 ## 模块对照（src 目录化后）
 
 | 域 | 相关文档 |
