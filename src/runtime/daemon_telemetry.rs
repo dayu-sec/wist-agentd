@@ -34,6 +34,8 @@ use support::{
 // 生效输出解析要给主循环用（它在短路前算），所以在同一层再导出一次；
 // `pub(crate)` 也让 `doctor` 复用同一套判定（工具说一套、进程做一套是没有意义的）。
 pub(crate) use support::effective_output;
+/// 供采集失败分类复用（测试也从这里取，避免两处各判一次）。
+pub(crate) use support::io_failure_kind;
 /// 调查（`telemetry-health`）复用同一条 spool 路径：两处各写一份迟早会漂。
 pub(crate) use support::spool_path_for_id;
 
@@ -47,7 +49,7 @@ pub(super) struct TelemetryTick {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum TelemetryFailureKind {
+pub(crate) enum TelemetryFailureKind {
     /// 目标路径本机**根本没有**（发行版差异 / 未安装 / 服务未部署）。
     ///
     /// **不是故障**：采集目录里的来源是跨发行版的（`/var/log/messages` 只在 RHEL 系、

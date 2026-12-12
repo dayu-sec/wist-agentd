@@ -55,14 +55,17 @@ pub fn detect(prefix: &[u8]) -> LogEncoding {
     // 无 BOM：看 NUL 落在奇位还是偶位。UTF-16LE 的 ASCII 高字节在奇位，
     // UTF-16BE 在偶位；文本里 NUL 只可能来自这里。
     let sample = &prefix[..prefix.len().min(256)];
-    if sample.len() >= 4 && sample.contains(&0) {
+    // 门槛：至少 4 个码元、且 NUL 占该方向码元的 1/4 以上。
+    // 只按"有一个 NUL"就判 UTF-16，会把**含偶发 NUL 的 UTF-8 文本**整段解坏；
+    // 而真正的 UTF-16 文本（ASCII 为主）几乎每个码元都有一个 NUL。
+    if sample.len() >= 8 && sample.contains(&0) {
         let odd_nuls = sample.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
         let even_nuls = sample.iter().step_by(2).filter(|b| **b == 0).count();
         let pairs = sample.len() / 2;
-        if odd_nuls * 2 >= pairs && odd_nuls > even_nuls {
+        if odd_nuls * 4 >= pairs && odd_nuls > even_nuls {
             return LogEncoding::Utf16Le;
         }
-        if even_nuls * 2 >= pairs && even_nuls > odd_nuls {
+        if even_nuls * 4 >= pairs && even_nuls > odd_nuls {
             return LogEncoding::Utf16Be;
         }
     }
@@ -124,12 +127,19 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
     text
 }
 
-/// 行尾归一：`\r\n` → `\n`；单独的 `\r`（老 Mac）也当换行。
+/// 行尾归一：**只剥行尾那个 `\r`**（CRLF → LF）。
+///
+/// 为什么不把行内单独的 `\r` 也换成 `\n`：日志、进度条（`10%\r20%\r…`）、
+/// 手写 `\r` 覆盖刷新的程序都不罕见。把行内 `\r` 当换行，等于把**一条物理行**
+/// 拆成多条记录 —— 记录数、偏移、下游解析全变。
+/// （行的切分本来只按 `\n`，所以行内 `\r` 原样保留是对的。）
 fn normalize_line_endings(text: &str) -> String {
-    if !text.contains('\r') {
-        return text.to_string();
+    match text.strip_suffix("\r\n") {
+        Some(head) => format!("{head}\n"),
+        // 单独的 `\r`（老 Mac 换行）不动：本模块只按 `\n` 切行，
+        // 把行内 `\r` 当换行会把一条物理行拆成多条记录。
+        None => text.to_string(),
     }
-    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 #[cfg(test)]
@@ -172,12 +182,33 @@ mod tests {
     }
 
     #[test]
-    fn crlf_is_normalized_to_lf() {
+    fn crlf_is_normalized_but_inline_cr_is_kept() {
+        // 行尾 CRLF → LF
         assert_eq!(decode_line(b"line\r\n", LogEncoding::Utf8), "line\n");
-        // 单独的 \r（老 Mac）也当换行
-        assert_eq!(decode_line(b"line\r", LogEncoding::Utf8), "line\n");
-        assert_eq!(decode_line(b"line\n", LogEncoding::Utf8), "line\n");
+        // 进度条那种行内 \r（覆盖刷新）**不能**被拆成多条记录
+        assert_eq!(
+            decode_line(b"10%\r20%\r100%\n", LogEncoding::Utf8),
+            "10%\r20%\r100%\n"
+        );
     }
+
+    #[test]
+    fn a_lone_utf8_nul_does_not_switch_the_whole_file_to_utf16() {
+        // 偶发 NUL 的 UTF-8 文本：按 UTF-16 解会把整段毁掉，宁可当 UTF-8 的替换字符。
+        let mut bytes = b"normal text here".to_vec();
+        bytes.push(0);
+        bytes.extend_from_slice(b"more\n");
+        assert_eq!(detect(&bytes), LogEncoding::Utf8);
+    }
+
+    #[test]
+    fn short_prefixes_do_not_panic_and_stay_utf8() {
+        for prefix in [&b""[..], b"a", b"ab", b"abc", b"\xEF\xBB", b"\xFF"] {
+            let _ = detect(prefix);
+        }
+        assert_eq!(detect(b"ab"), LogEncoding::Utf8);
+    }
+
 
     #[test]
     fn invalid_utf8_degrades_to_replacement_not_a_dropped_line() {

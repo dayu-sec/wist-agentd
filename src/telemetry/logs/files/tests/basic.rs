@@ -215,6 +215,71 @@ fn detects_truncate_and_restarts_from_zero() {
     assert_eq!(outcome.checkpoint_offset, "short\n".len() as u64);
 }
 
+/// 真机：写方独占打开日志时，采集端得到的必须是 sharing violation（32），
+/// 并且分类成 `SharingViolation`（提权没用，要请对方放开共享）。
+#[cfg(windows)]
+#[test]
+fn an_exclusively_opened_log_reports_sharing_violation() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = temp_dir("exclusive-open");
+    let source_path = root.join("app.log");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    fs::write(&source_path, b"hidden\n").expect("write log");
+
+    // share_mode(0)：不允许别人读/写/删 = 独占打开。
+    let _exclusive = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&source_path)
+        .expect("exclusive open");
+
+    let mut processor = FileInputProcessor::new(config(&root, &source_path), TestSink::default());
+    let err = processor.process_once().expect_err("必须打不开");
+    assert_eq!(
+        err.raw_os_error(),
+        Some(32),
+        "独占打开应得到 ERROR_SHARING_VIOLATION，实际 {err:?}"
+    );
+    assert_eq!(
+        crate::runtime::daemon::telemetry_support::io_failure_kind(&err),
+        crate::runtime::daemon::telemetry_support::TelemetryFailureKind::SharingViolation
+    );
+    drop(_exclusive);
+}
+
+/// UTF-16 的断点续采：偏移是**原始字节**，续读既不重复也不丢半行。
+#[test]
+fn utf16_checkpoint_resumes_on_byte_offsets() {
+    let root = temp_dir("utf16-resume");
+    let source_path = root.join("app.log");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend("first\n".encode_utf16().flat_map(u16::to_le_bytes));
+    fs::write(&source_path, &bytes).expect("write log");
+
+    let mut first = FileInputProcessor::new(config(&root, &source_path), TestSink::default());
+    let outcome = first.process_once().expect("first");
+    assert_eq!(outcome.records_processed, 1);
+    assert_eq!(
+        outcome.checkpoint_offset,
+        bytes.len() as u64,
+        "checkpoint 必须是原始字节偏移"
+    );
+
+    // 追加一行（整体重写文件内容 + 新行，模拟追加）
+    let mut more = bytes.clone();
+    more.extend("second\n".encode_utf16().flat_map(u16::to_le_bytes));
+    fs::write(&source_path, &more).expect("append");
+
+    let mut second = FileInputProcessor::new(config(&root, &source_path), TestSink::default());
+    let outcome = second.process_once().expect("second");
+    assert_eq!(outcome.records_processed, 1, "只该读到新增那一行");
+    let bodies: Vec<String> = second.sink.records.iter().map(|r| r.body.clone()).collect();
+    assert_eq!(bodies, vec!["second\n".to_string()]);
+    assert_eq!(outcome.checkpoint_offset, more.len() as u64);
+}
+
 /// CRLF 日志：行尾 `\r` 要归一成 `\n`，否则每条记录都带一个尾 `\r`。
 #[test]
 fn crlf_lines_are_normalized_to_lf() {

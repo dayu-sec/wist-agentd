@@ -288,7 +288,7 @@ pub(super) fn unsupported_target(input: &LogFileInputSection) -> Option<Telemetr
 ///
 /// 只认**错误码**，不认错误文本：Windows 的文案是本地化的，中文系统上"拒绝访问"与
 /// "另一个程序正在使用此文件"是两句话，但 5 与 32 是稳定的。
-pub(super) fn io_failure_kind(err: &std::io::Error) -> TelemetryFailureKind {
+pub(crate) fn io_failure_kind(err: &std::io::Error) -> TelemetryFailureKind {
     match err.raw_os_error() {
         // ERROR_ACCESS_DENIED / EACCES
         Some(5) | Some(13) => TelemetryFailureKind::Permission,
@@ -554,6 +554,25 @@ mod tests {
                 io_failure_kind(&other),
                 TelemetryFailureKind::ProcessingFailed
             );
+        }
+
+        #[test]
+        fn io_failure_keeps_the_original_detail_and_input_identity() {
+            let input = crate::config::agent_config::LogFileInputSection {
+                input_id: "work-audit-log".to_string(),
+                path: "C:\\logs\\app.log".to_string(),
+                startup_position: "tail".to_string(),
+                multiline_mode: "none".to_string(),
+                exclude_globs: Vec::new(),
+                suffixes: Vec::new(),
+                filters: Default::default(),
+                drop_if_contains: Vec::new(),
+            };
+            let failure = io_failure(&input, &std::io::Error::from_raw_os_error(32));
+            assert_eq!(failure.kind, TelemetryFailureKind::SharingViolation);
+            assert_eq!(failure.input_id, "work-audit-log");
+            assert_eq!(failure.path, "C:\\logs\\app.log");
+            assert!(!failure.detail.is_empty(), "原文要留着给排障看");
         }
 
         /// 真机：独占打开一个文件后，再打开它必须得到 sharing violation（32）。

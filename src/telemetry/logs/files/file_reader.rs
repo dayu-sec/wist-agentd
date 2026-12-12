@@ -107,15 +107,11 @@ impl OpenLogFile {
         {
             // Windows 的文件身份必须从**句柄**取（卷序列号 + 文件索引）。
             // 用 std 打开、取完身份再交给 tokio，避免这里开两次句柄。
-            let std_file = std::fs::File::open(path).map_err(|err| {
-                // 带上路径：Windows 的拒绝访问只说"拒绝访问"，不说拒的是哪个文件。
-                io::Error::new(
-                    err.kind(),
-                    format!("open {}: {err}（os error {})", path.display(), err.raw_os_error().unwrap_or(0)),
-                )
-            })?;
+            // 保留原始错误：路径由失败记录携带；包一层会丢掉 Win32 错误码，
+            // 让 permission / sharing_violation 分不出来。
+            let std_file = std::fs::File::open(path)?;
             let (device_id, inode) = identity_from_file(&std_file);
-            return Ok(Self {
+return Ok(Self {
                 file: File::from_std(std_file),
                 device_id,
                 inode,
@@ -438,6 +434,9 @@ fn identity_from_metadata(metadata: &fs::Metadata, prefix: Vec<u8>) -> ObservedF
 
 async fn read_prefix_async(file: &mut File) -> io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(0)).await?;
+    // 32 字节：**这个长度同时是 checkpoint 探针（copytruncate 识别）的口径**，
+    // 改它会改变所有已有探针的指纹、让"同前缀不重启"的判定失效。
+    // 编码判定在这个长度上仍然够用（BOM 4 字节；UTF-16 门槛按码元数算）。
     let mut prefix = vec![0u8; 32];
     let size = file.read(&mut prefix).await?;
     prefix.truncate(size);

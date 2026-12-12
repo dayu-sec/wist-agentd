@@ -85,22 +85,54 @@ pub(super) fn identity_from_path(path: &std::path::Path) -> std::io::Result<(Opt
     // 目录也要能取身份：Windows 的 `File::open(目录)` 直接报"拒绝访问"（os error 5），
     // 必须带 `FILE_FLAG_BACKUP_SEMANTICS` 才能打开目录句柄。
     // 谁会传目录进来：目录签名/目录身份（发现层用它判断"这个目录变过没有"）。
+    // 不要用 `io::Error::new(...)` 把路径拼进消息：那会把 raw_os_error 变成 None，
+    // 而失败分类（permission / sharing_violation）按错误码判。路径由失败记录携带。
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
-        .map_err(|err| {
-        // 带上路径与 Win32 错误码：Windows 只说"拒绝访问"，不说拒的是谁。
-        std::io::Error::new(
-            err.kind(),
-            format!("identity open {}: {err}", path.display()),
-        )
-    })?;
+        .open(path)?;
     Ok(identity_from_file(&file))
 }
 
 #[cfg(test)]
 mod tests {
+
+    /// 目录也要能取身份（Windows 上 `File::open(目录)` 会拒绝访问，必须带
+    /// `FILE_FLAG_BACKUP_SEMANTICS`）。这条是那条修复的回归锁。
+    #[test]
+    fn identity_from_path_works_for_directories() {
+        let dir = unique_dir("dir-identity");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let identity = identity_from_path(&dir).expect("目录身份");
+        assert!(identity.0.is_some() && identity.1.is_some(), "{identity:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identity_from_path_reports_missing_files_as_not_found() {
+        let dir = unique_dir("missing-identity");
+        let err = identity_from_path(&dir.join("nope.log")).expect_err("必须报错");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 同一个文件重开后身份必须不变——轮转识别、断点续采都靠它。
+    #[test]
+    fn identity_is_stable_across_reopen() {
+        let dir = unique_dir("stable-identity");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("app.log");
+        std::fs::write(&path, b"x\n").expect("write");
+        let first = identity_from_path(&path).expect("first");
+        let second = identity_from_path(&path).expect("second");
+        assert_eq!(first, second, "同一文件两次取身份必须一致");
+        // 另一个文件必须不同（否则轮转会误配）。
+        let other = dir.join("other.log");
+        std::fs::write(&other, b"x\n").expect("write other");
+        assert_ne!(first, identity_from_path(&other).expect("other"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn unique_dir(tag: &str) -> std::path::PathBuf {

@@ -954,6 +954,22 @@ mod tests {
         dir
     }
 
+    /// glob 展开出来的路径必须与"直接配置的路径"**同形**：Windows 上是反斜杠。
+    /// 否则同一个文件会有两个字符串键（checkpoint / 去重 / 上送 source_path 全按字符串比）。
+    #[test]
+    fn expanded_paths_use_the_native_separator() {
+        let parsed = native_path("D:/logs/app.log");
+        let text = parsed.display().to_string();
+        if cfg!(windows) {
+            assert!(!text.contains('/'), "Windows 上不该留正斜杠：{text}");
+        } else {
+            assert!(text.ends_with("/logs/app.log"), "{text}");
+        }
+        // `/` 开头的 rooted 路径也归一
+        let rooted = native_path("/var/log/x").display().to_string();
+        assert!(rooted.contains(std::path::MAIN_SEPARATOR));
+    }
+
     fn names(paths: &[PathBuf]) -> Vec<String> {
         paths
             .iter()

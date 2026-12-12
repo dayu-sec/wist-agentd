@@ -914,6 +914,18 @@ mod tests {
     ///
     /// 编译期能保证常量存在；这里再钉一次 `ALL`（网关/页面按闭集渲染，
     /// 加了常量却漏登记等于白加）。
+    /// 打不开文件是**硬失败**（本图这个输入今天采不到），不是"不适用"也不是"软问题"。
+    #[test]
+    fn file_open_failures_are_hard_failures() {
+        use super::super::telemetry_support::TelemetryFailureKind;
+        for kind in [
+            TelemetryFailureKind::Permission,
+            TelemetryFailureKind::SharingViolation,
+        ] {
+            assert_eq!(severity(&kind), Severity::Hard, "{kind:?}");
+        }
+    }
+
     /// "打不开文件"的两条必须落到不同原因码：提权 vs 请对方放开共享。
     #[test]
     fn file_open_failures_map_to_distinct_reason_kinds() {
