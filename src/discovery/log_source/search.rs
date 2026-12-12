@@ -107,8 +107,7 @@ pub fn search_with(service: &str, roots: &[String], budget: &mut Budget) -> Vec<
     let mut hits = Vec::new();
     for root in roots.iter().take(MAX_SEARCH_ROOTS) {
         let root = root.trim();
-        // 只搜绝对路径的普通目录：相对路径的含义取决于 cwd，不该出现在配置里。
-        if !root.starts_with('/') || root == "/" {
+        if !is_searchable_root(root) {
             continue;
         }
         walk(Path::new(root), 0, marker, budget, &mut hits);
@@ -130,9 +129,23 @@ pub fn search_with(service: &str, roots: &[String], budget: &mut Budget) -> Vec<
     hits
 }
 
+/// 只搜「绝对路径的普通目录」。
+///
+/// * 相对路径的含义取决于 cwd，不该出现在配置里；
+/// * 文件系统根（`/`、`C:\`）等于「扫全盘」，那不是兜底。
+///
+/// 这里**不能**用 `starts_with('/')`：Windows 的绝对路径是 `C:\...`，
+/// 用 POSIX 判断会让整层兜底**静默失效**——返回空结果，看起来像"搜了但没找到"。
+fn is_searchable_root(root: &str) -> bool {
+    let path = Path::new(root);
+    path.is_absolute()
+        && path
+            .parent()
+            .is_some_and(|parent| !parent.as_os_str().is_empty())
+}
+
 /// 一次解析的搜索预算（条目数 + 墙钟）。
-pub struct Budget {
-    entries: usize,
+pub struct Budget {    entries: usize,
     deadline: Instant,
 }
 
@@ -313,7 +326,6 @@ mod tests {
             .into_owned()
     }
 
-    #[cfg(unix)]
     #[test]
     fn postgres_is_found_by_its_data_directory_marker() {
         let tree = TempTree::new("pg-datadir");
@@ -334,7 +346,6 @@ mod tests {
         assert!(search("postgresql", &tree.roots()).is_empty());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_log_file_is_enough_even_when_the_data_directory_is_elsewhere() {
         // 这就是 `/data/db/...` 的现场：日志在 `/data/logs`，数据目录在别处。
@@ -347,7 +358,6 @@ mod tests {
         assert_eq!(hits[0].log_dir, real(&log));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_postgres_log_inside_the_data_directory_wins_over_the_missing_log_subdir() {
         // `log_directory = '.'`：日志就写在数据目录里，没有 `<datadir>/log`。
@@ -361,7 +371,6 @@ mod tests {
         assert_eq!(hits[0].log_dir, real(&pg));
     }
 
-    #[cfg(unix)]
     #[test]
     fn mysql_is_found_by_its_error_log_suffix() {
         let tree = TempTree::new("mysql-err");
@@ -373,7 +382,6 @@ mod tests {
         assert_eq!(hits[0].log_dir, real(&log));
     }
 
-    #[cfg(unix)]
     #[test]
     fn redis_and_mongodb_have_their_own_markers() {
         let tree = TempTree::new("redis-mongo");
@@ -390,6 +398,26 @@ mod tests {
         let mongo_hits = search("mongodb", &tree.roots());
         assert_eq!(mongo_hits.len(), 1, "{mongo_hits:?}");
         assert_eq!(mongo_hits[0].log_dir, real(&mongo));
+    }
+
+    /// 根目录判定必须**按平台**：Windows 的绝对路径是 `C:\...`，
+    /// 用 `starts_with('/')` 判断会让整层兜底静默失效（搜了但永远 0 命中）。
+    #[test]
+    fn searchable_root_is_platform_aware() {
+        // 相对路径 / 空串：不搜（含义取决于 cwd）。
+        assert!(!is_searchable_root(""));
+        assert!(!is_searchable_root("relative/path"));
+        // 文件系统根：等于"扫全盘"，不搜。
+        assert!(!is_searchable_root("/"));
+
+        if cfg!(windows) {
+            // Windows：盘符根不搜，普通目录搜；POSIX 形态在这里不是绝对路径。
+            assert!(!is_searchable_root(r"C:\"));
+            assert!(is_searchable_root(r"C:\ProgramData\MySQL"));
+            assert!(!is_searchable_root("/var/lib/postgresql"));
+        } else {
+            assert!(is_searchable_root("/var/lib/postgresql"));
+        }
     }
 
     #[test]
@@ -431,7 +459,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_walk_stops_at_the_depth_limit() {
         let tree = TempTree::new("depth");
@@ -466,7 +493,6 @@ mod tests {
         assert!(!expired.take());
     }
 
-    #[cfg(unix)]
     #[test]
     fn hits_are_sorted_and_deduped() {
         let tree = TempTree::new("dedupe");
