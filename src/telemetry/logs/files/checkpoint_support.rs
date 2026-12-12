@@ -6,7 +6,7 @@ use crate::state_store::log_checkpoint_state::{
 };
 
 use super::super::discovery::fileset;
-use super::super::fs_ident::{device_id, inode};
+use super::super::fs_ident::identity_from_path;
 #[cfg(test)]
 use crate::telemetry::logs::files::file_reader::checkpoint_probe_async;
 use crate::telemetry::logs::files::file_reader::{
@@ -83,13 +83,8 @@ async fn rotated_entry_matches(
     path: &Path,
     entry: &tokio::fs::DirEntry,
 ) -> io::Result<bool> {
-    let metadata = entry.metadata().await?;
-    if inode_pair_matches(
-        previous.device_id,
-        previous.inode,
-        device_id(&metadata),
-        inode(&metadata),
-    ) {
+    let (device_id, inode) = identity_from_path(&entry.path())?;
+    if inode_pair_matches(previous.device_id, previous.inode, device_id, inode) {
         return Ok(true);
     }
     Ok(matches_by_fingerprint(previous, path).await)

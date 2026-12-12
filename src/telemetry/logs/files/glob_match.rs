@@ -331,7 +331,11 @@ impl<'a> SelectionGate<'a> {
     }
 
     fn is_excluded(&self, path: &Path) -> bool {
-        self.excludes.iter().any(|matcher| matcher.is_match(path))
+        // globset 的 pattern 用 `/`；Windows 的路径是 `\`，不归一化就永远匹配不上。
+        let candidate = path.to_string_lossy().replace('\\', "/");
+        self.excludes
+            .iter()
+            .any(|matcher| matcher.is_match(candidate.as_str()))
     }
 
     fn reject(&self, path: &Path) {
@@ -772,23 +776,46 @@ async fn resolve_glob(
 /// 把 pattern 拆成「固定前缀目录 + 从第一个含元字符的组件起的剩余段」。
 ///
 /// 固定前缀仍以 `/` 为根拼回去 —— 只扫前缀、不扫整棵树，是这条采集路径的代价边界。
-fn split_pattern(pattern: &str) -> (PathBuf, Vec<&str>) {
-    let components: Vec<&str> = pattern.split('/').filter(|part| !part.is_empty()).collect();
+fn split_pattern(pattern: &str) -> (PathBuf, Vec<String>) {
+    // pattern 的分隔符语义一律按 `/`；但配置里 Windows 路径常写 `D:\\logs\\*.log`，
+    // 所以先归一化，否则整条 pattern 会变成一个"含通配符的组件"，前缀变成根目录 → 扫不到任何东西。
+    let normalized = pattern.replace('\\', "/");
+    let components: Vec<&str> = normalized.split('/').filter(|part| !part.is_empty()).collect();
     let first_glob = components
         .iter()
         .position(|component| has_glob(component))
         .unwrap_or(components.len());
-    let mut base = PathBuf::from("/");
-    for component in &components[..first_glob] {
-        base.push(component);
-    }
-    (base, components[first_glob..].to_vec())
+    let prefix = components[..first_glob].join("/");
+    // 形态判定要按"第一个组件是不是盘符"来区分，而不是只看有没有前导斜杠：
+    // 契约要求绝对路径，但历史上相对 pattern 是按根目录（`/`）解析的，
+    // 这条行为不能因为这次归一化被悄悄改掉。
+    let has_drive_prefix = components
+        .first()
+        .is_some_and(|component| component.len() == 2 && component.ends_with(':'));
+    let base = if normalized.starts_with('/') {
+        PathBuf::from(format!("/{prefix}"))
+    } else if has_drive_prefix {
+        // 盘符前缀（`D:/logs`）：PathBuf 在 Windows 上按盘符处理。
+        PathBuf::from(&prefix)
+    } else if prefix.is_empty() {
+        PathBuf::from(if cfg!(windows) { "\\" } else { "/" })
+    } else {
+        // 相对 pattern：沿用"以根为基准"的老行为。
+        PathBuf::from(format!("/{prefix}"))
+    };
+    (
+        base,
+        components[first_glob..]
+            .iter()
+            .map(|component| (*component).to_string())
+            .collect(),
+    )
 }
 
 /// 逐层展开剩余组件；`out` 到上限即停（上限只数**留下的**）。
 async fn walk_components(
     base: &Path,
-    remaining: &[&str],
+    remaining: &[String],
     max_paths: usize,
     out: &mut BTreeSet<PathBuf>,
     gate: &SelectionGate<'_>,
@@ -796,7 +823,7 @@ async fn walk_components(
     if remaining.is_empty() || out.len() >= max_paths {
         return Ok(());
     }
-    let matcher = compile_glob(remaining[0])?;
+    let matcher = compile_glob(remaining[0].as_str())?;
     // 固定前缀不存在 = 没匹配；无权限 / 其它 IO 错误要报出来。
     let Some(mut entries) = open_dir(base).await? else {
         return Ok(());
@@ -814,7 +841,7 @@ async fn walk_components(
 async fn walk_entry(
     entry: &tokio::fs::DirEntry,
     matcher: &GlobMatcher,
-    remaining: &[&str],
+    remaining: &[String],
     max_paths: usize,
     out: &mut BTreeSet<PathBuf>,
     gate: &SelectionGate<'_>,
@@ -1807,6 +1834,7 @@ mod tests {
     }
 
     /// Docker 载体：名字只在 `config.v2.json` 里；读不到时包含式不命中、排除式保留。
+    #[cfg(unix)]
     #[tokio::test]
     async fn container_name_filters_read_docker_identity_and_treat_unknown_asymmetric() {
         let root = temp_dir("name-docker");
@@ -1917,12 +1945,12 @@ mod tests {
 
         let (base, rest) = split_pattern("/var/log/containers/*/*-json.log");
         assert_eq!(base, PathBuf::from("/var/log/containers"));
-        assert_eq!(rest, vec!["*", "*-json.log"]);
+        assert_eq!(rest, vec!["*".to_string(), "*-json.log".to_string()]);
 
         // 元字符出现在中间段时，前缀仍必须是绝对路径（不能被拼成相对路径）。
         let (base, rest) = split_pattern("/var/lib/docker/containers/[0-9a-f]*/*-json.log");
         assert_eq!(base, PathBuf::from("/var/lib/docker/containers"));
-        assert_eq!(rest, vec!["[0-9a-f]*", "*-json.log"]);
+        assert_eq!(rest, vec!["[0-9a-f]*".to_string(), "*-json.log".to_string()]);
 
         // 没有元字符：整条都是固定前缀，剩余为空（调用方走显式路径分支）。
         let (base, rest) = split_pattern("/var/log/app.log");
@@ -1932,7 +1960,21 @@ mod tests {
         // 重复 / 结尾的 `/` 不影响拆分。
         let (base, rest) = split_pattern("//var//log//*.log");
         assert_eq!(base, PathBuf::from("/var/log"));
-        assert_eq!(rest, vec!["*.log"]);
+        assert_eq!(rest, vec!["*.log".to_string()]);
+    }
+
+    #[test]
+    fn windows_style_pattern_is_normalized_before_splitting() {
+        // 配置里写 `D:\logs\app\*.log`：不归一化的话整条会变成一个"含通配符的组件"，
+        // 前缀退化成根目录 → 扫不到任何文件（这条在 Windows 上是真实故障）。
+        let (base, rest) = split_pattern(r"D:\logs\app\*.log");
+        assert_eq!(base, PathBuf::from("D:/logs/app"));
+        assert_eq!(rest, vec!["*.log".to_string()]);
+
+        // 相对 pattern 仍以根为基准（历史行为，不能被这次归一化悄悄改掉）。
+        let (base, rest) = split_pattern("logs/*.log");
+        assert_eq!(base, PathBuf::from("/logs"));
+        assert_eq!(rest, vec!["*.log".to_string()]);
     }
 
     #[test]

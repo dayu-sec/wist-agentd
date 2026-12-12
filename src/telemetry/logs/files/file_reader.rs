@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tokio::fs::File;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 
-use super::fs_ident::{device_id, inode};
+use super::fs_ident::{identity_from_file, identity_from_path};
 
 pub const CHECKPOINT_PROBE_BYTES: usize = 16;
 
@@ -103,13 +103,29 @@ pub struct OpenLogFile {
 
 impl OpenLogFile {
     pub async fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path).await?;
-        let metadata = file.metadata().await?;
-        Ok(Self {
-            file,
-            device_id: device_id(&metadata),
-            inode: inode(&metadata),
-        })
+        #[cfg(windows)]
+        {
+            // Windows 的文件身份必须从**句柄**取（卷序列号 + 文件索引）。
+            // 用 std 打开、取完身份再交给 tokio，避免这里开两次句柄。
+            let std_file = std::fs::File::open(path)?;
+            let (device_id, inode) = identity_from_file(&std_file);
+            return Ok(Self {
+                file: File::from_std(std_file),
+                device_id,
+                inode,
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            let file = File::open(path).await?;
+            let metadata = file.metadata().await?;
+            let (device_id, inode) = identity_from_metadata(&metadata);
+            Ok(Self {
+                file,
+                device_id,
+                inode,
+            })
+        }
     }
 
     /// 句柄指的文件是不是观测到的那个。任一侧拿不到 `(device, inode)` 一律当「不是」——
@@ -162,14 +178,14 @@ pub async fn inspect_open_full_async(
 
 /// 路径现在指向的 `(device, inode)`（只 `stat`，不 `open`）。
 pub async fn path_identity_async(path: &Path) -> io::Result<(Option<u64>, Option<u64>)> {
-    let metadata = tokio::fs::metadata(path).await?;
-    Ok((device_id(&metadata), inode(&metadata)))
+    identity_from_path(path)
 }
 
 /// 只 `stat`（不 `open`）：`(device, inode, len)`，供“还是同一个文件”的快速判定。
 pub async fn path_signature_async(path: &Path) -> io::Result<(Option<u64>, Option<u64>, u64)> {
     let metadata = tokio::fs::metadata(path).await?;
-    Ok((device_id(&metadata), inode(&metadata), metadata.len()))
+    let (device_id, inode) = identity_from_path(path)?;
+    Ok((device_id, inode, metadata.len()))
 }
 
 /// 从 `start_offset` 起读取完整行。
@@ -383,9 +399,10 @@ pub fn checkpoint_probe(path: &Path, checkpoint_offset: u64) -> io::Result<Optio
 }
 
 fn identity_from_metadata(metadata: &fs::Metadata, prefix: Vec<u8>) -> ObservedFileIdentity {
+    let (device_id, inode) = super::fs_ident::identity_from_metadata(metadata);
     ObservedFileIdentity {
-        device_id: device_id(metadata),
-        inode: inode(metadata),
+        device_id,
+        inode,
         fingerprint: Some(fingerprint(&prefix)),
         file_len: metadata.len(),
     }

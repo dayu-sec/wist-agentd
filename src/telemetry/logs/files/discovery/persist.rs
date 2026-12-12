@@ -213,6 +213,10 @@ async fn write_snapshot(paths: &DirIndexPaths, bytes: &[u8]) -> io::Result<()> {
         tokio::fs::rename(&paths.snapshot, &paths.prev).await?;
     }
     tokio::fs::rename(&tmp, &paths.snapshot).await?;
+    // 目录 fsync 只有 unix 有意义：Windows 上 `File::open(目录)` 直接失败
+    // （拒绝访问 / os error 5），NTFS 也没有"目录项落盘"这个可等待动作。
+    // 与 `fs_async.rs::sync_parent_dir_async` 同一条纪律。
+    #[cfg(unix)]
     if let Some(parent) = paths.snapshot.parent() {
         tokio::fs::File::open(parent).await?.sync_all().await?;
     }
