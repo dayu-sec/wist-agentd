@@ -50,13 +50,29 @@ wist-agentd（edge daemon）实现时最重要的设计文档。
 - [linux-security-audit-log-sources.md](./linux-security-audit-log-sources.md) — Linux 采集源清单（计算/数据服务器；**未核对**，规则/样本为零）
 - [host-ebpf-flow-collection.md](./host-ebpf-flow-collection.md) — 主机流记录（eBPF `FLOW:` 帧）采集：三层契约 / 窗口聚合 / 统计口径 / 选型与基线
 
-## 平台支持评估
+> Windows Server v1 相关文档集中在下一节，与核心设计集分开读。
 
-- [windows-support-assessment.md](./windows-support-assessment.md) — **Windows 支持评估（评估稿）**：当前支持边界与证据、为什么"能编译"≠"能用"、采集技术难点（进程身份 / 文件身份 / 端点归属 / 事件日志 / 流量 / 本机指标）、必须先定的五条跨平台事实语义、分阶段计划与验收反例
-- [windows-server-v1-scope.md](./windows-server-v1-scope.md) — **Windows Server v1 采集范围与能力清单（范围稿）**：v1 只交付服务器；采什么（资产 / 卷与容量 / 网络库存 / 主机指标 / 事件日志 / 审计基线 / 进程与服务 / 端点 / 软件补丁）、要哪些能力（OS 权限、客户侧前提、产品能力位三组）、Windows 侧七条事实语义（含 SID 与 svchost）、事件日志 exporter 要点、新增原因码、P0–P4 与验收反例；含对评估稿的实测更正
-- [windows-account-identity.md](./windows-account-identity.md) — **账号字段决策记录（SID）**：为什么用 SID 而不是名字/uid、v1 不做什么（AID / 映射 / 别名 / ACL）、什么条件下再引入 AID
-- [windows-event-log-exporter.md](./windows-event-log-exporter.md) — **Windows 事件日志 exporter 设计**：为什么用进程内 EvtApi 而不是 `wevtutil`、记录字段与 `EvtRenderEventValues` 的对应、游标 =（通道, EventRecordID）与清空/滚动的缺口判定、Security 的三种"空"、审计基线体检、分片 A–D 与测试计划
-- [windows-gateway-migration.md](./windows-gateway-migration.md) — **网关侧 Migration 清单**：网关仍停在 contracts 0.9.9（agentd 0.17.10），`service`/`windows` 两处闭集要一起动；含逐文件行号、合并顺序与验证清单
+## Windows Server v1
+
+> 现状（2026-12）：v1 范围里的采集面**已全部实现**（P0–P4），Windows 上 `cargo check
+> --all-targets` 与全量测试都绿，CI 有专门的 Windows 测试腿与冒烟 job，发布产出
+> `x86_64-pc-windows-msvc` 的 zip。跨仓还差两步：网关升到 contracts 0.17.10（分支已备），
+> 知识库的 `service` 策略行（分支已备，等网关先合）。
+
+**建议阅读顺序**：先看范围稿知道"做什么、为什么"，再看三份实现/决策记录，最后是跨仓与发布。
+
+| 文档 | 解决什么问题 | 状态 |
+|---|---|---|
+| [windows-server-v1-scope.md](./windows-server-v1-scope.md) | **主文档**：v1 只交付服务器；采什么（8 个面）、要哪些能力、Windows 侧七条事实语义、原因码、P0–P4 与验收反例、逐阶段进度（§8.6–§8.9） | 范围 + 已实现 |
+| [windows-support-assessment.md](./windows-support-assessment.md) | 起点评估：为什么"能编译"≠"能用"、采集技术难点、必须先定的语义。**已被范围稿多处实测更正**（§10），读它是为了理解取舍从哪来 | 历史/评估稿 |
+| [windows-account-identity.md](./windows-account-identity.md) | 账号字段用 SID 还是名字/uid；v1 不做 AID/映射/别名/ACL，以及什么条件下再引入 | 决策已定 |
+| [windows-event-log-exporter.md](./windows-event-log-exporter.md) | 事件日志怎么采：进程内 EvtApi（不用 `wevtutil`）、`EvtRenderEventValues` vs XML 的取舍与更正、游标=（通道, EventRecordID）与清空/滚动缺口、Security 的五种归因、审计策略体检、附加通道 | 已实现（切片 A–C） |
+| [windows-gateway-migration.md](./windows-gateway-migration.md) | 网关仍停在 contracts 0.9.9 与 agentd 0.17.10 的差距：`service` 方向与 `windows` 平台两处闭集要一起动，逐文件行号、合并顺序、验证清单、实测进度 | 待网关侧执行 |
+| [windows-release-checklist.md](../usage/windows-release-checklist.md) | 发布前人工清单：CI 已经证明什么、**证明不了什么**（干净机器 / Server 版本矩阵 / SYSTEM 身份 / SCM 安装 / 签名），以及每次发行的 15 分钟验证步骤 | 随发布执行 |
+
+**一条纪律**（贯穿以上文档）：Windows 上"没实现"必须**显式拒绝并说清平台边界**，
+不能返回空集或假装成功——`service print` 的拒绝文案、`audit_policy_off` 与 `no_content`
+的分家、`plan_review` 在排队前拒掉平台跑不了的 op，都是这条纪律的具体化。
 
 ## 模块对照（src 目录化后）
 
