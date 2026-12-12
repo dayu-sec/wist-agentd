@@ -75,8 +75,6 @@ fn a_second_family_batch_reuses_every_open_handle() {
 /// 非文本兜底只判一次：首字节是 gzip 的 `.log` 被跳过并记进 checkpoint，下一批不再 `open`。
 ///
 /// 名字是 `.log`（发现期放行），但内容是真 gzip —— 只有读取期首字节兜底能拦。
-    // TODO(P3-Windows)：旧文件尾巴在轮转后没有排空（见 scope 文档 §8.8）。
-    #[cfg(unix)]
 #[test]
 fn a_binary_file_is_skipped_once_and_not_reopened() {
     let root = temp_dir("family-binary-skip");

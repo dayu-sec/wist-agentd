@@ -179,7 +179,15 @@ pub async fn inspect_open_full_async(
     let metadata = file.file.metadata().await?;
     let prefix = read_prefix_async(&mut file.file).await?;
     let looks_binary = prefix_looks_binary(&prefix);
-    Ok((identity_from_metadata(&metadata, prefix), looks_binary))
+    let mut identity = identity_from_metadata(&metadata, prefix);
+    // Windows 的 `metadata()` 拿不到卷序列号/文件索引，但**句柄**拿得到。
+    // 轮转识别完全依赖这对值：没有它只能退化成内容指纹，而"旧文件被追加一段"
+    // 恰好会改变指纹 —— 于是旧文件认不出来，尾巴就丢了。
+    if identity.device_id.is_none() || identity.inode.is_none() {
+        identity.device_id = file.device_id;
+        identity.inode = file.inode;
+    }
+    Ok((identity, looks_binary))
 }
 
 /// 路径现在指向的 `(device, inode)`（只 `stat`，不 `open`）。
@@ -219,7 +227,13 @@ pub async fn read_from_open_async(
 ) -> io::Result<ReadFromOffset> {
     let metadata = file.file.metadata().await?;
     let prefix = read_prefix_async(&mut file.file).await?;
-    let identity = identity_from_metadata(&metadata, prefix);
+    let mut identity = identity_from_metadata(&metadata, prefix);
+    // 同 `inspect_open_full_async`：Windows 的 metadata 拿不到卷序列号/文件索引，
+    // 而轮转识别靠的正是这对值 —— 必须从句柄补上。
+    if identity.device_id.is_none() || identity.inode.is_none() {
+        identity.device_id = file.device_id;
+        identity.inode = file.inode;
+    }
     let bounded_offset = start_offset.min(identity.file_len);
     file.file.seek(SeekFrom::Start(bounded_offset)).await?;
 

@@ -469,8 +469,15 @@ B 类残下的 log 测试是**测试夹具**问题：它们用"第二个 process
 3. **错误不带路径**：Windows 的失败只说"拒绝访问"，不说拒的是哪个文件。给文件打开与身份
    读取都补上路径上下文。
 
-**未解（下一片）**：轮转后的**旧文件尾巴没有排空**——`app.log` → `app.log.1` 之后，
-旧句柄里那段 `old-tail` 没被读出来。4 个轮转相关测试因此仍门控（含一个"非文本文件不应
-被二次打开"的计数差异）。这是 Windows 上**最需要修**的一条：日志轮转在服务器上是常态，
-丢尾巴等于丢日志。
+4. **轮转后旧文件尾巴丢失**（最后一个，也是最要紧的）：`app.log` → `app.log.1` 之后
+   `old-tail` 没被读出来。根因是 **Windows 的 checkpoint 里没有 `(device, inode)`**：
+   `identity_from_metadata` 在非 unix 直接返回 `None`，于是轮转识别退化成**内容指纹**——
+   而"旧文件被追加了一段"恰好改变了指纹，永远对不上。
+   修法：`read_from_open_async` / `inspect_open_full_async` 在 metadata 缺身份时**从句柄补**
+   （`OpenLogFile` 打开时已经用 `GetFileInformationByHandle` 取到了卷序列号与文件索引）。
+   **4 个轮转测试因此转绿**（含"非文本文件不应被二次打开"）。
+
+门控从 46 降到 30：剩下的都是真正的 unix-only（符号链接、FIFO、`chmod`、`/proc`）。
+
+验收：`telemetry::logs::files` **259 passed / 0 failed**（Windows）。
 
