@@ -49,6 +49,8 @@ pub fn level_name(level: u8) -> &'static str {
 /// 渲染成**一行** JSON（`records_from_output` 按行切成记录体）。
 pub fn record_json(event: &RawEvent) -> String {
     let mut value = serde_json::json!({
+        // 与 journalctl 记录同一约定：游标随记录体走，宿主按最后一行推进。
+        "__CURSOR": event.record_id.to_string(),
         "channel": event.channel,
         "record_id": event.record_id,
         "provider": event.provider,

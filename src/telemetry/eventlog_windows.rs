@@ -318,6 +318,43 @@ mod tests {
         assert!(event.data_raw.is_some(), "原始片段要留着");
     }
 
+    /// 端到端：走 exporter 的真实运行路径（游标 → 渲染 → `cursor_from_output` 取回）。
+    ///
+    /// 这条测的是**接线**：`run_with_cursor_fallback` 必须在进程内分支里返回 ndjson，
+    /// 且最后一行能被 `cursor_from_output` 解析出十进制游标。
+    #[tokio::test]
+    #[ignore = "需要真实事件日志服务"]
+    async fn exporter_path_renders_ndjson_with_a_cursor() {
+        use crate::telemetry::exporters;
+
+        let (output, fell_back) = exporters::run_with_cursor_fallback(
+            wist_contracts::work::WIN_EVTX_SYSTEM,
+            None,
+            None,
+            30,
+        )
+        .await
+        .expect("run exporter");
+        assert!(!fell_back, "进程内导出器没有回退路径");
+        assert!(!output.is_empty(), "System 通道应该有事件");
+
+        let cursor = exporters::cursor_from_output(&output).expect("有游标");
+        assert!(cursor.parse::<u64>().expect("十进制") > 0);
+
+        // 用刚拿到的游标再跑：不重复、且游标只增不减。
+        let (output2, _) = exporters::run_with_cursor_fallback(
+            wist_contracts::work::WIN_EVTX_SYSTEM,
+            None,
+            Some(&cursor),
+            30,
+        )
+        .await
+        .expect("run exporter again");
+        if let Some(next) = exporters::cursor_from_output(&output2) {
+            assert!(next.parse::<u64>().unwrap() > cursor.parse::<u64>().unwrap());
+        }
+    }
+
     /// 真机冒烟：读真实 System 通道。默认忽略，用
     /// `cargo test -- --ignored live_system_channel_smoke` 手动跑。
     #[test]

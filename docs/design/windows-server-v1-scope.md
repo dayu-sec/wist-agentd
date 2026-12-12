@@ -438,3 +438,13 @@ B 类残下的 log 测试是**测试夹具**问题：它们用"第二个 process
 4. **架构**：v1 只出 `x86_64-pc-windows-msvc`（+crt-static，见 §4.4），ARM64 另议。
 5. **WEC 处置** ~~只做识别与标注~~ **已定**：网关已支持多日志源接入，WEC 由网关侧承担；agent 只负责事件带 `Computer` 字段、Security 采集可按客户环境关闭（见 §4.6）。
 6. **代理**：显式代理 + Basic 已实测可用（§4.5）；PAC/WPAD 需 WinHTTP API（v2，2~3 天）；407 认证不做，改为客户侧免认证出口或 Basic 账号。
+
+### 8.7 P2 进度（事件日志）
+
+* **切片 A（纯函数层）**：记录映射、级别映射、参数抽取、游标推进/缺口判定，10 个测试。
+* **切片 B（EvtApi + 接线）**：`EvtQuery`/`EvtNext`/`EvtRender` + XML 解析；契约 `0.17.8`
+  新增 `win-evtx-system`/`win-evtx-application`；agentd 按平台分表、进程内运行、游标续采。
+  真机实测：20 条 System 事件 2.0ms，端到端 ndjson + 游标不重复。
+* 顺手修掉一个真缺陷：能力上报原本抄跨平台词表 `EXPORTER_IDS`，会让 Linux agent
+  声称能跑 Windows 导出器；现在上报**本平台实现表**。
+* 待做（切片 C）：Security 的三种"空" + 审计基线体检（用上 `0.17.7` 的四个新原因码）。

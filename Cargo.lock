@@ -3030,9 +3030,9 @@ dependencies = [
 
 [[package]]
 name = "wist-contracts"
-version = "0.17.7"
+version = "0.17.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0458aebb8e82b299e840baae76805d28d1144ff423e6a0bbe09c9c77f7d5cff2"
+checksum = "bd12344faa4a95e65476009a649b21798a4108fbefc05a0aec82f389e9de9ac6"
 dependencies = [
  "jumo-derive",
  "serde",

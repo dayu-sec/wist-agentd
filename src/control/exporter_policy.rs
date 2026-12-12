@@ -381,6 +381,7 @@ mod tests {
     }
 
     /// 正常响应：本机再校验一遍（不安全的目录被丢），并落盘。
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn a_good_response_is_applied_and_persisted() {
         let dir = state_dir("apply").await;
@@ -466,6 +467,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn unsafe_dirs_and_unknown_ids_are_dropped_not_fatal() {
         let cleaned = sanitize(policy(

@@ -60,6 +60,7 @@ pub struct ExporterDef {
 
 /// 已实现的导出器。**必须**与契约 [`wist_contracts::work::EXPORTER_IDS`] 一一对应
 /// （见 `exporter_table_matches_the_contract_vocabulary`，两边漂了当场红）。
+#[cfg(not(windows))]
 pub const EXPORTERS: &[ExporterDef] = &[
     ExporterDef {
         id: "journalctl-unit",
@@ -119,6 +120,54 @@ pub const EXPORTERS: &[ExporterDef] = &[
         timeout_secs: 30,
     },
 ];
+
+/// Windows 的导出器：**进程内 EvtApi**，没有外部命令（`bin` 为空，argv 不会被调用）。
+///
+/// 与 unix 那份分开定义，而不是在一张表里做 `if cfg!`：能力上报直接来自 [`EXPORTERS`]，
+/// 一张表里混两种形态会让「这台机器到底能跑什么」必须再判一次平台，迟早漏。
+#[cfg(windows)]
+pub const EXPORTERS: &[ExporterDef] = &[
+    ExporterDef {
+        // System 通道：谁都能读，噪声大、代价低，60s 一轮。
+        id: wist_contracts::work::WIN_EVTX_SYSTEM,
+        bin: "",
+        period_secs: 60,
+        timeout_secs: 30,
+    },
+    ExporterDef {
+        id: wist_contracts::work::WIN_EVTX_APPLICATION,
+        bin: "",
+        period_secs: 60,
+        timeout_secs: 30,
+    },
+];
+
+/// 这个 id 是不是「进程内」导出器；是的话返回要查的事件日志通道。
+///
+/// 进程内导出器没有 argv、没有 `tool_present` 预检，运行路径直接走
+/// [`crate::telemetry::eventlog_windows::collect`]。
+pub fn in_process_channel(id: &str) -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        if id == wist_contracts::work::WIN_EVTX_SYSTEM {
+            return Some("System");
+        }
+        if id == wist_contracts::work::WIN_EVTX_APPLICATION {
+            return Some("Application");
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        None
+    }
+}
+
+/// 进程内导出器（目前只有 Windows 事件日志）不跑外部命令。
+pub fn is_in_process(id: &str) -> bool {
+    in_process_channel(id).is_some()
+}
 
 /// 按 ID 找定义。
 pub fn def(id: &str) -> Option<&'static ExporterDef> {
@@ -352,7 +401,7 @@ pub fn argv_for(id: &str, arg: Option<&str>) -> io::Result<Vec<String>> {
 
 /// 这个导出器是不是**靠游标续读**（今天只有内核日志）。
 pub fn uses_cursor(id: &str) -> bool {
-    id == KERNEL_LOG_EXPORTER
+    id == KERNEL_LOG_EXPORTER || is_in_process(id)
 }
 
 /// 真正要跑的 argv：有状态导出器带上次的游标，其余等同 [`argv_for`]。
@@ -641,6 +690,23 @@ pub async fn run_with_cursor_fallback(
     cursor: Option<&str>,
     timeout_secs: u64,
 ) -> io::Result<(String, bool)> {
+    // 进程内 exporter：没有外部命令，直接把这一批记录渲染成 ndjson。
+    #[cfg(windows)]
+    if let Some(channel) = in_process_channel(id) {
+        let after = cursor.and_then(|value| value.trim().parse::<u64>().ok());
+        let batch = crate::telemetry::eventlog_windows::collect(channel, after, 500)
+            .map_err(|err| io::Error::new(err.kind(), format!("event log channel {channel}: {err}")))?;
+        if let Some(gap) = &batch.gap {
+            log::warn!(
+                "event=EventLogGap channel={channel} reason={} expected_after={} observed_first={}",
+                gap.reason.as_str(),
+                gap.expected_after,
+                gap.observed_first
+            );
+        }
+        return Ok((batch.render(), false));
+    }
+
     let argv = argv_for_run(id, arg, cursor)?;
     match run_argv(&argv, timeout_secs).await {
         Ok(output) => Ok((output, false)),
@@ -782,25 +848,72 @@ mod tests {
 
     #[test]
     fn exporter_table_matches_the_contract_vocabulary() {
-        // 契约里承诺「可执行」的 ID，agentd 必须都实现；反过来 agentd 也不许实现契约没收录的 ID
-        // —— 两侧漂了，就会出现「网关说可采、agent 拿到后报 unsupported」的矛盾。
+        // 契约是**跨平台**词表；agentd 只实现本平台那份。两个方向仍然都要锁：
+        //   * 实现了契约没收录的 ID → 违反「词表只收已实现」；
+        //   * 契约里有、本平台没实现 → 必须属于**另一个平台**的导出器，否则就是漏实现。
+        //
+        // 为什么不能再要求相等：Windows 的采集面是进程内 EvtApi（win-evtx-*），
+        // unix 是外部命令（journalctl/dmesg/...），两边本来就不是同一张表。
         let implemented: BTreeSet<&str> = EXPORTERS.iter().map(|def| def.id).collect();
         let declared: BTreeSet<&str> = EXPORTER_IDS.iter().copied().collect();
-        assert_eq!(implemented, declared);
+        assert!(
+            implemented.is_subset(&declared),
+            "实现了契约没收录的 ID：{:?}",
+            implemented.difference(&declared).collect::<Vec<_>>()
+        );
+        let missing: BTreeSet<&str> = declared.difference(&implemented).copied().collect();
+        assert_eq!(
+            missing,
+            other_platform_exporters(),
+            "本平台没实现，但也不属于另一个平台（漏实现）"
+        );
+    }
+
+    /// 另一个平台才实现的导出器：跨平台词表的另一半。
+    ///
+    /// 这份清单**故意写死**：契约词表一旦多出没人实现的 ID，上面那条断言就会红。
+    fn other_platform_exporters() -> BTreeSet<&'static str> {
+        #[cfg(windows)]
+        {
+            BTreeSet::from([
+                "journalctl-unit",
+                "journalctl-shutdown",
+                "last-reboot",
+                "nft-ruleset",
+                "iptables-save",
+                "smartctl",
+                "dmesg",
+                "auditd-execve",
+                KERNEL_LOG_EXPORTER,
+            ])
+        }
+        #[cfg(not(windows))]
+        {
+            BTreeSet::from([
+                wist_contracts::work::WIN_EVTX_SYSTEM,
+                wist_contracts::work::WIN_EVTX_APPLICATION,
+            ])
+        }
     }
 
     #[test]
     fn every_exporter_has_a_command_and_a_sane_period() {
         for def in EXPORTERS {
+            assert!(
+                def.period_secs > 0 && def.timeout_secs > 0,
+                "{}: 周期",
+                def.id
+            );
+            if is_in_process(def.id) {
+                // 进程内导出器：没有外部命令，但**必须**用游标（否则每轮重读同一段）。
+                assert!(def.bin.is_empty(), "{}: 进程内导出器不该有 bin", def.id);
+                assert!(uses_cursor(def.id), "{}: 进程内导出器必须有游标", def.id);
+                continue;
+            }
             let argv = argv_for(def.id, None).expect("argv");
             assert!(
                 argv[0].starts_with('/'),
                 "{}: 二进制要用绝对路径（无 shell / 无 PATH 依赖）",
-                def.id
-            );
-            assert!(
-                def.period_secs > 0 && def.timeout_secs > 0,
-                "{}: 周期",
                 def.id
             );
         }
@@ -817,6 +930,7 @@ mod tests {
 
     // ── 内核日志（W3）：游标续读 ──
 
+    #[cfg(not(windows))]
     #[test]
     fn the_kernel_exporter_reads_warnings_and_above_at_a_sixty_second_period() {
         let def = def(KERNEL_LOG_EXPORTER).expect("kernel exporter is defined");
@@ -1260,6 +1374,7 @@ mod tests {
     /// 每个导出器的 argv[0] 都必须是「候选目录 + 该 ID 登记的可执行名」。
     ///
     /// 这条钉住两件事：不再有人把绝对路径写回 `argv_for`；`ExporterDef::bin` 与 argv 不漂。
+    #[cfg(not(windows))]
     #[test]
     fn every_exporter_runs_the_registered_binary_from_a_candidate_dir() {
         for def in EXPORTERS {
@@ -1343,6 +1458,7 @@ mod tests {
     }
 
     /// 周期 / 超时覆盖：只改写了的那一项，另一项仍取内置值。
+    #[cfg(not(windows))]
     #[test]
     fn period_and_timeout_overrides_are_merged_field_by_field() {
         let rows = vec![

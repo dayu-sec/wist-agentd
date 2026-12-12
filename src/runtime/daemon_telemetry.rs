@@ -444,48 +444,55 @@ pub(super) async fn process_exporters(
         } else {
             None
         };
-        let argv = match exporters::argv_for_run(
-            &run.exporter_id,
-            run.arg.as_deref(),
-            cursor.as_deref(),
-        ) {
-            Ok(argv) => argv,
-            Err(err) => {
-                log::error!("wist-agentd exporter {} failed: {err}", run.exporter_id);
+        // 进程内 exporter（Windows 事件日志）没有外部命令：用一个标签代替工具路径，
+        // 既跳过 argv / 工具预检，又让下面的 `resolved` 与 diagnose 看得出走的是 EvtApi。
+        let tool = if let Some(channel) = exporters::in_process_channel(&run.exporter_id) {
+            format!("evtapi:{channel}")
+        } else {
+            let argv = match exporters::argv_for_run(
+                &run.exporter_id,
+                run.arg.as_deref(),
+                cursor.as_deref(),
+            ) {
+                Ok(argv) => argv,
+                Err(err) => {
+                    log::error!("wist-agentd exporter {} failed: {err}", run.exporter_id);
+                    report.failures.push(ExporterFailure {
+                        work_id: run.work_id,
+                        input_id: run.input_id,
+                        exporter_id: run.exporter_id,
+                        kind: ExporterFailureKind::Run,
+                        detail: err.to_string(),
+                    });
+                    continue;
+                }
+            };
+            // 跑前预检：工具不在就别 spawn —— 缺件是部署缺口（如忘装 smartmontools），
+            // 不是"运行错误"。如实记进状态（diagnose 会展示），工具装上即自动恢复。
+            let tool = exporters::tool_path(&argv).unwrap_or_default().to_string();
+            if !exporters::tool_present(&tool) {
+                let newly = state.missing.get(&run.exporter_id) != Some(&tool);
+                state.missing.insert(run.exporter_id.clone(), tool.clone());
                 report.failures.push(ExporterFailure {
-                    work_id: run.work_id,
-                    input_id: run.input_id,
-                    exporter_id: run.exporter_id,
-                    kind: ExporterFailureKind::Run,
-                    detail: err.to_string(),
+                    work_id: run.work_id.clone(),
+                    input_id: run.input_id.clone(),
+                    exporter_id: run.exporter_id.clone(),
+                    kind: ExporterFailureKind::Precondition,
+                    detail: format!("工具缺失：{tool}（装上后自动恢复）"),
                 });
+                if newly {
+                    changed = true;
+                    log::warn!(
+                        "wist-agentd exporter {} tool missing: {tool} \
+                         （对应面今天采不到；装上后自动恢复）",
+                        run.exporter_id
+                    );
+                }
+                // 不推进周期：工具一装上，下一个 tick 就能跑。
                 continue;
             }
+            tool
         };
-        // **跑前预检**：工具不在就别 spawn —— 缺件是部署缺口（如忘装 smartmontools），
-        // 不是「运行错误」。如实记进状态（`diagnose` 会展示），工具装上即自动恢复。
-        let tool = exporters::tool_path(&argv).unwrap_or_default().to_string();
-        if !exporters::tool_present(&tool) {
-            let newly = state.missing.get(&run.exporter_id) != Some(&tool);
-            state.missing.insert(run.exporter_id.clone(), tool.clone());
-            report.failures.push(ExporterFailure {
-                work_id: run.work_id.clone(),
-                input_id: run.input_id.clone(),
-                exporter_id: run.exporter_id.clone(),
-                kind: ExporterFailureKind::Precondition,
-                detail: format!("工具缺失：{tool}（装上后自动恢复）"),
-            });
-            if newly {
-                changed = true;
-                log::warn!(
-                    "wist-agentd exporter {} tool missing: {tool} \
-                     （对应面今天采不到；装上后自动恢复）",
-                    run.exporter_id
-                );
-            }
-            // 不推进周期：工具一装上，下一个 tick 就能跑。
-            continue;
-        }
         if state.missing.remove(&run.exporter_id).is_some() {
             changed = true;
             log::info!(

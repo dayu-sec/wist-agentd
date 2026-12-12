@@ -510,7 +510,12 @@ fn declared_logs_capabilities() -> LogsCapabilities {
             .iter()
             .map(|mode| mode.to_string())
             .collect(),
-        exporters: EXPORTER_IDS.iter().map(|id| id.to_string()).collect(),
+        // 来自**本平台实现表**，不是契约的跨平台词表：Linux/macOS 不得声称能跑
+        // Windows 事件日志导出器（那正是「上报说会、下发就失败」的来源）。
+        exporters: crate::telemetry::exporters::EXPORTERS
+            .iter()
+            .map(|def| def.id.to_string())
+            .collect(),
         // 容器过滤器（W2）：agentd 在发现阶段真的会求值这两个维度。
         // 与 `ContainerFilters::used_dimensions` 同源：新增维度时这里自动跟上。
         filters: CONTAINER_FILTERS.iter().map(|di| di.to_string()).collect(),
@@ -4639,9 +4644,14 @@ mod tests {
         for mode in SUFFIX_MODES {
             assert!(caps.suffixes.iter().any(|value| value == mode), "{mode}");
         }
-        for id in EXPORTER_IDS {
-            assert!(caps.exporters.iter().any(|value| value == id), "{id}");
-        }
+        // 能力上报来自**本平台实现表**，不是跨平台词表：Windows 上是 win-evtx-*，
+        // unix 上是 journalctl/dmesg/...。词表里的另一半不该出现在这里
+        // （否则 Linux agent 会声称能跑 Windows 事件日志导出器）。
+        let implemented: Vec<String> = crate::telemetry::exporters::EXPORTERS
+            .iter()
+            .map(|def| def.id.to_string())
+            .collect();
+        assert_eq!(caps.exporters, implemented);
     }
 
     fn test_config() -> AgentConfig {
@@ -5582,9 +5592,9 @@ mod tests {
             );
             assert_eq!(
                 logs.exporters,
-                EXPORTER_IDS
+                crate::telemetry::exporters::EXPORTERS
                     .iter()
-                    .map(|id| id.to_string())
+                    .map(|def| def.id.to_string())
                     .collect::<Vec<_>>()
             );
             // 本版真没有的能力不报（多报比漏报更糟：网关会据此派活）。

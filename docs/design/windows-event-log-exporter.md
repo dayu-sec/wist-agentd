@@ -12,6 +12,19 @@
 4. **Security 通道的"空"有三种原因**（没权限 / 没开审计 / 已转发走），必须能分开；审计基线体检是 Security 采集的**前置**，不是可选项。
 5. **新增 4 个原因码是契约变更**（`wist-contracts`），当前发版流程下**不能**先落 agent；本设计给出过渡映射，见 §6。
 
+## 1.1 实现变更（2026-12-12）：改用 `EvtRenderEventXml`
+
+原文第 2 条选的是 `EvtRenderEventValues`（结构化、免解析）。落地时改成 XML，理由：
+
+* `EVT_VARIANT` 是带联合体的变长数组，布局随 windows-sys 版本变化，读错一位就是 UB
+  或**字段静默错位**（比解析失败更难发现）；
+* XML 的 `<System>` 块元素名是**固定的**，可用纯函数解析并单测，不必引 XML 依赖；
+* 代价是每事件一次字符串渲染：真机实测 **20 条 2.0ms**（`live_system_channel_smoke`），
+  按 500 条/批约 50ms，相对 60s 周期可忽略。
+
+保留原决策记录是为了留痕：这不是"选错了"，而是在"正确性风险"和"性能"之间换了取舍。
+单批条数如果将来升到几千，再回头评估 Values。
+
 ## 2. 为什么不做成外部命令
 
 | 维度 | `wevtutil`（外部命令） | EvtApi（进程内） |
@@ -140,3 +153,32 @@ host.audit.channel.security   = enabled | disabled
 3. **WEC**：网关已有多日志源接入（§4.6），本 exporter 只保证 `computer` 字段正确，不做 WEC 订阅。
 4. **性能**：单通道一次最多 500 条；`EvtNext` 是批量的，但要防止"首次运行整本日志"——用窗口回看兜住。
 5. **审计基线的 LSA 调用**：`AuditQuerySystemPolicy` 需要打开 LSA 策略句柄（`LsaOpenPolicy`），失败要降级为"未知"而不是"未开"。
+
+## 11. 接线（进程内 exporter，已落地）
+
+事件日志**走现有的「网关授权驱动」采集模型**，不是自驱通道。为此契约 `0.17.8` 加了两个
+exporter id：`win-evtx-system` / `win-evtx-application`（见 `EXPORTER_IDS`）。
+
+agentd 侧的形状：
+
+| 位置 | 做法 |
+|---|---|
+| `exporters::EXPORTERS` | 按平台分表：unix 是外部命令表，Windows 是进程内表（`bin` 为空） |
+| `exporters::in_process_channel(id)` | id → 通道名；运行路径据此分支，**没有 argv** |
+| `uses_cursor` | 进程内 id 也走游标（十进制 `EventRecordID`，写在记录体的 `__CURSOR`） |
+| `run_with_cursor_fallback` | 进程内分支直接 `collect()` + `render()`，返回 ndjson |
+| `daemon_telemetry` | 进程内跳过 argv / `tool_present` 预检，`resolved` 里记 `evtapi:<channel>` |
+| `declared_logs_capabilities` | 上报**本平台实现表**，不是跨平台词表 |
+
+最后一条是这次顺手修的真缺陷：原来能力上报直接抄 `EXPORTER_IDS`（跨平台词表），
+Windows 一加进程内导出器，Linux agent 就会声称自己能跑 `win-evtx-system` —— 正是
+"上报说会、下发就失败"。现在两端各自上报自己实现的那份，测试用
+`other_platform_exporters()` 显式列出"另一半"，词表多出没人实现的 id 时当场红。
+
+验收（真机）：`exporter_path_renders_ndjson_with_a_cursor` 走完整运行路径，
+断言 ndjson 非空、`cursor_from_output` 取得到十进制游标、用该游标再跑不重复且只增不减。
+
+## 12. 仍未做（切片 C/D）
+
+* Security 通道的三种"空"（权限 / 审计策略 / 通道不存在）与审计基线体检；
+* 通道级配置（附加通道白名单、单通道失败隔离、通道禁用识别）。
