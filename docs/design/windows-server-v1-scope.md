@@ -392,6 +392,8 @@ B 类残下的 log 测试是**测试夹具**问题：它们用"第二个 process
 
 剩下的是功能缺口本身：**事件日志 exporter（P2）**——它会自带断言，不需要再靠门控。
 
+发布口径：CI 只证明"编译 + 打包后的三件套能在 runner 上跑"，干净机器/Server 版本矩阵/SYSTEM 身份/服务安装/签名都在人工清单里——见 [`docs/usage/windows-release-checklist.md`](../usage/windows-release-checklist.md)。
+
 ### 8.9 P4 进程表与服务清单
 
 **进程表**（`process` 探针，Windows 上原来返回空表）：

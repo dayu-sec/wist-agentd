@@ -4,6 +4,9 @@
 设计取舍 [../design/agentd-service-deployment.md](../design/agentd-service-deployment.md)。
 文中 `wist-agentd` 指本机那份二进制。
 
+Windows 制品的发布检查清单（CI 证明不了什么、发布前必须人工确认哪些）：
+[windows-release-checklist.md](./windows-release-checklist.md)。
+
 ## 0. 先跑 `diagnose`，再看三条自检
 
 **一屏诊断**：`diagnose` 只读地把「配置 → 身份 → 安装/服务 → 控制面连通 → 数据面（上送）→ 本地工作」
