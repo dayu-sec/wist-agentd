@@ -376,10 +376,21 @@ B 类残下的 log 测试是**测试夹具**问题：它们用"第二个 process
 
 基线：**2106 passed / 0 failed**。
 
-剩下要补的门控替代品（按价值）：
+**第三批：investigate 的"发起行为"断言**
 
-1. `investigate` 的 Linux-only 题在 Windows 上**发起**时的错误码（现在只断言"不上报"）；
-2. 事件日志 exporter（P2 实现后自带断言）。
+能力表说"不做"只是一个方向；另一个方向是**真发起时的行为**。新增
+`unsupported_topics_fail_loudly_instead_of_returning_an_empty_report`：对三类 Linux-only
+的题（accounts / persistence / exposure）各跑一次 `execute`——
+
+* 支持的平台：断言不因**平台原因**失败；
+* 未支持的平台：断言**报错**（不是空报告），且错误文本里说清平台边界（"只支持 Linux"）。
+
+若这里返回空报告，网关和现场都会把"没实现"读成"这台机器没问题"。这与前面
+`plan_review` / `capabilities` 的修正是同一条纪律：**未实现必须显式失败，不能冒充"查过了、没有"**。
+
+基线：**2107 passed / 0 failed**。
+
+剩下的是功能缺口本身：**事件日志 exporter（P2）**——它会自带断言，不需要再靠门控。
 
 ## 9. 验收反例（server 侧，Linux 上写不出来）
 
