@@ -27,7 +27,7 @@ mod support;
 use support::{
     build_file_input_config_with_cap, capacity_failure, catchup_stall_failure,
     effective_max_files_for, headless_lines_failure, invalid_output_failure, missing_input_failure,
-    noise_dropped_failure, processing_failure, replay_spool_only, selection_filtered_failure,
+    io_failure, noise_dropped_failure, processing_failure, replay_spool_only, selection_filtered_failure,
     spool_paused_reason, truncated_failure, unsupported_target, uplink_failure, withheld_failure,
 };
 
@@ -57,6 +57,15 @@ pub(super) enum TelemetryFailureKind {
     SourceAbsent,
     /// 目标形态/路径不合法（`~`、相对路径、`**`）—— 这是**配置错误**，不是“本机没有”。
     MissingInput,
+    /// 打不开文件：**权限不足**（`ERROR_ACCESS_DENIED` = 5 / `EACCES`）。
+    ///
+    /// 与 [`Self::ProcessingFailed`] 分开：这条的处理动作是"提权"，不是"看日志找 bug"。
+    Permission,
+    /// 打不开文件：**写方以独占方式打开了它**（Windows `ERROR_SHARING_VIOLATION` = 32）。
+    ///
+    /// 与权限不足是**不同错误码**，处理方向相反：这里要请对方放开共享 / 改成共享写，
+    /// 提权一点用没有。Windows 上的老程序、备份软件很常见。
+    SharingViolation,
     ProcessingFailed,
     InvalidOutput,
     /// 有记录因**内容不全**被挡下不转发（边界判据在这个文件上没起作用）。
@@ -958,7 +967,7 @@ async fn process_telemetry_input<S: RecordSink>(
                     Some(detail) => tick.failures.push(uplink_failure(input, detail, None)),
                     None => tick
                         .failures
-                        .push(processing_failure(input, err.to_string())),
+                        .push(io_failure(input, &err)),
                 }
                 break;
             }

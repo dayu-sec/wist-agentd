@@ -171,6 +171,8 @@ fn severity(kind: &TelemetryFailureKind) -> Severity {
         // `MissingInput` 在这里只剩「目标形态不合法」（`~` / 相对路径 / `**`）：
         // 那是**配置错误**（本机肯定采不到），仍然算硬失败。
         TelemetryFailureKind::MissingInput
+        | TelemetryFailureKind::Permission
+        | TelemetryFailureKind::SharingViolation
         | TelemetryFailureKind::ProcessingFailed
         | TelemetryFailureKind::InvalidOutput
         | TelemetryFailureKind::OutputWriteFailed => Severity::Hard,
@@ -891,6 +893,9 @@ fn reason_kind_for_telemetry(kind: &TelemetryFailureKind) -> &'static str {
         // 「本机没有这个路径」与「形态不合法」在管理面上是同一列（采集结果里的输入问题），
         // 区别由 severity 决定：前者不拉黄/红，后者算硬失败。
         SourceAbsent | MissingInput => collection_reason_kind::MISSING_INPUT,
+        // 两条都是"打不开文件"，但动作不同：提权 vs 请对方放开共享。
+        Permission => collection_reason_kind::PERMISSION,
+        SharingViolation => collection_reason_kind::SHARING_VIOLATION,
         ProcessingFailed | InvalidOutput | OutputWriteFailed => collection_reason_kind::RUN_FAILED,
         TruncatedLine => collection_reason_kind::TRUNCATED,
         // 持续追不平 = 这一面没读全（落后），与“挡下 / 触顶”同档：软缺陷，不判 failure。
@@ -909,6 +914,24 @@ mod tests {
     ///
     /// 编译期能保证常量存在；这里再钉一次 `ALL`（网关/页面按闭集渲染，
     /// 加了常量却漏登记等于白加）。
+    /// "打不开文件"的两条必须落到不同原因码：提权 vs 请对方放开共享。
+    #[test]
+    fn file_open_failures_map_to_distinct_reason_kinds() {
+        use super::super::telemetry_support::TelemetryFailureKind;
+        assert_eq!(
+            reason_kind_for_telemetry(&TelemetryFailureKind::Permission),
+            collection_reason_kind::PERMISSION
+        );
+        assert_eq!(
+            reason_kind_for_telemetry(&TelemetryFailureKind::SharingViolation),
+            collection_reason_kind::SHARING_VIOLATION
+        );
+        assert_eq!(
+            reason_kind_for_telemetry(&TelemetryFailureKind::ProcessingFailed),
+            collection_reason_kind::RUN_FAILED
+        );
+    }
+
     #[test]
     fn windows_collection_reason_kinds_are_in_the_contract_vocabulary() {
         for kind in [

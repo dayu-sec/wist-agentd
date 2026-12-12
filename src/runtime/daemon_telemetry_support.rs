@@ -284,6 +284,31 @@ pub(super) fn unsupported_target(input: &LogFileInputSection) -> Option<Telemetr
     })
 }
 
+/// 把一次 io 错误分类成采集失败的性质。
+///
+/// 只认**错误码**，不认错误文本：Windows 的文案是本地化的，中文系统上"拒绝访问"与
+/// "另一个程序正在使用此文件"是两句话，但 5 与 32 是稳定的。
+pub(super) fn io_failure_kind(err: &std::io::Error) -> TelemetryFailureKind {
+    match err.raw_os_error() {
+        // ERROR_ACCESS_DENIED / EACCES
+        Some(5) | Some(13) => TelemetryFailureKind::Permission,
+        // ERROR_SHARING_VIOLATION（Windows 独占打开）
+        Some(32) => TelemetryFailureKind::SharingViolation,
+        _ => TelemetryFailureKind::ProcessingFailed,
+    }
+}
+
+/// 由 io 错误构造失败：种类按错误码分，`detail` 保留原文。
+pub(super) fn io_failure(input: &LogFileInputSection, err: &std::io::Error) -> TelemetryFailure {
+    TelemetryFailure {
+        kind: io_failure_kind(err),
+        input_id: input.input_id.clone(),
+        path: input.path.clone(),
+        detail: err.to_string(),
+        magnitude: None,
+    }
+}
+
 pub(super) fn processing_failure(input: &LogFileInputSection, detail: String) -> TelemetryFailure {
     TelemetryFailure {
         kind: TelemetryFailureKind::ProcessingFailed,
@@ -507,6 +532,66 @@ fn startup_position_for(input: &LogFileInputSection) -> StartupPosition {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(test)]
+    mod sharing_tests {
+        use super::super::*;
+
+        #[test]
+        fn io_errors_are_classified_by_code_not_by_locale_text() {
+            // 两个"打不开"的错误码，处理方向相反：5 提权、32 请对方放开共享。
+            let denied = std::io::Error::from_raw_os_error(5);
+            assert_eq!(io_failure_kind(&denied), TelemetryFailureKind::Permission);
+            let eacces = std::io::Error::from_raw_os_error(13);
+            assert_eq!(io_failure_kind(&eacces), TelemetryFailureKind::Permission);
+            let sharing = std::io::Error::from_raw_os_error(32);
+            assert_eq!(
+                io_failure_kind(&sharing),
+                TelemetryFailureKind::SharingViolation
+            );
+            let other = std::io::Error::from_raw_os_error(2);
+            assert_eq!(
+                io_failure_kind(&other),
+                TelemetryFailureKind::ProcessingFailed
+            );
+        }
+
+        /// 真机：独占打开一个文件后，再打开它必须得到 sharing violation（32）。
+        /// 这不是造出来的错误码 —— 正是 Windows 上"写方独占"的真实表现。
+        #[cfg(windows)]
+        #[test]
+        fn an_exclusively_opened_file_yields_sharing_violation() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let dir = std::env::temp_dir().join(format!(
+                "wist-agentd-sharing-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("dir");
+            let path = dir.join("exclusive.log");
+            std::fs::write(&path, b"x\n").expect("write");
+
+            // share_mode(0) = 不允许别人读/写/删，等价于"独占打开"。
+            let _exclusive = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .expect("exclusive open");
+            let err = std::fs::File::open(&path).expect_err("second open must fail");
+            assert_eq!(
+                err.raw_os_error(),
+                Some(32),
+                "独占打开后再打开应得到 ERROR_SHARING_VIOLATION，实际 {err:?}"
+            );
+            assert_eq!(
+                io_failure_kind(&err),
+                TelemetryFailureKind::SharingViolation
+            );
+
+            drop(_exclusive);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     use super::{
         InputOrigin, TelemetryFailureKind, Withheld, build_file_input_config,
         build_file_input_config_with_cap, capacity_failure, effective_max_files, effective_output,

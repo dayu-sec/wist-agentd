@@ -485,6 +485,12 @@ B 类残下的 log 测试是**测试夹具**问题：它们用"第二个 process
    * 行尾 `\r\n` 归一成 `\n`；UTF-16 的换行是两字节，切行时把高字节一起带走；
    * 魔数判定**先于** UTF-16 启发式（`1F 8B 08 00` 也"NUL 在奇位"，否则 gzip 会被当文本）。
    新增 9 个解码单测 + 3 个端到端测试（CRLF / UTF-16LE / GBK）。
+6. **共享冲突与权限不足分开**：打不开文件原来一律报 `run_failed`。现在按**错误码**分类
+   （不认本地化文案）：`ERROR_ACCESS_DENIED(5)` / `EACCES(13)` → `permission`；
+   `ERROR_SHARING_VIOLATION(32)` → `sharing_violation`。两者的处理动作相反——提权 vs
+   请对方放开共享，混成一个码现场只能两条路都试。真机测试用 `share_mode(0)` 独占打开
+   一个文件，断言第二次打开确实得到 32 并归类正确。
+
 门控从 46 降到 30：剩下的都是真正的 unix-only（符号链接、FIFO、`chmod`、`/proc`）。
 
 验收：`telemetry::logs::files` **259 passed / 0 failed**（Windows）。

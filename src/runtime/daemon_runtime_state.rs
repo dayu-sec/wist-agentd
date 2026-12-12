@@ -30,6 +30,19 @@ pub(super) fn emit_telemetry_failure(failure: &TelemetryFailure) {
             failure.input_id,
             failure.path
         ),
+        // 打不开文件的两条：动作不同（提权 vs 放开共享），日志里分开写。
+        TelemetryFailureKind::Permission => log::error!(
+            "telemetry input permission denied input_id={} path={} err={}",
+            failure.input_id,
+            failure.path,
+            failure.detail
+        ),
+        TelemetryFailureKind::SharingViolation => log::error!(
+            "telemetry input sharing violation input_id={} path={} err={}",
+            failure.input_id,
+            failure.path,
+            failure.detail
+        ),
         TelemetryFailureKind::ProcessingFailed => log::error!(
             "telemetry input failed input_id={} path={} err={}",
             failure.input_id,
