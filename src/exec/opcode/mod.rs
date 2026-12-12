@@ -243,10 +243,10 @@ fn prod_registry() -> impl Iterator<Item = &'static OpSpec> {
 /// 例子：`disk.cleanup.apply` 依赖占用检查（Linux `/proc` / macOS libproc），
 /// 哪天某个平台没有这一层，只需收窄它的 `platforms`，这里自动跟上。
 pub fn capabilities() -> wist_contracts::capability_report::ExecCapabilities {
-    let platform = current_platform();
     wist_contracts::capability_report::ExecCapabilities {
+        // 与 `platform_supported` / `execute` 同一条判据：不能出现"上报能跑、执行拒绝"。
         opcodes: prod_registry()
-            .filter(|spec| platform.is_some_and(|current| spec.platforms.contains(&current)))
+            .filter(|spec| platform_supported(spec))
             .map(|spec| spec.id.to_string())
             .collect(),
         execution_profiles: vec!["agent_exec_v1".to_string()],
@@ -276,6 +276,18 @@ pub fn risk_rank(risk: RiskLevel) -> u8 {
         RiskLevel::R2 => 2,
         RiskLevel::R3 => 3,
     }
+}
+
+/// 这台机器当前平台能不能跑这个 op。
+///
+/// 与 [`execute`] 里的平台闸**同一条判据**：`current_platform()` 为 `None`（没有执行面）
+/// 或 `spec.platforms` 不含当前平台 → 都不能跑。
+///
+/// 为什么单独暴露：计划审查（`plan_review`）要在**排队前**用同一条判据拒一次。
+/// 只检查"op 注册过"是不够的——注册了不代表这台机器能跑，否则计划会先被接受、
+/// 几秒后再回一条 `unsupported_platform`，现场只看到"看不懂的失败回执"。
+pub fn platform_supported(spec: &OpSpec) -> bool {
+    current_platform().is_some_and(|platform| spec.platforms.contains(&platform))
 }
 
 /// 执行一个已登记的 op：平台 → 预算 → handler。
@@ -414,6 +426,29 @@ mod tests {
             reported.iter().any(|op| op == "disk.cleanup.preview"),
             "disk.cleanup.preview 支持 linux+macos，不该被平台过滤掉"
         );
+    }
+
+    /// 未支持的平台（Windows 首版）：**能力表必须为空，且任何 op 都必须被拒**。
+    ///
+    /// 这条与上面的 `capabilities_report_exactly_what_this_platform_can_run` 互补：
+    /// 那条在 unix 上跑，这条在「没有执行面」的平台上跑。它锁的是**诚实上报**——
+    /// 宁可网关什么都不下发，也不要下发一条注定 `unsupported_platform` 的活。
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn unsupported_platform_advertises_nothing_and_rejects_every_op() {
+        assert!(
+            current_platform().is_none(),
+            "这个平台还没有执行面，current_platform 必须返回 None"
+        );
+        assert!(
+            capabilities().opcodes.is_empty(),
+            "没有执行面却上报了能力：网关会派一条注定失败的活"
+        );
+
+        // 连测试用的 echo 也必须被平台闸挡住（平台检查在预算检查之前）。
+        let spec = lookup("test.echo").expect("echo spec");
+        let err = execute(spec, &input(&serde_json::json!({}), 1_000)).expect_err("must reject");
+        assert_eq!(err.code, codes::UNSUPPORTED_PLATFORM);
     }
 
     #[test]

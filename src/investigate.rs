@@ -1497,6 +1497,25 @@ mod tests {
         assert_eq!(capabilities.privileged, unsafe { libc::geteuid() == 0 });
     }
 
+    /// 平台相关的题只能在它支持的平台上上报：报了却跑不了，网关会下发注定失败的题，
+    /// 现场只看到一串"下发即失败"的回执噪声。
+    ///
+    /// 这条在**所有平台**都跑：Linux 上验证"该报的都报了"，Windows/macOS 上验证
+    /// "不该报的没报"，同一个断言两个方向。
+    #[test]
+    fn platform_only_topics_are_advertised_only_where_supported() {
+        let surfaces = capabilities().surfaces;
+        for topic in [TOPIC_ACCOUNTS, TOPIC_PERSISTENCE, TOPIC_EXPOSURE] {
+            let supported = cfg!(target_os = "linux");
+            assert_eq!(
+                surfaces.iter().any(|surface| surface == topic),
+                supported,
+                "题 {topic} 的上报状态必须与平台支持一致"
+            );
+            assert_eq!(topic_supported_here(topic), supported, "{topic}");
+        }
+    }
+
     #[test]
     fn a_pathological_detail_degrades_all_the_way_down_to_the_cap() {
         // 一级退化（去 rows）救不了“单条 detail 就 80 KB”这种病态输入：

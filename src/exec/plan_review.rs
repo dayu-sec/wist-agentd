@@ -215,10 +215,19 @@ pub fn review_with_keys(
     }
 
     for capability in &plan.constraints.required_capabilities {
-        if opcode::lookup(capability).is_none() {
+        let Some(spec) = opcode::lookup(capability) else {
             return Err(Rejection::new(
                 codes::CAPABILITY_MISSING,
                 format!("本机没有 op `{capability}`"),
+            ));
+        };
+        // 注册过 ≠ 这台机器能跑：平台闸必须在**排队前**拒一次。
+        // 否则计划先被接受、几秒后才回 `unsupported_platform`，现场只看到一条
+        // "下发成功但失败"的回执——这正是能力上报要解决的问题。
+        if !opcode::platform_supported(spec) {
+            return Err(Rejection::new(
+                codes::CAPABILITY_MISSING,
+                format!("本机平台不支持 op `{capability}`"),
             ));
         }
     }
@@ -497,6 +506,18 @@ mod tests {
         let mut plan = plan("2030-01-01T00:00:00Z");
         plan.constraints.required_capabilities = vec!["nope.nope".to_string()];
         let err = review(&plan, &config(), NOW_MS).expect_err("unknown capability");
+        assert_eq!(err.code, codes::CAPABILITY_MISSING);
+    }
+
+    /// 没有执行面的平台（Windows 首版）：能力表为空，因此**任何要求具体 op 的计划**
+    /// 都必须在排队前被拒。这是"能力位为空"这条设计的可执行版本——
+    /// 它保证网关不会把一条注定 `unsupported_platform` 的计划排进来。
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn plans_requiring_an_op_are_rejected_where_there_is_no_exec() {
+        let mut plan = plan("2030-01-01T00:00:00Z");
+        plan.constraints.required_capabilities = vec!["process.list".to_string()];
+        let err = review(&plan, &config(), NOW_MS).expect_err("no exec on this platform");
         assert_eq!(err.code, codes::CAPABILITY_MISSING);
     }
 
