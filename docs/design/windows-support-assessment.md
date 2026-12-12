@@ -74,7 +74,7 @@ Windows 上还需要：
 
 ### 4.3 监听端点归属（看起来更简单，其实更容易错）
 
-现状：Linux 用 `/proc/net/{tcp,tcp6,udp,udp6}` + `/proc/<pid>/fd` 反查 socket inode；macOS 用 libproc（`src/discovery/endpoint.rs` + `endpoint_linux.rs` / `endpoint_macos.rs`）。Windows 用 `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` 直接给 PID：
+现状：Linux 按网络命名空间去重后读 `/proc/<pid>/net/{tcp,tcp6,udp,udp6}`（Pod 自己的 netns 也能看到）+ `/proc/<pid>/fd` 反查 socket inode；macOS 用 libproc（`src/discovery/endpoint.rs` + `endpoint_linux.rs` / `endpoint_macos.rs`）。Windows 用 `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` 直接给 PID：
 
 - 端点表与进程表**不是同一时刻的快照** → PID 可能已复用。`ObservedServiceEndpoint` 的 `socket_inode` 与 `binding_confidence` 就是表达"归属可信度"的字段，Windows 实现不得退化成"有 PID 即 100%"。
 - **同端口多进程 bind**（`SO_REUSEADDR` / `SO_EXCLUSIVEADDRUSE`）在 Windows 上是常态 → 必须报 `shared_socket` 并保留多个候选。

@@ -9,42 +9,62 @@ use crate::process_control::process_identity;
 
 use super::ObservedServiceEndpoint;
 
+/// 一张要扫的 socket 表：proto / 地址族 / LISTEN vs BOUND。
+const SOCKET_TABLES: &[(&str, &str, AddressFamily, SocketTableKind)] = &[
+    (
+        "tcp",
+        "tcp",
+        AddressFamily::Inet4,
+        SocketTableKind::TcpListen,
+    ),
+    (
+        "tcp6",
+        "tcp",
+        AddressFamily::Inet6,
+        SocketTableKind::TcpListen,
+    ),
+    (
+        "udp",
+        "udp",
+        AddressFamily::Inet4,
+        SocketTableKind::UdpBound,
+    ),
+    (
+        "udp6",
+        "udp",
+        AddressFamily::Inet6,
+        SocketTableKind::UdpBound,
+    ),
+];
+
 pub(super) fn discover_service_endpoints() -> io::Result<Vec<ObservedServiceEndpoint>> {
     let mut endpoints = Vec::new();
-    for (path, protocol, family, table_kind) in [
-        (
-            "/proc/net/tcp",
-            "tcp",
-            AddressFamily::Inet4,
-            SocketTableKind::TcpListen,
-        ),
-        (
-            "/proc/net/tcp6",
-            "tcp",
-            AddressFamily::Inet6,
-            SocketTableKind::TcpListen,
-        ),
-        (
-            "/proc/net/udp",
-            "udp",
-            AddressFamily::Inet4,
-            SocketTableKind::UdpBound,
-        ),
-        (
-            "/proc/net/udp6",
-            "udp",
-            AddressFamily::Inet6,
-            SocketTableKind::UdpBound,
-        ),
-    ] {
-        let content = match fs::read_to_string(path) {
-            Ok(content) => content,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        endpoints.extend(parse_linux_socket_table(
-            &content, protocol, family, table_kind,
-        ));
+    let mut seen_inodes: BTreeSet<String> = BTreeSet::new();
+    // 只读宿主 `/proc/net/*` 会漏掉 Pod 自己的网络命名空间：典型 k8s Pod 不是
+    // hostNetwork，它的监听端口在宿主表里根本不存在。这里按 netns 去重后逐个读
+    // `/proc/<pid>/net/*`（与数据库发现 `db_source.rs` 同一套口径）。
+    for pid in network_namespace_representatives()? {
+        for (table, protocol, family, table_kind) in SOCKET_TABLES {
+            let content = match fs::read_to_string(socket_table_path(pid, table)) {
+                Ok(content) => content,
+                // 读不到别的用户的 netns 是常态（hidepid / 非 root）；跳过这个
+                // 命名空间，不要因此让整轮探针失败。
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            push_unique_endpoints(
+                &mut endpoints,
+                &mut seen_inodes,
+                parse_linux_socket_table(&content, protocol, *family, *table_kind),
+            );
+        }
     }
 
     let inodes: BTreeSet<_> = endpoints
@@ -154,6 +174,63 @@ fn parse_linux_socket_line(
         owner_count: None,
         binding_confidence: None,
     })
+}
+
+/// 每个网络命名空间只需要读一次：返回代表 pid（先按 `/proc/<pid>/ns/net` 去重）。
+///
+/// 先放自己的 pid，保证宿主 netns 一定被扫到；随后按 pid 排序，输出稳定。
+fn network_namespace_representatives() -> io::Result<Vec<u32>> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut pids = Vec::new();
+
+    // 自己的 pid **无条件**保留：即使读不到 `/proc/self/ns/net`，宿主 netns 也必须被扫到，
+    // 否则非特权运行时整轮端点会变成空集，下游会据此关闭所有活端点。
+    let self_pid = std::process::id();
+    if let Some(key) = network_namespace_key(self_pid) {
+        seen.insert(key);
+    }
+    pids.push(self_pid);
+
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        let Some(key) = network_namespace_key(pid) else {
+            continue;
+        };
+        if seen.insert(key) {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    Ok(pids)
+}
+
+fn network_namespace_key(pid: u32) -> Option<String> {
+    fs::read_link(format!("/proc/{pid}/ns/net"))
+        .ok()
+        .map(|target| target.to_string_lossy().into_owned())
+}
+
+fn socket_table_path(pid: u32, table: &str) -> String {
+    format!("/proc/{pid}/net/{table}")
+}
+
+/// socket inode 在内核里全局唯一：同一个 inode 只保留一次，避免多个 netns 反复计时。
+fn push_unique_endpoints(
+    target: &mut Vec<ObservedServiceEndpoint>,
+    seen_inodes: &mut BTreeSet<String>,
+    parsed: Vec<ObservedServiceEndpoint>,
+) {
+    for endpoint in parsed {
+        if seen_inodes.insert(endpoint.socket_inode.clone()) {
+            target.push(endpoint);
+        }
+    }
 }
 
 fn map_socket_inodes_to_processes(
@@ -289,8 +366,37 @@ fn process_name(pid: u32) -> Option<String> {
 mod tests {
     use super::{
         AddressFamily, SocketTableKind, is_unspecified_proc_addr, parse_linux_socket_line,
-        parse_proc_ipv4, parse_proc_ipv6, socket_inode_from_link,
+        parse_proc_ipv4, parse_proc_ipv6, push_unique_endpoints, socket_inode_from_link,
+        socket_table_path,
     };
+
+    #[test]
+    fn socket_tables_are_read_from_the_process_netns() {
+        assert_eq!(socket_table_path(4242, "tcp"), "/proc/4242/net/tcp");
+        assert_eq!(socket_table_path(4242, "udp6"), "/proc/4242/net/udp6");
+    }
+
+    #[test]
+    fn duplicate_socket_inodes_are_dropped_once() {
+        let line = "0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 12345 1 0000000000000000 100 0 0 10 0";
+        let endpoint = parse_linux_socket_line(
+            line,
+            "tcp",
+            AddressFamily::Inet4,
+            SocketTableKind::TcpListen,
+        )
+        .unwrap();
+
+        let mut endpoints = Vec::new();
+        let mut seen = Default::default();
+        push_unique_endpoints(
+            &mut endpoints,
+            &mut seen,
+            vec![endpoint.clone(), endpoint.clone()],
+        );
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].socket_inode, "12345");
+    }
 
     #[test]
     fn parses_linux_tcp_listen_line() {
