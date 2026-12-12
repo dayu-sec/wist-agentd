@@ -486,6 +486,27 @@ mod tests {
         }
     }
 
+    /// WEC 转发场景：`Computer` 是**事件来源主机**，不是本机。
+    ///
+    /// 采集端绝不能用自己的主机名覆盖它——否则一台 WEC 收集器上的所有转发事件
+    /// 都会变成"本机发生"，归属彻底丢掉。归属由网关按这个字段判断。
+    #[test]
+    fn forwarded_events_keep_the_origin_computer() {
+        let xml = r#"<Event><System><EventID>4624</EventID><EventRecordID>1</EventRecordID><Channel>Security</Channel><Computer>WEB01.corp.example</Computer><Level>0</Level></System></Event>"#;
+        let event = parse_event_xml(xml, "Security").expect("parse");
+        assert_eq!(event.computer.as_deref(), Some("WEB01.corp.example"));
+        let body = eventlog::record_json(&event);
+        assert!(body.contains("WEB01.corp.example"), "记录体必须带上来源主机");
+        // 本机名不应该被注入：本机是谁由 host 事实单独上报。
+        let local = std::env::var("COMPUTERNAME").unwrap_or_default();
+        if !local.is_empty() && !local.eq_ignore_ascii_case("WEB01") {
+            assert!(
+                !body.contains(&local) || local.eq_ignore_ascii_case("WEB01.corp.example"),
+                "记录体里不该出现本机名 {local}"
+            );
+        }
+    }
+
     /// 通道开关必须能**如实**回答：关掉的通道查询只会回空集，与"安静"无法区分。
     #[test]
     #[ignore = "需要真实事件日志服务"]
@@ -510,6 +531,24 @@ mod tests {
             }
             Err(other) => panic!("Security 要么可读、要么 permission，实际 {other:?}"),
         }
+    }
+
+    /// 附加通道端到端：`win-evtx-channel:<名>` 走的是同一条运行路径。
+    #[tokio::test]
+    #[ignore = "需要真实事件日志服务"]
+    async fn extra_channel_exporter_runs_through_the_same_path() {
+        let (output, _) = crate::telemetry::exporters::run_with_cursor_fallback(
+            wist_contracts::work::WIN_EVTX_CHANNEL,
+            Some("Application"),
+            None,
+            30,
+        )
+        .await
+        .expect("run extra channel");
+        assert!(!output.is_empty(), "Application 通道通常有事件");
+        let value: serde_json::Value =
+            serde_json::from_str(output.lines().next().expect("line")).expect("json");
+        assert_eq!(value["channel"], "Application", "附加通道要如实记通道名");
     }
 
     /// 真机冒烟：读真实 System 通道。默认忽略，用

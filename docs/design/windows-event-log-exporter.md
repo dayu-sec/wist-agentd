@@ -229,4 +229,16 @@ daemon 用 `eventlog::failure_tag` 归类——**不依赖本地化文本**。`f
 **仍未做**：附加通道白名单；WEC 的 `computer` 已在记录体里，但"多日志源归属"仍由网关决定；
 `channel_disabled` 尚缺契约取值（现用 `unsupported` + 前缀）。
 
+## 12.2 WEC（Windows Event Collector）的归属
+
+转发到收集器的事件，XML 里的 `<Computer>` 是**来源主机**，不是收集器自己。约定：
+
+* agentd **只如实转抄** `Computer`，绝不用本机名覆盖——否则收集器上的所有转发事件都会
+  变成"本机发生"，归属彻底丢掉；
+* 本机是谁由 host 事实（`host.id` / `host.name`）单独上报，两者不混；
+* "这条事件属于哪台机器"由**网关**按 `computer` 判定（网关已支持多日志源接入）。
+
+真机测试 `forwarded_events_keep_the_origin_computer` 钉住这一点：解析出的 `computer`
+与记录体里的值必须都是来源主机，且不出现本机名。
+
 ## 13. 仍未做（切片 D）

@@ -371,6 +371,8 @@ pub(super) enum ExporterFailureKind {
     ChannelDisabled,
     /// 审计策略没开：事件永远不会被产生（不是"没有事件"）。
     AuditPolicyOff,
+    /// 参数不合法：附加通道名不显式 / 带通配等，根本没执行。
+    InvalidSpec,
 }
 
 /// 一次导出器运行的失败（本轮没采成 / 没送达）。
@@ -454,7 +456,7 @@ pub(super) async fn process_exporters(
         };
         // 进程内 exporter（Windows 事件日志）没有外部命令：用一个标签代替工具路径，
         // 既跳过 argv / 工具预检，又让下面的 `resolved` 与 diagnose 看得出走的是 EvtApi。
-        let tool = if let Some(channel) = exporters::in_process_channel(&run.exporter_id) {
+        let tool = if let Some(channel) = exporters::in_process_channel(&run.exporter_id, run.arg.as_deref()) {
             format!("evtapi:{channel}")
         } else {
             let argv = match exporters::argv_for_run(
@@ -471,6 +473,7 @@ pub(super) async fn process_exporters(
                     Some("channel_missing") => ExporterFailureKind::ChannelMissing,
                     Some("channel_disabled") => ExporterFailureKind::ChannelDisabled,
                     Some("audit_policy_off") => ExporterFailureKind::AuditPolicyOff,
+                    Some("invalid_spec") => ExporterFailureKind::InvalidSpec,
                     _ => ExporterFailureKind::Run,
                 };
                 report.failures.push(ExporterFailure {

@@ -140,13 +140,20 @@ pub const EXPORTERS: &[ExporterDef] = &[
         period_secs: 60,
         timeout_secs: 30,
     },
+    ExporterDef {
+        // 附加通道：具体通道名由 work 的 `arg` 指定（`win-evtx-channel:Acme/Operational`）。
+        id: wist_contracts::work::WIN_EVTX_CHANNEL,
+        bin: "",
+        period_secs: 60,
+        timeout_secs: 30,
+    },
 ];
 
 /// 这个 id 是不是「进程内」导出器；是的话返回要查的事件日志通道。
 ///
 /// 进程内导出器没有 argv、没有 `tool_present` 预检，运行路径直接走
 /// [`crate::telemetry::eventlog_windows::collect`]。
-pub fn in_process_channel(id: &str) -> Option<&'static str> {
+pub fn in_process_channel<'a>(id: &str, arg: Option<&'a str>) -> Option<&'a str> {
     #[cfg(windows)]
     {
         if id == wist_contracts::work::WIN_EVTX_SYSTEM {
@@ -155,18 +162,47 @@ pub fn in_process_channel(id: &str) -> Option<&'static str> {
         if id == wist_contracts::work::WIN_EVTX_APPLICATION {
             return Some("Application");
         }
+        if id == wist_contracts::work::WIN_EVTX_CHANNEL {
+            // 附加通道：名字必须由 work 显式给出，**不允许通配**。
+            return arg.and_then(|name| validate_channel_name(name).ok());
+        }
         None
     }
     #[cfg(not(windows))]
     {
-        let _ = id;
+        let _ = (id, arg);
         None
     }
 }
 
+/// 附加通道名必须是**显式名字**。
+///
+/// 拒绝通配（`*` / `?`）：一条 `*` 等于把整机所有通道灌进网关，而且会随软件安装悄悄变多。
+/// 拒绝 `:`：那是 `exporter:arg` 的分隔符，出现它说明这条 work 本身写坏了。
+pub fn validate_channel_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("通道名为空".to_string());
+    }
+    if name.len() > 256 {
+        return Err("通道名过长（>256）".to_string());
+    }
+    if name.contains('*') || name.contains('?') {
+        return Err(format!("通道名不允许通配：{name}"));
+    }
+    if name.contains(':') {
+        return Err(format!("通道名不允许含 `:`：{name}"));
+    }
+    if name.chars().any(|ch| ch.is_control()) {
+        return Err("通道名含控制字符".to_string());
+    }
+    Ok(name)
+}
+
 /// 进程内导出器（目前只有 Windows 事件日志）不跑外部命令。
 pub fn is_in_process(id: &str) -> bool {
-    in_process_channel(id).is_some()
+    in_process_channel(id, None).is_some()
+        || id == wist_contracts::work::WIN_EVTX_CHANNEL
 }
 
 /// 按 ID 找定义。
@@ -692,7 +728,17 @@ pub async fn run_with_cursor_fallback(
 ) -> io::Result<(String, bool)> {
     // 进程内 exporter：没有外部命令，直接把这一批记录渲染成 ndjson。
     #[cfg(windows)]
-    if let Some(channel) = in_process_channel(id) {
+    if is_in_process(id) {
+        // 附加通道：`win-evtx-channel:<通道名>`；名字不合法就如实报参数错，不猜通道。
+        let channel = match in_process_channel(id, arg) {
+            Some(channel) => channel,
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("eventlog:invalid_spec:无法识别的通道名：{}", arg.unwrap_or("<空>")),
+                ));
+            }
+        };
         let after = cursor.and_then(|value| value.trim().parse::<u64>().ok());
         let batch = crate::telemetry::eventlog_windows::collect(channel, after, 500)
             .map_err(crate::telemetry::eventlog_windows::EvtFailure::into_io)?;
@@ -892,7 +938,45 @@ mod tests {
             BTreeSet::from([
                 wist_contracts::work::WIN_EVTX_SYSTEM,
                 wist_contracts::work::WIN_EVTX_APPLICATION,
+                wist_contracts::work::WIN_EVTX_CHANNEL,
             ])
+        }
+    }
+
+    /// 附加通道名必须显式：通配一条就能把整机所有通道灌进网关。
+    #[test]
+    fn extra_channel_names_must_be_explicit() {
+        assert!(validate_channel_name("Application").is_ok());
+        assert!(validate_channel_name("Microsoft-Windows-TaskScheduler/Operational").is_ok());
+        assert_eq!(validate_channel_name(" Application ").unwrap(), "Application");
+
+        for bad in ["", "   ", "*", "Acme/*", "Acme?Operational", "Acme:Operational"] {
+            assert!(
+                validate_channel_name(bad).is_err(),
+                "`{bad}` 必须被拒绝（通配/空/带分隔符）"
+            );
+        }
+        assert!(validate_channel_name(&"x".repeat(257)).is_err(), "过长要拒");
+    }
+
+    /// 附加通道能按 arg 解析出真正的通道名；没给 arg 或名字不合法就是 None。
+    #[test]
+    fn the_extra_exporter_resolves_the_channel_from_its_arg() {
+        if cfg!(windows) {
+            assert_eq!(
+                in_process_channel(wist_contracts::work::WIN_EVTX_CHANNEL, Some("Acme/Operational")),
+                Some("Acme/Operational")
+            );
+            assert_eq!(in_process_channel(wist_contracts::work::WIN_EVTX_CHANNEL, None), None);
+            assert_eq!(
+                in_process_channel(wist_contracts::work::WIN_EVTX_CHANNEL, Some("Acme/*")),
+                None
+            );
+            assert_eq!(
+                in_process_channel(wist_contracts::work::WIN_EVTX_SYSTEM, Some("Acme/Operational")),
+                Some("System"),
+                "固定通道不接受 arg 覆盖"
+            );
         }
     }
 

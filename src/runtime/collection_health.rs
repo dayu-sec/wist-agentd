@@ -462,7 +462,19 @@ fn assess_inner(
                 push_reason(
                     &mut reasons,
                     reason(
-                        collection_reason_kind::UNSUPPORTED,
+                        collection_reason_kind::CHANNEL_DISABLED,
+                        failure.exporter_id.clone(),
+                        failure.detail.clone(),
+                    ),
+                );
+            }
+            ExporterFailureKind::InvalidSpec => {
+                exporter_failed_ids.insert(failure.input_id.as_str());
+                hard += 1;
+                push_reason(
+                    &mut reasons,
+                    reason(
+                        collection_reason_kind::INVALID_SPEC,
                         failure.exporter_id.clone(),
                         failure.detail.clone(),
                     ),
