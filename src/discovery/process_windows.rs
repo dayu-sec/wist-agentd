@@ -17,8 +17,8 @@ use std::io;
 pub(crate) enum SidError {
     /// 权限不足：PPL / 受保护进程，连查询令牌都不允许。
     Denied,
-    /// 其它失败（进程已退出、句柄失效……）。
-    Failed(io::Error),
+    /// 其它失败（进程已退出、句柄失效……）：存文本，调用方只需要"为什么"。
+    Failed(String),
 }
 
 impl SidError {
@@ -83,7 +83,7 @@ pub(crate) fn process_sid(pid: u32) -> Result<String, SidError> {
             if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
                 SidError::Denied
             } else {
-                SidError::Failed(err)
+                SidError::Failed(err.to_string())
             }
         })
         .map(|sid| {
@@ -102,7 +102,7 @@ fn classify(err: io::Error) -> SidError {
     if err.raw_os_error() == Some(5) {
         SidError::Denied
     } else {
-        SidError::Failed(err)
+        SidError::Failed(err.to_string())
     }
 }
 

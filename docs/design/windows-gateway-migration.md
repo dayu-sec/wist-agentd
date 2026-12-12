@@ -63,3 +63,28 @@ wist-contracts 0.17.10（已发） → 网关（本清单） → wist-knowledge/
    先升到一个中间版本（如 `0.11`）再继续。
 
 这份清单里的行号来自网关 `0.36.0`，升级后行号会漂，改之前以内容为准。
+
+## 6. 实测进度（2026-12-12）
+
+在本机把网关依赖全部 vendor 进离线源后，`cargo check` 可以做**真实迁移**，结果比预期小得多：
+
+| 步骤 | 结果 |
+|---|---|
+| `wist-contracts` 0.9.9 → 0.17.10 | `cargo check --lib` 报 **8 个错误** |
+| 其中 6 个：两份 contracts（`wist-api 0.9.5` 自带 0.9.9） | 把 `wist-api` 抬到 `0.16` 后全部消失 |
+| 其中 1 个：`WorkSpecSource` 新增 `suffixes` 字段 | `src/app/work.rs` 补 `suffixes: Vec::new()`（网关暂不声明后缀） |
+| `src/infra/config.rs` 内置默认方向表 | 补 `service` 行（900/300/3600，`platforms=["windows"]`） |
+| `src/api/tests.rs` 夹具表 | 同上 |
+
+结论：**lib 侧迁移已完成**，`cargo check --lib` 通过。
+
+### 测试侧还没过（需要在 Linux CI 上做）
+
+`cargo test` 在 Windows 上编译不过，原因有两类：
+
+1. **契约模型新增字段**：`AgentStatusReport` 新增 `exec_capabilities`（12 处夹具）、
+   `AgentLocalStandingWork` 新增 `collection`（2 处）；
+2. **测试代码本身是 unix-only**：`std::os::unix` / `Permissions::from_mode`（11 处）——
+   这是既有的平台假设，不是本次迁移引入的。
+
+这两类都要在 Linux CI 上改并验证；本机只能验证 lib。

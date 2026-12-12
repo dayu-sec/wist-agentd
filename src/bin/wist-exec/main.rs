@@ -91,6 +91,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn write_fixture_workdir(dir: &std::path::Path) {
         let workdir = ExecutionWorkdir::open(dir).expect("open workdir");
         let plan = ActionPlan::new(
@@ -148,6 +149,7 @@ mod tests {
         wist_shared::fs::write_json_atomic(&workdir.runtime_path, &runtime).expect("write runtime");
     }
 
+    #[cfg(unix)]
     #[test]
     fn execute_workdir_writes_result_and_state() {
         let dir = temp_dir("success");
