@@ -179,6 +179,7 @@ pub async fn inspect_open_full_async(
     let metadata = file.file.metadata().await?;
     let prefix = read_prefix_async(&mut file.file).await?;
     let looks_binary = prefix_looks_binary(&prefix);
+    let encoding = crate::telemetry::logs::files::decoding::detect(&prefix);
     let mut identity = identity_from_metadata(&metadata, prefix);
     // Windows 的 `metadata()` 拿不到卷序列号/文件索引，但**句柄**拿得到。
     // 轮转识别完全依赖这对值：没有它只能退化成内容指纹，而"旧文件被追加一段"
@@ -227,6 +228,7 @@ pub async fn read_from_open_async(
 ) -> io::Result<ReadFromOffset> {
     let metadata = file.file.metadata().await?;
     let prefix = read_prefix_async(&mut file.file).await?;
+    let encoding = crate::telemetry::logs::files::decoding::detect(&prefix);
     let mut identity = identity_from_metadata(&metadata, prefix);
     // 同 `inspect_open_full_async`：Windows 的 metadata 拿不到卷序列号/文件索引，
     // 而轮转识别靠的正是这对值 —— 必须从句柄补上。
@@ -256,7 +258,7 @@ pub async fn read_from_open_async(
             break;
         }
 
-        let Some(chunk) = read_chunk_async(&mut reader).await? else {
+        let Some(chunk) = read_chunk_async(&mut reader, encoding).await? else {
             break;
         };
 
@@ -285,7 +287,7 @@ pub async fn read_from_open_async(
 
         let end = line_start + line_consumed;
         lines.push(RawFileLine {
-            text: String::from_utf8_lossy(&line_buf).to_string(),
+            text: crate::telemetry::logs::files::decoding::decode_line(&line_buf, encoding),
             start_offset: line_start,
             end_offset: end,
         });
@@ -324,13 +326,19 @@ struct ReadChunk {
 /// 读取至行尾或缓冲区末尾；`None` 表示已到文件末尾。
 async fn read_chunk_async(
     reader: &mut (impl AsyncBufRead + Unpin),
+    encoding: crate::telemetry::logs::files::decoding::LogEncoding,
 ) -> io::Result<Option<ReadChunk>> {
     let available = reader.fill_buf().await?;
     if available.is_empty() {
         return Ok(None);
     }
     if let Some(pos) = available.iter().position(|byte| *byte == b'\n') {
-        let take = pos + 1;
+        let mut take = pos + 1;
+        // UTF-16LE 的换行是 `0A 00`：只切到 0A 会把高字节漏给下一行，
+        // 那一行就变成以 NUL 开头。BE 的 `00 0A` 切在 0A 之后正好完整。
+        if encoding.is_utf16() && available.get(pos + 1) == Some(&0) {
+            take += 1;
+        }
         Ok(Some(ReadChunk {
             take,
             has_newline: true,
@@ -444,9 +452,6 @@ pub fn prefix_looks_binary(prefix: &[u8]) -> bool {
     if prefix.is_empty() {
         return false;
     }
-    if prefix.contains(&0) {
-        return true;
-    }
     const MAGICS: &[&[u8]] = &[
         b"\x1f\x8b",            // gzip
         b"BZh",                 // bzip2
@@ -462,7 +467,17 @@ pub fn prefix_looks_binary(prefix: &[u8]) -> bool {
         b"SQLite format 3\x00", // SQLite
         b"%PDF",                // PDF
     ];
-    MAGICS.iter().any(|magic| prefix.starts_with(magic))
+    // **先认魔数**，再谈 UTF-16：`1F 8B 08 00`（gzip）这种头部恰好也"NUL 在奇位"，
+    // 按 UTF-16 启发式放行就会把压缩包当文本读。
+    if MAGICS.iter().any(|magic| prefix.starts_with(magic)) {
+        return true;
+    }
+    // UTF-16 文本**必然**含 NUL（ASCII 的高字节），不能按"含 NUL = 二进制"跳过，
+    // 否则 PowerShell 一类程序写的日志在 Windows 上会一条都采不到。
+    if crate::telemetry::logs::files::decoding::detect(prefix).is_utf16() {
+        return false;
+    }
+    prefix.contains(&0)
 }
 
 fn fingerprint(bytes: &[u8]) -> String {

@@ -215,6 +215,58 @@ fn detects_truncate_and_restarts_from_zero() {
     assert_eq!(outcome.checkpoint_offset, "short\n".len() as u64);
 }
 
+/// CRLF 日志：行尾 `\r` 要归一成 `\n`，否则每条记录都带一个尾 `\r`。
+#[test]
+fn crlf_lines_are_normalized_to_lf() {
+    let root = temp_dir("crlf");
+    let source_path = root.join("app.log");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    fs::write(&source_path, b"first\r\nsecond\r\n").expect("write log");
+
+    let mut processor = FileInputProcessor::new(config(&root, &source_path), TestSink::default());
+    let outcome = processor.process_once().expect("process");
+    assert_eq!(outcome.records_processed, 2);
+    let bodies: Vec<String> = processor.sink.records.iter().map(|r| r.body.clone()).collect();
+    assert_eq!(bodies, vec!["first\n".to_string(), "second\n".to_string()]);
+}
+
+/// UTF-16LE（带 BOM）日志：不能被"含 NUL = 二进制"跳过，且要解码成正常文本。
+#[test]
+fn utf16le_logs_are_decoded_not_skipped_as_binary() {
+    let root = temp_dir("utf16");
+    let source_path = root.join("app.log");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    let mut bytes = vec![0xFF, 0xFE];
+    for line in ["第一条\n", "第二条\n"] {
+        bytes.extend(line.encode_utf16().flat_map(u16::to_le_bytes));
+    }
+    fs::write(&source_path, &bytes).expect("write log");
+
+    let mut processor = FileInputProcessor::new(config(&root, &source_path), TestSink::default());
+    let outcome = processor.process_once().expect("process");
+    assert_eq!(outcome.records_processed, 2, "UTF-16 文本不是二进制");
+    let bodies: Vec<String> = processor.sink.records.iter().map(|r| r.body.clone()).collect();
+    assert_eq!(bodies, vec!["第一条\n".to_string(), "第二条\n".to_string()]);
+}
+
+/// GBK 日志（中文 Windows 存量程序最常见）：解成正常中文，不是一排替换字符。
+#[test]
+fn gbk_logs_are_decoded_to_readable_chinese() {
+    let root = temp_dir("gbk");
+    let source_path = root.join("app.log");
+    fs::create_dir_all(root.join("state")).expect("create state");
+    // "中文日志\n" 的 GBK 编码
+    let mut bytes = vec![0xD6, 0xD0, 0xCE, 0xC4, 0xC8, 0xD5, 0xD6, 0xBE];
+    bytes.push(b'\n');
+    fs::write(&source_path, &bytes).expect("write log");
+
+    let mut processor = FileInputProcessor::new(config(&root, &source_path), TestSink::default());
+    let outcome = processor.process_once().expect("process");
+    assert_eq!(outcome.records_processed, 1);
+    let bodies: Vec<String> = processor.sink.records.iter().map(|r| r.body.clone()).collect();
+    assert_eq!(bodies, vec!["中文日志\n".to_string()]);
+}
+
 #[test]
 fn startup_position_tail_skips_existing_content_until_new_append() {
     let root = temp_dir("startup-tail");

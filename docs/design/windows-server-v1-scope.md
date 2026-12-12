@@ -477,6 +477,14 @@ B 类残下的 log 测试是**测试夹具**问题：它们用"第二个 process
    （`OpenLogFile` 打开时已经用 `GetFileInformationByHandle` 取到了卷序列号与文件索引）。
    **4 个轮转测试因此转绿**（含"非文本文件不应被二次打开"）。
 
+5. **编码与 CRLF**：`from_utf8_lossy` 对 UTF-16LE 日志（PowerShell 一类）和 GBK 日志
+   （中文 Windows 存量程序）都是坏的；更糟的是 UTF-16 含 NUL，会被"含 NUL = 二进制"**整个
+   跳过**——文件有内容却一条不采。新增 `files/decoding.rs`：
+   * 判定顺序：BOM → NUL 分布（UTF-16LE/BE）→ UTF-8 合法性（不合法则按 GBK）；
+   * 逐行解码，偏移仍是**原始字节**（checkpoint 精确）；
+   * 行尾 `\r\n` 归一成 `\n`；UTF-16 的换行是两字节，切行时把高字节一起带走；
+   * 魔数判定**先于** UTF-16 启发式（`1F 8B 08 00` 也"NUL 在奇位"，否则 gzip 会被当文本）。
+   新增 9 个解码单测 + 3 个端到端测试（CRLF / UTF-16LE / GBK）。
 门控从 46 降到 30：剩下的都是真正的 unix-only（符号链接、FIFO、`chmod`、`/proc`）。
 
 验收：`telemetry::logs::files` **259 passed / 0 failed**（Windows）。

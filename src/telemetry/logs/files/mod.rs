@@ -1,5 +1,6 @@
 //! 文件型日志采集运行时（file input ingestion）。
 
+pub(crate) mod decoding;
 pub mod discovery;
 pub mod file;
 pub mod file_handles;

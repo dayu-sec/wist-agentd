@@ -20,6 +20,7 @@ sysinfo = { version = "0.39", default-features = false, features = ["system", "d
 jumo-derive = "0.1"
 orion-error = { version = "0.9", features = ["derive", "serde_json"] }
 serde = { version = "1.0", features = ["derive"] }
+encoding_rs = "0.8"
 serde_json = "1.0"
 # 升级时校验制品摘要、判版本方向、取包 —— 全在**底座** crate `wist-artifact`（不在发布域）：
 # 被管端只需要「拿下来 / 核摘要 / 判方向」，不该背发布域概念，也不该多出解包依赖（flate2/tar）。
