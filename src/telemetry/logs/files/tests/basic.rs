@@ -197,6 +197,7 @@ fn short_file_append_keeps_checkpoint_and_reads_only_new_line() {
     assert_eq!(outcome.checkpoint_offset, "abc\ndef\n".len() as u64);
 }
 
+#[cfg(unix)]
 #[test]
 fn detects_truncate_and_restarts_from_zero() {
     let root = temp_dir("truncate");

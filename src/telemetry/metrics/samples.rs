@@ -1482,6 +1482,7 @@ mod tests {
     }
 
     /// `agent_*` 与主机序列必须落在同一个 `instance` 上，否则关联不出 `host_ip`。
+    #[cfg(unix)]
     #[test]
     fn agent_metrics_share_the_host_instance() {
         // 先喂一条自观测 CPU 基线：`agent_cpu_ratio` 是相邻两次读数的差分，

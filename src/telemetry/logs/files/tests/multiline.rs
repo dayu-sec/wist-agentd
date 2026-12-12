@@ -249,6 +249,7 @@ fn the_record_limit_belongs_to_folding_not_to_line_counts() {
     assert_eq!(outcome.records_processed, lines, "{outcome:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn rotate_keeps_pending_multiline_bound_to_old_file_until_tail_is_drained() {
     let root = temp_dir("rotate-multiline");

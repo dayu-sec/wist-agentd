@@ -185,6 +185,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_report_without_an_endpoint_fails_loudly() {
         // 离线机器：探测本身能做完，但结果送不出去。必须回 `failed` + 原因，

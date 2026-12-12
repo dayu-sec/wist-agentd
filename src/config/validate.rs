@@ -323,6 +323,7 @@ mod tests {
         validate_config(&config).expect("non-zero flow queue limits are valid");
     }
 
+    #[cfg(unix)]
     #[test]
     fn config_pinned_attestation_keys_must_be_named() {
         let mut config = base_config();

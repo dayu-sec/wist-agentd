@@ -34,6 +34,7 @@ fn layout_in(root: &Path, platform: ServicePlatform) -> ServiceLayout {
     ServiceLayout::for_paths(platform, definition_path, log_dir)
 }
 
+#[cfg(unix)]
 #[test]
 fn system_paths_follow_platform_conventions() {
     assert_eq!(default_config_dir(), PathBuf::from("/etc/wist-agentd"));
@@ -57,6 +58,7 @@ fn system_paths_follow_platform_conventions() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn systemd_unit_runs_in_foreground_and_restarts_always() {
     let root = temp_dir("unit");
@@ -172,6 +174,7 @@ fn launchd_plist_keeps_alive_and_logs_to_files() {
     )));
 }
 
+#[cfg(unix)]
 #[test]
 fn upstart_job_respawns_without_giving_up_and_logs_to_files() {
     let root = temp_dir("upstart-job");
@@ -791,6 +794,7 @@ fn attempts(counter: &Path) -> usize {
         .count()
 }
 
+#[cfg(unix)]
 #[test]
 fn deactivate_and_inspect_commands_target_the_system_domain() {
     let root = temp_dir("deactivate");
@@ -824,6 +828,7 @@ fn deactivate_and_inspect_commands_target_the_system_domain() {
     assert_eq!(launchd[0].args[1], format!("system/{LAUNCHD_LABEL}"));
 }
 
+#[cfg(unix)]
 #[test]
 fn log_hint_points_at_journal_or_log_file() {
     let root = temp_dir("log-hint");
@@ -845,6 +850,7 @@ fn log_hint_points_at_journal_or_log_file() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn status_reads_config_state_dir_and_detects_running_lock() {
     let root = temp_dir("status");

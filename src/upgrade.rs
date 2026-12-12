@@ -1570,6 +1570,7 @@ mod tests {
     }
 
     /// 拒绝（目标不比当前新、参数不对）与真失败必须能分开：前者机器一动没动。
+    #[cfg(unix)]
     #[test]
     fn refusal_reasons_are_not_failures() {
         for code in REFUSAL_REASONS {
@@ -1617,6 +1618,7 @@ mod tests {
     }
 
     /// 一个「自称某个版本」的假 agentd（脚本），供 artifact 校验用。
+    #[cfg(unix)]
     fn fake_agentd(dir: &Path, reported_version: &str) -> PathBuf {
         let path = dir.join(AGENTD_BIN_NAME);
         fs::write(
@@ -1975,6 +1977,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn launch_detached_starts_a_process_outside_this_one() {
         let dir = temp_dir("launch-detached");
@@ -2512,6 +2515,7 @@ mod tests {
     }
 
     /// 非 Linux（以及无 `systemd-run` 的 Linux）走原来的分离进程：句柄是 pid，且脚本真跑起来了。
+    #[cfg(unix)]
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
     async fn spawn_upgrader_falls_back_to_a_detached_process() {
@@ -2674,6 +2678,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn stage_package_unpacks_a_tarball_and_ignores_unknown_files() {
         let dir = temp_dir("stage-tar");
@@ -2725,6 +2730,7 @@ mod tests {
 
     /// 制品里的 `wist-agentd` 如果是**符号链接**必须拒：`install` 会跟随它，把链接指向的东西
     /// （可能在制品之外）当成本件装进去。
+    #[cfg(unix)]
     #[test]
     fn find_binaries_rejects_a_symlinked_agentd() {
         let dir = temp_dir("find-symlink");
@@ -2764,6 +2770,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn verify_staged_agentd_reports_the_version_the_package_claims() {
         let dir = temp_dir("verify-version");
@@ -2780,6 +2787,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn install_binaries_backs_up_and_replaces() {
         let dir = temp_dir("install");
@@ -2809,6 +2817,7 @@ mod tests {
 
     /// 换之前**本来不存在**的位置：回滚要把它删掉（回到原样），
     /// 而不是去找一份不存在的备份、把整轮回滚卡在那儿。
+    #[cfg(unix)]
     #[test]
     fn restoring_a_binary_that_did_not_exist_before_removes_it() {
         let dir = temp_dir("restore-missing");
@@ -2858,6 +2867,7 @@ mod tests {
     /// 换到一半失败：**已经换掉的那几个**必须放回去。否则盘上会留一个
     /// 「agentd 是新版、exec 还是旧版」的半套制品 —— 两个件版本不一致正是「一起换」要防的事，
     /// 而这一刻还没人知道。
+    #[cfg(unix)]
     #[test]
     fn a_failure_halfway_through_install_rolls_back_what_was_already_replaced() {
         let dir = temp_dir("install-partial");
@@ -2941,6 +2951,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn install_binaries_dry_run_touches_nothing() {
         let dir = temp_dir("install-dry");
@@ -3002,6 +3013,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn downgrade_is_refused_unless_declared() {
         let dir = temp_dir("refuse-downgrade");
@@ -3104,6 +3116,7 @@ mod tests {
     }
 
     /// 本地路径分支不发 HTTP：直接读文件，与任何凭据无关。
+    #[cfg(unix)]
     #[tokio::test]
     async fn fetch_package_reads_a_local_path() {
         let dir = temp_dir("fetch-local");
@@ -3136,6 +3149,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn apply_dry_run_stops_before_install_and_succeeds() {
         let dir = temp_dir("apply-dry");
@@ -3164,6 +3178,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn apply_derives_the_target_version_from_the_package_when_not_given() {
         let dir = temp_dir("apply-derived");
@@ -3192,6 +3207,7 @@ mod tests {
 
     /// 降级全流程（演练到换件前）：声明降级则落地，记录里 `from` 高 `to` 低，状态仍是成功 ——
     /// 不因为「版本变小」被判失败。没声明则在验制品这步被 `not_newer` 拦下。
+    #[cfg(unix)]
     #[tokio::test]
     async fn apply_records_a_declared_downgrade_as_succeeded_high_to_low() {
         let dir = temp_dir("apply-downgrade");

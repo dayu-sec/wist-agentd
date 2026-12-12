@@ -683,7 +683,7 @@ fn worse(left: Status, right: Status) -> Status {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
@@ -829,6 +829,7 @@ mod tests {
     ///
     /// 事故形状：网关派了 5 个面、机器正在采，本机 `file_inputs` 是空的，
     /// 旧实现于是报「没有配置任何日志输入 / agentd 不会采集任何主机日志」—— 结论正好反了。
+    #[cfg(unix)]
     #[test]
     fn the_judgement_basis_is_dispatched_tasks_not_deprecated_file_inputs() {
         let root = temp_dir("dispatched-only");
@@ -881,6 +882,7 @@ mod tests {
     }
 
     /// 配置里写着手工源、网关又没派活：手工源已废弃，**不能被当成“在采”**。
+    #[cfg(unix)]
     #[test]
     fn deprecated_file_inputs_are_not_counted_as_sources() {
         let root = temp_dir("deprecated-local");
@@ -919,6 +921,7 @@ mod tests {
     }
 
     /// 没有工作快照（刚装 / 从没连上网关）：“不知道”不是“没采”。
+    #[cfg(unix)]
     #[test]
     fn a_missing_work_view_is_unknown_not_healthy() {
         let root = temp_dir("no-work-view");

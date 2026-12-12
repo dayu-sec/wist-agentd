@@ -75,6 +75,7 @@ fn a_second_family_batch_reuses_every_open_handle() {
 /// 非文本兜底只判一次：首字节是 gzip 的 `.log` 被跳过并记进 checkpoint，下一批不再 `open`。
 ///
 /// 名字是 `.log`（发现期放行），但内容是真 gzip —— 只有读取期首字节兜底能拦。
+#[cfg(unix)]
 #[test]
 fn a_binary_file_is_skipped_once_and_not_reopened() {
     let root = temp_dir("family-binary-skip");
@@ -131,6 +132,7 @@ fn set_mtime_days_ago(path: &Path, days: u64) {
 }
 
 /// 首扫时就存在、且 `mtime` 超过 30 天的文件：不纳管、不读（不产生任何记录）。
+#[cfg(unix)]
 #[test]
 fn historical_files_older_than_30_days_are_not_collected() {
     let root = temp_dir("family-historical-cutoff");
@@ -238,6 +240,7 @@ fn first_scan_at_is_persisted_once() {
 }
 
 /// 30 天过滤只作用于**未跟踪**文件：已跟踪文件即使 mtime 变老也不会被踢。
+#[cfg(unix)]
 #[test]
 fn a_tracked_file_is_not_dropped_when_its_mtime_ages_past_the_cutoff() {
     let root = temp_dir("family-tracked-aged");
@@ -267,6 +270,7 @@ fn a_tracked_file_is_not_dropped_when_its_mtime_ages_past_the_cutoff() {
 }
 
 /// 老 / 近期存量 / 首扫后新文件混在一个目录：只有「近期存量 tail」与「新文件 head」会被采。
+#[cfg(unix)]
 #[test]
 fn old_recent_and_new_files_are_classified_together() {
     let root = temp_dir("family-mixed-admission");
@@ -519,6 +523,7 @@ fn read_state(root: &Path) -> LogCheckpointState {
     read_json(&checkpoint_path(root)).expect("read checkpoint")
 }
 
+#[cfg(unix)]
 #[test]
 fn processes_all_matched_files_with_per_file_checkpoints() {
     let root = temp_dir("family-all");
@@ -998,6 +1003,7 @@ fn tightening_suffixes_stops_reading_an_already_tracked_growing_file() {
     assert_eq!(tracked, vec![kept.display().to_string()]);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_deleted_tracked_file_is_skipped_not_failed() {
     let root = temp_dir("family-deleted");
@@ -1114,6 +1120,7 @@ fn a_checkpoint_under_a_deleted_directory_with_backlog_is_forgotten() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
 #[test]
 fn exclude_globs_keep_matching_files_out_of_the_family() {
     let root = temp_dir("family-exclude");
@@ -1156,6 +1163,7 @@ fn exclude_globs_keep_matching_files_out_of_the_family() {
     assert!(!bodies.iter().any(|body| body == "skipped\n"), "{bodies:?}");
 }
 
+#[cfg(unix)]
 #[test]
 fn an_input_level_pending_block_is_migrated_onto_its_file() {
     // 旧状态（单文件 input）把未封口块存在 input 级；文件族接管后要把它接到对应文件，
@@ -1206,6 +1214,7 @@ fn an_input_level_pending_block_is_migrated_onto_its_file() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_read_budget_is_shared_across_files_in_one_tick() {
     // 本轮预算耗尽时，后面的文件一轮不读、也**不能**留下 offset=0 的 checkpoint，
@@ -1297,6 +1306,7 @@ fn an_idle_tick_does_not_rewrite_the_checkpoint_file() {
     assert_ne!(after_second, after_third, "有进展就要落盘");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_rotation_while_stopped_is_drained_on_the_next_start() {
     // 停机期间发生轮转：checkpoint 指着旧 inode。重启后必须先按真实路径把旧文件尾巴读完。
@@ -1484,6 +1494,7 @@ fn a_symlink_alias_of_a_collected_file_is_not_read_twice() {
     assert_eq!(read_output_records(&output).len(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_deleted_file_flushes_its_pending_block_instead_of_keeping_it_forever() {
     // 文件被删、也找不到轮转目标时，手里那条未封口块要按到期封口交出去；
@@ -1515,6 +1526,7 @@ fn a_deleted_file_flushes_its_pending_block_instead_of_keeping_it_forever() {
     assert!(state.files.is_empty(), "{:?}", state.files);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_rotation_without_a_target_does_not_drop_the_pending_block() {
     // 文件被替换（inode 变了）但旧文件已被删/压缩搬走：旧块不能丢。
@@ -1784,6 +1796,7 @@ fn skip_prune_changes_nothing() {
     assert_eq!(state.files.len(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn tightening_filters_stops_reading_an_already_tracked_growing_file() {
     // 容器日志一直在增长：靠“排空到 EOF”永远排不完。
@@ -2166,6 +2179,7 @@ fn switching_from_legacy_to_indexed_keeps_checkpoints() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
 #[test]
 fn cold_tracked_files_yield_their_working_set_slot_to_a_new_file() {
     // 回归现场事故：工作集被「历史/冷文件」占满时，新文件必须能让最冷的让位，

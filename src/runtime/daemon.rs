@@ -7595,6 +7595,7 @@ mod tests {
     ///
     /// 为什么钉住端到端：报告与 ack 走两条路（数据面 / 控制面），`command_id` 是唯一关联键；
     /// 任何一侧改了形状，网关就再也拼不回「这是哪次调查的结果」。
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_investigate_command_returns_the_report_over_the_data_plane() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -7658,6 +7659,7 @@ mod tests {
     ///
     /// 为什么必须钉住：本机调试 / standalone 就是这个形态 —— 把“没通道”当成调查失败，
     /// 会让人以为调查本身坏了。
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_investigate_command_without_a_tcp_uplink_keeps_the_report_local() {
         let root = local_state_dir("investigate-file-output");
@@ -7702,6 +7704,7 @@ mod tests {
     }
 
     /// 未注册（没有 `agent.agent_id`）：回传失败写在 detail 里，但调查仍是 `succeeded`。
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_investigate_command_without_an_identity_reports_the_delivery_failure() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -7748,6 +7751,7 @@ mod tests {
     /// 为什么钉住：磁盘题默认要扫 120s，之前它是在主循环里 `.await` 的 —— 一次调查
     /// 就能把心跳（3s）与命令认领一起停两分钟。现在扫描交给了独立任务，这条测试
     /// 钉住“两个题可以同时在跑、结果不互相覆盖”。
+    #[cfg(unix)]
     #[tokio::test]
     async fn two_investigations_run_independently_and_keep_their_own_reports() {
         let root = local_state_dir("investigate-parallel");
@@ -8267,6 +8271,7 @@ mod tests {
     ///
     /// 这条断言不依赖扫描真实耗时（扫描跑完再快，ack 也得等到下一轮 drain），所以不会因为
     /// 机器快慢而抖。把 spawn 换回 inline `await` 会稳定报「交付 #0，ack 却在 #1」。
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_heartbeat_keeps_beating_while_an_investigation_scans() {
         use std::sync::{Arc, Mutex};
@@ -8588,6 +8593,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_action_plan_command_is_reviewed_and_queued() {
         let root = local_state_dir("plan-queue");

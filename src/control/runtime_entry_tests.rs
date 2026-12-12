@@ -287,6 +287,7 @@ fn init_config_message_mentions_config_directory_when_created() {
     assert!(!message.contains("run/state/log/spool default to"));
 }
 
+#[cfg(unix)]
 #[test]
 fn init_config_message_explains_data_separation_for_system_config_dir() {
     let path = Path::new("/etc/wist-agentd/agentd.toml");
@@ -713,6 +714,7 @@ fn parse_command_rejects_token_flags_outside_enroll() {
     assert!(err.to_string().contains("non-empty UTF-8"));
 }
 
+#[cfg(unix)]
 #[test]
 fn run_service_print_renders_without_side_effects() {
     let root = temp_dir("cli-service-print");
@@ -1359,6 +1361,7 @@ fn parse_command_rejects_invalid_investigate_arguments() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn refresh_facts_queues_a_request_under_the_configured_state_dir() {
     let root = temp_dir("refresh-facts-queue");

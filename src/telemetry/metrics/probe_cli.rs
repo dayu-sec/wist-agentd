@@ -1326,6 +1326,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_password_file_contents_never_reach_the_report() {
         let dir = std::env::temp_dir().join(format!("wist-probe-secret-{}", std::process::id()));

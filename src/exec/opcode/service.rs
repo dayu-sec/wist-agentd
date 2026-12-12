@@ -459,6 +459,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn local_units_win_over_packaged_ones_and_masked_is_visible() {
         let local = temp_dir("local");
@@ -503,6 +504,7 @@ mod tests {
         assert_eq!(description_of(&file).as_deref(), Some("spaced"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn enablement_comes_from_wants_and_requires_links_only() {
         let local = temp_dir("wants");

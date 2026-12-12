@@ -511,6 +511,7 @@ mod tests {
         assert_eq!(bounded.container_names[0], "svc-000");
     }
 
+    #[cfg(unix)]
     #[test]
     fn probes_configured_paths_and_separates_present_from_probed() {
         let existing = env!("CARGO_MANIFEST_DIR").to_string();

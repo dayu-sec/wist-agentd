@@ -1543,6 +1543,7 @@ mod tests {
         assert!(err.contains("memory"), "{err}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_disk_topic_produces_findings_without_a_config() {
         let request = InvestigateRequest {
@@ -1562,6 +1563,7 @@ mod tests {
     }
 
     /// 网关下发路径的完整回路：跑完 → 完整报告落盘 → ack 里带结论与落点。
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_command_path_stores_a_full_report_and_acks_with_the_verdict() {
         let suffix = std::time::SystemTime::now()

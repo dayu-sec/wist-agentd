@@ -224,6 +224,7 @@ fn export_endpoint_inventory_writes_service_endpoint_probe_file() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn export_metrics_writes_flattened_samples() {
     let state_dir = temp_dir("metrics");

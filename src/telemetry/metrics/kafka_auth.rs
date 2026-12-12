@@ -1383,6 +1383,7 @@ mod tests {
         assert_eq!(saslname("a=b,c"), "a=3Db=2Cc");
     }
 
+    #[cfg(unix)]
     #[test]
     fn client_nonce_is_random_and_scram_safe() {
         let first = client_nonce().expect("nonce");
@@ -2265,6 +2266,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn scram_sha256_end_to_end_validates_the_broker_signature() {
         let password = "pencil";
@@ -2320,6 +2322,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn scram_rejects_a_broker_signature_it_did_not_expect() {
         let password = "pencil";

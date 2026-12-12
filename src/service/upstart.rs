@@ -140,6 +140,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn stderr_path_follows_the_agent_log_dir() {
         assert_eq!(

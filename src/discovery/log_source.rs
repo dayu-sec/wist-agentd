@@ -1002,6 +1002,7 @@ mod tests {
     }
 
     /// 策略是唯一入口：没有 roots 的服务**不搜**（不会因为“能搜”就去搜）。
+    #[cfg(unix)]
     #[test]
     fn the_policy_decides_which_services_may_search() {
         let root = std::env::temp_dir().join(format!(

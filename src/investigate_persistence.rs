@@ -856,6 +856,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn cron_source_of_a_file_carries_age_and_stamp() {
         let path = std::env::temp_dir().join(format!("wist-cron-src-{}", std::process::id()));

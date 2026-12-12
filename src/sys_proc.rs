@@ -311,9 +311,20 @@ mod tests {
     }
 
     /// 真机自检：表必须覆盖当前进程，否则说明列格式/解析已经和平台的 `ps` 脱节。
+    ///
+    /// Windows 上进程表还没实现——这里断言的是**"未实现必须报错"**：返回空表冒充
+    /// "这台机器没有进程"会让上层把未观测当成事实。
     #[test]
     fn snapshot_contains_the_current_process() {
         let table = snapshot();
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(
+                table.error().is_some(),
+                "未实现的平台必须给出错误，不能返回空表"
+            );
+            assert!(table.get(std::process::id()).is_none());
+            return;
+        }
         assert!(
             table.error().is_none(),
             "进程表取数失败: {:?}",

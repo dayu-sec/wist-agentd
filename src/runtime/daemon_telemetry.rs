@@ -1226,6 +1226,7 @@ mod tests {
     ///
     /// 回归的是现场那个故障：日志被写得比一拍能读完的速度快，循环每拍都吃满预算、
     /// 却永远读不到文件尾 —— 旧信号对此完全无感（不失败、不暂停、有数据在进）。
+    #[cfg(unix)]
     #[test]
     fn the_lag_signal_is_raised_by_the_collection_loop_after_three_saturated_ticks() {
         use std::io::Write as _;

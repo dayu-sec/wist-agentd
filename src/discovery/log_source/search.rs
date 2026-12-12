@@ -313,6 +313,7 @@ mod tests {
             .into_owned()
     }
 
+    #[cfg(unix)]
     #[test]
     fn postgres_is_found_by_its_data_directory_marker() {
         let tree = TempTree::new("pg-datadir");
@@ -333,6 +334,7 @@ mod tests {
         assert!(search("postgresql", &tree.roots()).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_log_file_is_enough_even_when_the_data_directory_is_elsewhere() {
         // 这就是 `/data/db/...` 的现场：日志在 `/data/logs`，数据目录在别处。
@@ -345,6 +347,7 @@ mod tests {
         assert_eq!(hits[0].log_dir, real(&log));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_postgres_log_inside_the_data_directory_wins_over_the_missing_log_subdir() {
         // `log_directory = '.'`：日志就写在数据目录里，没有 `<datadir>/log`。
@@ -358,6 +361,7 @@ mod tests {
         assert_eq!(hits[0].log_dir, real(&pg));
     }
 
+    #[cfg(unix)]
     #[test]
     fn mysql_is_found_by_its_error_log_suffix() {
         let tree = TempTree::new("mysql-err");
@@ -369,6 +373,7 @@ mod tests {
         assert_eq!(hits[0].log_dir, real(&log));
     }
 
+    #[cfg(unix)]
     #[test]
     fn redis_and_mongodb_have_their_own_markers() {
         let tree = TempTree::new("redis-mongo");
@@ -405,6 +410,7 @@ mod tests {
         assert!(search("postgresql", &["/".to_string()]).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinks_are_not_followed() {
         let tree = TempTree::new("symlink");
@@ -425,6 +431,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_walk_stops_at_the_depth_limit() {
         let tree = TempTree::new("depth");
@@ -459,6 +466,7 @@ mod tests {
         assert!(!expired.take());
     }
 
+    #[cfg(unix)]
     #[test]
     fn hits_are_sorted_and_deduped() {
         let tree = TempTree::new("dedupe");

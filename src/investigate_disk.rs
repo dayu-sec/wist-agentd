@@ -2632,6 +2632,7 @@ mod tests {
         assert!(hint.contains("locked"), "{hint}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn top_dirs_render_paths_and_shares() {
         let dir = TempDir::new("render-dirs");

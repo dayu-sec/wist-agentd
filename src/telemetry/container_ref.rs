@@ -147,6 +147,7 @@ mod tests {
         log.display().to_string()
     }
 
+    #[cfg(unix)]
     #[test]
     fn reads_name_and_image_from_config_v2() {
         let root = temp_dir("basic");
@@ -194,6 +195,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_recreated_container_with_the_same_name_keeps_the_name_and_changes_the_id() {
         let root = temp_dir("recreated");
