@@ -739,7 +739,7 @@ pub async fn run_with_cursor_fallback(
                 ));
             }
         };
-        let after = cursor.and_then(|value| value.trim().parse::<u64>().ok());
+        let after = crate::telemetry::eventlog::cursor_to_record_id(cursor);
         let batch = crate::telemetry::eventlog_windows::collect(channel, after, 500)
             .map_err(crate::telemetry::eventlog_windows::EvtFailure::into_io)?;
         if let Some(gap) = &batch.gap {
@@ -941,6 +941,74 @@ mod tests {
                 wist_contracts::work::WIN_EVTX_CHANNEL,
             ])
         }
+    }
+
+    /// 事件日志导出器必须**走游标、不走 journald 归一化**。
+    ///
+    /// 这两条是接线契约：游标错了会重复投递，journald 归一化错了会把我们的字段名
+    /// 当成 journald 的私有字段改名。
+    #[test]
+    fn eventlog_exporters_use_cursors_and_bypass_journald_rewriting() {
+        for id in [
+            wist_contracts::work::WIN_EVTX_SYSTEM,
+            wist_contracts::work::WIN_EVTX_APPLICATION,
+            wist_contracts::work::WIN_EVTX_CHANNEL,
+        ] {
+            assert!(uses_cursor(id), "{id} 必须走游标");
+            assert!(!emits_journald_json(id), "{id} 不该被 journald 归一化");
+            assert!(is_in_process(id), "{id} 必须是进程内导出器");
+        }
+        // 反向：unix 的 journalctl 仍是外部命令 + journald 归一化。
+        assert!(emits_journald_json(KERNEL_LOG_EXPORTER));
+        assert!(!is_in_process(KERNEL_LOG_EXPORTER));
+    }
+
+    /// 我们的 ndjson 必须能被 `records_from_output` 原样切成记录，且游标可回收。
+    #[test]
+    fn ndjson_records_round_trip_through_the_record_splitter() {
+        use crate::telemetry::eventlog::{self, RawEvent};
+
+        let make = |record_id: u64| RawEvent {
+            channel: "System".to_string(),
+            record_id,
+            provider: "Microsoft-Windows-Kernel-General".to_string(),
+            provider_guid: None,
+            event_id: 12,
+            level: 4,
+            time_created: Some("2026-12-12T08:00:00.0000000Z".to_string()),
+            computer: Some("SRV01".to_string()),
+            user_sid: None,
+            process_id: Some(4),
+            thread_id: Some(8),
+            data_raw: None,
+            data_fields: Default::default(),
+            data_parse_error: None,
+        };
+        let output = format!(
+            "{}\n{}",
+            eventlog::record_json(&make(100)),
+            eventlog::record_json(&make(101))
+        );
+
+        // 游标取最后一行：最高记录号。
+        assert_eq!(cursor_from_output(&output).as_deref(), Some("101"));
+
+        let mut seq = 0u64;
+        let records = records_from_output(
+            "agent-1",
+            "input-1",
+            "win-evtx-system",
+            emits_journald_json(wist_contracts::work::WIN_EVTX_SYSTEM),
+            "Logs",
+            "unit-1",
+            &output,
+            &mut seq,
+        );
+        assert_eq!(records.len(), 2);
+        assert_eq!(seq, 2);
+        // body 原样保留（journald_json=false 时不做任何改写）。
+        assert!(records[0].body.contains("\"record_id\":100"), "{}", records[0].body);
+        assert!(records[1].body.contains("\"record_id\":101"));
     }
 
     /// 附加通道名必须显式：通配一条就能把整机所有通道灌进网关。

@@ -904,6 +904,29 @@ fn reason_kind_for_telemetry(kind: &TelemetryFailureKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+
+    /// Windows 采集面用到的原因码必须都在契约闭集里。
+    ///
+    /// 编译期能保证常量存在；这里再钉一次 `ALL`（网关/页面按闭集渲染，
+    /// 加了常量却漏登记等于白加）。
+    #[test]
+    fn windows_collection_reason_kinds_are_in_the_contract_vocabulary() {
+        for kind in [
+            collection_reason_kind::AUDIT_POLICY_OFF,
+            collection_reason_kind::CHANNEL_MISSING,
+            collection_reason_kind::CHANNEL_DISABLED,
+            collection_reason_kind::PROTECTED_PROCESS,
+            collection_reason_kind::SHARING_VIOLATION,
+            collection_reason_kind::PERMISSION,
+            collection_reason_kind::INVALID_SPEC,
+        ] {
+            assert!(
+                collection_reason_kind::ALL.contains(&kind),
+                "{kind} 不在契约闭集里"
+            );
+        }
+    }
+
     use super::super::flows_support::{FlowFailure, PlaneFlowStats};
     use super::*;
     use crate::control::work::UnsupportedUnit;

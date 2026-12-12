@@ -46,6 +46,13 @@ pub fn level_name(level: u8) -> &'static str {
     }
 }
 
+/// 单条事件里 `UserData` 原文的上限。
+///
+/// 为什么要有上限：4688 的 `CommandLine`、4104 的脚本块动辄几十上百 KB，
+/// 一条事件就能把记录体撑到网关的帧上限之外，整批上送都会失败。
+/// 截断**不丢事件**：给 `data_truncated: true`，参数键值仍完整保留。
+pub const MAX_DATA_RAW_BYTES: usize = 8 * 1024;
+
 /// 渲染成**一行** JSON（`records_from_output` 按行切成记录体）。
 pub fn record_json(event: &RawEvent) -> String {
     let mut value = serde_json::json!({
@@ -84,7 +91,11 @@ pub fn record_json(event: &RawEvent) -> String {
         );
     }
     if let Some(raw) = &event.data_raw {
-        object.insert("data_raw".into(), raw.clone().into());
+        let (text, truncated) = truncate_utf8(raw, MAX_DATA_RAW_BYTES);
+        object.insert("data_raw".into(), text.to_string().into());
+        if truncated {
+            object.insert("data_truncated".into(), true.into());
+        }
     }
     if let Some(err) = &event.data_parse_error {
         object.insert("data_parse_error".into(), err.clone().into());
@@ -104,6 +115,15 @@ pub fn parse_user_data(xml: &str) -> (BTreeMap<String, String>, Option<String>) 
     let mut cursor = 0usize;
     let bytes = xml.as_bytes();
     while let Some(start) = find_from(xml, "<Data", cursor) {
+        // 必须是 `<Data` 后紧跟边界：`<DataSet>` / `<DataX>` 不是事件参数。
+        let boundary = xml.as_bytes().get(start + 5).copied();
+        if !matches!(
+            boundary,
+            Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') | Some(b'/')
+        ) {
+            cursor = start + 5;
+            continue;
+        }
         let open_end = match find_from(xml, ">", start) {
             Some(end) => end,
             None => return (fields, Some("unterminated <Data>".to_string())),
@@ -135,18 +155,50 @@ fn find_from(haystack: &str, needle: &str, from: usize) -> Option<usize> {
         .map(|offset| offset + from)
 }
 
-/// 取一个标签属性：`Name="Value"` 或 `Name='Value'`。
+/// 取一个标签属性：`Name="Value"` / `Name='Value'` / `Name = "Value"`。
+///
+/// 三条约束都是踩过的：
+/// * 允许 `=` 两侧有空白（事件 XML 由运行库拼，不保证紧凑）；
+/// * 属性名必须是**独立的**（前一个字符是空白或 `<`），否则 `SubName=` 会被当成 `Name=`；
+/// * 单双引号都认。
 fn attribute(tag: &str, name: &str) -> Option<String> {
-    let needle = format!("{name}=");
-    let start = tag.find(&needle)? + needle.len();
-    let rest = tag.get(start..)?;
-    let mut chars = rest.chars();
-    let quote = chars.next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
+    let mut search = 0usize;
+    while let Some(offset) = tag[search..].find(name) {
+        let at = search + offset;
+        search = at + name.len();
+        let independent = at == 0
+            || tag[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_whitespace() || ch == '<');
+        if !independent {
+            continue;
+        }
+        let rest = tag[at + name.len()..].trim_start();
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let value = after_eq.trim_start();
+        let quote = value.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            continue;
+        }
+        let end = value[1..].find(quote)? + 1;
+        return Some(value[1..end].to_string());
     }
-    let end = rest[1..].find(quote)? + 1;
-    Some(rest[1..end].to_string())
+    None
+}
+
+/// 按字符边界截断（不能切在多字节字符中间，否则 JSON 里的字符串是坏的）。
+fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
 }
 
 fn strip_cdata(value: &str) -> String {
@@ -166,6 +218,14 @@ pub fn failure_tag(message: &str) -> Option<&str> {
     let tag = message.strip_prefix("eventlog:")?.split(':').next()?;
     // 空 tag（`"eventlog:"`）算"不是事件日志错误"，不能归成空分类。
     (!tag.is_empty()).then_some(tag)
+}
+
+/// 把落盘的游标字符串解析成记录号。
+///
+/// 只接受十进制非负整数：`-1`、`1e9`、空串、超 `u64` 一律当"没有游标"
+/// （下一轮按首轮处理，宁可重读一段，也不要把游标推到一个不存在的记录号上）。
+pub fn cursor_to_record_id(cursor: Option<&str>) -> Option<u64> {
+    cursor.and_then(|value| value.trim().parse::<u64>().ok())
 }
 
 /// 游标推进的结果：要么前进，要么发现缺口。
@@ -213,13 +273,14 @@ impl GapReason {
 ///
 /// 缺口只是**上报**，不阻止推进：停在这里只会让下一轮重复同样的判断。
 pub fn advance_cursor(previous: Option<u64>, ids: &[u64]) -> CursorStep {
-    let Some(&first) = ids.first() else {
+    // 用 min/max 而不是首尾：调用方理应升序，但这个函数是公开的，
+    // 乱序输入下"首元素=最小"不成立，会把游标推回到中间。
+    let Some((first, last)) = ids.iter().copied().min().zip(ids.iter().copied().max()) else {
         return CursorStep {
             next: previous,
             gap: None,
         };
     };
-    let last = *ids.last().expect("non-empty checked above");
     let mut gap = None;
     if let Some(prev) = previous {
         if first < prev {
@@ -366,6 +427,95 @@ mod tests {
         let step = advance_cursor(None, &[7, 8]);
         assert_eq!(step.next, Some(8));
         assert_eq!(step.gap, None);
+    }
+
+    #[test]
+    fn oversized_user_data_is_truncated_with_a_marker() {
+        // 4688 的长命令行 / 4104 的脚本块：一条事件就能把记录体撑爆。
+        let big = "x".repeat(MAX_DATA_RAW_BYTES * 2);
+        let mut event = RawEvent {
+            channel: "Security".into(),
+            record_id: 7,
+            provider: "Microsoft-Windows-Security-Auditing".into(),
+            event_id: 4688,
+            ..RawEvent::default()
+        };
+        event.data_raw = Some(big.clone());
+        event.data_fields.insert("CommandLine".into(), "whoami".into());
+
+        let body: serde_json::Value = serde_json::from_str(&record_json(&event)).expect("json");
+        let raw = body["data_raw"].as_str().expect("data_raw");
+        assert!(raw.len() <= MAX_DATA_RAW_BYTES, "截断后不能超上限");
+        assert_eq!(body["data_truncated"], true, "截断要如实标注");
+        assert_eq!(body["data"]["CommandLine"], "whoami", "参数键值不受截断影响");
+    }
+
+    #[test]
+    fn small_user_data_is_not_truncated() {
+        let mut event = RawEvent {
+            channel: "Security".into(),
+            record_id: 8,
+            ..RawEvent::default()
+        };
+        event.data_raw = Some("<EventData/>".into());
+        let body: serde_json::Value = serde_json::from_str(&record_json(&event)).expect("json");
+        assert_eq!(body["data_raw"], "<EventData/>");
+        assert!(body.get("data_truncated").is_none());
+    }
+
+    #[test]
+    fn truncation_never_splits_a_utf8_character() {
+        let text = "汉".repeat(10_000); // 每个 3 字节
+        let (cut, truncated) = truncate_utf8(&text, 7);
+        assert!(truncated);
+        assert_eq!(cut, "汉汉", "7 字节只能放下两个完整汉字");
+    }
+
+    #[test]
+    fn data_tags_require_a_boundary_so_dataset_is_not_a_parameter() {
+        // `<DataSet>` / `<DataX>` 不是参数：用 starts_with 的朴素扫描会把它们吃进来。
+        let xml = "<EventData><DataSet Name=\"Fake\">nope</DataSet>\
+                   <DataX Name=\"AlsoFake\">nope</DataX>\
+                   <Data Name=\"Real\">yes</Data></EventData>";
+        let (fields, error) = parse_user_data(xml);
+        assert_eq!(error, None);
+        assert_eq!(fields.len(), 1, "{fields:?}");
+        assert_eq!(fields.get("Real").map(String::as_str), Some("yes"));
+    }
+
+    #[test]
+    fn attributes_tolerate_spacing_and_single_quotes() {
+        let xml = "<EventData><Data  Name = 'Spaced' >v1</Data>\
+                   <Data Name=\"Compact\">v2</Data>\
+                   <Data SubName=\"NotName\">v3</Data></EventData>";
+        let (fields, error) = parse_user_data(xml);
+        assert_eq!(error, None);
+        assert_eq!(fields.get("Spaced").map(String::as_str), Some("v1"));
+        assert_eq!(fields.get("Compact").map(String::as_str), Some("v2"));
+        // `SubName=` 不能被当成 `Name=`
+        assert!(!fields.contains_key("NotName"), "{fields:?}");
+    }
+
+    #[test]
+    fn cursor_parsing_rejects_anything_that_is_not_a_decimal_record_id() {
+        assert_eq!(cursor_to_record_id(Some("42")), Some(42));
+        assert_eq!(cursor_to_record_id(Some(" 42 ")), Some(42));
+        for bad in ["", "  ", "-1", "1e9", "0x10", "abc", "18446744073709551616"] {
+            assert_eq!(cursor_to_record_id(Some(bad)), None, "`{bad}` 不该被当成游标");
+        }
+        assert_eq!(cursor_to_record_id(None), None);
+    }
+
+    #[test]
+    fn unsorted_record_ids_still_advance_to_the_maximum() {
+        // 调用方理应升序；乱序时用 min/max 才不会把游标推回中间。
+        let step = advance_cursor(Some(10), &[13, 11, 12]);
+        assert_eq!(step.next, Some(13));
+        let step = advance_cursor(Some(100), &[5, 3, 9]);
+        assert_eq!(step.next, Some(9));
+        let gap = step.gap.expect("回退应识别为清空");
+        assert_eq!(gap.reason, GapReason::Cleared);
+        assert_eq!(gap.observed_first, 3, "缺口的第一条是**最小**记录号");
     }
 
     #[test]

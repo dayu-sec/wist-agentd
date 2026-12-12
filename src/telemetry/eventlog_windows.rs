@@ -268,7 +268,9 @@ unsafe fn render_event(handle: EVT_HANDLE, fallback_channel: &str) -> io::Result
         &mut properties,
     );
     if ok != 0 || used == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(io::Error::other(format!(
+            "EvtRender 第一次取长度异常（ok={ok}, used={used}）"
+        )));
     }
     let first_err = io::Error::last_os_error();
     if first_err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
@@ -484,6 +486,48 @@ mod tests {
         if let Some(next) = exporters::cursor_from_output(&output2) {
             assert!(next.parse::<u64>().unwrap() > cursor.parse::<u64>().unwrap());
         }
+    }
+
+    #[test]
+    fn an_empty_batch_renders_to_an_empty_string() {
+        // daemon 的 persist_cursor 依赖这一点：输出为空 = 这一轮没新事件，游标不动。
+        let batch = Batch::default();
+        assert_eq!(batch.render(), "");
+        assert_eq!(batch.next, None);
+    }
+
+    #[test]
+    fn render_is_one_json_per_line_without_a_trailing_newline() {
+        let mut batch = Batch::default();
+        batch.events.push(parse_event_xml(SECURITY_LOGON, "Security").expect("parse"));
+        let xml = r#"<Event><System><EventID>6005</EventID><EventRecordID>2</EventRecordID><Channel>System</Channel></System></Event>"#;
+        batch.events.push(parse_event_xml(xml, "System").expect("parse"));
+        let rendered = batch.render();
+        assert_eq!(rendered.lines().count(), 2);
+        assert!(!rendered.ends_with('\n'), "不要尾随换行：宿主按行切");
+        for line in rendered.lines() {
+            serde_json::from_str::<serde_json::Value>(line).expect("每行都是合法 JSON");
+        }
+    }
+
+    #[test]
+    fn missing_level_and_event_id_degrade_to_zero_not_to_a_fake_value() {
+        // 0 = LogAlways / 未知；level_name(0) 落在 info，不会变成 error 触发误告警。
+        let xml = r#"<Event><System><EventRecordID>3</EventRecordID><Channel>System</Channel></System></Event>"#;
+        let event = parse_event_xml(xml, "System").expect("parse");
+        assert_eq!(event.event_id, 0);
+        assert_eq!(event.level, 0);
+        let body: serde_json::Value =
+            serde_json::from_str(&eventlog::record_json(&event)).expect("json");
+        assert_eq!(body["severity"], "info");
+    }
+
+    #[test]
+    fn duplicate_data_names_keep_the_last_value() {
+        // 同名参数在个别 Provider 上会出现；BTreeMap 后写覆盖，行为要固定下来。
+        let xml = r#"<Event><System><EventRecordID>4</EventRecordID><Channel>System</Channel></System><EventData><Data Name="X">first</Data><Data Name="X">second</Data></EventData></Event>"#;
+        let event = parse_event_xml(xml, "System").expect("parse");
+        assert_eq!(event.data_fields.get("X").map(String::as_str), Some("second"));
     }
 
     /// WEC 转发场景：`Computer` 是**事件来源主机**，不是本机。

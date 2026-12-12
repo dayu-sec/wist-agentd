@@ -131,6 +131,23 @@ const GUID_LOGON: &str = "0cce9215-69ae-11d9-bed3-505054503030";
 const GUID_PROCESS_CREATION: &str = "0cce922b-69ae-11d9-bed3-505054503030";
 const GUID_ACCOUNT_MANAGEMENT: &str = "0cce9235-69ae-11d9-bed3-505054503030";
 
+/// 从字段里认出子类 GUID：`{8-4-4-4-12}`（大小写不敏感，允许不带花括号）。
+///
+/// 只认形状，不认位置：列号会随 CSV 的引号/本地化漂移，GUID 形状不会。
+fn guid_token(field: &str) -> Option<String> {
+    let token = field.trim().trim_matches(|ch| ch == '{' || ch == '}');
+    let parts: Vec<&str> = token.split('-').collect();
+    if parts.len() != 5
+        || [8usize, 4, 4, 4, 12]
+            .iter()
+            .zip(parts.iter())
+            .any(|(len, part)| part.len() != *len || !part.chars().all(|ch| ch.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    Some(token.to_ascii_lowercase())
+}
+
 /// 解析 `auditpol /get /category:* /r` 的 CSV。
 ///
 /// 只要两列：**Subcategory GUID**（第 4 列）与 **Setting Value**（最后一列）。
@@ -144,11 +161,19 @@ pub fn parse_report(report: &str) -> Result<AuditBaseline, String> {
             continue;
         }
         let fields: Vec<&str> = line.split(',').map(str::trim).collect();
-        if fields.len() < 7 {
+        // 不用固定列号：子类名里带逗号时会整体错位（本地位/带引号的 CSV 都见过）。
+        // 改为按"GUID 形状"找子类，按"最后一个能解析成整数的字段"取设置值。
+        let Some(guid) = fields
+            .iter()
+            .find_map(|field| guid_token(field))
+        else {
             continue;
-        }
-        let guid = fields[3].trim_matches(|ch| ch == '{' || ch == '}').to_ascii_lowercase();
-        let Some(code) = fields.last().and_then(|value| value.trim().parse::<i64>().ok()) else {
+        };
+        let Some(code) = fields
+            .iter()
+            .rev()
+            .find_map(|value| value.trim().parse::<i64>().ok())
+        else {
             continue;
         };
         let setting = AuditSetting::from_code(code);
@@ -204,15 +229,10 @@ pub fn snapshot() -> Result<AuditBaseline, AuditProbeError> {
 /// 控制台输出可能是 UTF-16LE（auditpol 在部分系统上就是），也可能是 OEM/UTF-8。
 fn decode_console(bytes: &[u8]) -> String {
     // UTF-16LE 的 ASCII 文本特征：偶数长度 + 大量 `\0` 在奇数位。
-    if bytes.len() >= 2
-        && bytes.len() % 2 == 0
-        && bytes
-            .iter()
-            .skip(1)
-            .step_by(2)
-            .take(64)
-            .all(|byte| *byte == 0)
-    {
+    // UTF-16LE 里 ASCII 字符的高字节是 0，中文没有——所以不能用"固定位置全 0"或
+    // "NUL 比例很高"判（中文文本里 NUL 很少）。判据取最朴素也最稳的一条：
+    // **偶数长度 + 含 NUL 字节** → 按 UTF-16LE 解；正常文本不会含 NUL。
+    if bytes.len() >= 2 && bytes.len() % 2 == 0 && bytes.contains(&0) {
         let units: Vec<u16> = bytes
             .chunks_exact(2)
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
@@ -228,13 +248,22 @@ fn decode_console(bytes: &[u8]) -> String {
 /// 审计策略不是分钟级变化的东西，一小时一次足够，且不会让 tick 变慢。
 pub fn cached() -> AuditBaseline {
     static CACHE: Mutex<Option<(Instant, AuditBaseline)>> = Mutex::new(None);
-    const TTL: Duration = Duration::from_secs(3600);
+    // 成功缓存 1 小时；**失败只缓存 5 分钟**——提权/改策略后要能较快自愈，
+    // 而不是把"读不到"钉死一小时。
+    const TTL_OK: Duration = Duration::from_secs(3600);
+    const TTL_FAILED: Duration = Duration::from_secs(300);
 
     if let Ok(guard) = CACHE.lock()
         && let Some((at, baseline)) = guard.as_ref()
-        && at.elapsed() < TTL
     {
-        return *baseline;
+        let ttl = if *baseline == AuditBaseline::unknown() {
+            TTL_FAILED
+        } else {
+            TTL_OK
+        };
+        if at.elapsed() < ttl {
+            return *baseline;
+        }
     }
     let baseline = snapshot().unwrap_or_else(|err| {
         log::info!(
@@ -316,6 +345,39 @@ mod tests {
         let text = "Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value\r\n";
         let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(decode_console(&bytes), text);
+    }
+
+    #[test]
+    fn quoted_or_shifted_columns_do_not_break_parsing() {
+        // 子类名里带逗号 → 整体右移；再带引号。固定列号在这里必错。
+        let report = "Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value\r\n\
+,System,\"Logon, special\",{0CCE9215-69AE-11D9-BED3-505054503030},Success,,1\r\n\
+,System,Process Creation,{0CCE922B-69AE-11D9-BED3-505054503030},No Auditing,,0\r\n";
+        let baseline = parse_report(report).expect("parse");
+        assert_eq!(baseline.logon, AuditSetting::Success);
+        assert_eq!(baseline.process_creation, AuditSetting::None);
+    }
+
+    #[test]
+    fn guids_are_recognized_by_shape_with_or_without_braces() {
+        assert_eq!(
+            guid_token("0CCE9215-69AE-11D9-BED3-505054503030").as_deref(),
+            Some("0cce9215-69ae-11d9-bed3-505054503030")
+        );
+        assert!(guid_token("{0CCE9215-69AE-11D9-BED3-505054503030}").is_some());
+        assert_eq!(guid_token("Logon"), None);
+        assert_eq!(guid_token("0CCE9215-69AE-11D9-BED3"), None, "段数不对");
+        assert_eq!(guid_token("zzzzzzzz-69AE-11D9-BED3-505054503030"), None);
+    }
+
+    #[test]
+    fn chinese_utf16_output_is_decoded() {
+        let text = "计算机名,策略目标,子类别,子类别 GUID,包含设置,排除设置,设置值\r\n\r\n";
+        let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode_console(&bytes), text, "中文 UTF-16 也要认出来");
+        // UTF-8 的中文不能被误判成 UTF-16。
+        let utf8 = text.as_bytes().to_vec();
+        assert_eq!(decode_console(&utf8), text);
     }
 
     /// 真机：非提权进程必须得到「无权限」，而不是「没开审计」。
