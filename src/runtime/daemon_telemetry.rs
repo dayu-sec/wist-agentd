@@ -363,6 +363,12 @@ pub(super) enum ExporterFailureKind {
     Precondition,
     /// 已执行但失败：参数解析、命令运行、或结果上送失败。
     Run,
+    /// 权限不足：提权就能读（Windows 事件日志的 `ERROR_ACCESS_DENIED`）。
+    Permission,
+    /// 通道不存在：角色未装 / 镜像裁剪。
+    ChannelMissing,
+    /// 通道存在但被管理员关闭。
+    ChannelDisabled,
 }
 
 /// 一次导出器运行的失败（本轮没采成 / 没送达）。
@@ -456,7 +462,22 @@ pub(super) async fn process_exporters(
             ) {
                 Ok(argv) => argv,
                 Err(err) => {
-                    log::error!("wist-agentd exporter {} failed: {err}", run.exporter_id);
+                    // 事件日志的三类失败各自保留原因，不要都塌成"运行失败"：
+                // 归类靠稳定前缀（`eventlog:<tag>:`），不依赖本地化文本。
+                let kind = match crate::telemetry::eventlog::failure_tag(&err.to_string()) {
+                    Some("permission") => ExporterFailureKind::Permission,
+                    Some("channel_missing") => ExporterFailureKind::ChannelMissing,
+                    Some("channel_disabled") => ExporterFailureKind::ChannelDisabled,
+                    _ => ExporterFailureKind::Run,
+                };
+                report.failures.push(ExporterFailure {
+                    work_id: run.work_id.clone(),
+                    input_id: run.input_id.clone(),
+                    exporter_id: run.exporter_id.clone(),
+                    kind,
+                    detail: err.to_string(),
+                });
+                log::error!("wist-agentd exporter {} failed: {err}", run.exporter_id);
                     report.failures.push(ExporterFailure {
                         work_id: run.work_id,
                         input_id: run.input_id,

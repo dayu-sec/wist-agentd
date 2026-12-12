@@ -178,7 +178,30 @@ Windows 一加进程内导出器，Linux agent 就会声称自己能跑 `win-evt
 验收（真机）：`exporter_path_renders_ndjson_with_a_cursor` 走完整运行路径，
 断言 ndjson 非空、`cursor_from_output` 取得到十进制游标、用该游标再跑不重复且只增不减。
 
-## 12. 仍未做（切片 C/D）
+## 12. 失败分类与原因码（切片 C，已落地）
 
-* Security 通道的三种"空"（权限 / 审计策略 / 通道不存在）与审计基线体检；
-* 通道级配置（附加通道白名单、单通道失败隔离、通道禁用识别）。
+三类失败**各自成码**，不再塌成 `run_failed`：
+
+| 失败 | 判据 | 原因码 |
+|---|---|---|
+| 没权限 | `ERROR_ACCESS_DENIED(5)`（Security 需要 `SeSecurityPrivilege`） | `permission` |
+| 通道不存在 | `ERROR_EVT_CHANNEL_NOT_FOUND(15007)` | `channel_missing` |
+| 通道被关 | `EvtGetChannelConfigProperty(EvtChannelConfigEnabled) == false` | `unsupported` + `channel_disabled:` 前缀（待契约加 `channel_disabled`） |
+
+传递方式：`EvtFailure` 在 exporter 边界转成 `io::Error("eventlog:<tag>:<detail>")`，
+daemon 用 `eventlog::failure_tag` 归类——**不依赖本地化文本**。`failure_tag` 放在跨平台模块里，
+因为归类代码在所有平台都要编译，而生成方只在 Windows。
+
+为什么"通道被关"必须单独识别：关掉的通道查询只回空集，和"这段时间没有事件"长得一模一样。
+不先问一句 `channel_enabled`，现场会把"管理员关了通道"读成"这台机器很干净"。
+
+真机验证（`--ignored`）：
+
+* `channel_enabled("System") == true`；不存在的通道 → `channel_missing`；
+* 非提权进程查 Security → `permission`（提权后走成功分支，测试两边都接受）。
+
+**仍未做**：`audit_policy_off`（审计策略体检需要 LSA `AuditQuerySystemPolicy`，windows-sys
+未提供，下一片要么自声明 advapi32 绑定、要么用 `auditpol /get /category:* /r` 解析 CSV）；
+附加通道白名单；WEC 的 `computer` 已在记录体里，但"多日志源归属"仍由网关决定。
+
+## 13. 仍未做（切片 D）

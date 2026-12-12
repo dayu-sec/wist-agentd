@@ -418,6 +418,44 @@ fn assess_inner(
                     ),
                 );
             }
+            // 这三类各有各的处理方向：提权 / 装角色 / 打开通道。
+            // 并成 run_failed 会让现场三件事都试一遍，然后都不知道该做哪件。
+            ExporterFailureKind::Permission => {
+                exporter_failed_ids.insert(failure.input_id.as_str());
+                hard += 1;
+                push_reason(
+                    &mut reasons,
+                    reason(
+                        collection_reason_kind::PERMISSION,
+                        failure.exporter_id.clone(),
+                        failure.detail.clone(),
+                    ),
+                );
+            }
+            ExporterFailureKind::ChannelMissing => {
+                exporter_failed_ids.insert(failure.input_id.as_str());
+                hard += 1;
+                push_reason(
+                    &mut reasons,
+                    reason(
+                        collection_reason_kind::CHANNEL_MISSING,
+                        failure.exporter_id.clone(),
+                        failure.detail.clone(),
+                    ),
+                );
+            }
+            ExporterFailureKind::ChannelDisabled => {
+                exporter_failed_ids.insert(failure.input_id.as_str());
+                hard += 1;
+                push_reason(
+                    &mut reasons,
+                    reason(
+                        collection_reason_kind::UNSUPPORTED,
+                        failure.exporter_id.clone(),
+                        failure.detail.clone(),
+                    ),
+                );
+            }
         }
     }
     let exporter_healthy = runs

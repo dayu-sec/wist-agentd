@@ -695,7 +695,7 @@ pub async fn run_with_cursor_fallback(
     if let Some(channel) = in_process_channel(id) {
         let after = cursor.and_then(|value| value.trim().parse::<u64>().ok());
         let batch = crate::telemetry::eventlog_windows::collect(channel, after, 500)
-            .map_err(|err| io::Error::new(err.kind(), format!("event log channel {channel}: {err}")))?;
+            .map_err(crate::telemetry::eventlog_windows::EvtFailure::into_io)?;
         if let Some(gap) = &batch.gap {
             log::warn!(
                 "event=EventLogGap channel={channel} reason={} expected_after={} observed_first={}",

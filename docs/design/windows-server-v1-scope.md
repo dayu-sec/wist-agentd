@@ -447,4 +447,8 @@ B 类残下的 log 测试是**测试夹具**问题：它们用"第二个 process
   真机实测：20 条 System 事件 2.0ms，端到端 ndjson + 游标不重复。
 * 顺手修掉一个真缺陷：能力上报原本抄跨平台词表 `EXPORTER_IDS`，会让 Linux agent
   声称能跑 Windows 导出器；现在上报**本平台实现表**。
-* 待做（切片 C）：Security 的三种"空" + 审计基线体检（用上 `0.17.7` 的四个新原因码）。
+* **切片 C（失败分类）**：`permission` / `channel_missing` / 通道被关三类各自成码，
+  经 `eventlog:<tag>:` 前缀传给 daemon，再映射到 `collection_health` 的原因码；
+  通道开关用 `EvtGetChannelConfigProperty` 实测（关掉的通道只回空集，与"安静"不可区分）。
+* 待做（切片 C 剩余）：`audit_policy_off` —— 审计策略体检；Windows 侧要么自声明
+  advapi32 的 `AuditQuerySystemPolicy`，要么解析 `auditpol /get /category:* /r` 的 CSV。

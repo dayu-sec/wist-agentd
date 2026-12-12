@@ -158,6 +158,16 @@ fn strip_cdata(value: &str) -> String {
         .to_string()
 }
 
+/// 从 exporter 的错误消息里取失败分类（`eventlog:<tag>:` 前缀）。
+///
+/// 放在跨平台模块里：daemon 的失败归类在所有平台都要编译，而生成方只在 Windows。
+/// 返回 `None` = 这条错误不是事件日志产生的。
+pub fn failure_tag(message: &str) -> Option<&str> {
+    let tag = message.strip_prefix("eventlog:")?.split(':').next()?;
+    // 空 tag（`"eventlog:"`）算"不是事件日志错误"，不能归成空分类。
+    (!tag.is_empty()).then_some(tag)
+}
+
 /// 游标推进的结果：要么前进，要么发现缺口。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorStep {
@@ -356,6 +366,22 @@ mod tests {
         let step = advance_cursor(None, &[7, 8]);
         assert_eq!(step.next, Some(8));
         assert_eq!(step.gap, None);
+    }
+
+    #[test]
+    fn failure_tags_are_parsed_from_the_stable_prefix() {
+        assert_eq!(
+            failure_tag("eventlog:permission:Security: 拒绝访问"),
+            Some("permission")
+        );
+        assert_eq!(
+            failure_tag("eventlog:channel_missing:Acme/Operational: 通道不存在"),
+            Some("channel_missing")
+        );
+        assert_eq!(failure_tag("eventlog:channel_disabled:System"), Some("channel_disabled"));
+        // 不是事件日志的错误：不能误归类。
+        assert_eq!(failure_tag("journalctl exited with 1"), None);
+        assert_eq!(failure_tag("eventlog:"), None);
     }
 
     /// 契约兼容性：Windows 采集面靠这四个原因码把「为什么没有数据」分开。

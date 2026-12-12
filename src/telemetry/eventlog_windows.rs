@@ -30,6 +30,107 @@ use super::eventlog::{self, CursorGap, RawEvent};
 /// 单通道一次最多取多少条。太多会把一次 tick 拉长，太少会让尖峰时段落后。
 pub(crate) const MAX_BATCH: usize = 500;
 
+/// 采集失败的三类**不同原因**。
+///
+/// 为什么不能都塞进 `io::Error`：`permission` / `channel_missing` / `channel_disabled`
+/// 在页面上是三个不同结论（提权 / 装角色 / 打开通道），并成一个"运行失败"就等于
+/// 把排障方向抹掉了。`tag()` 给 daemon 归类用，是稳定标识，不依赖本地化文本。
+#[derive(Debug)]
+pub(crate) enum EvtFailure {
+    /// ERROR_ACCESS_DENIED(5)：提权就能读。
+    Permission(String),
+    /// ERROR_EVT_CHANNEL_NOT_FOUND(15007)：角色未装 / 镜像裁剪。
+    ChannelMissing(String),
+    /// 通道存在但被管理员关闭：`EvtChannelConfigEnabled = false`。
+    ChannelDisabled(String),
+    Other(io::Error),
+}
+
+impl EvtFailure {
+    pub(crate) fn tag(&self) -> &'static str {
+        match self {
+            EvtFailure::Permission(_) => "permission",
+            EvtFailure::ChannelMissing(_) => "channel_missing",
+            EvtFailure::ChannelDisabled(_) => "channel_disabled",
+            EvtFailure::Other(_) => "run_failed",
+        }
+    }
+
+    fn detail(&self) -> String {
+        match self {
+            EvtFailure::Permission(msg)
+            | EvtFailure::ChannelMissing(msg)
+            | EvtFailure::ChannelDisabled(msg) => msg.clone(),
+            EvtFailure::Other(err) => err.to_string(),
+        }
+    }
+
+    /// 转成 `io::Error`，把分类塞进**消息前缀**（`eventlog:<tag>:<detail>`）。
+    ///
+    /// 为什么不是自定义错误类型：exporter 的运行路径统一返回 `io::Result`，
+    /// 为了一个分类把整条调用链换掉不划算；前缀是稳定契约，daemon 侧按它归类。
+    pub(crate) fn into_io(self) -> io::Error {
+        let tag = self.tag();
+        let detail = self.detail();
+        let kind = match self {
+            EvtFailure::Permission(_) => io::ErrorKind::PermissionDenied,
+            _ => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, format!("eventlog:{tag}:{detail}"))
+    }
+}
+
+fn classify(err: io::Error, channel: &str) -> EvtFailure {
+    match err.raw_os_error() {
+        Some(5) => EvtFailure::Permission(format!("{channel}: 拒绝访问（需要 SeSecurityPrivilege）")),
+        Some(15007) => EvtFailure::ChannelMissing(format!("{channel}: 通道不存在")),
+        _ => EvtFailure::Other(err),
+    }
+}
+
+/// 通道是不是被管理员关掉了。
+///
+/// 关掉的通道查询会返回空集，和"这段时间没有事件"长得一模一样 —— 不先问一句，
+/// 现场会把"没人开审计"读成"这台机器很干净"。
+pub(crate) fn channel_enabled(channel: &str) -> Result<bool, EvtFailure> {
+    use windows_sys::Win32::System::EventLog::{
+        EVT_VARIANT, EvtChannelConfigEnabled, EvtGetChannelConfigProperty, EvtOpenChannelConfig,
+        EvtVarTypeBoolean,
+    };
+
+    let channel_w = wide(channel);
+    let handle = unsafe { EvtOpenChannelConfig(0, channel_w.as_ptr(), 0) };
+    if handle == 0 {
+        return Err(classify(io::Error::last_os_error(), channel));
+    }
+    // 直接用 windows-sys 的 EVT_VARIANT，而不是自己算偏移：联合体布局由 crate 保证，
+    // 手算偏移一旦版本变化就是"类型读成 0"这类静默错误。
+    let mut variant: EVT_VARIANT = unsafe { std::mem::zeroed() };
+    let mut used: u32 = 0;
+    let ok = unsafe {
+        EvtGetChannelConfigProperty(
+            handle,
+            EvtChannelConfigEnabled,
+            0,
+            std::mem::size_of::<EVT_VARIANT>() as u32,
+            &mut variant,
+            &mut used,
+        )
+    };
+    unsafe { EvtClose(handle) };
+    if ok == 0 {
+        return Err(classify(io::Error::last_os_error(), channel));
+    }
+    if variant.Type as i32 != EvtVarTypeBoolean {
+        return Err(EvtFailure::Other(io::Error::other(format!(
+            "{channel}: 通道开关的变体类型不是 Boolean（{}），别硬读",
+            variant.Type
+        ))));
+    }
+    let enabled = unsafe { variant.Anonymous.BooleanVal } != 0;
+    Ok(enabled)
+}
+
 /// 一轮采集的结果。
 #[derive(Debug, Default)]
 pub(crate) struct Batch {
@@ -54,8 +155,18 @@ impl Batch {
 /// * `after = Some(n)`：只要记录号大于 n 的，按记录号升序；缺口由
 ///   [`eventlog::advance_cursor`] 判定（回退 = 通道被清空，跳过 = 环形日志覆盖）。
 /// * `after = None`（首轮）：取**最新**的 `limit` 条（反向查询后排序），避免把整本日志灌进网关。
-pub(crate) fn collect(channel: &str, after: Option<u64>, limit: usize) -> io::Result<Batch> {
+pub(crate) fn collect(
+    channel: &str,
+    after: Option<u64>,
+    limit: usize,
+) -> Result<Batch, EvtFailure> {
     let limit = limit.clamp(1, MAX_BATCH);
+    // 先问通道开没开：关掉的通道查询只回空集，与"安静"无法区分。
+    if !channel_enabled(channel)? {
+        return Err(EvtFailure::ChannelDisabled(format!(
+            "{channel}: 通道已禁用（管理员关闭了日志通道）"
+        )));
+    }
     let (query_text, flags) = match after {
         Some(record_id) => (
             format!("*[System[EventRecordID > {record_id}]]"),
@@ -84,7 +195,7 @@ pub(crate) fn collect(channel: &str, after: Option<u64>, limit: usize) -> io::Re
         if err.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as i32) {
             return Ok(Batch::default());
         }
-        return Err(err);
+        return Err(classify(err, channel));
     }
 
     let mut events = Vec::with_capacity(returned as usize);
@@ -113,12 +224,12 @@ pub(crate) fn collect(channel: &str, after: Option<u64>, limit: usize) -> io::Re
     })
 }
 
-unsafe fn evt_query(channel: &str, query: &str, flags: u32) -> io::Result<EVT_HANDLE> {
+unsafe fn evt_query(channel: &str, query: &str, flags: u32) -> Result<EVT_HANDLE, EvtFailure> {
     let channel_w = wide(channel);
     let query_w = wide(query);
     let handle = EvtQuery(0, channel_w.as_ptr(), query_w.as_ptr(), flags);
     if handle == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(classify(io::Error::last_os_error(), channel));
     }
     Ok(handle)
 }
@@ -352,6 +463,32 @@ mod tests {
         .expect("run exporter again");
         if let Some(next) = exporters::cursor_from_output(&output2) {
             assert!(next.parse::<u64>().unwrap() > cursor.parse::<u64>().unwrap());
+        }
+    }
+
+    /// 通道开关必须能**如实**回答：关掉的通道查询只会回空集，与"安静"无法区分。
+    #[test]
+    #[ignore = "需要真实事件日志服务"]
+    fn live_channel_enabled_reports_the_real_state() {
+        assert!(channel_enabled("System").expect("System exists"), "System 默认是开的");
+        assert!(channel_enabled("Application").expect("Application exists"));
+        // 不存在的通道 → 分类成 channel_missing，而不是"关着"或"读不到"。
+        match channel_enabled("wist-no-such-channel") {
+            Err(EvtFailure::ChannelMissing(_)) => {}
+            other => panic!("不存在的通道必须是 channel_missing，实际 {other:?}"),
+        }
+    }
+
+    /// Security 通道在**没有 SeSecurityPrivilege** 时报 permission（提权后则会成功）。
+    #[test]
+    #[ignore = "需要真实事件日志服务；以是否提权分支断言"]
+    fn live_security_channel_reports_permission_or_succeeds() {
+        match collect("Security", None, 5) {
+            Ok(batch) => println!("已提权：读到 {} 条 Security 事件", batch.events.len()),
+            Err(EvtFailure::Permission(detail)) => {
+                assert!(detail.contains("Security"), "{detail}");
+            }
+            Err(other) => panic!("Security 要么可读、要么 permission，实际 {other:?}"),
         }
     }
 
