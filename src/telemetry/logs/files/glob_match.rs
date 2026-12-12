@@ -776,6 +776,20 @@ async fn resolve_glob(
 /// 把 pattern 拆成「固定前缀目录 + 从第一个含元字符的组件起的剩余段」。
 ///
 /// 固定前缀仍以 `/` 为根拼回去 —— 只扫前缀、不扫整棵树，是这条采集路径的代价边界。
+/// 把用 `/` 拼出来的前缀还原成**本机分隔符**的路径。
+///
+/// 为什么必须还原：`PathBuf::from("D:/logs")` 在 Windows 上 `display()` 出来还是
+/// `D:/logs`，而"直接配置一个文件"得到的路径是 `D:\logs`。同一个文件于是有两个
+/// 字符串形态——checkpoint 键、去重集合、上送的 `source_path` 全按字符串比较，
+/// 结果就是同一文件被当成两个、或断点查不到。glob 展开必须与直接路径**同形**。
+fn native_path(text: &str) -> PathBuf {
+    let mut out = String::with_capacity(text.len() + 1);
+    for ch in text.chars() {
+        out.push(if ch == '/' { std::path::MAIN_SEPARATOR } else { ch });
+    }
+    PathBuf::from(out)
+}
+
 fn split_pattern(pattern: &str) -> (PathBuf, Vec<String>) {
     // pattern 的分隔符语义一律按 `/`；但配置里 Windows 路径常写 `D:\\logs\\*.log`，
     // 所以先归一化，否则整条 pattern 会变成一个"含通配符的组件"，前缀变成根目录 → 扫不到任何东西。
@@ -793,15 +807,15 @@ fn split_pattern(pattern: &str) -> (PathBuf, Vec<String>) {
         .first()
         .is_some_and(|component| component.len() == 2 && component.ends_with(':'));
     let base = if normalized.starts_with('/') {
-        PathBuf::from(format!("/{prefix}"))
+        native_path(&format!("/{prefix}"))
     } else if has_drive_prefix {
         // 盘符前缀（`D:/logs`）：PathBuf 在 Windows 上按盘符处理。
-        PathBuf::from(&prefix)
+        native_path(&prefix)
     } else if prefix.is_empty() {
         PathBuf::from(if cfg!(windows) { "\\" } else { "/" })
     } else {
         // 相对 pattern：沿用"以根为基准"的老行为。
-        PathBuf::from(format!("/{prefix}"))
+        native_path(&format!("/{prefix}"))
     };
     (
         base,

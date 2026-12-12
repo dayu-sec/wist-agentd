@@ -453,3 +453,24 @@ B 类残下的 log 测试是**测试夹具**问题：它们用"第二个 process
 * **切片 C 收尾（审计策略）**：`auditpol /get /category:* /r` 解析（只读 GUID 与数字两列，
   不依赖本地化文本）；Security 空批 + 子类明确为「无审核」→ `audit_policy_off`；
   读不出来（非提权 1314）一律**不下结论**。结果缓存 1 小时。
+
+### 8.8 P3 文件日志：已修的真问题与未解项
+
+把 `telemetry::logs::files` 的门控打开后（16 个测试），暴露出 3 个**真问题**，已修：
+
+1. **同一个文件有两个路径字符串**（最严重）：`glob_match::split_pattern` 把 pattern 归一成 `/`
+   后重建基础目录，Windows 上 `PathBuf::from("D:/logs")` 显示出来仍是 `D:/logs`，而直接
+   配置的路径是 `D:\logs`。checkpoint 键、去重集合、上送的 `source_path` 全按字符串比较，
+   结果同一文件被当成两个（断点查不到 / 重复采集）。修法：`native_path()` 把 `/` 还原成本机
+   分隔符再建路径。**7 个测试因此转绿**。
+2. **目录身份在 Windows 上必然失败**：`identity_from_path` 用 `File::open(目录)`，Windows
+   返回"拒绝访问"（os error 5）。修法：带 `FILE_FLAG_BACKUP_SEMANTICS` 打开（目录句柄也能
+   取 `GetFileInformationByHandle`）。**2 个测试因此转绿**（截断重启、已删除文件跳过）。
+3. **错误不带路径**：Windows 的失败只说"拒绝访问"，不说拒的是哪个文件。给文件打开与身份
+   读取都补上路径上下文。
+
+**未解（下一片）**：轮转后的**旧文件尾巴没有排空**——`app.log` → `app.log.1` 之后，
+旧句柄里那段 `old-tail` 没被读出来。4 个轮转相关测试因此仍门控（含一个"非文本文件不应
+被二次打开"的计数差异）。这是 Windows 上**最需要修**的一条：日志轮转在服务器上是常态，
+丢尾巴等于丢日志。
+

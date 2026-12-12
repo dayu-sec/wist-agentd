@@ -107,7 +107,13 @@ impl OpenLogFile {
         {
             // Windows 的文件身份必须从**句柄**取（卷序列号 + 文件索引）。
             // 用 std 打开、取完身份再交给 tokio，避免这里开两次句柄。
-            let std_file = std::fs::File::open(path)?;
+            let std_file = std::fs::File::open(path).map_err(|err| {
+                // 带上路径：Windows 的拒绝访问只说"拒绝访问"，不说拒的是哪个文件。
+                io::Error::new(
+                    err.kind(),
+                    format!("open {}: {err}（os error {})", path.display(), err.raw_os_error().unwrap_or(0)),
+                )
+            })?;
             let (device_id, inode) = identity_from_file(&std_file);
             return Ok(Self {
                 file: File::from_std(std_file),

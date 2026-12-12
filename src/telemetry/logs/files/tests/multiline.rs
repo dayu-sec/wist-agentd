@@ -249,7 +249,8 @@ fn the_record_limit_belongs_to_folding_not_to_line_counts() {
     assert_eq!(outcome.records_processed, lines, "{outcome:?}");
 }
 
-#[cfg(unix)]
+    // TODO(P3-Windows)：旧文件尾巴在轮转后没有排空（见 scope 文档 §8.8）。
+    #[cfg(unix)]
 #[test]
 fn rotate_keeps_pending_multiline_bound_to_old_file_until_tail_is_drained() {
     let root = temp_dir("rotate-multiline");

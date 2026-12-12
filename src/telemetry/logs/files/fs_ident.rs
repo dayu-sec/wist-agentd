@@ -10,6 +10,8 @@
 
 #[cfg(unix)]
 use std::fs;
+#[cfg(not(unix))]
+use std::os::windows::fs::OpenOptionsExt;
 #[cfg(windows)]
 use std::fs;
 #[cfg(windows)]
@@ -64,6 +66,10 @@ pub(super) fn identity_from_metadata(_metadata: &fs::Metadata) -> (Option<u64>, 
     (None, None)
 }
 
+/// 允许打开**目录**句柄（否则 `File::open(目录)` 在 Windows 上直接拒绝访问）。
+#[cfg(not(unix))]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
 /// 从路径取身份。
 ///
 /// Unix 上只 `stat`；Windows 上**必须开一次句柄**（没有句柄就没有文件索引）。
@@ -76,7 +82,20 @@ pub(super) fn identity_from_path(path: &std::path::Path) -> std::io::Result<(Opt
 
 #[cfg(not(unix))]
 pub(super) fn identity_from_path(path: &std::path::Path) -> std::io::Result<(Option<u64>, Option<u64>)> {
-    let file = std::fs::File::open(path)?;
+    // 目录也要能取身份：Windows 的 `File::open(目录)` 直接报"拒绝访问"（os error 5），
+    // 必须带 `FILE_FLAG_BACKUP_SEMANTICS` 才能打开目录句柄。
+    // 谁会传目录进来：目录签名/目录身份（发现层用它判断"这个目录变过没有"）。
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(|err| {
+        // 带上路径与 Win32 错误码：Windows 只说"拒绝访问"，不说拒的是谁。
+        std::io::Error::new(
+            err.kind(),
+            format!("identity open {}: {err}", path.display()),
+        )
+    })?;
     Ok(identity_from_file(&file))
 }
 

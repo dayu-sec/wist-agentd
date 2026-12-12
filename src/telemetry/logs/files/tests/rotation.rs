@@ -10,7 +10,8 @@ use crate::telemetry::warp_parse::FileRecordSink;
 ///
 /// 为什么单拎一条：旧的轮转用例每次都新建处理器（= 每批重开文件），拿不到“句柄还指着
 /// 上一个 inode”的情形；而那正是持句柄后最需要用 `stat` 识别出来的事。
-#[cfg(unix)]
+    // TODO(P3-Windows)：旧文件尾巴在轮转后没有排空（见 scope 文档 §8.8）。
+    #[cfg(unix)]
 #[test]
 fn a_shared_handle_set_drains_the_old_tail_across_a_rotation() {
     let root = temp_dir("rotate-shared-handles");
@@ -139,7 +140,8 @@ fn copytruncate_with_same_prefix_restarts_from_zero_when_checkpoint_probe_change
     assert_eq!(records[4].body, "more\n");
 }
 
-#[cfg(unix)]
+    // TODO(P3-Windows)：旧文件尾巴在轮转后没有排空（见 scope 文档 §8.8）。
+    #[cfg(unix)]
 #[test]
 fn rotate_keeps_draining_old_file_tail_and_tracks_new_file_separately() {
     let root = temp_dir("rotate");

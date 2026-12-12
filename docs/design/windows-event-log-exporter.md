@@ -12,9 +12,25 @@
 4. **Security 通道的"空"有三种原因**（没权限 / 没开审计 / 已转发走），必须能分开；审计基线体检是 Security 采集的**前置**，不是可选项。
 5. **新增 4 个原因码是契约变更**（`wist-contracts`），当前发版流程下**不能**先落 agent；本设计给出过渡映射，见 §6。
 
-## 1.1 实现变更（2026-12-12）：改用 `EvtRenderEventXml`
+## 1.1 更正：原文第 2 条有一个事实错误
 
-原文第 2 条选的是 `EvtRenderEventValues`（结构化、免解析）。落地时改成 XML，理由：
+原文写 `EvtRenderEventValues` 会给出「记录号、Provider、EventID、级别、时间、Computer、
+UserSid、**参数数组**」。**最后一项是错的**：
+
+* `EvtRender(EvtRenderEventValues)` 渲染的是**事件属性（System 段）**的 18 个变体：
+  ProviderName / ProviderGuid / EventID / Qualifiers / Level / Task / Opcode / Keywords /
+  TimeCreated / EventRecordID / ActivityID / RelatedActivityID / ProcessID / ThreadID /
+  Channel / Computer / UserID / Version；
+* **事件参数（`EventData` 里的 TargetUserSid、CommandLine 等）不在这个数组里**。要拿参数
+  只有两条路：解析 `EvtRenderEventXml` 的 `<EventData>`，或用 `EvtFormatMessage` 取
+  **已本地化的消息文本**（依赖 message DLL，且不是结构化字段）。
+
+也就是说：**「不用 XML」等于「放弃事件参数」**。对 4624/4688 这类题，没有参数的记录基本
+没有分析价值（只有"谁在什么时候产生了事件 4688"，没有"执行了什么"）。
+
+这就是改用 XML 的实质原因——不是为了省事，而是参数只有那里有。
+
+
 
 * `EVT_VARIANT` 是带联合体的变长数组，布局随 windows-sys 版本变化，读错一位就是 UB
   或**字段静默错位**（比解析失败更难发现）；
