@@ -43,6 +43,9 @@ mod device_windows;
 pub mod package;
 #[cfg(windows)]
 mod package_windows;
+/// 合规事实：磁盘加密（BitLocker）与域/AAD 加入状态。
+#[cfg(windows)]
+pub(crate) mod posture_windows;
 #[cfg(windows)]
 pub mod service;
 #[cfg(windows)]

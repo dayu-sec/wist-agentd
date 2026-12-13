@@ -86,6 +86,62 @@ impl DiscoveryProbe for HostDiscoveryProbe {
             for (key, value) in super::av_windows::collect_attributes() {
                 attributes.insert(key, value);
             }
+            // 合规事实：加密状态与加入状态。加密读不到时写**原因**（permission/unsupported/
+            // unavailable），绝不写"没加密"——那会让合规报告凭空变红。
+            if let Ok(join) = super::posture_windows::join_state() {
+                attributes.insert("host.join.kind".to_string(), join.kind.token().to_string());
+                if let Some(domain) = join.domain {
+                    attributes.insert("host.join.domain".to_string(), domain);
+                }
+                if let Some(tenant) = join.tenant {
+                    attributes.insert("host.join.tenant".to_string(), tenant);
+                }
+            } else {
+                attributes.insert(
+                    "host.join.unobserved".to_string(),
+                    "unavailable".to_string(),
+                );
+            }
+            match super::posture_windows::encryption_volumes() {
+                Ok(volumes) => {
+                    let protected = volumes
+                        .iter()
+                        .filter(|volume| volume.protection == "on")
+                        .count();
+                    let total = volumes.len();
+                    let status = if total == 0 {
+                        "unknown"
+                    } else if protected == total {
+                        "all_protected"
+                    } else if protected == 0 {
+                        "none_protected"
+                    } else {
+                        "partial"
+                    };
+                    attributes.insert("host.encryption.status".to_string(), status.to_string());
+                    attributes.insert("host.encryption.volumes".to_string(), total.to_string());
+                    for volume in volumes {
+                        let mount = volume.mount.trim_end_matches(':');
+                        if mount.is_empty() {
+                            continue;
+                        }
+                        attributes.insert(
+                            format!("host.encryption.volume.{}", mount.to_lowercase()),
+                            volume.protection.to_string(),
+                        );
+                        attributes.insert(
+                            format!("host.encryption.volume.{}.status", mount.to_lowercase()),
+                            volume.status.to_string(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    attributes.insert(
+                        "host.encryption.unobserved".to_string(),
+                        err.token().to_string(),
+                    );
+                }
+            }
         }
         #[cfg(not(windows))]
         if let Some(hardware_uuid) = hardware_uuid_from_known_locations() {

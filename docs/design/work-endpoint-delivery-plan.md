@@ -23,7 +23,7 @@
 |---|---|---|
 | **M0 决策与前置** | ⏳ | D1–D8 待签字；签名/MDM/ESET 四项外部前置未启动 |
 | **M1 共享地基** | ✅ 代码侧完成 | contracts 0.18.0 发布；api 0.17 / metrics 0.25 / validate 0.16 联动发布；agentd 四依赖同步抬版；三个探针全部注册 |
-| **M2 Windows 资产** | 🟡 部分 | `session`（WTS）、`autostart`（注册表/启动文件夹/服务/计划任务）、`device`（USBSTOR + SetupAPI 在位）已实现；`package`（软件/补丁）、BitLocker 未做 |
+| **M2 Windows 资产** | ✅ 完成 | `session`（WTS）、`autostart`（四来源）、`device`（USBSTOR + SetupAPI 在位）、`package`（Uninstall + build/UBR）、合规事实（BitLocker + 域/AAD 加入）均已实现 |
 | **M3 macOS 资产** | ⬜ 未开始 | unified log / 会话 / package / FileVault 均未做 |
 | **M4 事件与持久化** | 🟡 部分 | Windows `persistence` 与 `sessions` 两题已可用；USB 排障题未做 |
 | **M5 集成** | ⬜ 未开始 | ESET syslog / lslog 未接 |
@@ -38,6 +38,11 @@
 | `device` 面 | USBSTOR + SetupAPI | `last_seen_at`（历史）与 `present`（在位）分列，三值语义 |
 | `investigate persistence` | 复用 autostart | 4 类可疑 token（未加引号的服务路径/LOLBin/编码 PowerShell/用户可写目录） |
 | `investigate sessions` | 复用 session | 并发用户 + RDP 会话两节 |
+| 合规事实 `host.encryption.*` | `Get-BitLockerVolume`（PowerShell + JSON） | 卷级 protection/status/method；**恢复密钥永不读取** |
+| 合规事实 `host.join.*` | `dsregcmd /status` | domain_joined / azure_ad_joined / hybrid_joined / workgroup |
+
+> 两条合规事实都带缓存（成功 1h / 失败 5min）：它们都是"一年变一次"的事实，
+> 而取数要起 PowerShell，每个 tick 都问纯属浪费（未缓存时全量测试从 66s 涨到 112s）。
 
 **评审发现并已修复**：`autostart` / `device` 的非 Windows 分支引用了 windows-only 类型
 （`version::Entry`），在 macOS/Linux 上编译会失败——Windows CI 抓不到，属于"只在另一个平台暴露"的
