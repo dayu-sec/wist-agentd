@@ -85,15 +85,72 @@ impl ShutdownSignal {
                 }
             }
         }
+        // Windows（以及其它非 unix）：Console 里 Ctrl+C 是**唯一的**停机信号，
+        // 服务模式下由 SCM 处理器调用 `request_stop()` 置位。
+        // 之前这里只是死睡：Windows 上 Ctrl+C 直接把进程杀掉，主循环来不及收尾。
         #[cfg(not(unix))]
         {
-            tokio::time::sleep(dur).await;
-            false
+            tokio::select! {
+                _ = tokio::time::sleep(dur) => {
+                    if stop_requested() {
+                        log::info!("event=AgentdShutdownRequested signal=service_stop");
+                        self.requested = true;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    log::info!("event=AgentdShutdownRequested signal=ctrl_c");
+                    self.requested = true;
+                    true
+                }
+            }
         }
     }
 }
 
 /// 等到任意一个信号；两个都没注册上就永远等下去（等于没有信号支持）。
+/// 进程级停止请求（Windows 服务模式用）。
+///
+/// SCM 的 `SERVICE_CONTROL_STOP` 处理器不能直接叫停 tokio 任务，只能置位；
+/// 主循环在 `idle()` 里轮询它，然后按自己的顺序收尾。
+#[cfg(windows)]
+mod stop_flag {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    #[allow(dead_code)]
+    pub(crate) fn request() {
+        REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_requested() -> bool {
+        REQUESTED.load(Ordering::SeqCst)
+    }
+}
+
+/// 请求优雅停机（Windows 服务处理器调用；测试也用它模拟"服务停止"）。
+///
+/// 目前只有测试在用：SCM 的 `SERVICE_CONTROL_STOP` 处理器是下一刻片的事，
+/// 先把置位能力与主循环的轮询备好，等处理器接上就只差一行调用。
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn request_stop() {
+    stop_flag::request();
+}
+
+#[cfg(windows)]
+fn stop_requested() -> bool {
+    stop_flag::is_requested()
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn stop_requested() -> bool {
+    false
+}
+
 #[cfg(unix)]
 async fn recv(
     terminate: &mut Option<tokio::signal::unix::Signal>,
