@@ -200,6 +200,42 @@ Windows 上会多出四项，专门回答"**通道通不通**"，而不是"有�
 **验收标准（服务身份）**：以 SYSTEM 跑一次 `diagnose`，这四项应当全绿；
 若 `windows.powershell` 绿而其余三项黄，说明是 WMI 权限问题，不是采集代码问题。
 
+## 7.6 软件清单翻页（超过 200 条时）
+
+发现面的 `package` 只带 200 条明细（保护上行单帧预算），但摘要永远是全量：
+
+```
+package.count     真实总数
+package.digest    排序后 sha256（同一 digest 下分页结果稳定）
+package.truncated true = 明细被截断
+```
+
+拿全量用调查题（按需触发，不占快照预算）：
+
+```powershell
+# 每页 50 条，从第 0 条开始
+wist-agentd investigate packages --top 50 --offset 0
+wist-agentd investigate packages --top 50 --offset 50
+wist-agentd investigate packages --top 50 --offset 50 --json
+```
+
+- 每页返回都带 `total` 与 `digest`；**同一清单的 digest 不随页变化**，可据此把多页拼成完整清单；
+- 排序与发现面一致（kind、小写名、版本），所以翻页不会漏项或重复；
+- `--offset` 超过总数时给空页并明确提示，不报错。
+
+## 7.7 睡眠/唤醒：醒来第一拍就补采
+
+笔记本合盖再开时，守护循环的 3 秒节拍会被冻结，醒来后 wall clock 可能已经跳了几小时。
+agentd 用「wall clock 与 monotonic 时钟的偏差」判断睡眠：
+
+```
+偏差 > 90s  → event=HostResumed slept_seconds=… → 立刻强制刷新一轮采集
+```
+
+- 事件日志本身靠 `EventRecordID` 游标追，醒来后天然补齐；
+- **发现面**（进程/会话/自启/软件）不会再等满 15 分钟；
+- 阈值 90s 是为了不把 NTP 校时当成睡眠；报一次就清，不会连续多拍强制刷新。
+
 ## 8. 排障
 
 ```powershell

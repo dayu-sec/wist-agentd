@@ -16,6 +16,8 @@ pub(crate) mod investigate_disk;
 /// 暴露面（谁在听）。只出证据，不做安全判定。
 pub(crate) mod investigate_exposure;
 pub(crate) mod investigate_load;
+#[cfg(windows)]
+pub(crate) mod investigate_packages_windows;
 pub(crate) mod investigate_persistence;
 #[cfg(windows)]
 pub(crate) mod investigate_persistence_windows;

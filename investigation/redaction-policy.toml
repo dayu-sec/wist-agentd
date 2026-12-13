@@ -48,6 +48,10 @@ id_prefixes = ["exposure."]
 [topics.sessions]
 id_prefixes = ["session."]
 
+# 软件清单（可分页）：id 统一用 `packages.` 前缀。
+[topics.packages]
+id_prefixes = ["packages."]
+
 # 主题名是 `telemetry-health`（带连字符，TOML 里要加引号），
 # 节 id 统一用 `telemetry.` 前缀。
 [topics."telemetry-health"]

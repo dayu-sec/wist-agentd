@@ -913,7 +913,7 @@ where
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "unknown argument or command: {display}{suggestion} (supported: help | version | init-config [--stdout] | service <print|install|uninstall|status> | enroll | diagnose [--json] [--offline] | refresh-facts [--wait <secs> | --no-wait] | refresh <--all | --only policies,work,facts,metrics-labels[,credentials[,uplink]]> [--wait <secs> | --no-wait] | metrics-labels <show|refresh|clear-cache> | investigate [topic] [--path <dir>] [--top <n>] [--min-size <size>] [--depth <n>] [--max-seconds <n>] [--json] | probe <pg|mysql|doris|kafka> [--addr <host:port>] [--password-file <path>] [--out <dir|file>] [--timeout-ms <n>] [--list] [--all] [--security-protocol <p>] [--username <u>] [--ca-file <path>] [--json] | run-plan --plan <file> [--run-dir <dir>] [--state-dir <dir>] [--exec-bin <path>] [--json] | --config-dir <path>)",
+                "unknown argument or command: {display}{suggestion} (supported: help | version | init-config [--stdout] | service <print|install|uninstall|status> | enroll | diagnose [--json] [--offline] | refresh-facts [--wait <secs> | --no-wait] | refresh <--all | --only policies,work,facts,metrics-labels[,credentials[,uplink]]> [--wait <secs> | --no-wait] | metrics-labels <show|refresh|clear-cache> | investigate [topic] [--path <dir>] [--top <n>] [--offset <n>] [--min-size <size>] [--depth <n>] [--max-seconds <n>] [--json] | probe <pg|mysql|doris|kafka> [--addr <host:port>] [--password-file <path>] [--out <dir|file>] [--timeout-ms <n>] [--list] [--all] [--security-protocol <p>] [--username <u>] [--ca-file <path>] [--json] | run-plan --plan <file> [--run-dir <dir>] [--state-dir <dir>] [--exec-bin <path>] [--json] | --config-dir <path>)",
             ),
         ));
     }
@@ -976,8 +976,14 @@ const KNOWN_COMMANDS: &[&str] = &[
 ];
 
 /// `investigate` 的取值参数（题目本身的选项）。
-const INVESTIGATE_VALUE_FLAGS: &[&str] =
-    &["--path", "--top", "--min-size", "--depth", "--max-seconds"];
+const INVESTIGATE_VALUE_FLAGS: &[&str] = &[
+    "--path",
+    "--top",
+    "--offset",
+    "--min-size",
+    "--depth",
+    "--max-seconds",
+];
 
 /// `probe` 的取值参数（单次采集）。
 const PROBE_VALUE_FLAGS: &[&str] = &[
@@ -1017,6 +1023,8 @@ fn apply_investigate_option(
             request.path = Some(PathBuf::from(text));
         }
         "--top" => request.top = parse_investigate_number(flag, text)? as usize,
+        // 分页起点：清单类题目（packages）翻页用
+        "--offset" => request.offset = parse_investigate_number(flag, text)? as usize,
         "--depth" => request.depth = parse_investigate_number(flag, text)? as usize,
         "--max-seconds" => request.max_seconds = parse_investigate_number(flag, text)?,
         "--min-size" => {

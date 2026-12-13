@@ -42,6 +42,8 @@ pub const TOPIC_ACCOUNTS: &str = "accounts";
 pub const TOPIC_PERSISTENCE: &str = "persistence";
 /// 会话面：**此刻有谁在这台机器上、从哪进来的**（Windows）。
 pub const TOPIC_SESSIONS: &str = "sessions";
+/// 软件清单：装了什么，**可分页翻**（发现面有 200 条上限，这里按需取全量）。
+pub const TOPIC_PACKAGES: &str = "packages";
 /// 暴露面：谁在听、绑在哪（**只出证据，不做安全判定**）。
 pub const TOPIC_EXPOSURE: &str = "exposure";
 /// 遥测健康：配好的安全日志源还活着吗（“我们瞎了多久”）。
@@ -58,6 +60,7 @@ pub const TOPICS: &[&str] = &[
     TOPIC_ACCOUNTS,
     TOPIC_PERSISTENCE,
     TOPIC_SESSIONS,
+    TOPIC_PACKAGES,
     TOPIC_EXPOSURE,
     TOPIC_TELEMETRY,
     TOPIC_DIAGNOSE,
@@ -121,6 +124,8 @@ pub struct InvestigateRequest {
     /// 扫描根；`None` = 由题目自己挑（磁盘题：最紧张的文件系统挂载点）。
     pub path: Option<PathBuf>,
     pub top: usize,
+    /// 分页起点（用于"清单类"题目：一轮只给一页，翻页靠它）。
+    pub offset: usize,
     /// 只列不小于这个字节数的文件（目录合计不受影响）。
     pub min_size: u64,
     pub depth: usize,
@@ -133,6 +138,7 @@ impl Default for InvestigateRequest {
             topic: TOPIC_DISK.to_string(),
             path: None,
             top: DEFAULT_TOP,
+            offset: 0,
             min_size: 0,
             depth: DEFAULT_DEPTH,
             max_seconds: DEFAULT_MAX_SCAN_SECONDS,
@@ -770,6 +776,16 @@ pub async fn execute(
         TOPIC_ACCOUNTS => {
             crate::investigate_accounts::investigate(&request, config_for_task.as_ref())
         }
+        TOPIC_PACKAGES => {
+            #[cfg(windows)]
+            {
+                crate::investigate_packages_windows::investigate(&request, config_for_task.as_ref())
+            }
+            #[cfg(not(windows))]
+            {
+                Err("packages 这一题只在 Windows 上实现".to_string())
+            }
+        }
         TOPIC_SESSIONS => {
             #[cfg(windows)]
             {
@@ -906,6 +922,10 @@ pub(crate) fn topic_supported_here(topic: &str) -> bool {
     }
     // 会话面目前只有 Windows 实现（WTS）；其它平台明确不支持。
     if topic == TOPIC_SESSIONS {
+        return cfg!(target_os = "windows");
+    }
+    // 软件清单目前只有 Windows 实现（Win32 注册表 + Appx + Get-HotFix）。
+    if topic == TOPIC_PACKAGES {
         return cfg!(target_os = "windows");
     }
     true

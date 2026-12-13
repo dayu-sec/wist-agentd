@@ -2630,7 +2630,16 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
             upgrader_bin,
             config_dir,
         };
-        let force_refresh = accepted_refresh.is_some() || force_facts;
+        // 睡眠/唤醒：wall clock 与 monotonic 的偏差超过阈值就判定"刚睡醒"，
+        // 这一拍强制刷新一次（否则醒来后还要等满一个采集周期）。
+        let resumed = crate::runtime::resume::take_resume();
+        if let Some(slept) = resumed {
+            log::info!(
+                "event=HostResumed slept_seconds={} (强制刷新一轮采集)",
+                slept.as_secs()
+            );
+        }
+        let force_refresh = accepted_refresh.is_some() || force_facts || resumed.is_some();
         // 到达拉取间隔就拉一次策略表并应用（启动首轮即拉）。必须在 refresh_due 之前，
         // 这样本轮采集就用上新周期。
         if let Some(result) = refresh_discovery_policy(
