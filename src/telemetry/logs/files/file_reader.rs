@@ -121,7 +121,7 @@ impl OpenLogFile {
         {
             let file = File::open(path).await?;
             let metadata = file.metadata().await?;
-            let (device_id, inode) = identity_from_metadata(&metadata);
+            let (device_id, inode) = super::fs_ident::identity_from_metadata(&metadata);
             Ok(Self {
                 file,
                 device_id,

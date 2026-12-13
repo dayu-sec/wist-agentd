@@ -387,7 +387,7 @@ mod tests {
         let platform = current_platform().expect("tests run on linux or macos");
         let reported = capabilities().opcodes;
 
-        for spec in PROD_REGISTRY {
+        for spec in prod_registry() {
             let supported = spec.platforms.contains(&platform);
             let listed = reported.iter().any(|op| op == spec.id);
             if supported {
@@ -401,8 +401,10 @@ mod tests {
             }
         }
 
-        let expected = PROD_REGISTRY
-            .iter()
+        // 与 `capabilities()` 同一个注册表：它在 `PROD_REGISTRY` 之外还链了
+        // `UNIX_REGISTRY`（Windows 上那份为空）。只数 `PROD_REGISTRY` 会在 unix 上
+        // 少数一批 op，断言看着像“多报了 15 个”。
+        let expected = prod_registry()
             .filter(|spec| spec.platforms.contains(&platform))
             .count();
         assert_eq!(

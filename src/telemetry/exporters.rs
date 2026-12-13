@@ -951,15 +951,26 @@ mod tests {
     /// 当成 journald 的私有字段改名。
     #[test]
     fn eventlog_exporters_use_cursors_and_bypass_journald_rewriting() {
+        // win-evtx 是 Windows 的**进程内**导出器（EvtApi）：固定通道 `System` /
+        // `Application` 只在 Windows 上认得出来（`in_process_channel` 是平台闸），
+        // 所以那两条只在 Windows 上断言。
+        #[cfg(windows)]
         for id in [
             wist_contracts::work::WIN_EVTX_SYSTEM,
             wist_contracts::work::WIN_EVTX_APPLICATION,
-            wist_contracts::work::WIN_EVTX_CHANNEL,
         ] {
             assert!(uses_cursor(id), "{id} 必须走游标");
             assert!(!emits_journald_json(id), "{id} 不该被 journald 归一化");
             assert!(is_in_process(id), "{id} 必须是进程内导出器");
         }
+        // 附加通道在**所有平台**都登记为进程内：通道名由下发方给，不需要本机识别固定通道。
+        let channel = wist_contracts::work::WIN_EVTX_CHANNEL;
+        assert!(uses_cursor(channel), "{channel} 必须走游标");
+        assert!(
+            !emits_journald_json(channel),
+            "{channel} 不该被 journald 归一化"
+        );
+        assert!(is_in_process(channel), "{channel} 必须是进程内导出器");
         // 反向：unix 的 journalctl 仍是外部命令 + journald 归一化。
         assert!(emits_journald_json(KERNEL_LOG_EXPORTER));
         assert!(!is_in_process(KERNEL_LOG_EXPORTER));
