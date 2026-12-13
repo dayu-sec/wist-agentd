@@ -3,6 +3,27 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.62.1-alpha] - 2026-12-13
+
+**Windows 服务可以正式装成 SCM 服务了；依赖对齐 contracts 0.17.11。**
+
+### 新增（Windows）
+
+- **SCM 服务托管**：`service install / uninstall / status / print` 全部可用，agentd 可以作为
+  Windows 服务常驻（服务模式入口），不再只支持控制台运行。
+- **Ctrl+C 优雅停机**：控制台运行时收到 Ctrl+C 会走正常停机流程（之前是直接被杀，
+  正在写的日志与状态可能丢半截）。
+- **审计基线进主机事实**：审计策略结论随主机事实一起上报；Windows 不再产出无意义的
+  `loadavg`。
+
+### 依赖
+
+- `wist-contracts` 0.17.10 → 0.17.11：纯追加，把 agentd 本来就采的 6 个自探指标 kind
+  （Kafka / MySQL / PostgreSQL / Doris / 关键进程 / 容器）补进契约的「可执行来源」闭集。
+  之前网关报 `status = active but no source agentd can collect` 就是缺这一块。
+
+> `0.62.0` 说明里的「Windows 上 `service install` 仍明确拒绝」已被本版取代。
+
 ## [0.62.0-alpha] - 2026-12-13
 
 **Windows Server 可以接入了；容器里的监听端口也不再漏。**
