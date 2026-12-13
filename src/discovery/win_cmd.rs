@@ -24,25 +24,57 @@ pub(crate) fn run_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> io::Result<Option<String>> {
+    use std::io::Read;
+
     let mut child = Command::new(program)
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+
+    // 必须在**轮询之前**把管道拿走：`try_wait` 会收掉子进程，
+    // 之后再 `wait_with_output()` 读到的是空串（实测 len=0）。
+    // 这条 bug 曾让 BitLocker / 域加入 / Appx / KB 的 PowerShell 输出全为空，
+    // 而"降级"测试恰好接受失败，于是被掩盖了很久。
+    drop(child.stdin.take()); // PowerShell 在 stdin 完全为 null 时行为反常；给一个立即关闭的管道
+    let mut stdout_pipe = child.stdout.take().expect("stdout piped");
+    let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buffer);
+        buffer
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buffer);
+        buffer
+    });
+
     let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
     loop {
         if child.try_wait()?.is_some() {
-            let output = child.wait_with_output()?;
-            return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
+            break;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Ok(None);
+            timed_out = true;
+            break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+
+    if timed_out {
+        // 超时：不 join 读取线程。被 kill 的直接子进程若还有孙进程握着管道，
+        // join 会一直等到孙进程结束（实测 cmd /c ping 要等 19s），那就等于没超时。
+        // 线程随进程退出而消失，这里是可接受的丢弃。
+        return Ok(None);
+    }
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let _stderr = stderr_reader.join().unwrap_or_default();
+    Ok(Some(String::from_utf8_lossy(&stdout).into_owned()))
 }
 
 /// 带缓存的取数：`Err` 结果也缓存（但 TTL 更短），失败恢复不必等到下一小时。

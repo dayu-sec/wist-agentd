@@ -46,7 +46,8 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
         let host_id = default_host_id();
 
         #[cfg(windows)]
-        let entries = super::package_windows::collect();
+        let scan = super::package_windows::collect();
+        let entries = scan.entries.clone();
 
         #[cfg(not(windows))]
         {
@@ -73,7 +74,7 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
         #[cfg(windows)]
         {
             // 一条都没有且根键打不开：说明是"读不到"，不是"没装软件"
-            if entries.is_empty() && !super::package_windows::uninstall_root_readable() {
+            if entries.is_empty() && !scan.uninstall_readable {
                 return Ok(ProbeOutput {
                     probe: self.name().to_string(),
                     source,
@@ -160,6 +161,16 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
                 "package.listing_cap".to_string(),
                 MAX_PACKAGE_RESOURCES.to_string(),
             );
+            // 子源状态：`ok` / `permission` / `timeout` / 其它 token。
+            // 摘要是"清单的真相"，子源读不到时这里能直接看出来，不用去翻 unobserved。
+            summary.insert(
+                "package.appx_status".to_string(),
+                scan.appx.token().to_string(),
+            );
+            summary.insert(
+                "package.hotfix_status".to_string(),
+                scan.hotfix.token().to_string(),
+            );
             let summary_id = format!("{host_id}:package:summary");
             resources.push(DiscoveredResource {
                 resource_id: summary_id.clone(),
@@ -192,7 +203,7 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
                 },
                 resources,
                 targets,
-                unobserved: Vec::new(),
+                unobserved: sub_source_failures(&scan),
             })
         }
     }
@@ -225,6 +236,36 @@ fn package_digest(entries: &[super::package_windows::PackageEntry]) -> String {
     format!("sha256:{:x}", hasher.finalize())
 }
 
+/// 把子源（Appx / KB）的失败翻译成 `unobserved`：**读不到要说出来**，
+/// 不能让它表现成"这台机器没装 Appx / 没打过补丁"。
+#[cfg(windows)]
+fn sub_source_failures(scan: &super::package_windows::PackageScan) -> Vec<UnobservedSource> {
+    use super::package_windows::ScanStatus;
+
+    let mut failures = Vec::new();
+    if scan.appx != ScanStatus::Ok {
+        failures.push(UnobservedSource {
+            subject: "package.appx".to_string(),
+            location: "Get-AppxPackage".to_string(),
+            detail: format!(
+                "Appx 清单读不到（{}）：不能当作\"没有商店应用\"",
+                scan.appx.token()
+            ),
+        });
+    }
+    if scan.hotfix != ScanStatus::Ok {
+        failures.push(UnobservedSource {
+            subject: "package.os_update".to_string(),
+            location: "Get-HotFix".to_string(),
+            detail: format!(
+                "KB 明细读不到（{}）：补丁证据缺失，但补丁水平仍以 build+UBR 为准",
+                scan.hotfix.token()
+            ),
+        });
+    }
+    failures
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,7 +277,15 @@ mod tests {
         let output = PackageDiscoveryProbe
             .refresh(std::time::SystemTime::now())
             .expect("probe must not fail");
-        assert!(output.unobserved.is_empty(), "读得到就不该报看不见");
+        // 读得到的时候不该报"看不见"；读不到时也**必须带原因**（不能静默）。
+        // 注意：受限环境（无 PowerShell 输出）下 Appx/KB 会进 unobserved，这是预期语义。
+        for entry in &output.unobserved {
+            assert!(
+                entry.detail.contains("读不到") || entry.detail.contains("不可读"),
+                "unobserved 必须说清原因：{:?}",
+                entry.detail
+            );
+        }
         assert!(!output.resources.is_empty(), "至少应有系统版本一条");
         assert!(
             output
@@ -313,6 +362,27 @@ mod tests {
         let truncated = summary.attributes["package.truncated"] == "true";
         assert_eq!(truncated, count > MAX_PACKAGE_RESOURCES);
         assert!(summary.attributes["package.digest"].starts_with("sha256:"));
+        // 子源状态必须出现在摘要里（读不到时能直接看出来，不用翻 unobserved）
+        for key in ["package.appx_status", "package.hotfix_status"] {
+            let value = summary
+                .attributes
+                .get(key)
+                .map(String::as_str)
+                .unwrap_or("<missing>");
+            assert!(
+                matches!(
+                    value,
+                    "ok" | "permission"
+                        | "timeout"
+                        | "appx_failed"
+                        | "hotfix_failed"
+                        | "empty_output"
+                        | "parse_failed"
+                        | "spawn_failed"
+                ),
+                "{key}={value}"
+            );
+        }
     }
 
     /// 非 Windows：明确说"没实现"，不冒充"没装软件"。

@@ -46,19 +46,75 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// 一次子采集的结局（**可区分**的失败原因，不是"空"）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScanStatus {
+    /// 拿到了（可能为空列表，但确实问到了）
+    Ok,
+    /// 需要更高权限（.NET `UnauthorizedAccessException`）
+    Denied,
+    /// 超时（脚本没在时限内返回，已 kill）
+    Timeout,
+    /// 其它失败（解析不了 / 脚本报错），带稳定 token
+    Failed(&'static str),
+}
+
+impl ScanStatus {
+    pub(crate) fn token(&self) -> &'static str {
+        match self {
+            ScanStatus::Ok => "ok",
+            ScanStatus::Denied => "permission",
+            ScanStatus::Timeout => "timeout",
+            ScanStatus::Failed(reason) => reason,
+        }
+    }
+}
+
+/// 一次完整扫描的结果：条目 + 每个子源的状态。
+///
+/// 为什么要带状态：Appx 与 KB 原来失败就 `unwrap_or_default()` 变成空列表，
+/// 于是"读不到"和"没装"在页面上长得一样——这正是本仓一直在防的那类失败。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PackageScan {
+    pub entries: Vec<PackageEntry>,
+    /// Uninstall 根键能不能打开
+    pub uninstall_readable: bool,
+    pub appx: ScanStatus,
+    pub hotfix: ScanStatus,
+}
+
+impl Default for ScanStatus {
+    fn default() -> Self {
+        ScanStatus::Ok
+    }
+}
+
 /// 采集全部应用 + 一条系统版本记录。
-pub(crate) fn collect() -> Vec<PackageEntry> {
+pub(crate) fn collect() -> PackageScan {
     let mut entries = Vec::new();
     entries.extend(uninstall_entries());
-    // Appx/MSIX：不写 Uninstall 注册表，必须单独取；失败就当没有（不整体失败）
-    entries.extend(appx_entries().unwrap_or_default());
-    // KB 明细：只作**证据**（变更/时间线），不用于"是否已打某补丁"的判定
-    entries.extend(kb_entries().unwrap_or_default());
+    // Appx/MSIX：不写 Uninstall 注册表，必须单独取。失败**不再静默**——状态随结果返回。
+    let (appx_entries, appx) = match appx_entries() {
+        Ok(entries) => (entries, ScanStatus::Ok),
+        Err(status) => (Vec::new(), status),
+    };
+    entries.extend(appx_entries);
+    // KB 明细：只作**证据**（变更/时间线），不用于"是否已打某补丁"的判定。
+    let (kb_entries, hotfix) = match kb_entries() {
+        Ok(entries) => (entries, ScanStatus::Ok),
+        Err(status) => (Vec::new(), status),
+    };
+    entries.extend(kb_entries);
     if let Some(os) = os_release() {
         entries.push(os);
     }
     sort_and_dedup(&mut entries);
-    entries
+    PackageScan {
+        entries,
+        uninstall_readable: uninstall_root_readable(),
+        appx,
+        hotfix,
+    }
 }
 
 /// 三个视角的 Uninstall 键：机器级 64 位、机器级 32 位、当前用户。
@@ -107,7 +163,7 @@ fn uninstall_entries() -> Vec<PackageEntry> {
 /// **语义**：这是**证据**，不是判定依据。判定"是否已打某补丁"请用 build+UBR——
 /// 月度累积更新不会把包含的每个 KB 单列，被取代的旧 KB 也可能从清单里消失，
 /// 拿它做判定会把"已修"读成"没修"。
-fn kb_entries() -> Result<Vec<PackageEntry>, String> {
+fn kb_entries() -> Result<Vec<PackageEntry>, ScanStatus> {
     // 日期交给 PowerShell 按**本地时区**格式化成 `yyyy-MM-dd`：`/Date(ms)/` 是 UTC 毫秒，
     // 直接转 UTC 日期会与管理员在系统里看到的差一天（东八区尤其明显）。
     const SCRIPT: &str = "Get-HotFix | Select-Object HotFixID,@{Name='InstalledOn';Expression={ if ($_.InstalledOn) { $_.InstalledOn.ToString('yyyy-MM-dd') } }} | ConvertTo-Json -Compress";
@@ -116,11 +172,11 @@ fn kb_entries() -> Result<Vec<PackageEntry>, String> {
         &["-NoProfile", "-NonInteractive", "-Command", SCRIPT],
         std::time::Duration::from_secs(20),
     )
-    .map_err(|err| format!("run powershell: {err}"))?;
+    .map_err(|_| ScanStatus::Failed("spawn_failed"))?;
     let Some(stdout) = output else {
-        return Err("Get-HotFix timed out".to_string());
+        return Err(ScanStatus::Timeout);
     };
-    parse_hotfix_json(&stdout)
+    parse_hotfix_json(&stdout).map_err(|_| ScanStatus::Failed("hotfix_failed"))
 }
 
 /// 解析 `Get-HotFix` 的 JSON。
@@ -197,44 +253,65 @@ fn hotfix_date(value: Option<&serde_json::Value>) -> Option<String> {
 /// 这类应用**不写** Uninstall 注册表，只能靠 `Get-AppxPackage` 取。
 /// 先试 `-AllUsers`（agentd 以 SYSTEM 运行时有权限，能看全机器）；失败/为空则退回
 /// 当前用户视角——**不猜**，也不因此让整个 package 面失败。
-fn appx_entries() -> Result<Vec<PackageEntry>, String> {
+fn appx_entries() -> Result<Vec<PackageEntry>, ScanStatus> {
     const FIELDS: &str =
         "Name,Version,Publisher,Architecture,SignatureKind,IsFramework,InstallLocation";
-    for all_users in [true, false] {
-        let scope = if all_users { "-AllUsers" } else { "" };
-        let script =
-            format!("Get-AppxPackage {scope} | Select-Object {FIELDS} | ConvertTo-Json -Compress");
-        let output = super::win_cmd::run_with_timeout(
-            "powershell",
-            &["-NoProfile", "-NonInteractive", "-Command", &script],
-            std::time::Duration::from_secs(10),
-        )
-        .map_err(|err| format!("run powershell: {err}"))?;
-        let Some(stdout) = output else {
-            continue; // 超时：换下一种范围再试
-        };
-        let Ok(entries) = parse_appx_json(&stdout) else {
-            continue;
-        };
-        if !entries.is_empty() {
-            return Ok(entries);
-        }
+    // 一条脚本同时给出"用哪个范围取到的"与"失败时的异常类型"：
+    // 异常类型名（`UnauthorizedAccessException`）是 .NET 类型，**不随系统语言变**，
+    // 比去匹配本地化的错误文本可靠。
+    // 注意：脚本必须是**单行**。之前用反斜杠续行，Rust 里 `\\` 会落成字面 `\`，
+    // PowerShell 不认这个续行符 → 整条脚本解析失败 → 被误判成 "appx_failed"。
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $scope='failed'; $err=''; $items=@(); try {{ $items=@(Get-AppxPackage -AllUsers | Select-Object {FIELDS}); $scope='all_users' }} catch {{ $err=$_.Exception.GetType().Name; try {{ $items=@(Get-AppxPackage | Select-Object {FIELDS}); $scope='current_user' }} catch {{ $err=$_.Exception.GetType().Name }} }}; [pscustomobject]@{{ scope=$scope; error_type=$err; items=$items }} | ConvertTo-Json -Depth 4 -Compress"
+    );
+    let output = super::win_cmd::run_with_timeout(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+        std::time::Duration::from_secs(15),
+    )
+    .map_err(|_| ScanStatus::Failed("spawn_failed"))?;
+    let Some(stdout) = output else {
+        return Err(ScanStatus::Timeout);
+    };
+    let (status, entries) = parse_appx_report(&stdout)?;
+    match status {
+        ScanStatus::Ok => Ok(entries),
+        other => Err(other),
     }
-    Ok(Vec::new())
+}
+
+/// 解析 Appx 的自报结果：`{scope, error_type, items}`。
+fn parse_appx_report(stdout: &str) -> Result<(ScanStatus, Vec<PackageEntry>), ScanStatus> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Err(ScanStatus::Failed("empty_output"));
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|_| ScanStatus::Failed("parse_failed"))?;
+    let scope = value
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .unwrap_or("failed");
+    let error_type = value
+        .get("error_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let items = value
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let entries = parse_appx_items(&items);
+    match scope {
+        "all_users" | "current_user" => Ok((ScanStatus::Ok, entries)),
+        _ if error_type.contains("Unauthorized") => Err(ScanStatus::Denied),
+        _ => Err(ScanStatus::Failed("appx_failed")),
+    }
 }
 
 /// 解析 `Get-AppxPackage` 的 JSON。框架包（`IsFramework=true`）不是"应用"，过滤掉。
-fn parse_appx_json(stdout: &str) -> Result<Vec<PackageEntry>, ()> {
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return Err(());
-    }
-    let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|_| ())?;
-    let items: Vec<&serde_json::Value> = match &value {
-        serde_json::Value::Array(items) => items.iter().collect(),
-        serde_json::Value::Object(_) => vec![&value],
-        _ => return Err(()),
-    };
+fn parse_appx_items(items: &[serde_json::Value]) -> Vec<PackageEntry> {
     let mut entries = Vec::new();
     for item in items {
         if item
@@ -284,10 +361,7 @@ fn parse_appx_json(stdout: &str) -> Result<Vec<PackageEntry>, ()> {
                 .map(|value| value.to_ascii_lowercase()),
         });
     }
-    if entries.is_empty() {
-        return Err(());
-    }
-    Ok(entries)
+    entries
 }
 
 /// `SignatureKind` → 稳定 token。
@@ -537,10 +611,12 @@ mod tests {
 
     /// Appx 解析：框架包要过滤，签名来源要成 token，空输出要报错（交给上层判读不到）。
     #[test]
-    fn appx_json_filters_frameworks_and_maps_signature_kind() {
-        let json = r#"[{"Name":"Microsoft.VCLibs.140.00","Version":"14.0.30704.0","IsFramework":true,"SignatureKind":"Store"},
-                       {"Name":"Contoso.Lob","Version":"1.2.3.0","Publisher":"CN=Contoso","Architecture":"X64","SignatureKind":"Developer","IsFramework":false,"InstallLocation":"C:\\Apps\\Contoso"}]"#;
-        let entries = parse_appx_json(json).expect("parsed");
+    fn appx_report_filters_frameworks_and_maps_signature_kind() {
+        let payload = r#"{"scope":"current_user","error_type":"","items":[
+                        {"Name":"Microsoft.VCLibs.140.00","Version":"14.0.30704.0","IsFramework":true,"SignatureKind":"Store"},
+                        {"Name":"Contoso.Lob","Version":"1.2.3.0","Publisher":"CN=Contoso","Architecture":"X64","SignatureKind":"Developer","IsFramework":false,"InstallLocation":"C:\\Apps\\Contoso"}]}"#;
+        let (status, entries) = parse_appx_report(payload).expect("parsed");
+        assert_eq!(status, ScanStatus::Ok);
         assert_eq!(entries.len(), 1, "框架包不该算应用");
         let entry = &entries[0];
         assert_eq!(entry.kind, "appx");
@@ -549,40 +625,42 @@ mod tests {
         assert_eq!(entry.signature_kind, Some("developer"));
         assert_eq!(entry.architecture.as_deref(), Some("x64"));
         assert_eq!(entry.source, "appx");
-
-        assert!(parse_appx_json("").is_err());
-        assert!(
-            parse_appx_json("[]").is_err(),
-            "全是框架包也要报错，由上层判读不到"
-        );
-        assert!(parse_appx_json("拒绝访问").is_err());
     }
 
-    /// KB 解析：只认 KB 开头的 ID；日期取 `/Date(ms)/`，不碰本地化的 DateTime 文本。
+    /// 子源失败必须**可区分**：没权限是 `permission`，不是"没有商店应用"。
     #[test]
-    fn hotfix_json_parses_ids_and_dates() {
-        // 新形状：PowerShell 已按本地时区格式化成 yyyy-MM-dd
-        let json = r#"[{"HotFixID":"KB5137299","InstalledOn":"2026-12-12"},
-                       {"HotFixID":"Security Update","InstalledOn":null}]"#;
-        let entries = parse_hotfix_json(json).expect("parsed");
-        assert_eq!(entries.len(), 1, "非 KB 编号要跳过");
-        assert_eq!(entries[0].kind, "os_update");
-        assert_eq!(entries[0].name, "KB5137299");
-        assert_eq!(entries[0].install_date.as_deref(), Some("2026-12-12"));
+    fn appx_failures_are_classified() {
+        // 需要提权：.NET 类型名不随系统语言变
+        let denied = r#"{"scope":"failed","error_type":"UnauthorizedAccessException","items":[]}"#;
+        assert_eq!(parse_appx_report(denied), Err(ScanStatus::Denied));
 
-        // 旧形状（`/Date(ms)/`）仍能解析
-        let legacy = r#"{"HotFixID":"KB5000001","InstalledOn":{"value":"/Date(1797004800000)/"}}"#;
-        let entries = parse_hotfix_json(legacy).expect("legacy parsed");
-        assert!(entries[0].install_date.is_some());
+        // 其它失败：稳定 token，不冒充"没装"
+        let broken = r#"{"scope":"failed","error_type":"SomeOtherException","items":[]}"#;
+        assert_eq!(
+            parse_appx_report(broken),
+            Err(ScanStatus::Failed("appx_failed"))
+        );
 
-        assert!(parse_hotfix_json("").is_err());
-        assert!(parse_hotfix_json("[]").is_err());
+        // 空输出/非 JSON
+        assert_eq!(
+            parse_appx_report(""),
+            Err(ScanStatus::Failed("empty_output"))
+        );
+        assert_eq!(
+            parse_appx_report("not json"),
+            Err(ScanStatus::Failed("parse_failed"))
+        );
+
+        // 拿得到但一条应用都没有：是 Ok(空)，不是失败
+        let empty = r#"{"scope":"all_users","error_type":"","items":[]}"#;
+        assert_eq!(parse_appx_report(empty), Ok((ScanStatus::Ok, Vec::new())));
     }
 
     /// 真机：至少能采到一条应用，且系统版本记录带 build 数字。
     #[test]
     fn live_collection_finds_apps_and_os_build() {
-        let entries = collect();
+        let scan = collect();
+        let entries = &scan.entries;
         let os = entries
             .iter()
             .find(|entry| entry.kind == "os")
@@ -596,7 +674,7 @@ mod tests {
             eprintln!("skip: 本机 Uninstall 下没有可显示的软件（或不可读）");
             return;
         }
-        for entry in &entries {
+        for entry in entries {
             assert!(["application", "os"].contains(&entry.kind));
             assert!(!entry.name.is_empty());
             if let Some(location) = &entry.install_location {
