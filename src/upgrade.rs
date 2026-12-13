@@ -411,7 +411,9 @@ fn verify_digest(bytes: &[u8], expected: &str) -> Result<(), UpgradeError> {
 /// bundle 的机器上跑，那边一旦要求 client，就把「能读本地文件」变成了读不了。
 async fn fetch_package(config: &AgentConfig, source: &str) -> Result<Vec<u8>, UpgradeError> {
     let source = source.trim();
-    if source.starts_with('/') {
+    // 「本地路径」要用平台的绝对路径判定，不能只看前导 `/`：
+    // Windows 上是 `D:\\...` 或 UNC `\\\\server\\share`，只看 `/` 会把它们当成 URL 去请求。
+    if Path::new(source).is_absolute() {
         return read_local_source(source, MAX_PACKAGE_BYTES).map_err(map_fetch_error);
     }
     // 网关的分发端点要 agent 身份：靠 `enrollment_http_client` 里挂上的客户端证书（mTLS）
@@ -680,7 +682,7 @@ fn parse_version_output(stdout: &str) -> Option<String> {
 fn verify_staged_agentd(staged: &[StagedBinary]) -> Result<String, UpgradeError> {
     let agentd = staged
         .iter()
-        .find(|item| item.name == AGENTD_BIN_NAME)
+        .find(|item| binary_stem(&item.name) == AGENTD_BIN_NAME)
         .ok_or_else(|| fail("artifact_invalid", "staged artifact has no wist-agentd"))?;
     let output = std::process::Command::new(&agentd.path)
         .arg("version")
@@ -991,7 +993,20 @@ fn spawn_heartbeat(state_dir: PathBuf) {
 /// Windows 的重启手段：装了服务就交给 SCM（`sc.exe start`），没装就直接拉二进制。
 #[cfg(windows)]
 pub fn default_restart_plan() -> RestartPlan {
-    crate::service::windows::restart_plan()
+    let bin = std::env::current_exe().unwrap_or_default();
+    crate::service::windows::restart_plan(&bin, Path::new("."))
+}
+
+/// 带上下文的 Windows 重启计划：知道「换好的二进制在哪、用哪份配置」。
+#[cfg(windows)]
+pub fn restart_plan_with_context(bin: &Path, config_dir: &Path) -> RestartPlan {
+    crate::service::windows::restart_plan(bin, config_dir)
+}
+
+/// unix 上重启只认服务管理器，与上下文无关。
+#[cfg(not(windows))]
+pub fn restart_plan_with_context(_bin: &Path, _config_dir: &Path) -> RestartPlan {
+    default_restart_plan()
 }
 
 #[cfg(not(windows))]
@@ -1053,6 +1068,17 @@ pub fn resolve_upgrader_bin() -> Result<PathBuf, String> {
     resolve_upgrader_bin_from(&current_exe, env_override.as_deref())
 }
 
+/// 兄弟件要**沿用 agentd 自己的扩展名**：Windows 上是 `.exe`。
+///
+/// 不沿用的话 `wist-agentd.exe` 的兄弟会算成 `wist-upgrader`（无后缀），文件明明在
+/// 却报"找不到"——而这条错误会让一次性 `upgrade` 工作直接被拒。
+fn exe_suffix(current_exe: &Path) -> String {
+    current_exe
+        .extension()
+        .map(|ext| format!(".{}", ext.to_string_lossy()))
+        .unwrap_or_default()
+}
+
 fn resolve_upgrader_bin_from(
     current_exe: &Path,
     env_override: Option<&Path>,
@@ -1060,7 +1086,7 @@ fn resolve_upgrader_bin_from(
     let candidate = match env_override {
         Some(path) => (path.to_path_buf(), "WARP_INSIGHT_UPGRADER_BIN"),
         None => (
-            current_exe.with_file_name(UPGRADER_BIN_NAME),
+            current_exe.with_file_name(format!("{UPGRADER_BIN_NAME}{}", exe_suffix(current_exe))),
             "sibling of the running agentd",
         ),
     };
@@ -2064,6 +2090,22 @@ mod tests {
     }
 
     #[test]
+    /// Windows 的兄弟件是 `wist-upgrader.exe`：查找必须沿用 agentd 的扩展名，
+    /// 否则文件在位也会被判"没装"。
+    #[test]
+    fn resolve_upgrader_bin_follows_the_agentd_extension() {
+        let dir = temp_dir("resolve-bin-exe");
+        fs::create_dir_all(&dir).expect("dir");
+        let agentd = dir.join(format!("{AGENTD_BIN_NAME}.exe"));
+        let upgrader = dir.join(format!("{UPGRADER_BIN_NAME}.exe"));
+        fs::write(&agentd, b"agentd").expect("agentd");
+        fs::write(&upgrader, b"upgrader").expect("upgrader");
+
+        let resolved = resolve_upgrader_bin_from(&agentd, None).expect("sibling found");
+        assert_eq!(resolved, upgrader, "兄弟件应该带 .exe");
+        let _ = fs::remove_dir_all(dir);
+    }
+
     fn resolve_upgrader_bin_finds_the_sibling_and_reports_misses() {
         let dir = temp_dir("resolve-bin");
         let agentd = dir.join(AGENTD_BIN_NAME);

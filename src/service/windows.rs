@@ -378,22 +378,21 @@ pub(crate) fn service_installed() -> bool {
 /// 为什么不一律 `sc.exe start`：手工托管（前台跑、计划任务）的机器上没有服务，
 /// 硬发 start 会让升级停在"换完件但没起来"。反过来，装了服务的机器上直接拉
 /// 二进制会**绕过 SCM** —— 之后再 stop 就找不到它了。
-pub(crate) fn restart_plan() -> crate::upgrade::RestartPlan {
+pub(crate) fn restart_plan(bin: &Path, config_dir: &Path) -> crate::upgrade::RestartPlan {
     if service_installed() {
         return crate::upgrade::RestartPlan::Command {
             program: "sc.exe".to_string(),
             args: vec!["start".to_string(), SERVICE_NAME.to_string()],
         };
     }
-    let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(AGENTD_EXE));
+    // 独立托管（手工跑 / 计划任务）：直接拉起**刚换好的**那个二进制，
+    // 并且带上同一份 `--config-dir` —— 不带的话它会去用默认目录，
+    // 看起来"起来了"，实际跑的是另一套配置。
     crate::upgrade::RestartPlan::Command {
         program: bin.display().to_string(),
-        args: Vec::new(),
+        args: vec!["--config-dir".to_string(), config_dir.display().to_string()],
     }
 }
-
-/// 未装服务时按这个文件名拉起来（`current_exe` 理论上不会失败）。
-const AGENTD_EXE: &str = "wist-agentd.exe";
 
 fn state_name(state: u32) -> &'static str {
     match state {
