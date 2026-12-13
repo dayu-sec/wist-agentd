@@ -43,6 +43,7 @@ use crate::control::metrics_labels::{self as labels_runtime, CachedMetricsLabels
 use crate::control::uplink::{AppliedUplink, UplinkFetch, fetch_uplink_grant};
 use crate::control::work::{AppliedWorkGrant, ack_work, fetch_work_grant, report_work_result};
 use crate::discovery::DiscoveryProbe;
+#[cfg(target_os = "linux")]
 use crate::discovery::container::ContainerDiscoveryProbe;
 use crate::discovery::endpoint::EndpointDiscoveryProbe;
 use crate::discovery::host::HostDiscoveryProbe;
@@ -4327,6 +4328,10 @@ fn discovery_probes() -> Vec<Box<dyn DiscoveryProbe + Send + Sync>> {
         Box::new(NetworkDiscoveryProbe),
         Box::new(EndpointDiscoveryProbe),
         Box::new(ProcessDiscoveryProbe),
+        // 容器面只在 Linux 注册：办公终端（Windows/macOS）不跑容器编排，
+        // 在它们上面扫 `/run/containerd` 之类只会产出"看不见容器运行时"的噪声，
+        // 那容易被读成"这台机器有问题"。不是"未实现"，是**本平台不适用**。
+        #[cfg(target_os = "linux")]
         Box::new(ContainerDiscoveryProbe),
         // 服务清单只在 Windows 上注册：unix 的 systemd 单元已经挂在 process.service_unit 上。
         #[cfg(windows)]
@@ -5040,6 +5045,27 @@ mod tests {
     ///
     /// 这条防的是"探针写好了、忘了注册"——那种漏法在页面上表现为"这个面永远没数据"，
     /// 而且不会有任何报错。
+    /// 办公终端（Windows/macOS）**不注册容器面**：它们不跑容器编排，
+    /// 扫 `/run/containerd` 只会产出"看不见容器运行时"的噪声，容易被读成"机器有问题"。
+    /// 不是"未实现"，是**本平台不适用**。
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn container_face_is_not_registered_on_work_endpoints() {
+        let probes = discovery_probes();
+        assert!(
+            !probes.iter().any(|probe| probe.name() == "container"),
+            "办公终端不该注册容器面：{:?}",
+            probes.iter().map(|probe| probe.name()).collect::<Vec<_>>()
+        );
+        // 工作终端该有的面必须在（防止"顺手删多了"）
+        for expected in ["host", "session", "autostart", "device", "package"] {
+            assert!(
+                probes.iter().any(|probe| probe.name() == expected),
+                "缺面 {expected}"
+            );
+        }
+    }
+
     #[test]
     fn the_probe_list_registers_the_service_face_on_windows() {
         let names: Vec<&str> = super::discovery_probes()

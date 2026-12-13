@@ -13,7 +13,6 @@
 //! **暂不做**：`SetupAPI` 的"当前是否插着"（需要枚举设备接口，留给下一切片）——
 //! 所以这里的语义是"曾经出现过"，属性里不写"当前在位"，避免误导。
 
-use std::io;
 use std::path::Path;
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{

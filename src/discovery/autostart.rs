@@ -16,7 +16,7 @@ use wist_contracts::discovery::DiscoveryOrigin;
 use wist_shared::time::now_rfc3339;
 
 use super::host::default_host_id;
-use super::{DiscoveryError, DiscoveryProbe, DiscoverySourceKind, ProbeOutput, UnobservedSource};
+use super::{DiscoveryError, DiscoveryProbe, DiscoverySourceKind, ProbeOutput};
 
 /// 持久化点变化是人的动作（装软件、被植入），15 分钟一次足够。
 const AUTOSTART_INTERVAL: std::time::Duration = std::time::Duration::from_secs(900);

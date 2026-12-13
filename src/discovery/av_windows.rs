@@ -13,11 +13,8 @@
 //! 绝不写 `off` 或 `stopped` —— 「没看见」和「没开」是两件事。
 
 use std::collections::BTreeMap;
-use std::io;
 
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY, RegGetValueW};
-
-use super::service_windows::ServiceRow;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -266,6 +263,8 @@ pub(crate) fn collect_attributes() -> BTreeMap<String, String> {
     }
     attributes
 }
+
+use super::service_windows::ServiceRow;
 
 #[cfg(test)]
 mod tests {

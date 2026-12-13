@@ -13,7 +13,6 @@
 //! 直接读任务目录里的 XML（`<Command>` / `<Arguments>` / `<UserId>` / `<Enabled>`），
 //! 与语言无关；读不到（非管理员被 ACL 拦）时按"看不见"记，不猜。
 
-use std::io;
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};

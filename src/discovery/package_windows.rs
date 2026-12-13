@@ -14,8 +14,6 @@
 //! 边界：只读注册表；不读文件、不扫磁盘。`DisplayName` 为空的条目是系统组件/补丁残留，
 //! 不是"装了什么软件"，按规则跳过。
 
-use std::io;
-
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW,

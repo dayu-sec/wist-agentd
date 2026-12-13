@@ -64,6 +64,20 @@
 
 补充测试 6 条：注册表漏采回归、排序去重确定性、`xml_tag` 边界、截断边界、无序列号设备 key 唯一、`idle` 算交互而 `listen` 不算。
 
+## 5.5 产品决策：办公终端**不检查容器 / K8s**
+
+工作机器不跑容器编排。因此：
+
+- agentd 只在 **Linux** 注册容器探针（`#[cfg(target_os = "linux")]`）；Windows/macOS 上
+  不再产出"看不见容器运行时"——那不是"没实现"，也不是"机器有问题"，而是**本平台不适用**；
+- 知识库 `aspect-policies.toml` 里 `container` / `k8s` 的平台收窄为 `["linux"]`；
+- 采集面闭集里这两个名字保留（契约不变），只是办公终端不会请求它们。
+
+判定依据（写进测试）：`container_face_is_not_registered_on_work_endpoints` ——
+非 Linux 上探针清单必须**不含** container，但 host/session/autostart/device/package 必须在。
+
+---
+
 ## 6. 已知边界（明确写死，避免被当成“已覆盖”）
 
 - 单值 > 4 KiB 的注册表值跳过；
