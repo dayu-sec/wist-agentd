@@ -16,7 +16,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RegCloseKey, RegEnumValueW,
     RegOpenKeyExW,
@@ -52,12 +52,18 @@ pub(crate) fn collect() -> Vec<AutostartEntry> {
     entries.extend(startup_folders());
     entries.extend(auto_services());
     entries.extend(scheduled_tasks());
-    // 稳定排序：名字相同（不同来源）时按来源排，保证多次采集顺序一致。
+    sort_and_dedup(&mut entries);
+    entries
+}
+
+/// 稳定排序 + 去重：同一轮里同一个自启动项可能被多条路径采到（例如服务的可执行路径
+/// 与注册表 Run 都指向 svchost）。排序键 (name, source) 保证多次采集顺序一致，
+/// 前端 diff 才不会有噪声。
+fn sort_and_dedup(entries: &mut Vec<AutostartEntry>) {
     entries.sort_by(|left, right| {
         (left.name.as_str(), left.source).cmp(&(right.name.as_str(), right.source))
     });
     entries.dedup();
-    entries
 }
 
 /// 注册表 Run / RunOnce（四个视角 + 32 位重定向）。
@@ -264,6 +270,11 @@ fn enum_string_values(root: HKEY, subkey: &str) -> Vec<(String, String)> {
         if status == ERROR_NO_MORE_ITEMS {
             break;
         }
+        if status == ERROR_MORE_DATA {
+            // 单个值超缓冲：跳过它继续枚举，不能因为一条超长命令丢掉后面所有自启项
+            index += 1;
+            continue;
+        }
         if status != ERROR_SUCCESS {
             break;
         }
@@ -271,7 +282,6 @@ fn enum_string_values(root: HKEY, subkey: &str) -> Vec<(String, String)> {
         // 只认字符串值：REG_SZ = 1、REG_EXPAND_SZ = 2（两者都按宽字符串读）
         const REG_EXPAND_SZ: u32 = 2;
         if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
-            index += 1;
             continue;
         }
         let value_name = String::from_utf16_lossy(&name[..name_len as usize]);
@@ -347,6 +357,138 @@ mod tests {
 
         let short = "  C:\\Windows\\notepad.exe  ";
         assert_eq!(truncate_command(short), r"C:\Windows\notepad.exe");
+    }
+
+    /// 排序去重要可重复：两次采集（同一批事实）必须给出同一顺序、且不重复。
+    #[test]
+    fn sorting_is_deterministic_and_dedupes() {
+        let make = |name: &str, source: &'static str| AutostartEntry {
+            source,
+            name: name.to_string(),
+            command: "cmd".to_string(),
+            account: None,
+            enabled: None,
+        };
+        let mut entries = vec![
+            make("b", "registry_run"),
+            make("a", "service"),
+            make("a", "service"),
+            make("a", "registry_run"),
+        ];
+        sort_and_dedup(&mut entries);
+        let keys: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.source))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("a", "registry_run"),
+                ("a", "service"),
+                ("b", "registry_run")
+            ]
+        );
+    }
+
+    /// XML 里的空白要吃掉；带属性的标签不解析（任务 XML 的这些标签不带属性）。
+    #[test]
+    fn xml_tag_trims_and_ignores_attribute_decode() {
+        assert_eq!(
+            xml_tag("<Enabled> false </Enabled>", "Enabled").as_deref(),
+            Some("false")
+        );
+        assert!(xml_tag("<Command x=\"1\">cmd</Command>", "Command").is_none());
+        assert!(xml_tag("<Settings/>", "Command").is_none());
+    }
+
+    /// 截断边界：等于上限不截断，超一个字符才截断并加省略号。
+    #[test]
+    fn truncate_boundary_is_exact() {
+        let exact = "x".repeat(MAX_COMMAND_CHARS);
+        assert_eq!(truncate_command(&exact), exact);
+
+        let over = "x".repeat(MAX_COMMAND_CHARS + 1);
+        let truncated = truncate_command(&over);
+        assert_eq!(truncated.chars().count(), MAX_COMMAND_CHARS + 1);
+        assert!(truncated.ends_with('…'));
+    }
+
+    /// 真机·回归：枚举遇到**非字符串值**要跳过它，但**不能跳过后面的值**。
+    ///
+    /// 这条锁的是一个真实缺陷：早期实现里"跳过非字符串"与"下一个索引"各加了一次，
+    /// 于是一条 REG_DWORD 会把紧随其后的自启项一起吞掉——正是"静默漏采"。
+    #[test]
+    fn registry_enumeration_skips_non_string_values_without_losing_the_rest() {
+        use windows_sys::Win32::System::Registry::{
+            HKEY, KEY_ALL_ACCESS, REG_DWORD, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
+            RegSetValueExW,
+        };
+
+        let subkey = format!(r"Software\wist-agentd-tests\enum-{}", std::process::id());
+        let subkey_w = wide(&subkey);
+        let mut handle: HKEY = std::ptr::null_mut();
+        let created = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_ALL_ACCESS,
+                std::ptr::null(),
+                &mut handle,
+                std::ptr::null_mut(),
+            )
+        };
+        if created != ERROR_SUCCESS {
+            eprintln!("skip: 无法在 HKCU 下建测试键（可能被策略禁止）");
+            return;
+        }
+
+        let mut set_string = |name: &str, value: &str| {
+            let name_w = wide(name);
+            let bytes: Vec<u8> = value
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(|unit| unit.to_le_bytes())
+                .collect();
+            unsafe {
+                RegSetValueExW(
+                    handle,
+                    name_w.as_ptr(),
+                    0,
+                    REG_SZ,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                );
+            }
+        };
+        set_string("A", "a.exe");
+        let dword_name = wide("B");
+        let dword = 7u32;
+        unsafe {
+            RegSetValueExW(
+                handle,
+                dword_name.as_ptr(),
+                0,
+                REG_DWORD,
+                &dword as *const u32 as *const u8,
+                4,
+            );
+        }
+        set_string("C", "c.exe");
+        unsafe { RegCloseKey(handle) };
+
+        let values = enum_string_values(HKEY_CURRENT_USER, &subkey);
+        let names: Vec<&str> = values.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["A", "C"],
+            "DWORD 后面的字符串值不能丢：{names:?}"
+        );
+
+        let cleanup = wide(&subkey);
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, cleanup.as_ptr()) };
     }
 
     /// 真机：Run 键 / 服务 / 启动文件夹至少能采到一些东西，且来源与名字都不为空。

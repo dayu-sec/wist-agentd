@@ -150,6 +150,27 @@ fn present_usb_storage_serials() -> Option<Vec<String>> {
     }
 }
 
+/// USBSTOR 根键能不能打开（区分"确实从没插过 U 盘"与"读不到注册表"）。
+pub(crate) fn storage_root_readable() -> bool {
+    const USBSTOR: &str = r"SYSTEM\CurrentControlSet\Enum\USBSTOR";
+    let subkey = wide(USBSTOR);
+    let mut handle: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &mut handle,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return false;
+    }
+    unsafe { RegCloseKey(handle) };
+    true
+}
+
 /// `Disk&Ven_SanDisk&Prod_Ultra&Rev_1.00` → (`SanDisk`, `Ultra`)。
 ///
 /// 解析不出来就返回 `(None, None)`——**不猜**。

@@ -62,14 +62,32 @@ impl DiscoveryProbe for DeviceDiscoveryProbe {
 
         #[cfg(windows)]
         {
+            // 空结果要分清两种情况：确实从没插过（正常，Ok + 空）+ 注册表读不到（看不见）
+            if entries.is_empty() && !super::device_windows::storage_root_readable() {
+                return Ok(ProbeOutput {
+                    probe: self.name().to_string(),
+                    source,
+                    refreshed_at: now.clone(),
+                    origin: DiscoveryOrigin {
+                        origin_id: format!("{}:{}:{}", source.as_str(), self.name(), now),
+                        probe: self.name().to_string(),
+                        source: source.as_str().to_string(),
+                        observed_at: now,
+                    },
+                    resources: Vec::new(),
+                    targets: Vec::new(),
+                    unobserved: vec![UnobservedSource {
+                        subject: self.name().to_string(),
+                        location: r"HKLM\SYSTEM\CurrentControlSet\Enum\USBSTOR".to_string(),
+                        detail: "USBSTOR 注册表不可读：无法区分\"没有设备\"与\"读不到\""
+                            .to_string(),
+                    }],
+                });
+            }
             let mut resources = Vec::with_capacity(entries.len());
             let mut targets = Vec::with_capacity(entries.len());
             for (index, entry) in entries.into_iter().enumerate() {
-                // 同一型号可能有多支（不同序列号）；没有序列号时用序号占位，保证 id 唯一
-                let key = match &entry.serial {
-                    Some(serial) => format!("{}:{serial}", entry.name),
-                    None => format!("{}:#{index}", entry.name),
-                };
+                let key = resource_key(&entry, index);
                 let resource_id = format!("{host_id}:device:{key}");
                 let mut attributes = BTreeMap::new();
                 attributes.insert("device.kind".to_string(), entry.kind.to_string());
@@ -131,6 +149,15 @@ impl DiscoveryProbe for DeviceDiscoveryProbe {
     }
 }
 
+/// 同一型号可能有多支（不同序列号）；**没有序列号时用序号占位**，保证 id 唯一——
+/// 否则两支同型号无序列号的 U 盘会撞成同一条资源。
+fn resource_key(entry: &super::device_windows::DeviceEntry, index: usize) -> String {
+    match &entry.serial {
+        Some(serial) => format!("{}:{serial}", entry.name),
+        None => format!("{}:#{index}", entry.name),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +179,36 @@ mod tests {
                 assert!(present == "true" || present == "false", "{present}");
             }
         }
+    }
+
+    /// 两支同型号、都无序列号的设备不能撞成同一条资源。
+    #[cfg(windows)]
+    #[test]
+    fn devices_without_serial_get_distinct_keys() {
+        use crate::discovery::device_windows::DeviceEntry;
+
+        let make = || DeviceEntry {
+            kind: "usb_storage",
+            name: "Disk&Ven_Generic".to_string(),
+            vendor: None,
+            product: None,
+            serial: None,
+            friendly_name: None,
+            last_write_at: None,
+            present: None,
+        };
+        let first = resource_key(&make(), 0);
+        let second = resource_key(&make(), 1);
+        assert_ne!(
+            first, second,
+            "无序列号设备必须靠序号区分：{first} vs {second}"
+        );
+
+        let with_serial = DeviceEntry {
+            serial: Some("ABC123".to_string()),
+            ..make()
+        };
+        assert!(resource_key(&with_serial, 7).ends_with(":ABC123"));
     }
 
     /// 非 Windows：明确说"没实现"，不冒充"没有设备"。

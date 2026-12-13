@@ -249,6 +249,17 @@ mod tests {
         assert_eq!(summary.disconnected_sessions, 1);
     }
 
+    /// `idle` 算"有人在用"（锁屏也是人），`listen`/`reset` 不算。
+    #[test]
+    fn idle_counts_as_interactive_but_listen_does_not() {
+        let summary = summarize(&[
+            session(1, "idle", Some("alice"), None),
+            session(2, "listen", Some("bob"), None),
+            session(3, "reset", Some("carol"), None),
+        ]);
+        assert_eq!(summary.interactive_users, vec!["CORP\\alice".to_string()]);
+    }
+
     /// 真机：三节齐全；会话数应与采集侧一致。
     #[test]
     fn live_investigation_returns_findings() {

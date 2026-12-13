@@ -72,12 +72,8 @@ fn overview_finding(entries: &[AutostartEntry], total: usize) -> Finding {
     }
     let (rows, hidden) = truncate(rows, DEFAULT_TOP);
 
-    let status = if counts.iter().any(|(source, _)| *source != "service") {
-        // 除了服务之外还有别的自启点：这本身不是问题，但值得列出来
-        Status::Ok
-    } else {
-        Status::Ok
-    };
+    // 有自启项不是问题（服务本来就自启）；这一节只呈现事实。
+    let status = Status::Ok;
     let mut finding = Finding::new(
         "persistence.autostart",
         status,
@@ -93,6 +89,8 @@ fn overview_finding(entries: &[AutostartEntry], total: usize) -> Finding {
     )
     .rows(rows)
     .coverage(Coverage::new(total, 0, 0));
+    // 已知边界：启动文件夹只报目录与文件名，不解析 .lnk 的目标（要 COM，留后续）
+    finding = finding.limit("启动文件夹项只给目录/文件名，不解析快捷方式目标");
     if hidden > 0 {
         finding = finding.limit(format!(
             "只列了前 {DEFAULT_TOP} 条，另有 {hidden} 条未展示（用 `--top` 调大）"
