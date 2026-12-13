@@ -36,6 +36,10 @@ pub mod service;
 #[cfg(windows)]
 #[path = "service_windows.rs"]
 mod service_windows;
+/// 用户会话面：**谁在用这台机器**（办公终端资产账单的地基）。
+pub mod session;
+#[cfg(windows)]
+mod session_windows;
 
 pub mod runtime;
 // 触发规则（倒计时 / 重启归零 / 策略表覆盖周期）：纯决策，不做 I/O，便于单测。

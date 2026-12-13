@@ -4331,6 +4331,9 @@ fn discovery_probes() -> Vec<Box<dyn DiscoveryProbe + Send + Sync>> {
         // 服务清单只在 Windows 上注册：unix 的 systemd 单元已经挂在 process.service_unit 上。
         #[cfg(windows)]
         Box::new(crate::discovery::service::ServiceDiscoveryProbe),
+        // 会话面：Windows 已实现（WTS）；macOS/Linux 走探针内的"明确未实现"分支。
+        #[cfg(windows)]
+        Box::new(crate::discovery::session::SessionDiscoveryProbe),
     ]
 }
 
@@ -5046,11 +5049,23 @@ mod tests {
             !names.contains(&"service"),
             "非 Windows 不该注册服务面：{names:?}"
         );
+        // 已在本仓实现、但契约里还没发的方向：**显式记债**，不静默放过。
+        // 契约 0.18.0（`feat/work-endpoint-aspects`）发了这三个面之后，这个列表必须清空，
+        // 否则 CI 会一直替我们"容忍"一个不存在于闭集里的名字。
+        const PENDING_CONTRACT_ASPECTS: &[&str] = &["session", "autostart", "device"];
         for name in &names {
+            let in_contract = wist_contracts::discovery_policy::DISCOVERY_ASPECTS.contains(name);
+            let pending = PENDING_CONTRACT_ASPECTS.contains(name);
             assert!(
-                wist_contracts::discovery_policy::DISCOVERY_ASPECTS.contains(name),
-                "探针 {name} 不是契约里的方向"
+                in_contract || pending,
+                "探针 {name} 既不在契约方向里，也不在待发布清单里"
             );
+            if in_contract {
+                assert!(
+                    !pending,
+                    "{name} 契约里已经有了：请把它从 PENDING_CONTRACT_ASPECTS 删掉"
+                );
+            }
         }
     }
 
