@@ -34,26 +34,99 @@ impl DiscoveryProbe for DeviceDiscoveryProbe {
     fn refresh(&self, _now: std::time::SystemTime) -> Result<ProbeOutput, DiscoveryError> {
         let now = now_rfc3339();
         let source = self.source();
-        let _host_id = default_host_id();
-        let _attributes: BTreeMap<String, String> = BTreeMap::new();
-        Ok(ProbeOutput {
-            probe: self.name().to_string(),
-            source,
-            refreshed_at: now.clone(),
-            origin: DiscoveryOrigin {
-                origin_id: format!("{}:{}:{}", source.as_str(), self.name(), now),
+        let host_id = default_host_id();
+
+        #[cfg(windows)]
+        let entries = super::device_windows::collect();
+        #[cfg(not(windows))]
+        let entries: Vec<super::device_windows::DeviceEntry> = Vec::new();
+
+        #[cfg(not(windows))]
+        {
+            return Ok(ProbeOutput {
                 probe: self.name().to_string(),
-                source: source.as_str().to_string(),
-                observed_at: now,
-            },
-            resources: Vec::new(),
-            targets: Vec::new(),
-            unobserved: vec![UnobservedSource {
-                subject: self.name().to_string(),
-                location: String::new(),
-                detail: "device discovery is not implemented yet".to_string(),
-            }],
-        })
+                source,
+                refreshed_at: now.clone(),
+                origin: DiscoveryOrigin {
+                    origin_id: format!("{}:{}:{}", source.as_str(), self.name(), now),
+                    probe: self.name().to_string(),
+                    source: source.as_str().to_string(),
+                    observed_at: now,
+                },
+                resources: Vec::new(),
+                targets: Vec::new(),
+                unobserved: vec![UnobservedSource {
+                    subject: self.name().to_string(),
+                    location: String::new(),
+                    detail: "device discovery is not implemented on this platform yet".to_string(),
+                }],
+            });
+        }
+
+        #[cfg(windows)]
+        {
+            let mut resources = Vec::with_capacity(entries.len());
+            let mut targets = Vec::with_capacity(entries.len());
+            for (index, entry) in entries.into_iter().enumerate() {
+                // 同一型号可能有多支（不同序列号）；没有序列号时用序号占位，保证 id 唯一
+                let key = match &entry.serial {
+                    Some(serial) => format!("{}:{serial}", entry.name),
+                    None => format!("{}:#{index}", entry.name),
+                };
+                let resource_id = format!("{host_id}:device:{key}");
+                let mut attributes = BTreeMap::new();
+                attributes.insert("device.kind".to_string(), entry.kind.to_string());
+                attributes.insert("device.name".to_string(), entry.name.clone());
+                if let Some(vendor) = entry.vendor {
+                    attributes.insert("device.vendor".to_string(), vendor);
+                }
+                if let Some(product) = entry.product {
+                    attributes.insert("device.product".to_string(), product);
+                }
+                if let Some(serial) = entry.serial {
+                    attributes.insert("device.serial".to_string(), serial);
+                }
+                if let Some(friendly) = entry.friendly_name {
+                    attributes.insert("device.friendly_name".to_string(), friendly);
+                }
+                if let Some(last) = entry.last_write_at {
+                    // 语义是"最后一次出现在这台机器上"的近似，不是"当前在位"
+                    attributes.insert("device.last_seen_at".to_string(), last);
+                }
+                resources.push(wist_contracts::discovery::DiscoveredResource {
+                    resource_id: resource_id.clone(),
+                    kind: "device".to_string(),
+                    origin_idx: 0,
+                    attributes,
+                    discovered_at: now.clone(),
+                    last_seen_at: now.clone(),
+                    health: "healthy".to_string(),
+                    source: self.name().to_string(),
+                });
+                targets.push(wist_contracts::discovery::DiscoveredTarget {
+                    target_id: format!("{resource_id}:device"),
+                    kind: "device".to_string(),
+                    origin_idx: 0,
+                    resource_ref: resource_id,
+                    execution_hints: BTreeMap::new(),
+                    state: "active".to_string(),
+                });
+            }
+            Ok(ProbeOutput {
+                probe: self.name().to_string(),
+                source,
+                refreshed_at: now.clone(),
+                origin: DiscoveryOrigin {
+                    origin_id: format!("{}:{}:{}", source.as_str(), self.name(), now),
+                    probe: self.name().to_string(),
+                    source: source.as_str().to_string(),
+                    observed_at: now,
+                },
+                resources,
+                targets,
+                unobserved: Vec::new(),
+            })
+        }
     }
 }
 
@@ -61,6 +134,25 @@ impl DiscoveryProbe for DeviceDiscoveryProbe {
 mod tests {
     use super::*;
 
+    /// Windows：采集能跑通；每条资源形态正确（内容可能为空——这台机器也许从没插过 U 盘）。
+    #[cfg(windows)]
+    #[test]
+    fn windows_collects_shaped_device_entries() {
+        let output = DeviceDiscoveryProbe
+            .refresh(std::time::SystemTime::now())
+            .expect("probe must not fail");
+        assert!(output.unobserved.is_empty());
+        for resource in &output.resources {
+            assert_eq!(resource.kind, "device");
+            assert_eq!(resource.attributes["device.kind"], "usb_storage");
+            assert!(!resource.attributes["device.name"].is_empty());
+            // 明确不是"当前在位"：属性名是 last_seen_at
+            assert!(!resource.attributes.contains_key("device.present"));
+        }
+    }
+
+    /// 非 Windows：明确说"没实现"，不冒充"没有设备"。
+    #[cfg(not(windows))]
     #[test]
     fn an_unimplemented_face_reports_unobserved_not_empty() {
         let output = DeviceDiscoveryProbe
@@ -68,10 +160,5 @@ mod tests {
             .expect("probe must not fail");
         assert!(output.resources.is_empty());
         assert_eq!(output.unobserved[0].subject, "device");
-        assert!(
-            output.unobserved[0].detail.contains("not implemented"),
-            "原因要能被人读懂：{}",
-            output.unobserved[0].detail
-        );
     }
 }

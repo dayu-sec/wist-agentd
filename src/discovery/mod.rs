@@ -38,6 +38,8 @@ pub(crate) mod av_windows;
 /// 外设/可移动存储面：**数据是怎么出去的**（事件账单的第一现场）。
 pub mod device;
 #[cfg(windows)]
+mod device_windows;
+#[cfg(windows)]
 pub mod service;
 #[cfg(windows)]
 #[path = "service_windows.rs"]
