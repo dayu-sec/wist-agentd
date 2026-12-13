@@ -39,6 +39,10 @@ pub(crate) mod av_windows;
 pub mod device;
 #[cfg(windows)]
 mod device_windows;
+/// 软件清单面：**装了什么、补到哪个水平**（资产账单的第三块）。
+pub mod package;
+#[cfg(windows)]
+mod package_windows;
 #[cfg(windows)]
 pub mod service;
 #[cfg(windows)]

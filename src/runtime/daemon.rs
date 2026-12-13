@@ -4334,8 +4334,11 @@ fn discovery_probes() -> Vec<Box<dyn DiscoveryProbe + Send + Sync>> {
         // 会话面：Windows 已实现（WTS）；macOS/Linux 走探针内的"明确未实现"分支。
         #[cfg(windows)]
         Box::new(crate::discovery::session::SessionDiscoveryProbe),
-        // 自启动与外设面：探针已注册、采集未实现 —— 显式报 `unobserved`，
-        // 让"未实现 / 读不到 / 确实没有"三种结论可区分（见两个模块的文档）。
+        // 软件清单：契约里早就有这个面，agentd 一直没实现；Windows 现在真采
+        // （Uninstall 注册表 + 系统 build/UBR），其它平台明确报未实现。
+        Box::new(crate::discovery::package::PackageDiscoveryProbe),
+        // 自启动与外设面：Windows 真采（注册表/任务/服务、USBSTOR+SetupAPI），
+        // 其它平台显式报 `unobserved`，让"未实现 / 读不到 / 确实没有"三种结论可区分。
         Box::new(crate::discovery::autostart::AutostartDiscoveryProbe),
         Box::new(crate::discovery::device::DeviceDiscoveryProbe),
     ]
