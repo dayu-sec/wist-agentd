@@ -3,6 +3,34 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.62.0-alpha] - 2026-12-13
+
+**Windows Server 可以接入了；容器里的监听端口也不再漏。**
+
+### 新增：Windows Server v1
+
+- **事件日志**（System / Application / Security）：进程内 EvtApi，不依赖客户机装什么；按记录号游标续读，首轮只取**最新**一批（不把整本历史日志灌进网关）。
+- **进程 / 服务 / 端点**：进程表带可执行路径、命令行、SID 与受保护标记；服务是**独立实体**（启动类型 / 账户 / 可执行路径），不是进程的属性；监听端点直接给 PID。
+- **主机资产 / 卷与容量 / 网络库存 / 主机指标**：与 Linux / macOS 同一套事实形状。
+- **审计基线体检**：审计策略关闭会作为单独结论上报（不是「没有事件」）。
+- **文件日志（显式路径）**：编码判定（UTF-16 / GBK）、CRLF 归一、轮转后的文件身份（句柄优先）；「共享冲突」与「权限不足」分开上报。
+- 事件日志的失败按**稳定原因码**分开： `permission` / `channel_missing` /
+  `channel_disabled` / `audit_policy_off` / `invalid_spec`，不再都塌成「运行失败」。
+
+### 新增：容器 / Pod 里的监听端口可见
+
+端口探针改为按**网络命名空间**分组读取（`/proc/<pid>/net/*`）：非 hostNetwork 的
+Pod 里跑的服务终于能被发现。同一命名空间的代表进程退出（或权限不够）时会换一个
+pid 重试；快照排序稳定可复现。
+
+### 说明
+
+- 未实现的能力一律**显式拒绝并说清平台边界**（例如 Windows 上的 `service install`），
+  不返回空集、也不假装成功。
+- Windows 制品**未签名**；`service install`（SCM）与代码签名仍是后续项。
+  发布前的人工冒烟步骤（干净机器 + SYSTEM 身份）见
+  `docs/usage/windows-release-checklist.md`。
+
 ## [0.61.3-alpha] - 2026-12-11
 
 **让「注册表漏登记」不再静默：找不到 spec 的 fact 至少留一条日志，并补上回归测试。**
