@@ -889,6 +889,61 @@ pub fn now_ms() -> i64 {
 }
 
 #[cfg(test)]
+mod channel_tests {
+    use super::*;
+
+    /// Sysmon 的通道名必须能被接受——这是 Windows 桌面上最重要的安全日志源。
+    #[test]
+    fn sysmon_channel_is_accepted() {
+        const SYSMON: &str = "Microsoft-Windows-Sysmon/Operational";
+        assert_eq!(validate_channel_name(SYSMON).expect("accepted"), SYSMON);
+        // 走完整路径：`win-evtx-channel` 的 arg 就是通道名
+        #[cfg(windows)]
+        assert_eq!(
+            in_process_channel(wist_contracts::work::WIN_EVTX_CHANNEL, Some(SYSMON)),
+            Some(SYSMON)
+        );
+    }
+
+    /// 通道名里不能有通配符或 `:` —— 前者能一次问遍全系统，后者是 `exporter:arg` 分隔符。
+    #[test]
+    fn channel_names_with_wildcards_or_colons_are_rejected() {
+        for bad in ["Microsoft-Windows-*", "?", "a:b"] {
+            assert!(validate_channel_name(bad).is_err(), "{bad} 不该被接受");
+        }
+        // 正常通道（含斜杠）是合法的
+        for good in [
+            "System",
+            "Application",
+            "Microsoft-Windows-PowerShell/Operational",
+        ] {
+            assert!(validate_channel_name(good).is_ok(), "{good} 应当被接受");
+        }
+    }
+
+    /// 本机没有 Sysmon 时，采集要**优雅地给出可区分的原因**（不是 panic、不是假造事件）。
+    #[cfg(windows)]
+    #[test]
+    fn missing_sysmon_channel_is_reported_not_faked() {
+        let channel = "Microsoft-Windows-Sysmon/Operational";
+        match super::super::eventlog_windows::collect(channel, None, 5) {
+            // 装了 Sysmon：可能返回事件（也可能为空），都合法
+            Ok(batch) => {
+                let _ = batch.events.len();
+            }
+            // 没装 Sysmon：必须是"通道相关的失败"，而不是随便一个错
+            Err(failure) => {
+                let text = format!("{failure:?}");
+                assert!(
+                    text.contains("Sysmon") || text.contains("Channel") || text.contains("channel"),
+                    "错误应能定位到通道：{text}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;

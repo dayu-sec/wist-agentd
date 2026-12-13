@@ -88,6 +88,43 @@ cd C:\Wist\wist-agentd-<version>-x86_64-pc-windows-msvc
 
 关掉某个面的方法：控制面策略表把该 aspect 的 `enabled_by_default` 置 false，或按机器排除。
 
+## 3.5 事件日志与 Sysmon（桌面安全日志的主源）
+
+agentd 内置三个事件日志导出器（进程内执行，无需额外二进制）：
+
+| 导出器 | 通道 | 权限 |
+|---|---|---|
+| `win-evtx-system` | `System` | 普通 |
+| `win-evtx-application` | `Application` | 普通 |
+| `win-evtx-channel:<通道名>` | 任意通道（如 `Security`、Sysmon） | 视通道而定 |
+
+**Sysmon** 是 Windows 桌面上最重要的安全日志源（进程创建、网络连接、镜像加载、注册表改动）。
+它**不是 Windows 自带**，需要单独安装：
+
+```powershell
+# 1. 装 Sysmon（微软 Sysinternals）
+#    https://learn.microsoft.com/sysinternals/downloads/sysmon
+sysmon64.exe -accepteula -i sysmonconfig.xml
+
+# 2. 确认通道存在（没装的话这一步会报"找不到通道"）
+wevtutil gli Microsoft-Windows-Sysmon/Operational
+
+# 3. 确认通道已启用（被禁用时查询只回空集，与"安静"无法区分）
+wevtutil gl Microsoft-Windows-Sysmon/Operational | Select-String "enabled"
+```
+
+采集通道名必须**逐字**一致：`Microsoft-Windows-Sysmon/Operational`。
+
+边界（重要）：
+
+- 没装 Sysmon 时，agentd 会报**通道相关**的失败（不是假造事件、也不是"没有日志"）；
+- `Security` 通道与 Sysmon 通道需要管理员权限 —— 服务身份是 SYSTEM，满足；
+- 通道名里不允许 `*` / `?` / `:`（前者能一次问遍全系统，后者是 `exporter:arg` 分隔符）。
+
+知识库侧已登记四个 Windows 采集单元（`win-eventlog-system` / `-application` /
+`win-sysmon` / `win-eventlog-security`）与 `windows-base` 包；Sysmon 单元只在检测到
+`C:\Windows\Sysmon64.exe`（或 `Sysmon.exe`）时才采。
+
 ## 4. 与 AV/EDR（如 ESET）共存
 
 | 项 | 要求 |
