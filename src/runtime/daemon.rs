@@ -5056,7 +5056,9 @@ mod tests {
         // 已在本仓实现、但契约里还没发的方向：**显式记债**，不静默放过。
         // 契约 0.18.0（`feat/work-endpoint-aspects`）发了这三个面之后，这个列表必须清空，
         // 否则 CI 会一直替我们"容忍"一个不存在于闭集里的名字。
-        const PENDING_CONTRACT_ASPECTS: &[&str] = &["session", "autostart", "device"];
+        // 契约 0.18.0 已发布（三面进闭集），清单清空；下次再有"先实现后发布"的面，
+        // 往这里加名字，发布后必须删掉。
+        const PENDING_CONTRACT_ASPECTS: &[&str] = &[];
         for name in &names {
             let in_contract = wist_contracts::discovery_policy::DISCOVERY_ASPECTS.contains(name);
             let pending = PENDING_CONTRACT_ASPECTS.contains(name);
