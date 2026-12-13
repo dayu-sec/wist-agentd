@@ -55,13 +55,18 @@ pub(super) fn collect_host_runtime_facts(
         );
     }
 
-    let loadavg = System::load_average();
-    for (key, value) in [
-        ("host.loadavg.1m", loadavg.one),
-        ("host.loadavg.5m", loadavg.five),
-        ("host.loadavg.15m", loadavg.fifteen),
-    ] {
-        push_fact_if_absent(&mut facts, StringKeyValue::new(key, value.to_string()));
+    // 负载均值只有 unix 语义。Windows 没有这个内核概念，sysinfo 会**恒返回 0**——
+    // 把 0 发上去比不发更糟：网关侧会把一台满载的 Windows 机器读成"完全空载"。
+    #[cfg(unix)]
+    {
+        let loadavg = System::load_average();
+        for (key, value) in [
+            ("host.loadavg.1m", loadavg.one),
+            ("host.loadavg.5m", loadavg.five),
+            ("host.loadavg.15m", loadavg.fifteen),
+        ] {
+            push_fact_if_absent(&mut facts, StringKeyValue::new(key, value.to_string()));
+        }
     }
 
     let uptime = System::uptime();

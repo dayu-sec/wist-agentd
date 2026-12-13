@@ -75,6 +75,13 @@ impl DiscoveryProbe for HostDiscoveryProbe {
                     attributes.insert("host.model".to_string(), product);
                 }
             }
+            // 审计策略体检：未提权时三项都是 `unknown`，**不会**变成"没开"。
+            // 结果进程内缓存（成功 1h / 失败 5min），不会每个 tick 都跑 auditpol。
+            for (key, value) in crate::telemetry::audit_policy_windows::host_attributes(
+                crate::telemetry::audit_policy_windows::cached(),
+            ) {
+                attributes.insert(key.to_string(), value.to_string());
+            }
         }
         #[cfg(not(windows))]
         if let Some(hardware_uuid) = hardware_uuid_from_known_locations() {

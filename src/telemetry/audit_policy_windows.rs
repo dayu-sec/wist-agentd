@@ -88,6 +88,24 @@ pub struct AuditBaseline {
     pub account_management: AuditSetting,
 }
 
+/// 主机发现面用的三行事实。
+///
+/// **只报已知值**：读不到（未提权 / auditpol 缺失）写 `unknown`，绝不写 `none`
+/// ——「没有权限看」和「确实没开」在页面上必须是两个样子。
+pub fn host_attributes(baseline: AuditBaseline) -> [(&'static str, &'static str); 3] {
+    [
+        ("host.audit.logon", baseline.logon.as_str()),
+        (
+            "host.audit.process_creation",
+            baseline.process_creation.as_str(),
+        ),
+        (
+            "host.audit.account_management",
+            baseline.account_management.as_str(),
+        ),
+    ]
+}
+
 impl AuditBaseline {
     fn unknown() -> Self {
         Self {
@@ -103,6 +121,8 @@ impl AuditBaseline {
     }
 
     /// 三个都没开（最典型：全新装的服务器）。
+    /// 只有测试在断言「全关」时用到；生产路径只看「有没有明确关掉的」。
+    #[cfg(test)]
     pub fn all_off(self) -> bool {
         self.logon.is_off() && self.process_creation.is_off() && self.account_management.is_off()
     }
@@ -282,6 +302,30 @@ pub fn cached() -> AuditBaseline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 未提权时三项都必须是 `unknown`——不能因为"没读到"就变成"没开"。
+    #[test]
+    fn unknown_baseline_reports_unknown_not_none() {
+        let facts = host_attributes(AuditBaseline::unknown());
+        assert_eq!(facts[0].0, "host.audit.logon");
+        for (key, value) in facts {
+            assert_eq!(value, "unknown", "{key} 在未知基线下必须写 unknown");
+        }
+    }
+
+    /// 明确读到"没有审核"时才是 `none`。
+    #[test]
+    fn explicitly_disabled_auditing_reports_none() {
+        let baseline = AuditBaseline {
+            logon: AuditSetting::None,
+            process_creation: AuditSetting::SuccessAndFailure,
+            account_management: AuditSetting::Unknown,
+        };
+        let facts = host_attributes(baseline);
+        assert_eq!(facts[0].1, "none");
+        assert_eq!(facts[1].1, "success_and_failure");
+        assert_eq!(facts[2].1, "unknown");
+    }
 
     const REPORT: &str = "\u{feff}Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value\r\n\
 ,System,Logon,{0CCE9215-69AE-11D9-BED3-505054503030},Success and Failure,,3\r\n\

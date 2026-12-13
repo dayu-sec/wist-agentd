@@ -1678,6 +1678,9 @@ mod tests {
             .flat_map(|group| group.samples.iter())
             .map(|sample| sample.name.as_str())
             .collect();
+        // 负载均值只在 unix 产出（Windows 没有这个内核概念，sysinfo 恒 0），
+        // 这条「老名字映射仍在」的断言也只在 unix 上有意义。
+        #[cfg(unix)]
         assert!(names.contains(&"system_load_average_1m"));
         assert!(
             names.iter().all(|name| !name.contains('.')),
