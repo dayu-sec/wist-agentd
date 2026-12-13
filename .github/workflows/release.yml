@@ -270,6 +270,42 @@ jobs:
           printf '%s\n' "${LISTED}"   # 把包内清单打进 CI 日志（复用上面已取回的那份，不再跑一遍 tar）
           ls -lh "${ARTIFACT}.tar.gz"
 
+      # 代码签名（可选，默认关）：在**打包之前**签 exe —— 顺序反了 zip 里就是未签名的。
+      #
+      # 两条路都能在 GitHub CI 里完成：
+      #   A. Azure Trusted Signing（本步骤）：云签名，无硬件，官方 action；需要
+      #      AZURE_TENANT_ID / AZURE_CLIENT_ID / AZURE_CLIENT_SECRET 与 vars.TRUSTED_SIGNING_*。
+      #   B. OV/EV 硬件 Token：**不能**插在 GitHub 托管 runner 上，必须用自托管 runner
+      #      或内网签名机（见 docs/usage/code-signing-setup.md）。
+      #
+      # 开关用 vars 而不是 secrets：GitHub 的 `if:` 读不到 secrets 是否存在。
+      - name: Sign binaries (Azure Trusted Signing)
+        if: runner.os == 'Windows' && vars.ENABLE_CODE_SIGNING == 'true'
+        uses: azure/trusted-signing-action@v0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.TRUSTED_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ vars.TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.TRUSTED_SIGNING_PROFILE }}
+          files-folder: target/${{ matrix.target }}/release
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.digicert.com
+          timestamp-digest: SHA256
+
+      # 签完必须验：不要"签了但没验"。未启用签名时这一步整体跳过。
+      - name: Verify signatures (windows)
+        if: runner.os == 'Windows' && vars.ENABLE_CODE_SIGNING == 'true'
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/${{ matrix.target }}/release"
+          for bin in wist-agentd wist-exec wist-upgrader; do
+            powershell -NoProfile -Command "$(cygpath -w "${BIN_DIR}/${bin}.exe") | ForEach-Object { \$s = Get-AuthenticodeSignature \$_; if (\$s.Status -ne 'Valid') { Write-Error \"\$($bin): \$($s.Status)\"; exit 1 } }"
+          done
+          echo "signatures: valid"
+
       - name: Package artifacts (windows)
         if: runner.os == 'Windows'
         env:
