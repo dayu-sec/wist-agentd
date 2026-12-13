@@ -40,6 +40,8 @@ pub const TOPIC_LOAD: &str = "load";
 pub const TOPIC_ACCOUNTS: &str = "accounts";
 /// 持久化：重启后还有什么会自己跑起来。
 pub const TOPIC_PERSISTENCE: &str = "persistence";
+/// 会话面：**此刻有谁在这台机器上、从哪进来的**（Windows）。
+pub const TOPIC_SESSIONS: &str = "sessions";
 /// 暴露面：谁在听、绑在哪（**只出证据，不做安全判定**）。
 pub const TOPIC_EXPOSURE: &str = "exposure";
 /// 遥测健康：配好的安全日志源还活着吗（“我们瞎了多久”）。
@@ -55,6 +57,7 @@ pub const TOPICS: &[&str] = &[
     TOPIC_LOAD,
     TOPIC_ACCOUNTS,
     TOPIC_PERSISTENCE,
+    TOPIC_SESSIONS,
     TOPIC_EXPOSURE,
     TOPIC_TELEMETRY,
     TOPIC_DIAGNOSE,
@@ -767,6 +770,16 @@ pub async fn execute(
         TOPIC_ACCOUNTS => {
             crate::investigate_accounts::investigate(&request, config_for_task.as_ref())
         }
+        TOPIC_SESSIONS => {
+            #[cfg(windows)]
+            {
+                crate::investigate_sessions_windows::investigate(&request, config_for_task.as_ref())
+            }
+            #[cfg(not(windows))]
+            {
+                Err("sessions 这一题只在 Windows 上实现".to_string())
+            }
+        }
         TOPIC_PERSISTENCE => {
             #[cfg(windows)]
             {
@@ -890,6 +903,10 @@ pub(crate) fn topic_supported_here(topic: &str) -> bool {
     // persistence 两平台各有实现：Linux 看 systemd/cron，Windows 看注册表/计划任务/服务。
     if topic == TOPIC_PERSISTENCE {
         return cfg!(target_os = "linux") || cfg!(target_os = "windows");
+    }
+    // 会话面目前只有 Windows 实现（WTS）；其它平台明确不支持。
+    if topic == TOPIC_SESSIONS {
+        return cfg!(target_os = "windows");
     }
     true
 }

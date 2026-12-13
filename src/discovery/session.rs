@@ -150,7 +150,7 @@ pub(crate) struct SessionRow {
 
 impl SessionRow {
     /// `DOMAIN\user`；只有用户没域时给 `user`；都没有 = `None`。
-    fn user_name(&self) -> Option<String> {
+    pub(crate) fn user_name(&self) -> Option<String> {
         match (&self.domain, &self.user) {
             (Some(domain), Some(user)) if !domain.is_empty() && !user.is_empty() => {
                 Some(format!("{domain}\\{user}"))

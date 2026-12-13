@@ -90,8 +90,12 @@ impl DiscoveryProbe for DeviceDiscoveryProbe {
                     attributes.insert("device.friendly_name".to_string(), friendly);
                 }
                 if let Some(last) = entry.last_write_at {
-                    // 语义是"最后一次出现在这台机器上"的近似，不是"当前在位"
+                    // 语义是"最后一次出现在这台机器上"的近似
                     attributes.insert("device.last_seen_at".to_string(), last);
+                }
+                if let Some(present) = entry.present {
+                    // 只有 SetupAPI 枚举成功才写：true = 现在插着，false = 拔了
+                    attributes.insert("device.present".to_string(), present.to_string());
                 }
                 resources.push(wist_contracts::discovery::DiscoveredResource {
                     resource_id: resource_id.clone(),
@@ -146,8 +150,10 @@ mod tests {
             assert_eq!(resource.kind, "device");
             assert_eq!(resource.attributes["device.kind"], "usb_storage");
             assert!(!resource.attributes["device.name"].is_empty());
-            // 明确不是"当前在位"：属性名是 last_seen_at
-            assert!(!resource.attributes.contains_key("device.present"));
+            // 在位判定是三值的：写了就必须是 true/false，没写代表"枚举不到"
+            if let Some(present) = resource.attributes.get("device.present") {
+                assert!(present == "true" || present == "false", "{present}");
+            }
         }
     }
 

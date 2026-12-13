@@ -16,6 +16,10 @@
 use std::io;
 use std::path::Path;
 
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    DIGCF_PRESENT, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
+    SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW,
+};
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
@@ -37,6 +41,9 @@ pub(crate) struct DeviceEntry {
     pub friendly_name: Option<String>,
     /// 键的 LastWriteTime（RFC3339），近似"最后一次出现"。
     pub last_write_at: Option<String>,
+    /// 当前是否还插着：`Some(true/false)` 来自 SetupAPI 的**在位**枚举；
+    /// `None` = 枚举失败（拿不到设备集合），**不猜**。
+    pub present: Option<bool>,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -46,6 +53,8 @@ fn wide(text: &str) -> Vec<u16> {
 /// 枚举 USB 存储设备历史。
 pub(crate) fn collect() -> Vec<DeviceEntry> {
     const USBSTOR: &str = r"SYSTEM\CurrentControlSet\Enum\USBSTOR";
+    // 在位集合：枚举失败就是 None（整面降级为"未知"，不写 false 冒充"没插"）
+    let present_serials = present_usb_storage_serials();
     let mut entries = Vec::new();
     for class_name in subkeys(HKEY_LOCAL_MACHINE, USBSTOR) {
         let class_path = format!(r"{USBSTOR}\{class_name}");
@@ -60,6 +69,9 @@ pub(crate) fn collect() -> Vec<DeviceEntry> {
                 serial: normalize_serial(&serial_key),
                 friendly_name: query_string(HKEY_LOCAL_MACHINE, &device_path, "FriendlyName"),
                 last_write_at: key_last_write(HKEY_LOCAL_MACHINE, &device_path),
+                present: present_serials
+                    .as_ref()
+                    .map(|serials| serials.contains(&serial_key)),
             });
         }
     }
@@ -68,6 +80,71 @@ pub(crate) fn collect() -> Vec<DeviceEntry> {
             .cmp(&(right.name.as_str(), right.serial.as_deref()))
     });
     entries
+}
+
+/// 当前在位的 USB 存储设备序列号集合。
+///
+/// 走 `SetupDiGetClassDevsW(DIGCF_PRESENT)` 枚举**在位**磁盘设备，取实例 ID
+/// （`USBSTOR\\Disk&Ven_...&Prod_...\\<序列号>`）的最后一段。
+///
+/// 返回 `None` 表示枚举失败（拿不到设备集合 / 非管理员被拒）：调用方据此把
+/// "当前是否在位"降级为 `unknown`，**不能用 `false` 冒充"没插"**。
+fn present_usb_storage_serials() -> Option<Vec<String>> {
+    unsafe {
+        // 磁盘设备安装类 GUID：{4D36E967-E325-11CE-BFC1-08002BE10318}
+        let disk_class = windows_sys::core::GUID {
+            data1: 0x4D36_E967,
+            data2: 0xE325,
+            data3: 0x11CE,
+            data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18],
+        };
+        let devices = SetupDiGetClassDevsW(
+            &disk_class,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            DIGCF_PRESENT,
+        );
+        // HDEVINFO 是 isize；失败返回 INVALID_HANDLE_VALUE（-1）
+        if devices == -1 || devices == 0 {
+            return None;
+        }
+        let mut serials = Vec::new();
+        let mut index: u32 = 0;
+        loop {
+            let mut info: SP_DEVINFO_DATA = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+            if SetupDiEnumDeviceInfo(devices, index, &mut info) == 0 {
+                break;
+            }
+            index += 1;
+            let mut buffer = [0u16; 512];
+            if SetupDiGetDeviceInstanceIdW(
+                devices,
+                &info,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                continue;
+            }
+            let end = buffer
+                .iter()
+                .position(|unit| *unit == 0)
+                .unwrap_or(buffer.len());
+            let instance = String::from_utf16_lossy(&buffer[..end]);
+            // 只关心 USBSTOR 的实例（其它磁盘/虚拟盘不是可移动存储）
+            if let Some(rest) = instance
+                .strip_prefix("USBSTOR\\")
+                .or_else(|| instance.strip_prefix("usbstor\\"))
+                && let Some(serial) = rest.rsplit('\\').next()
+            {
+                serials.push(serial.to_string());
+            }
+        }
+        SetupDiDestroyDeviceInfoList(devices);
+        Some(serials)
+    }
 }
 
 /// `Disk&Ven_SanDisk&Prod_Ultra&Rev_1.00` → (`SanDisk`, `Ultra`)。
@@ -265,6 +342,17 @@ mod tests {
         };
         let text = filetime_to_rfc3339(filetime).expect("converted");
         assert!(text.starts_with("2026-01-01"), "{text}");
+    }
+
+    /// 在位判定只允许是"枚举成功后的 true/false"或"枚举失败后的 None"。
+    #[test]
+    fn presence_is_three_valued_not_guessed() {
+        let entries = collect();
+        // 要么整面都拿到了在位集合（Some），要么整面都拿不到（None）——
+        // 不允许同一轮里一半 true 一半 None 这种自相矛盾
+        let any_some = entries.iter().any(|entry| entry.present.is_some());
+        let all_some = entries.iter().all(|entry| entry.present.is_some());
+        assert!(!any_some || all_some, "在位集合必须整面一致");
     }
 
     /// 真机：能枚举就要求字段成型；枚举为空也允许（这台机器可能从没插过 U 盘）。

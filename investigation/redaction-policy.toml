@@ -44,6 +44,10 @@ id_prefixes = ["persistence."]
 [topics.exposure]
 id_prefixes = ["exposure."]
 
+# 会话面（Windows）：谁在用这台机器、从哪进来。id 统一用 `session.` 前缀。
+[topics.sessions]
+id_prefixes = ["session."]
+
 # 主题名是 `telemetry-health`（带连字符，TOML 里要加引号），
 # 节 id 统一用 `telemetry.` 前缀。
 [topics."telemetry-health"]

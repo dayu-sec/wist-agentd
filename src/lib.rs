@@ -24,6 +24,8 @@ pub(crate) mod investigate_persistence_windows;
 pub(crate) mod investigate_probe;
 /// 调查报告的出口脱敏与结构校验（策略：`investigation/redaction-policy.toml`）。
 pub mod investigate_safety;
+#[cfg(windows)]
+pub(crate) mod investigate_sessions_windows;
 /// 遥测健康（我们瞎了多久）：源还在产出吗、积压送得出去吗。
 pub(crate) mod investigate_telemetry;
 /// 死亡遗言兜底：致命错误同时写内核环形缓冲（磁盘写满时 journald 也写不了盘）。
