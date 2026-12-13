@@ -1,0 +1,160 @@
+# Windows 办公终端部署指南（MSI / zip / Intune / SCCM / GPO）
+
+> 目标读者：客户 IT 管理员。
+> 制品：`wist-agentd-<version>-x86_64-pc-windows-msvc.zip`（三件 exe + `compat.json`），
+> 或 `wist-agentd-<version>-x86_64-pc-windows-msvc.msi`。
+> 服务名固定为 **`wist-agentd`**（显示名 `WARP Agent`），以 **LocalSystem** 运行。
+
+## 0. 交付前必查
+
+| 项 | 命令 | 期望 |
+|---|---|---|
+| 制品版本 | `wist-agentd --version` | 与发布版本一致 |
+| 不依赖 VC 运行库 | 打包脚本已自证 | 无 `vcruntime140.dll` / `ucrtbase.dll` 依赖 |
+| 签名状态 | `Get-AuthenticodeSignature .\wist-agentd.exe` | `Status = Valid`（未签名会在 §5 说明影响） |
+
+## 1. 安装方式（三选一）
+
+### 1.1 MSI（推荐，适合 Intune / GPO）
+
+```powershell
+msiexec /i wist-agentd-<version>-x86_64-pc-windows-msvc.msi /qn /norestart
+```
+
+MSI 做三件事：装文件到 `C:\Program Files\Wist\WARP Agent`、注册服务（`--service --config-dir "C:\ProgramData\wist-agentd\conf"`）、卸载时停服务并删除。
+
+**MSI 不写配置**：`agentd.toml` 由 `wist-agentd init-config` 或 Intune 下发，不由安装包替客户决定。
+
+### 1.2 zip + 手工装服务（适合测试与小规模）
+
+```powershell
+Expand-Archive wist-agentd-<version>-x86_64-pc-windows-msvc.zip -DestinationPath C:\Wist
+cd C:\Wist\wist-agentd-<version>-x86_64-pc-windows-msvc
+.\wist-agentd.exe init-config --config-dir C:\ProgramData\wist-agentd\conf
+.\wist-agentd.exe service install          # 需要管理员
+.\wist-agentd.exe service status            # 期望：running
+```
+
+### 1.3 Intune（Win32 app 或 MSI）
+
+| 字段 | 值 |
+|---|---|
+| 安装命令 | `msiexec /i "wist-agentd-<version>-x86_64-pc-windows-msvc.msi" /qn /norestart` |
+| 卸载命令 | `msiexec /x "{ProductCode}" /qn`（或用 `.\wist-agentd.exe service uninstall`） |
+| 安装行为 | 系统上下文（**必须**：服务要 LocalSystem） |
+| 重启行为 | 无 |
+| **检测规则** | 文件 `C:\Program Files\Wist\WARP Agent\wist-agentd.exe` 存在且版本 = `<version>`；**或** 注册表 `HKLM\SOFTWARE\Dayu\WARP Agent\Version`（若后续加） |
+| 返回码 | 0 / 3010 成功；1603 失败（多半是权限或已有服务） |
+
+> 检测规则用**文件版本**比用文件夹存在更可靠：升级后旧文件仍在，只看"文件存在"会导致误判"已安装"。
+
+### 1.4 SCCM
+
+- 部署类型：MSI 或脚本安装（§1.2）；
+- 检测方法：文件版本检测（同上）；
+- 客户端代理：无特殊要求。
+
+### 1.5 GPO（软件安装策略）
+
+- 使用 MSI，分配到"计算机"节点（**不要**用"用户"节点：服务需要系统上下文）；
+- 升级：勾选"卸载旧版本"。
+
+## 2. 首次配置与注册
+
+安装包**不注册**（注册需要一次性 token，不能烧进安装包）：
+
+```powershell
+# 方式 A：一次性 token 注册（推荐）
+.\wist-agentd.exe enroll --token <one-time-token> --config-dir C:\ProgramData\wist-agentd\conf
+
+# 方式 B：先写配置再注册（控制面地址由 Intune 下发）
+.\wist-agentd.exe init-config --config-dir C:\ProgramData\wist-agentd\conf
+# 编辑 agentd.toml 的 [control_plane]，再 enroll
+```
+
+> token 是**一次性**的：不要写进 MSI、不要写进 Intune 的明文脚本参数（会进日志）。
+
+## 3. 采集策略（客户可见的开关）
+
+采集由控制面下发，粒度是"面 × 平台"：
+
+| 面 | 默认 | 说明 |
+|---|---|---|
+| `session` | 开 | 谁在用这台机器 |
+| `autostart` | 开 | 开机自启项（合规/安全都要） |
+| `device` | 开 | USB 设备事实（**不含文件内容**） |
+| `package` | 开 | 软件清单 + 补丁水平（KB 明细是证据） |
+| `host` | 开 | 含 `host.encryption.*` / `host.join.*` / `host.av.*` |
+
+关掉某个面的方法：控制面策略表把该 aspect 的 `enabled_by_default` 置 false，或按机器排除。
+
+## 4. 与 AV/EDR（如 ESET）共存
+
+| 项 | 要求 |
+|---|---|
+| ESET 排除（性能） | 排除 `C:\Program Files\Wist\WARP Agent`、`C:\ProgramData\wist-agentd`（spool/state 目录） |
+| ESET 放行（安装） | HIPS 可能拦 `service install`：部署前在 ESET 策略里放行 |
+| 我们不扫 ESET | agentd 不读 ESET 目录、不读隔离区；读不到按 `unavailable` 记因，不报故障 |
+| 我们不取代 ESET | agentd 是证据层；`host.av.*` 只报"杀软是否有效" |
+
+## 5. 代码签名（强烈建议）
+
+未签名制品的问题：SmartScreen 弹窗、EDR/AV 误杀、部分企业策略直接拒装。
+
+```powershell
+# 打包脚本内已完成（推荐）
+pwsh dev/package-agentd-windows.ps1 -Version <v> -BinDir <release> -CertThumbprint <thumb>
+
+# 或手工（对 zip 内 exe 与 msi 都要签，且要带时间戳）
+signtool sign /sha1 <thumb> /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 <file>
+signtool verify /pa /v <file>
+```
+
+**顺序很重要**：先打包、后签名；签完不要再改 zip（改动即失效）。
+
+## 6. 升级与回滚
+
+| 场景 | 做法 |
+|---|---|
+| 手工升级 | 装新 MSI（MajorUpgrade 自动卸旧版）或解压新 zip 覆盖 + `.\wist-agentd.exe service install --force` |
+| 控制面升级 | 网关下发 upgrade 工作 → agentd 拉包 → `wist-upgrader` 换件（zip 制品，需网关认 `x86_64-pc-windows-msvc`） |
+| 回滚 | `wist-upgrader` 失败会自动回滚；手工回滚用升级时留下的 `.bak-<version>` / `.old` 文件 |
+
+升级后核对：
+
+```powershell
+.\wist-agentd.exe --version
+.\wist-agentd.exe service status
+Get-ChildItem "C:\Program Files\Wist\WARP Agent" -Filter *.old   # 应被下次启动清理
+```
+
+## 7. 卸载
+
+```powershell
+msiexec /x "{ProductCode}" /qn            # MSI
+# 或（zip 安装）
+.\wist-agentd.exe service uninstall
+Remove-Item -Recurse "C:\Program Files\Wist\WARP Agent"
+```
+
+**配置与状态默认保留**（`C:\ProgramData\wist-agentd`）：卸载重装不必重新注册。
+要彻底清理再手工删该目录。
+
+## 8. 排障
+
+```powershell
+.\wist-agentd.exe service status          # 服务状态与 PID
+.\wist-agentd.exe diagnose --offline      # 配置/身份/路径/服务 一屏诊断
+.\wist-agentd.exe diagnose --json         # 机器可读（可给 Intune 汇总）
+sc.exe queryex wist-agentd                # SCM 视角
+```
+
+常见问题：
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 服务启动失败 `0xc000007b` | 缺 VC 运行库（旧制品） | 用静态 CRT 制品（本版已保证） |
+| `service install` 报 `拒绝访问 (os error 5)` | 没有管理员权限 | 用系统上下文部署（Intune/MDM） |
+| ESET 拦截安装 | HIPS 策略 | 放行安装程序 |
+| `diagnose` 报 `host.encryption.unobserved = permission` | 非 SYSTEM 跑 diagnose | 正常：以服务身份跑才有权限 |
+| 采集面一直“没有数据” | aspect 被策略关闭 | 检查控制面策略表该项 `enabled_by_default` |

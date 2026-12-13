@@ -5,6 +5,9 @@
 文中 `wist-agentd` 指本机那份二进制。
 
 Windows 制品的发布检查清单（CI 证明不了什么、发布前必须人工确认哪些）：
+Windows 办公终端的部署方式（MSI/zip/Intune/SCCM/GPO）、与 ESET 共存的排除项、签名与升级回滚：
+[windows-deployment-guide.md](./windows-deployment-guide.md)。
+
 [windows-release-checklist.md](./windows-release-checklist.md)。
 
 ## 0. 先跑 `diagnose`，再看三条自检
