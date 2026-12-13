@@ -68,6 +68,7 @@ wist-agentd（edge daemon）实现时最重要的设计文档。
 | [windows-account-identity.md](./windows-account-identity.md) | 账号字段用 SID 还是名字/uid；v1 不做 AID/映射/别名/ACL，以及什么条件下再引入 | 决策已定 |
 | [windows-event-log-exporter.md](./windows-event-log-exporter.md) | 事件日志怎么采：进程内 EvtApi（不用 `wevtutil`）、`EvtRenderEventValues` vs XML 的取舍与更正、游标=（通道, EventRecordID）与清空/滚动缺口、Security 的五种归因、审计策略体检、附加通道 | 已实现（切片 A–C） |
 | [windows-gateway-migration.md](./windows-gateway-migration.md) | 网关仍停在 contracts 0.9.9 与 agentd 0.17.10 的差距：`service` 方向与 `windows` 平台两处闭集要一起动，逐文件行号、合并顺序、验证清单、实测进度 | 待网关侧执行 |
+| [windows-av-coexistence.md](./windows-av-coexistence.md) | **与 AV/EDR 共存的产品目标**：我们不做防护，做"防护是否真的有效"——四种守护（活着/实时保护/特征库/排除项基线）与非目标、与 ESET 的共存前提、P0–P3 路线。落点 `host.av.*` | 目标已定 + P0 已实现 |
 | [windows-release-checklist.md](../usage/windows-release-checklist.md) | 发布前人工清单：CI 已经证明什么、**证明不了什么**（干净机器 / Server 版本矩阵 / SYSTEM 身份 / SCM 安装 / 签名），以及每次发行的 15 分钟验证步骤 | 随发布执行 |
 
 **一条纪律**（贯穿以上文档）：Windows 上"没实现"必须**显式拒绝并说清平台边界**，

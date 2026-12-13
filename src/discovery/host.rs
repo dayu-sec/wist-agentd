@@ -82,6 +82,10 @@ impl DiscoveryProbe for HostDiscoveryProbe {
             ) {
                 attributes.insert(key.to_string(), value.to_string());
             }
+            // 安全软件健康：检测到才产出（缺席 = 未知，不是「没有 AV」）。
+            for (key, value) in super::av_windows::collect_attributes() {
+                attributes.insert(key, value);
+            }
         }
         #[cfg(not(windows))]
         if let Some(hardware_uuid) = hardware_uuid_from_known_locations() {

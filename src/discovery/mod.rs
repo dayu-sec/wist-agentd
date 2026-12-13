@@ -28,6 +28,9 @@ pub mod doris_source;
 pub mod policy;
 pub mod process;
 // Windows 服务清单（独立实体面：启动类型/账户/可执行路径）。
+/// 安全软件（AV/EDR）健康事实：`host.av.*`。定位见 docs/design/windows-av-coexistence.md。
+#[cfg(windows)]
+pub(crate) mod av_windows;
 #[cfg(windows)]
 pub mod service;
 #[cfg(windows)]
