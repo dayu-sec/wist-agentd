@@ -20,7 +20,7 @@
 | **真·干净机器** | GitHub runner 装了 Visual Studio，`vcredist` 通常已在 | 只要导入表断言漏了一条 CRT 依赖，现场就是 `0xc000007b`（服务起不来，日志里只有一条加载器错误） |
 | **Windows Server 版本矩阵** | runner 是 2022（桌面系），没有 2016 / 2019 / Server Core | 老系统缺 API、Server Core 上没有 GUI 相关组件 |
 | **SYSTEM 身份 / 提权路径** | runner 的工作负载不是服务身份 | Security 通道权限、PPL 进程、服务安装/卸载都会变 |
-| **SCM 安装卸载** | `service install` 在 Windows 上**还没实现**（`service print` 会明确拒绝） | 目前只能手工托管；别在发布说明里写"服务安装已验证" |
+| **SCM 安装卸载** | 已实现（`service install/uninstall/status/print`），但只在非管理员环境下验过「拒绝路径」 | 真实 install→start→stop→uninstall 与失败重启未验证；发布前需一台管理员机器按 §3 复跑 |
 | **代码签名** | 没有证书 | SmartScreen / 杀软告警；企业环境可能直接拦截 |
 
 ## 3. 每次 Windows 发布前的人工步骤（约 15 分钟）
@@ -44,8 +44,13 @@ Test-Path C:\wist\conf\agentd.toml     # 期望：True
 .\wist-agentd.exe diagnose --offline --json --config-dir C:\wist\conf
 $LASTEXITCODE                          # 期望：1（有 FAIL 项），不是 0、不是崩溃码
 
-# 4) 平台边界要"明确拒绝"，不能崩
-.\wist-agentd.exe service print        # 期望：说明仅在 Linux/macOS 支持，退出码 1
+# 4) 服务托管（SCM）：定义/状态/安装
+.\wist-agentd.exe service print        # 期望：打出 sc.exe 等价定义，退出码 0
+.\wist-agentd.exe service status       # 期望：running / stopped / 未安装
+#    以管理员身份：
+.\wist-agentd.exe service install --config-dir C:\wist\conf
+sc.exe query wist-agentd               # 期望：STATE = RUNNING
+.\wist-agentd.exe service uninstall    # 期望：停止并删除
 
 # 5) 以 SYSTEM 再跑一次自检（提权路径与 Security 通道权限）
 #    计划任务或 psexec -s；期望：不崩、Security 相关项不再报权限不足

@@ -144,17 +144,27 @@ jobs:
           grep -q '"command":"diagnose"' diag.json || { echo "::error::diagnose 输出不是预期 JSON"; head -c 300 diag.json; exit 1; }
           grep -q '"id":"version.tools","status":"ok"' diag.json || { echo "::error::diagnose 没认出 wist-exec（三件套不齐？）"; exit 1; }
 
-          # 5) 平台不支持的子命令必须**明确拒绝**，不能崩、也不能假装成功
+          # 5) 服务托管（SCM）：定义要打得出来、状态要读得到、非 SCM 启动要明确拒绝
+          ./wist-agentd.exe service print > svc.out 2>&1
+          grep -q 'sc.exe create wist-agentd' svc.out \
+            || { echo "::error::service print 没打出 SCM 定义"; head -5 svc.out; exit 1; }
+          grep -q -- '--service' svc.out || { echo "::error::定义里缺少服务模式参数"; exit 1; }
+
+          ./wist-agentd.exe service status > status.out 2>&1
+          grep -qE 'running|stopped|未安装' status.out \
+            || { echo "::error::service status 没说清状态"; head -5 status.out; exit 1; }
+
           set +e
-          ./wist-agentd.exe service print > svc.out 2> svc.err
+          ./wist-agentd.exe --service > svc.err 2>&1
           svc_rc=$?
           set -e
-          echo "service print exit: ${svc_rc}"
+          echo "--service exit: ${svc_rc}"
           head -3 svc.err || true
+          # 1063 = 不是被 SCM 拉起的：必须明确拒绝，不能假装成服务跑起来
           if [ "${svc_rc}" != "1" ]; then
-            echo "::error::service print 退出码异常（期望 1）"; exit 1
+            echo "::error::--service 在非 SCM 环境应拒绝（期望退出码 1）"; exit 1
           fi
-          grep -q 'supported on Linux' svc.err || { echo "::error::拒绝时没说清平台边界"; exit 1; }
+          grep -q '服务管理器' svc.err || { echo "::error::--service 的拒绝没有说清原因"; exit 1; }
 
           # 6) 静态 CRT 自证：导入表里不得出现 VC 运行库
           WIN_EXE="$(cygpath -w ./wist-agentd.exe)"

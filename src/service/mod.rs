@@ -28,6 +28,10 @@ use crate::error::{AgentdReason, AgentdResult};
 pub mod launchd;
 pub mod systemd;
 pub mod upstart;
+/// Windows 服务托管（SCM）：没有可写的"服务定义文件"，直接调
+/// `CreateServiceW` / `StartServiceCtrlDispatcherW`。
+#[cfg(windows)]
+pub mod windows;
 
 /// 服务实例名（systemd unit 名 / upstart job 名 / 进程显示名）。
 pub const SERVICE_NAME: &str = "wist-agentd";

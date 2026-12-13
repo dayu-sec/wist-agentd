@@ -467,6 +467,35 @@ B 类残下的 log 测试是**测试夹具**问题：它们用"第二个 process
 5. **WEC 处置** ~~只做识别与标注~~ **已定**：网关已支持多日志源接入，WEC 由网关侧承担；agent 只负责事件带 `Computer` 字段、Security 采集可按客户环境关闭（见 §4.6）。
 6. **代理**：显式代理 + Basic 已实测可用（§4.5）；PAC/WPAD 需 WinHTTP API（v2，2~3 天）；407 认证不做，改为客户侧免认证出口或 Basic 账号。
 
+### 8.10 P5 服务托管（SCM）
+
+Windows 上的"自启/崩溃拉起"必须走 SCM，不能像 Linux 那样写个 unit 文件了事：
+托管物是**注册表里的一条记录**，没有文件可写，也没有 `systemctl enable`。
+
+实现（`src/service/windows.rs`）：
+
+| 子命令 | 做什么 | 需要管理员 |
+|---|---|---|
+| `service print` | 打印等价的 `sc.exe create` 命令与全部参数（服务名/显示名/auto/LocalSystem/失败重启 5s-30s-60s） | 否 |
+| `service install` | `CreateServiceW`（auto、LocalSystem、失败重启）+ `StartServiceW`；已存在要 `--force`（先删后建） | 是 |
+| `service uninstall` | `ControlService(STOP)` → 等 STOPPED（上限 30s，超时报错不假装成功）→ `DeleteService` | 是 |
+| `service status` | `QueryServiceStatusEx` 读状态与 PID；未安装是**明确状态**，不是"已停止" | 否 |
+
+服务模式（`--service`）：`service install` 把 `"<exe>" --service --config-dir <dir>` 写进
+`binPath`，进程由 SCM 拉起时走 `StartServiceCtrlDispatcherW`；daemon 跑在独立线程的
+tokio runtime 上（dispatcher 会阻塞它的线程），SCM 的 Stop/Shutdown 通过
+`runtime::stop_request` 置位，主循环按既有顺序收尾（flush 在途窗口、释放句柄）。
+
+**已验证**（本机非管理员）：
+- `service print` 打出完整 SCM 定义，含 `--service` 与两段带引号的路径；
+- `service status` 在未安装时输出「服务 wist-agentd: 未安装」，退出码 0；
+- `service install` 非管理员时给出「打开服务管理器（需要管理员权限）: 拒绝访问 (os error 5)」；
+- `--service` 在非 SCM 环境给出 1063 的明确拒绝，不会假装成服务跑起来；
+- `wist-agentd` 的 Console Ctrl+C 现在也能优雅停机（此前是被直接杀掉）。
+
+**未验证**（需要一台管理员权限的机器）：真实 install → start → stop → uninstall 全链路，
+以及 SCM 的失败重启是否按 5s/30s/60s 生效。
+
 ### 8.7 P2 进度（事件日志）
 
 * **切片 A（纯函数层）**：记录映射、级别映射、参数抽取、游标推进/缺口判定，10 个测试。

@@ -143,7 +143,7 @@ struct ParsedArgs {
     config_dir: Option<PathBuf>,
 }
 
-async fn run_from_args_async<I, S>(root: PathBuf, args: I) -> AgentdResult<i32>
+pub(crate) async fn run_from_args_async<I, S>(root: PathBuf, args: I) -> AgentdResult<i32>
 where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
@@ -1911,7 +1911,46 @@ async fn run_service(
     config_dir: Option<&Path>,
     request: ServiceRequest,
 ) -> AgentdResult<()> {
-    let platform = match request.platform {
+    // Windows：SCM 的托管物是**注册表里的一条记录**，没有可写的定义文件，也没有
+    // `systemctl enable` 这种"改完再加载"的步骤 —— 直接调 SCM。因此在这里分流。
+    #[cfg(windows)]
+    {
+        if let Some(platform) = request.platform {
+            return Err(AgentdReason::InvalidArgs.to_err().with_detail(format!(
+                "Windows 上只能操作 Windows 服务定义（SCM）；收到平台 {}",
+                platform.as_str()
+            )));
+        }
+        let config_dir = match config_dir {
+            Some(path) => resolve_config_dir_arg(&root, path),
+            None => service::default_config_dir(),
+        };
+        let bin = match request.bin.as_ref() {
+            Some(path) => path.clone(),
+            None => service::default_bin()?,
+        };
+        return match request.action {
+            ServiceAction::Print => {
+                print!("{}", service::windows::print_text(&bin, &config_dir));
+                Ok(())
+            }
+            ServiceAction::Install => {
+                if request.enrollment_token.is_some() {
+                    return Err(AgentdReason::InvalidArgs.to_err().with_detail(
+                        "Windows 上 service install 暂不接受 --enrollment-token；\
+                         先 `wist-agentd enroll` 完成注册，再 `service install`",
+                    ));
+                }
+                service::windows::install(&bin, &config_dir, request.force)
+            }
+            ServiceAction::Uninstall => service::windows::uninstall(),
+            ServiceAction::Status => service::windows::status(),
+        };
+    }
+
+    #[cfg(not(windows))]
+    {
+        let platform = match request.platform {
         Some(platform) => platform,
         None => ServicePlatform::current().ok_or_else(|| {
             AgentdReason::ServicePathUnresolved.to_err().with_detail(
@@ -1919,25 +1958,26 @@ async fn run_service(
             )
         })?,
     };
-    let config_dir = match config_dir {
-        Some(path) => resolve_config_dir_arg(&root, path),
-        None => service::default_config_dir(),
-    };
-    let bin = match request.bin.as_ref() {
-        Some(path) => path.clone(),
-        None => service::default_bin()?,
-    };
-    let spec = ServiceSpec::new(bin, config_dir);
-    let layout = ServiceLayout::resolve(platform)?;
+        let config_dir = match config_dir {
+            Some(path) => resolve_config_dir_arg(&root, path),
+            None => service::default_config_dir(),
+        };
+        let bin = match request.bin.as_ref() {
+            Some(path) => path.clone(),
+            None => service::default_bin()?,
+        };
+        let spec = ServiceSpec::new(bin, config_dir);
+        let layout = ServiceLayout::resolve(platform)?;
 
-    match request.action {
-        ServiceAction::Print => {
-            print!("{}", service::render(&layout, &spec));
-            Ok(())
+        match request.action {
+            ServiceAction::Print => {
+                print!("{}", service::render(&layout, &spec));
+                Ok(())
+            }
+            ServiceAction::Install => run_service_install(&layout, &spec, &request).await,
+            ServiceAction::Uninstall => run_service_uninstall(&layout, &spec, platform),
+            ServiceAction::Status => run_service_status(&layout, &spec),
         }
-        ServiceAction::Install => run_service_install(&layout, &spec, &request).await,
-        ServiceAction::Uninstall => run_service_uninstall(&layout, &spec, platform),
-        ServiceAction::Status => run_service_status(&layout, &spec),
     }
 }
 
