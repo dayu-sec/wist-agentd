@@ -1595,27 +1595,10 @@ mod tests {
         use super::MetricProvider;
         use crate::telemetry::metrics::spec::find_metric_spec;
 
-        const IGNORED: &[&str] = &[
-            // 身份信息：进 instance，不进指标
-            // Windows 的卷口径：`volumes` 是"数据盘有几块"，与 `mounts` 同属结构性事实，
-            // 进资产不进指标（指标侧只有容量三件套）。
-            "host.disk.data.volumes",
-            "process.identity",
-            "discovery.identity_strength",
-            "discovery.identity_status",
-            "process.executable.name",
-            // 容器/编排身份：属发现域
-            "container.runtime",
-            "container.runtime.namespace",
-            "cgroup.path",
-            "k8s.namespace.name",
-            "k8s.pod.uid",
-            "k8s.pod.name",
-            "k8s.container.name",
-        ];
+        let ignored = super::super::ASSET_ONLY_FACTS;
 
         let registered =
-            |kind: &str, key: &str| find_metric_spec(kind, key).is_some() || IGNORED.contains(&key);
+            |kind: &str, key: &str| find_metric_spec(kind, key).is_some() || ignored.contains(&key);
 
         let host = super::collect_host_runtime_facts(&[]);
         let host_keys = host

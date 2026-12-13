@@ -547,7 +547,12 @@ fn push_metric_sample(
     fact_labels: &[StringKeyValue],
 ) {
     let Some(spec) = find_metric_spec(collection_kind, fact_key) else {
-        warn_unregistered_fact(collection_kind, fact_key);
+        // "只进资产"的 fact 故意没有指标：静默丢弃。
+        // 只有**名单外**的未登记 fact 才告警——否则每台机器都会报一条假告警，
+        // 真正的发版错位会被噪声淹没。
+        if !super::is_asset_only_fact(fact_key) {
+            warn_unregistered_fact(collection_kind, fact_key);
+        }
         return;
     };
 
