@@ -312,6 +312,19 @@ struct OciLinuxSpec {
     cgroups_path: Option<String>,
 }
 
+/// runc 写在任务目录里的 `state.json`（Docker / containerd 都有）。
+///
+/// pid 字段名随 runc 版本变：1.1+ 是 `init_process_pid`，更老的布局叫 `pid`。
+/// **两个字段分开声明**，不用 `alias`：万一以后的版本同时写两个，`alias` 会因
+/// duplicate field 解析失败（pid 又丢了），分开声明只是各取所需。
+#[derive(Debug, Deserialize)]
+struct OciRuntimeState {
+    #[serde(default)]
+    init_process_pid: Option<u32>,
+    #[serde(default)]
+    pid: Option<u32>,
+}
+
 fn default_container_runtime_roots() -> Vec<ContainerRuntimeRoot> {
     vec![
         ContainerRuntimeRoot {
@@ -681,10 +694,28 @@ struct DockerPortBinding {
     host_port: String,
 }
 
+/// 容器 init 进程的宿主 pid。
+///
+/// 两个来源都要认：
+/// - containerd（shim v2）在任务目录写 `init.pid`；
+/// - **Docker 只写 `state.json`**，pid 在 `init_process_pid`（更老的 runc 是 `pid`）。
+///
+/// 只读 `init.pid` 会让 Docker 容器拿不到 pid：采集侧只产出 `container.runtime`
+/// 这类身份 hint（注册表里没有），于是「状态 succeeded、一条序列都没有」。
 fn discover_container_pid(task_dir: &std::path::Path) -> Option<u32> {
-    let init_pid_path = task_dir.join("init.pid");
-    let pid_text = fs::read_to_string(init_pid_path).ok()?;
-    pid_text.trim().parse::<u32>().ok()
+    read_pid_file(&task_dir.join("init.pid"))
+        .or_else(|| read_runtime_state_pid(&task_dir.join("state.json")))
+}
+
+fn read_pid_file(path: &std::path::Path) -> Option<u32> {
+    let text = fs::read_to_string(path).ok()?;
+    text.trim().parse::<u32>().ok()
+}
+
+fn read_runtime_state_pid(path: &std::path::Path) -> Option<u32> {
+    let text = fs::read_to_string(path).ok()?;
+    let state: OciRuntimeState = serde_json::from_str(&text).ok()?;
+    state.init_process_pid.or(state.pid)
 }
 
 fn discover_container_cgroup_path(runtime_spec: Option<&OciRuntimeSpec>) -> Option<String> {
@@ -710,7 +741,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        ContainerRuntimeRoot, OciRuntimeSpec, discover_container_image,
+        ContainerRuntimeRoot, OciRuntimeSpec, discover_container_image, discover_container_pid,
         discover_containers_in_roots,
     };
 
@@ -863,6 +894,105 @@ mod tests {
             std::env::temp_dir().join(format!("warp-insight-container-discovery-{name}-{suffix}"));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    /// Docker（moby）的任务目录**只有 `state.json`**，没有 `init.pid`：
+    /// pid 在 `init_process_pid`。只读 `init.pid` 会让容器指标「绿着但没有数据」。
+    #[test]
+    fn docker_state_json_supplies_the_init_pid() {
+        let dir = temp_dir("docker-state-pid");
+        fs::write(
+            dir.join("state.json"),
+            r#"{"id":"abc123","init_process_pid":1512199,"init_process_start":276678649}"#,
+        )
+        .expect("write state.json");
+
+        assert_eq!(discover_container_pid(&dir), Some(1512199));
+    }
+
+    /// 更老的 runc 把 pid 写在 `pid` 字段里，也要认。
+    #[test]
+    fn legacy_runc_state_pid_field_is_accepted() {
+        let dir = temp_dir("legacy-state-pid");
+        fs::write(dir.join("state.json"), r#"{"id":"abc123","pid":4242}"#)
+            .expect("write state.json");
+
+        assert_eq!(discover_container_pid(&dir), Some(4242));
+    }
+
+    /// containerd（shim v2）写 `init.pid`：它与 `state.json` 同时存在时以它为准。
+    #[test]
+    fn init_pid_file_wins_over_state_json() {
+        let dir = temp_dir("init-pid-wins");
+        fs::write(dir.join("init.pid"), "42\n").expect("write init.pid");
+        fs::write(dir.join("state.json"), r#"{"init_process_pid":9999}"#)
+            .expect("write state.json");
+
+        assert_eq!(discover_container_pid(&dir), Some(42));
+    }
+
+    #[test]
+    fn a_state_without_a_usable_pid_yields_none() {
+        let dir = temp_dir("no-pid");
+        assert_eq!(discover_container_pid(&dir), None, "两个文件都不在");
+
+        fs::write(dir.join("state.json"), r#"{"id":"abc123"}"#).expect("write state.json");
+        assert_eq!(discover_container_pid(&dir), None, "state.json 里没有 pid");
+
+        fs::write(dir.join("state.json"), b"{not json").expect("write bad state.json");
+        assert_eq!(discover_container_pid(&dir), None, "state.json 损坏");
+
+        fs::write(dir.join("init.pid"), "not-a-pid").expect("write init.pid");
+        assert_eq!(
+            discover_container_pid(&dir),
+            None,
+            "init.pid 非数字时不能当成 0"
+        );
+    }
+
+    /// 两个字段同时在时取 `init_process_pid`（新布局），不因 duplicate field 整份解析失败。
+    #[test]
+    fn both_state_pid_fields_prefer_init_process_pid() {
+        let dir = temp_dir("both-state-pid");
+        fs::write(
+            dir.join("state.json"),
+            r#"{"id":"abc123","init_process_pid":1512199,"pid":4242}"#,
+        )
+        .expect("write state.json");
+
+        assert_eq!(discover_container_pid(&dir), Some(1512199));
+    }
+
+    /// 真实回归点：Docker 的运行时目录只有 `state.json`，
+    /// 整条发现链路（读目录 → 元数据 → hint 组装）必须把 pid 带进 `ObservedContainer`。
+    #[test]
+    fn docker_runtime_root_reads_the_pid_from_state_json() {
+        let core = temp_dir("docker-root-pid");
+        let task_root = core.join("moby");
+        let container = task_root.join("abc123");
+        fs::create_dir_all(&container).expect("container dir");
+        fs::write(
+            container.join("state.json"),
+            r#"{"id":"abc123","init_process_pid":4242}"#,
+        )
+        .expect("write state.json");
+
+        let scan = discover_containers_in_roots(&[ContainerRuntimeRoot {
+            runtime: "docker",
+            runtime_namespace: None,
+            path: task_root,
+        }])
+        .expect("discover containers");
+
+        assert_eq!(scan.containers.len(), 1);
+        let observed = &scan.containers[0];
+        assert_eq!(observed.runtime, "docker");
+        assert_eq!(observed.container_id, "abc123");
+        assert_eq!(
+            observed.pid,
+            Some(4242),
+            "只有 state.json 时也必须拿到 pid（否则容器指标会静默为空）"
+        );
     }
 
     #[test]

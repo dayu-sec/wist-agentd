@@ -86,6 +86,15 @@ impl ProcSnapshot {
             error: None,
         }
     }
+
+    /// 整表取数失败（`ps` 不可用 / `/proc` 读不了）：行是空的，但原因要说得出。
+    #[cfg(test)]
+    pub(crate) fn from_error(error: &str) -> Self {
+        Self {
+            rows: BTreeMap::new(),
+            error: Some(error.to_string()),
+        }
+    }
 }
 
 /// 采一轮进程表。每轮调一次，不要按 pid 调。

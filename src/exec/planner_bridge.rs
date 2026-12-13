@@ -163,5 +163,14 @@ mod tests {
                 .iter()
                 .any(|hint| hint.key == "k8s.pod.uid" && hint.value == "pod-1")
         );
+        // `pid` 是容器指标唯一的取数依据：它在这里丢了，采集侧就只能报「缺 pid 提示」。
+        assert!(
+            container_candidate
+                .execution_hints
+                .iter()
+                .any(|hint| hint.key == "pid" && hint.value == "1234"),
+            "容器候选必须保留 pid 提示：{:?}",
+            container_candidate.execution_hints
+        );
     }
 }

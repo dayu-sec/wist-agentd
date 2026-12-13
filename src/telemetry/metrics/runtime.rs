@@ -1096,8 +1096,51 @@ mod tests {
             container_outcome
                 .last_error
                 .as_deref()
-                .is_some_and(|error| error.contains("no runtime facts"))
+                .is_some_and(|error| error.contains("no pid hint")),
+            "缺 pid 时要说是缺 pid，而不是泛泛的没有事实：{:?}",
+            container_outcome.last_error
         );
+        assert_eq!(container_outcome.sample_targets.len(), 1);
+        assert_eq!(container_outcome.sample_targets[0].status, "failed");
+    }
+
+    /// Docker 现场的形状：目标带着身份 hints（runtime / cgroup.path）但**没有 pid**。
+    /// 采集侧必须判 failed —— 「有 hints 就算 succeeded」正是静默零数据的来源。
+    #[test]
+    fn identity_hints_alone_are_not_a_container_success() {
+        let state_dir = temp_dir("container-identity-hints-only");
+        let target_view = MetricsTargetView {
+            generated_at: "2026-04-19T00:00:00Z".to_string(),
+            targets: vec![MetricsTargetViewEntry {
+                candidate_id: "container-1".to_string(),
+                collection_kind: "container_metrics".to_string(),
+                target_ref: "container-1".to_string(),
+                resource_ref: "container-1".to_string(),
+                execution_hints: vec![
+                    StringKeyValue::new("container.runtime", "docker"),
+                    StringKeyValue::new("cgroup.path", "/docker/abc123"),
+                ],
+            }],
+            process_selection_error: None,
+            container_scan_error: None,
+        };
+        crate::telemetry::metrics::target_view::store(
+            &crate::telemetry::metrics::target_view::path_for(&state_dir),
+            &target_view,
+        )
+        .expect("store target view");
+
+        let snapshot = build_runtime_snapshot(&state_dir).expect("build runtime snapshot");
+        let container_outcome = snapshot
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.collection_kind == "container_metrics")
+            .expect("container outcome");
+
+        assert_eq!(container_outcome.status, "failed");
+        assert_eq!(container_outcome.attempted_targets, 1);
+        assert_eq!(container_outcome.succeeded_targets, 0);
+        assert_eq!(container_outcome.failed_targets, 1);
         assert_eq!(container_outcome.sample_targets.len(), 1);
         assert_eq!(container_outcome.sample_targets[0].status, "failed");
     }
