@@ -164,37 +164,65 @@ fn uninstall_entries() -> Vec<PackageEntry> {
 /// 月度累积更新不会把包含的每个 KB 单列，被取代的旧 KB 也可能从清单里消失，
 /// 拿它做判定会把"已修"读成"没修"。
 fn kb_entries() -> Result<Vec<PackageEntry>, ScanStatus> {
-    // 日期交给 PowerShell 按**本地时区**格式化成 `yyyy-MM-dd`：`/Date(ms)/` 是 UTC 毫秒，
-    // 直接转 UTC 日期会与管理员在系统里看到的差一天（东八区尤其明显）。
-    const SCRIPT: &str = "Get-HotFix | Select-Object HotFixID,@{Name='InstalledOn';Expression={ if ($_.InstalledOn) { $_.InstalledOn.ToString('yyyy-MM-dd') } }} | ConvertTo-Json -Compress";
+    // 自报错误类型：`Get-HotFix` 走 WMI，失败原因（权限 / 服务未起 / 查询失败）
+    // 比笼统的 "hotfix_failed" 有用得多。
+    const SCRIPT: &str = "$err=''; $items=@(); try { $items=@(Get-HotFix -ErrorAction Stop | Select-Object HotFixID,@{Name='InstalledOn';Expression={ if ($_.InstalledOn) { $_.InstalledOn.ToString('yyyy-MM-dd') } }}) } catch { $err=$_.Exception.GetType().Name }; [pscustomobject]@{ error_type=$err; items=$items } | ConvertTo-Json -Depth 4 -Compress";
     let output = super::win_cmd::run_with_timeout(
         "powershell",
         &["-NoProfile", "-NonInteractive", "-Command", SCRIPT],
-        std::time::Duration::from_secs(20),
+        std::time::Duration::from_secs(25),
     )
     .map_err(|_| ScanStatus::Failed("spawn_failed"))?;
     let Some(stdout) = output else {
         return Err(ScanStatus::Timeout);
     };
-    parse_hotfix_json(&stdout).map_err(|_| ScanStatus::Failed("hotfix_failed"))
+    let parsed = parse_hotfix_report(&stdout);
+    if let Err(ref status) = parsed {
+        log::warn!(
+            "event=HotfixScanDegraded status={} bytes={} head={:?}",
+            status.token(),
+            stdout.len(),
+            stdout.chars().take(200).collect::<String>()
+        );
+    }
+    parsed
 }
 
-/// 解析 `Get-HotFix` 的 JSON。
-///
-/// `InstalledOn` 在 PowerShell 5.1 里是 `{"value":"/Date(<ms>)/","DateTime":"<本地化文本>"}`，
-/// 中文机上 `DateTime` 是"2026年12月12日"这种——**只取 ms**，不碰本地化文本。
-fn parse_hotfix_json(stdout: &str) -> Result<Vec<PackageEntry>, String> {
+/// 解析 KB 的自报结果：`{error_type, items}`。
+fn parse_hotfix_report(stdout: &str) -> Result<Vec<PackageEntry>, ScanStatus> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
-        return Err("empty Get-HotFix output".to_string());
+        return Err(ScanStatus::Failed("empty_output"));
     }
     let value: serde_json::Value =
-        serde_json::from_str(trimmed).map_err(|err| format!("parse Get-HotFix json: {err}"))?;
-    let items: Vec<&serde_json::Value> = match &value {
-        serde_json::Value::Array(items) => items.iter().collect(),
-        serde_json::Value::Object(_) => vec![&value],
-        _ => return Err("unexpected Get-HotFix shape".to_string()),
-    };
+        serde_json::from_str(trimmed).map_err(|_| ScanStatus::Failed("parse_failed"))?;
+    let error_type = value
+        .get("error_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if !error_type.is_empty() {
+        return Err(
+            if error_type.contains("Unauthorized") || error_type.contains("AccessDenied") {
+                ScanStatus::Denied
+            } else {
+                ScanStatus::Failed("hotfix_failed")
+            },
+        );
+    }
+    let items = value
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let entries = parse_hotfix_items(&items);
+    if entries.is_empty() {
+        return Err(ScanStatus::Failed("no_kb_entries"));
+    }
+    Ok(entries)
+}
+
+/// 从 `Get-HotFix` 的条目里取 KB 号与安装日期。
+fn parse_hotfix_items(items: &[serde_json::Value]) -> Vec<PackageEntry> {
     let mut entries = Vec::new();
     for item in items {
         let Some(id) = item
@@ -217,11 +245,13 @@ fn parse_hotfix_json(stdout: &str) -> Result<Vec<PackageEntry>, String> {
             architecture: None,
         });
     }
-    if entries.is_empty() {
-        return Err("no KB entries".to_string());
-    }
-    Ok(entries)
+    entries
 }
+
+/// 解析 `Get-HotFix` 的 JSON。
+///
+/// `InstalledOn` 在 PowerShell 5.1 里是 `{"value":"/Date(<ms>)/","DateTime":"<本地化文本>"}`，
+/// 中文机上 `DateTime` 是"2026年12月12日"这种——**只取 ms**，不碰本地化文本。
 
 /// `{"value":"/Date(1797004800000)/"}` → `2026-12-12`。
 fn hotfix_date(value: Option<&serde_json::Value>) -> Option<String> {
@@ -256,24 +286,32 @@ fn hotfix_date(value: Option<&serde_json::Value>) -> Option<String> {
 fn appx_entries() -> Result<Vec<PackageEntry>, ScanStatus> {
     const FIELDS: &str =
         "Name,Version,Publisher,Architecture,SignatureKind,IsFramework,InstallLocation";
-    // 一条脚本同时给出"用哪个范围取到的"与"失败时的异常类型"：
-    // 异常类型名（`UnauthorizedAccessException`）是 .NET 类型，**不随系统语言变**，
-    // 比去匹配本地化的错误文本可靠。
-    // 注意：脚本必须是**单行**。之前用反斜杠续行，Rust 里 `\\` 会落成字面 `\`，
-    // PowerShell 不认这个续行符 → 整条脚本解析失败 → 被误判成 "appx_failed"。
+    // 两个要点：
+    // 1. **不要**全局 `$ErrorActionPreference='Stop'`：`Get-AppxPackage` 内部遇到单个包的
+    //    非终止错误会被提升成终止错误，把"能读"误判成"没权限"。
+    // 2. 只有 `-AllUsers` 那次显式 `-ErrorAction Stop`（它就是需要提权的那次）。
     let script = format!(
-        "$ErrorActionPreference='Stop'; $scope='failed'; $err=''; $items=@(); try {{ $items=@(Get-AppxPackage -AllUsers | Select-Object {FIELDS}); $scope='all_users' }} catch {{ $err=$_.Exception.GetType().Name; try {{ $items=@(Get-AppxPackage | Select-Object {FIELDS}); $scope='current_user' }} catch {{ $err=$_.Exception.GetType().Name }} }}; [pscustomobject]@{{ scope=$scope; error_type=$err; items=$items }} | ConvertTo-Json -Depth 4 -Compress"
+        "$scope='failed'; $err=''; $items=@(); try {{ $items=@(Get-AppxPackage -AllUsers -ErrorAction Stop | Select-Object {FIELDS}); $scope='all_users' }} catch {{ $err=$_.Exception.GetType().Name }}; if ($scope -ne 'all_users') {{ try {{ $items=@(Get-AppxPackage -ErrorAction SilentlyContinue | Select-Object {FIELDS}); $scope='current_user' }} catch {{ $err=$_.Exception.GetType().Name }} }}; [pscustomobject]@{{ scope=$scope; error_type=$err; items=$items }} | ConvertTo-Json -Depth 4 -Compress"
     );
     let output = super::win_cmd::run_with_timeout(
         "powershell",
         &["-NoProfile", "-NonInteractive", "-Command", &script],
-        std::time::Duration::from_secs(15),
+        std::time::Duration::from_secs(20),
     )
     .map_err(|_| ScanStatus::Failed("spawn_failed"))?;
     let Some(stdout) = output else {
         return Err(ScanStatus::Timeout);
     };
-    let (status, entries) = parse_appx_report(&stdout)?;
+    let parsed = parse_appx_report(&stdout);
+    if let Err(ref status) = parsed {
+        log::warn!(
+            "event=AppxScanDegraded status={} bytes={} head={:?}",
+            status.token(),
+            stdout.len(),
+            stdout.chars().take(200).collect::<String>()
+        );
+    }
+    let (status, entries) = parsed?;
     match status {
         ScanStatus::Ok => Ok(entries),
         other => Err(other),
@@ -553,6 +591,29 @@ pub(crate) fn uninstall_root_readable() -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// KB 结果自报错误类型：权限失败要单独成 token，不能伪装成"没有补丁"。
+    #[test]
+    fn hotfix_report_classifies_failures() {
+        let ok = r#"{"error_type":"","items":[{"HotFixID":"KB5137299","InstalledOn":"2026-12-12"},
+                     {"HotFixID":"Security Update","InstalledOn":null}]}"#;
+        let entries = parse_hotfix_report(ok).expect("parsed");
+        assert_eq!(entries.len(), 1, "非 KB 编号要跳过");
+        assert_eq!(entries[0].name, "KB5137299");
+        assert_eq!(entries[0].install_date.as_deref(), Some("2026-12-12"));
+
+        let denied = r#"{"error_type":"UnauthorizedAccessException","items":[]}"#;
+        assert_eq!(parse_hotfix_report(denied), Err(ScanStatus::Denied));
+
+        assert_eq!(
+            parse_hotfix_report(r#"{"error_type":"","items":[]}"#),
+            Err(ScanStatus::Failed("no_kb_entries"))
+        );
+        assert_eq!(
+            parse_hotfix_report(""),
+            Err(ScanStatus::Failed("empty_output"))
+        );
+    }
     use super::*;
 
     #[test]

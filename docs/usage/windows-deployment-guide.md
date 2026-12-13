@@ -177,6 +177,29 @@ Remove-Item -Recurse "C:\Program Files\Wist\WARP Agent"
 **配置与状态默认保留**（`C:\ProgramData\wist-agentd`）：卸载重装不必重新注册。
 要彻底清理再手工删该目录。
 
+## 7.5 采集通道自检（装完先跑这一条）
+
+```powershell
+wist-agentd diagnose             # 人读
+wist-agentd diagnose --json      # 机器读（可喂给 Intune 汇总）
+```
+
+Windows 上会多出四项，专门回答"**通道通不通**"，而不是"有没有数据"：
+
+| 检查项 | 绿 = | 黄/红 = 说明什么 |
+|---|---|---|
+| `windows.powershell` | 能启动 PowerShell 并读到输出 | 红：PowerShell 被策略禁/启动失败——Appx/KB/BitLocker **三项都会降级**，别去查那三项 |
+| `windows.package.appx` | 读到 N 条商店应用 | 黄 `permission`：非 SYSTEM 只能看当前用户；**不等于没有商店应用** |
+| `windows.package.hotfix` | 读到 N 条 KB | 黄 `permission` / 红 `no_kb_entries`：WMI 查询被挡，证据缺失；**补丁水平仍以 build+UBR 为准** |
+| `windows.bitlocker` | 读到 N 个卷 | 黄 `permission`：非 SYSTEM 读不到，**不代表没加密** |
+
+为什么单独做这一组：这三项走的是 WMI/CIM（`Get-AppxPackage` / `Get-HotFix` / `Get-BitLockerVolume`），
+在没有 WMI 访问权的进程里会"优雅降级"成空——空与没有在页面上无法区分。自检把"通道坏没坏"
+变成一等结论。
+
+**验收标准（服务身份）**：以 SYSTEM 跑一次 `diagnose`，这四项应当全绿；
+若 `windows.powershell` 绿而其余三项黄，说明是 WMI 权限问题，不是采集代码问题。
+
 ## 8. 排障
 
 ```powershell

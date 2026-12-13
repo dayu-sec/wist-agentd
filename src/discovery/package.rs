@@ -376,6 +376,7 @@ mod tests {
                         | "timeout"
                         | "appx_failed"
                         | "hotfix_failed"
+                        | "no_kb_entries"
                         | "empty_output"
                         | "parse_failed"
                         | "spawn_failed"

@@ -42,7 +42,7 @@ mod device_windows;
 /// 软件清单面：**装了什么、补到哪个水平**（资产账单的第三块）。
 pub mod package;
 #[cfg(windows)]
-mod package_windows;
+pub(crate) mod package_windows;
 /// 合规事实：磁盘加密（BitLocker）与域/AAD 加入状态。
 #[cfg(windows)]
 pub(crate) mod posture_windows;

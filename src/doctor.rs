@@ -368,6 +368,8 @@ pub(crate) async fn checks_after_config(
             .hint("在目标机上跑 `wist-agentd diagnose` 可看到这两项"),
         ),
     }
+    #[cfg(windows)]
+    checks.extend(windows_collector_checks());
     checks.extend(exporter_tool_checks(config));
     checks.push(log_source_check(config));
     checks.push(kafka_discovery_check());
@@ -2496,6 +2498,165 @@ fn one_line(value: &str) -> String {
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join(" | ")
+}
+
+/// Windows 采集通道自检：**PowerShell 能不能真拿到输出**，以及三个依赖它的采集器状态。
+///
+/// 为什么要有这一组：PowerShell 采集失败时（无权限 / 被策略禁 / 管道拿不到输出），
+/// 三个采集器都会"优雅降级"，页面上只剩空——**空与没有无法区分**。这条检查把
+/// "通道坏没坏"变成一等结论，现场跑一次 `diagnose` 就有答案。
+#[cfg(windows)]
+fn windows_collector_checks() -> Vec<Check> {
+    use crate::discovery::package_windows::{ScanStatus, collect as collect_packages};
+    use crate::discovery::posture_windows::{PostureError, encryption_volumes};
+
+    let mut checks = Vec::new();
+
+    // 1) 通道本身：跑一条最小脚本，看能不能读到 stdout
+    let probe = crate::discovery::win_cmd::run_with_timeout(
+        "powershell",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Write-Output wist-probe",
+        ],
+        std::time::Duration::from_secs(10),
+    );
+    checks.push(match probe {
+        Ok(Some(text)) if text.contains("wist-probe") => Check::ok(
+            "windows.powershell",
+            "PowerShell 通道可用",
+            "能启动 PowerShell 并读到输出（Appx / KB / BitLocker 依赖它）",
+        ),
+        Ok(Some(text)) => Check::fail(
+            "windows.powershell",
+            "PowerShell 有输出但不是期望内容",
+            format!("拿到 {} 字节，但不含 wist-probe", text.len()),
+        )
+        .hint("检查是否有 PowerShell 执行策略/包装脚本改写了输出"),
+        Ok(None) => Check::fail(
+            "windows.powershell",
+            "PowerShell 超时",
+            "10s 内没有返回，已 kill（Appx / KB / BitLocker 会全部降级）",
+        ),
+        Err(err) => Check::fail(
+            "windows.powershell",
+            "PowerShell 启动失败",
+            format!("{err}"),
+        )
+        .hint("确认 System32\\WindowsPowerShell\\v1.0\\powershell.exe 存在且未被策略禁用"),
+    });
+
+    // 2) 软件清单两个子源
+    let scan = collect_packages();
+    checks.push(sub_source_check(
+        "windows.package.appx",
+        "Appx / 商店应用清单",
+        scan.appx.clone(),
+        scan.entries
+            .iter()
+            .filter(|entry| entry.kind == "appx")
+            .count(),
+        "需要管理员（-AllUsers）；非管理员只能看到当前用户",
+    ));
+    checks.push(sub_source_check(
+        "windows.package.hotfix",
+        "KB 明细（证据，不作判定依据）",
+        scan.hotfix.clone(),
+        scan.entries
+            .iter()
+            .filter(|entry| entry.kind == "os_update")
+            .count(),
+        "判定\"是否已打某补丁\"请用 build+UBR（package.kind=os）",
+    ));
+
+    // 3) BitLocker
+    checks.push(match encryption_volumes() {
+        Ok(volumes) => Check::ok(
+            "windows.bitlocker",
+            "BitLocker 状态可读",
+            format!("读到 {} 个卷", volumes.len()),
+        ),
+        Err(PostureError::Permission) => Check::warn(
+            "windows.bitlocker",
+            "BitLocker 需要提权",
+            "当前进程不是 SYSTEM/管理员，读不到卷状态（**不代表没加密**）",
+        )
+        .hint("以服务身份（SYSTEM）运行后再验一次"),
+        Err(PostureError::Unsupported) => Check::warn(
+            "windows.bitlocker",
+            "本机没有 BitLocker 组件",
+            "家庭版或未安装该功能",
+        ),
+        Err(err) => Check::fail(
+            "windows.bitlocker",
+            "BitLocker 读取失败",
+            format!("{}", err.token()),
+        ),
+    });
+
+    checks
+}
+
+/// 把子源状态翻译成检查结论：`Denied` 是 warn（预期内、要能看懂），超时/失败是 fail。
+#[cfg(windows)]
+fn sub_source_check(
+    id: &'static str,
+    title: &'static str,
+    status: crate::discovery::package_windows::ScanStatus,
+    count: usize,
+    hint: &str,
+) -> Check {
+    use crate::discovery::package_windows::ScanStatus;
+    match status {
+        ScanStatus::Ok => Check::ok(id, title, format!("{count} 条")),
+        ScanStatus::Denied => {
+            Check::warn(id, title, "需要提权：读不到（**不代表没有**）").hint(hint)
+        }
+        ScanStatus::Timeout => Check::fail(id, title, "超时被 kill").hint(hint),
+        ScanStatus::Failed(reason) => Check::fail(id, title, format!("失败：{reason}")).hint(hint),
+    }
+}
+
+#[cfg(all(windows, test))]
+mod windows_collector_tests {
+    use super::*;
+
+    /// 四项自检必须都在，且每项都要说清"发生了什么"——空 detail 等于没说。
+    ///
+    /// 注意：本测试**不**断言它们全绿。受限环境（子进程 WMI/CIM 被挡）下
+    /// appx/hotfix/bitlocker 会是 warn 或 fail，这正是自检要暴露的东西。
+    #[test]
+    fn windows_collector_checks_are_present_and_explain_themselves() {
+        let checks = windows_collector_checks();
+        let ids: Vec<&str> = checks.iter().map(|check| check.id).collect();
+        for expected in [
+            "windows.powershell",
+            "windows.package.appx",
+            "windows.package.hotfix",
+            "windows.bitlocker",
+        ] {
+            assert!(
+                ids.iter().any(|id| *id == expected),
+                "缺自检项 {expected}：{ids:?}"
+            );
+        }
+        for check in &checks {
+            assert!(!check.detail.trim().is_empty(), "{} 没有说明细节", check.id);
+        }
+        // PowerShell 通道检查无论成败都必须提到 PowerShell（现场好定位）
+        let ps = checks
+            .iter()
+            .find(|check| check.id == "windows.powershell")
+            .expect("powershell check");
+        assert!(
+            ps.title.contains("PowerShell") || ps.detail.contains("PowerShell"),
+            "{} / {}",
+            ps.title,
+            ps.detail
+        );
+    }
 }
 
 #[cfg(test)]
