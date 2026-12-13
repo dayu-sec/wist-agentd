@@ -74,6 +74,25 @@
 - KB 明细**只作证据**，“是否已打某补丁”仍以 build+UBR 判定；
 - 非 Windows 三面 + package 均为“明确未实现”（`unobserved`），不返回空集。
 
+## 6.5 本轮补的安全修复：私钥 ACL 加固
+
+实测发现 `C:\ProgramData` 对 `BUILTIN\Users` 有**继承的** `ReadAndExecute`，而 agentd 以
+SYSTEM 把 mTLS 客户端**私钥**写在 `C:\ProgramData\wist-agentd\state` —— 默认继承后，
+**任何本地用户都能读走私钥并冒充这台机器接入网关**。
+（`wist_shared::fs::write_bytes_private_atomic` 在 unix 上 chmod 700，在 Windows 上是空实现。）
+
+修复（`src/win_acl.rs`）：
+- 启动时在**写任何凭据之前**给 config/state 目录写**受保护 DACL**（断开继承），只留
+  `SYSTEM` / `Administrators` / `CREATOR OWNER`；
+- 同时扫一遍已存在的 `*.key / *.pem / *.crt / *.p12 / *.pfx`（老安装留下的文件不会被目录
+  DACL 追溯）；
+- 失败不阻止启动，但打 `event=PrivateDirAclUnrestricted`，运维可见。
+
+真机验证：加固后 state 目录 ACL 只剩 `CREATOR OWNER / SYSTEM / Administrators / 属主`，
+`BUILTIN\Users`、`Authenticated Users`、`Everyone` 全部消失。
+
+---
+
 ## 7. 剩余风险（按严重度）
 
 | 风险 | 影响 | 现状 |

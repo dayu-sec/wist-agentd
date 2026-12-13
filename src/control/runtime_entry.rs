@@ -1376,6 +1376,28 @@ async fn run_daemon(root: PathBuf, config_dir: Option<&Path>) -> AgentdResult<()
             AgentdReason::system_error(),
             "initialize runtime directories",
         )?;
+    // Windows：`C:\ProgramData` 对 Users 有继承的 ReadAndExecute，而我们的 mTLS 私钥
+    // 就写在 state 目录里。必须在**写任何凭据之前**把目录 ACL 收紧，否则本地任何用户
+    // 都能读走私钥、冒充这台机器接入网关。
+    #[cfg(windows)]
+    match crate::win_acl::harden_private_dirs(&config_root, &state_dir) {
+        Ok(hardened) => {
+            log::info!(
+                "event=PrivateDirAclHardened config_dir={} state_dir={} files={hardened}",
+                config_root.display(),
+                state_dir.display()
+            );
+        }
+        Err(err) => {
+            // 不阻止启动（有些卷不支持 ACL），但必须留痕：`diagnose` 与日志都能看到。
+            log::error!(
+                "event=PrivateDirAclUnrestricted config_dir={} state_dir={} error={err}",
+                config_root.display(),
+                state_dir.display()
+            );
+        }
+    }
+
     let config_path = crate::config_runtime::resolve_config_path(&config_root);
     crate::enrollment::ensure_enrolled_with_config_path(&mut config, &state_dir, &config_path)
         .await

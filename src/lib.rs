@@ -16,7 +16,6 @@ pub(crate) mod investigate_disk;
 /// 暴露面（谁在听）。只出证据，不做安全判定。
 pub(crate) mod investigate_exposure;
 pub(crate) mod investigate_load;
-/// 持久化（重启后还有什么会自己跑起来）。
 pub(crate) mod investigate_persistence;
 #[cfg(windows)]
 pub(crate) mod investigate_persistence_windows;
@@ -47,6 +46,10 @@ pub(crate) mod sys_sockets;
 pub(crate) mod telemetry;
 /// 升级执行体（`wist-upgrader` 二进制的全部逻辑；见模块注释里的取向说明）。
 pub mod upgrade;
+/// 持久化（重启后还有什么会自己跑起来）。
+/// Windows 私有目录/文件 ACL 加固（私钥不能被本地用户读走）。
+#[cfg(windows)]
+pub(crate) mod win_acl;
 
 pub use config::config_runtime;
 pub use control::enrollment;
