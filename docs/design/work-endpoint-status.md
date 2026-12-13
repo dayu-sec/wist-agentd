@@ -1,0 +1,120 @@
+# Windows 办公终端 v1：收口总结（分支 → 可评审状态）
+
+> 分支：`wist-agentd` 的 `feat/work-endpoint`（14 个提交，相对 `alpha` 的 `f1d0cd4`）。
+> 配套分支：`wist-gateway` / `wist-knowledge` 的 `feat/work-endpoint-aspects`。
+> 依赖发布：contracts **0.18.0** / api **0.17.0** / metrics **0.25.0** / validate **0.16.0**（均已上 crates.io）。
+
+## 1. 一句话交付
+
+**Windows 办公终端现在能交付“资产 / 事件”两张账单，并把合规事实与 AV/EDR 互补守护接上；macOS 侧仍全部是“明确未实现”。**
+
+## 2. 能力矩阵（Windows）
+
+| 面 / 题 | 数据来源 | 状态 | 备注 |
+|---|---|---|---|
+| `session` | WTS API | ✅ 真机 | 每会话一条；不含 SID（需 SYSTEM，后续用进程表反查） |
+| `autostart` | Run/RunOnce×6、启动文件夹、自启服务、任务 XML | ✅ 真机 | 计划任务读 XML 而非 schtasks（避开本地化） |
+| `device` | USBSTOR + SetupAPI | ✅ 真机 | `last_seen_at`（历史）与 `present`（在位）分列，三值语义 |
+| `package` | Uninstall 三视角 + `Get-AppxPackage` + `Get-HotFix` | ✅ 真机 | 摘要 digest+count+200 条上限；KB 只作证据 |
+| 合规事实 | `Get-BitLockerVolume` + `dsregcmd /status` | ✅ 真机 | `host.encryption.*` / `host.join.*`；读不到给原因，不写“没加密” |
+| AV 健康 | 服务枚举 + Defender 注册表 | ✅ 真机 | 15 家引擎；`host.av.*` |
+| `investigate persistence` | 复用 autostart | ✅ | 4 类可疑 token（未加引号服务路径 / LOLBin / 编码 PowerShell / 用户可写目录） |
+| `investigate sessions` | 复用 session | ✅ | 并发用户 + RDP 会话 |
+
+## 3. 提交清单（14）
+
+| 提交 | 内容 |
+|---|---|
+| `5eee620` | Windows 会话面（WTS）——第一个真实探针 |
+| `ebd3af5` | autostart / device 骨架（先明确“没实现”） |
+| `f4a2ca2` | 四依赖同步抬到 contracts 0.18 线 |
+| `674bb1a` | autostart 真采集（四来源） |
+| `7af8afb` | device 真采集（USBSTOR） |
+| `42d6418` | persistence 调查题接上自启数据 |
+| `74bc2e0` | device 在位判定（SetupAPI）+ sessions 调查题 |
+| `abe780a` | 修跨平台编译错误 + 在位匹配大小写 |
+| `5646f60` | 六轮 review：4 个真缺陷 + 6 条补充测试 |
+| `b832102` | package 面（软件清单 + 补丁水平） |
+| `1c25c17` | 合规事实（BitLocker + 域/AAD） |
+| `39623b8` | Appx/MSIX + 共享 `win_cmd`（超时/缓存） |
+| `6c5b2c9` | 清单摘要 + 上限 + KB 明细 |
+| `0a86313` | 部署工程（打包脚本 + WiX 源 + 部署指南） |
+
+规模：**27 个文件，+4427 / −18**。
+
+## 4. 验证证据（本机 Windows 真机）
+
+| 项 | 结果 |
+|---|---|
+| `cargo check --all-targets` | 0 错误 |
+| `cargo test --lib` | **2275 passed / 0 failed / 19 ignored**（基线 2194 → +81） |
+| 制品自证 | `wist-agentd --version` 输出与 `Cargo.toml` 一致 |
+| 静态 CRT | `dumpbin` 无 `vcruntime140` / `ucrtbase`；打包脚本自动断言 |
+| 打包脚本 | zip 15.2 MB，SHA256 `cd37942e…a3d8`，退出码 0；`-BuildMsi` 缺 WiX 时明确失败 |
+| 真实数据抽样 | 非管理员可见 101 个非框架 Appx；本机 ESET `ekrn` + Defender 均被识别；自启服务、计划任务、USBSTOR 均采到 |
+
+## 5. 六轮 review 的产出（不是形式）
+
+真缺陷 4 个，全部已修并有测试锁住：
+
+1. **注册表枚举静默漏采**：`index` 自增两次，一条 `REG_DWORD` 会吞掉紧随其后的自启项 → 回归测试用 HKCU 临时键（SZ/DWORD/SZ）锁住；
+2. **单值超 4 KiB 中断整轮枚举**：`ERROR_MORE_DATA` 直接 break → 改为跳过继续；
+3. **跨平台编译错误**：非 Windows 分支引用 windows-only 类型（Windows CI 抓不到）；
+4. **空结果语义混淆**：device 空列表无法区分“没插过”与“读不到” → 加 `unobserved` + 原因。
+
+补充测试 6 条：注册表漏采回归、排序去重确定性、`xml_tag` 边界、截断边界、无序列号设备 key 唯一、`idle` 算交互而 `listen` 不算。
+
+## 6. 已知边界（明确写死，避免被当成“已覆盖”）
+
+- 单值 > 4 KiB 的注册表值跳过；
+- 启动文件夹只报目录/文件名，**不解析 `.lnk` 目标**；
+- 计划任务不解析触发器（全收 + `enabled` 标记）；
+- 会话无 SID、无登录时间；
+- USB 只覆盖 USBSTOR（存储类），不含键鼠/摄像头；
+- KB 明细**只作证据**，“是否已打某补丁”仍以 build+UBR 判定；
+- 非 Windows 三面 + package 均为“明确未实现”（`unobserved`），不返回空集。
+
+## 7. 剩余风险（按严重度）
+
+| 风险 | 影响 | 现状 |
+|---|---|---|
+| **无代码签名证书** | SmartScreen/EDR 拦截，企业可能直接拒装 | 打包脚本已支持签名，缺证书 |
+| **WiX 源未编译**（本机无 WiX） | 首次在发布机构建可能报 schema 拼写错 | 已通过 XML 合法性校验；需发布机首编 |
+| **无管理员机器验证 BitLocker 正向路径** | 只能验“无权限→permission”，未验“真读到 on/off” | 需一个提权环境跑一次 |
+| **macOS 全部未实现** | 桌面方案只覆盖一半 | 计划见 `work-endpoint-delivery-plan.md` |
+| **清单上限 200 条** | 软件极多的机器明细不全（摘要仍完整） | 后续做按需分页拉取 |
+| **网关/K 库分支未合** | 三面已下发但网关默认表与策略行在分支上 | 合并顺序：contracts → 网关 → 知识库 → agentd |
+
+## 8. 合并顺序（不可乱）
+
+```
+contracts 0.18.0（已发）→ api 0.17 / metrics 0.25 / validate 0.16（已发）
+   → 网关 feat/work-endpoint-aspects
+   → 知识库 feat/work-endpoint-aspects
+   → agentd feat/work-endpoint
+```
+
+## 9. PR 描述骨架（可直接用）
+
+```
+标题：feat(windows): 办公终端采集（session/autostart/device/package + 合规事实 + 部署）
+
+摘要：
+- 四个新面 + 两条合规事实 + 两个调查题，Windows 真机验证；
+- contracts 0.18.0 及 api/metrics/validate 联动发布；
+- 六轮 review 修掉 4 个真缺陷（含 1 个静默漏采、1 个跨平台编译失败）并补 6 条测试；
+- 部署工程：打包脚本（MSI/签名可选）+ WiX 源 + 部署指南。
+
+验证：cargo test --lib → 2275 passed；打包脚本本机跑通（zip + 哈希）；
+      制品无 VC 运行库依赖。
+
+已知边界与剩余风险见 docs/design/work-endpoint-status.md §6/§7。
+```
+
+## 10. 建议的下一步（按价值）
+
+1. 发布机上跑一次 `wix build`（确认 MSI 源）+ 拿证书签名；
+2. 提权机器验证 BitLocker 正向路径；
+3. 网关/知识库分支合并 + 主干 CI；
+4. macOS 侧按方案推进；
+5. 清单分页拉取（解 200 条上限）。
