@@ -54,6 +54,8 @@ pub(crate) fn collect() -> Vec<PackageEntry> {
     entries.extend(uninstall_entries());
     // Appx/MSIX：不写 Uninstall 注册表，必须单独取；失败就当没有（不整体失败）
     entries.extend(appx_entries().unwrap_or_default());
+    // KB 明细：只作**证据**（变更/时间线），不用于"是否已打某补丁"的判定
+    entries.extend(kb_entries().unwrap_or_default());
     if let Some(os) = os_release() {
         entries.push(os);
     }
@@ -100,6 +102,96 @@ fn uninstall_entries() -> Vec<PackageEntry> {
         }
     }
     entries
+}
+
+/// KB 明细（`Get-HotFix`）。
+///
+/// **语义**：这是**证据**，不是判定依据。判定"是否已打某补丁"请用 build+UBR——
+/// 月度累积更新不会把包含的每个 KB 单列，被取代的旧 KB 也可能从清单里消失，
+/// 拿它做判定会把"已修"读成"没修"。
+fn kb_entries() -> Result<Vec<PackageEntry>, String> {
+    // 日期交给 PowerShell 按**本地时区**格式化成 `yyyy-MM-dd`：`/Date(ms)/` 是 UTC 毫秒，
+    // 直接转 UTC 日期会与管理员在系统里看到的差一天（东八区尤其明显）。
+    const SCRIPT: &str = "Get-HotFix | Select-Object HotFixID,@{Name='InstalledOn';Expression={ if ($_.InstalledOn) { $_.InstalledOn.ToString('yyyy-MM-dd') } }} | ConvertTo-Json -Compress";
+    let output = super::win_cmd::run_with_timeout(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", SCRIPT],
+        std::time::Duration::from_secs(20),
+    )
+    .map_err(|err| format!("run powershell: {err}"))?;
+    let Some(stdout) = output else {
+        return Err("Get-HotFix timed out".to_string());
+    };
+    parse_hotfix_json(&stdout)
+}
+
+/// 解析 `Get-HotFix` 的 JSON。
+///
+/// `InstalledOn` 在 PowerShell 5.1 里是 `{"value":"/Date(<ms>)/","DateTime":"<本地化文本>"}`，
+/// 中文机上 `DateTime` 是"2026年12月12日"这种——**只取 ms**，不碰本地化文本。
+fn parse_hotfix_json(stdout: &str) -> Result<Vec<PackageEntry>, String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Err("empty Get-HotFix output".to_string());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|err| format!("parse Get-HotFix json: {err}"))?;
+    let items: Vec<&serde_json::Value> = match &value {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        serde_json::Value::Object(_) => vec![&value],
+        _ => return Err("unexpected Get-HotFix shape".to_string()),
+    };
+    let mut entries = Vec::new();
+    for item in items {
+        let Some(id) = item
+            .get("HotFixID")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| value.starts_with("KB"))
+        else {
+            continue;
+        };
+        entries.push(PackageEntry {
+            kind: "os_update",
+            name: id.to_string(),
+            version: None,
+            publisher: Some("Microsoft".to_string()),
+            install_date: hotfix_date(item.get("InstalledOn")),
+            install_location: None,
+            source: "get_hotfix",
+            signature_kind: None,
+            architecture: None,
+        });
+    }
+    if entries.is_empty() {
+        return Err("no KB entries".to_string());
+    }
+    Ok(entries)
+}
+
+/// `{"value":"/Date(1797004800000)/"}` → `2026-12-12`。
+fn hotfix_date(value: Option<&serde_json::Value>) -> Option<String> {
+    // 新脚本直接给 `yyyy-MM-dd` 字符串；旧形状（`{value:"/Date(ms)/"}`）仍兼容
+    if let Some(text) = value?.as_str() {
+        let trimmed = text.trim();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() == 10 && bytes[4] == b'-' && bytes[7] == b'-' {
+            return Some(trimmed.to_string());
+        }
+        return None;
+    }
+    let raw = value?.get("value")?.as_str()?;
+    let start = raw.find("Date(")? + "Date(".len();
+    let end = raw[start..].find(')')? + start;
+    let millis: i64 = raw[start..end].trim().parse().ok()?;
+    let seconds = millis / 1000;
+    let datetime = time::OffsetDateTime::from_unix_timestamp(seconds).ok()?;
+    Some(format!(
+        "{:04}-{:02}-{:02}",
+        datetime.year(),
+        u8::from(datetime.month()),
+        datetime.day()
+    ))
 }
 
 /// Appx / MSIX 应用（商店应用、打包应用）。
@@ -466,6 +558,27 @@ mod tests {
             "全是框架包也要报错，由上层判读不到"
         );
         assert!(parse_appx_json("拒绝访问").is_err());
+    }
+
+    /// KB 解析：只认 KB 开头的 ID；日期取 `/Date(ms)/`，不碰本地化的 DateTime 文本。
+    #[test]
+    fn hotfix_json_parses_ids_and_dates() {
+        // 新形状：PowerShell 已按本地时区格式化成 yyyy-MM-dd
+        let json = r#"[{"HotFixID":"KB5137299","InstalledOn":"2026-12-12"},
+                       {"HotFixID":"Security Update","InstalledOn":null}]"#;
+        let entries = parse_hotfix_json(json).expect("parsed");
+        assert_eq!(entries.len(), 1, "非 KB 编号要跳过");
+        assert_eq!(entries[0].kind, "os_update");
+        assert_eq!(entries[0].name, "KB5137299");
+        assert_eq!(entries[0].install_date.as_deref(), Some("2026-12-12"));
+
+        // 旧形状（`/Date(ms)/`）仍能解析
+        let legacy = r#"{"HotFixID":"KB5000001","InstalledOn":{"value":"/Date(1797004800000)/"}}"#;
+        let entries = parse_hotfix_json(legacy).expect("legacy parsed");
+        assert!(entries[0].install_date.is_some());
+
+        assert!(parse_hotfix_json("").is_err());
+        assert!(parse_hotfix_json("[]").is_err());
     }
 
     /// 真机：至少能采到一条应用，且系统版本记录带 build 数字。

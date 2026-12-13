@@ -18,6 +18,13 @@ use super::{DiscoveryError, DiscoveryProbe, DiscoverySourceKind, ProbeOutput, Un
 
 const PACKAGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1800);
 
+/// 单次最多上报多少条软件明细。
+///
+/// 上限存在的理由：一台办公机 100–300 条（Win32 + Appx + KB 加起来），全量塞进发现快照
+/// 会顶到上行单帧预算。**摘要（digest+count）永远完整**，明细按上限截断并标 `truncated`——
+/// 客户看到的是"我知道有 412 条，这里列了 200 条"，而不是一份看起来完整、其实被截掉的清单。
+const MAX_PACKAGE_RESOURCES: usize = 200;
+
 pub(crate) struct PackageDiscoveryProbe;
 
 impl DiscoveryProbe for PackageDiscoveryProbe {
@@ -89,9 +96,12 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
                 });
             }
 
-            let mut resources = Vec::with_capacity(entries.len());
-            let mut targets = Vec::with_capacity(entries.len());
-            for (index, entry) in entries.into_iter().enumerate() {
+            let total = entries.len();
+            let digest = package_digest(&entries);
+            let truncated = total > MAX_PACKAGE_RESOURCES;
+            let mut resources = Vec::with_capacity(entries.len().min(MAX_PACKAGE_RESOURCES) + 1);
+            let mut targets = Vec::with_capacity(entries.len().min(MAX_PACKAGE_RESOURCES) + 1);
+            for (index, entry) in entries.into_iter().take(MAX_PACKAGE_RESOURCES).enumerate() {
                 // 系统版本与软件共用一个面：用 kind + 名字区分，序号兜底保证 id 唯一
                 let key = format!("{}:{}:#{index}", entry.kind, entry.name.to_lowercase());
                 let resource_id = format!("{host_id}:package:{key}");
@@ -137,6 +147,39 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
                     state: "active".to_string(),
                 });
             }
+            // 摘要资源：只要清单存在就必须有，且**不受明细上限影响**
+            let mut summary = BTreeMap::new();
+            // 摘要本身也是一条 package 资源，`kind` 用 summary 与真实条目区分开
+            summary.insert("package.kind".to_string(), "summary".to_string());
+            summary.insert("package.name".to_string(), "package-summary".to_string());
+            summary.insert("package.summary_kind".to_string(), "digest".to_string());
+            summary.insert("package.count".to_string(), total.to_string());
+            summary.insert("package.digest".to_string(), digest);
+            summary.insert("package.truncated".to_string(), truncated.to_string());
+            summary.insert(
+                "package.listing_cap".to_string(),
+                MAX_PACKAGE_RESOURCES.to_string(),
+            );
+            let summary_id = format!("{host_id}:package:summary");
+            resources.push(DiscoveredResource {
+                resource_id: summary_id.clone(),
+                kind: "package".to_string(),
+                origin_idx: 0,
+                attributes: summary,
+                discovered_at: now.clone(),
+                last_seen_at: now.clone(),
+                health: "healthy".to_string(),
+                source: self.name().to_string(),
+            });
+            targets.push(DiscoveredTarget {
+                target_id: format!("{summary_id}:package"),
+                kind: "package".to_string(),
+                origin_idx: 0,
+                resource_ref: summary_id,
+                execution_hints: BTreeMap::new(),
+                state: "active".to_string(),
+            });
+
             Ok(ProbeOutput {
                 probe: self.name().to_string(),
                 source,
@@ -153,6 +196,33 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
             })
         }
     }
+}
+
+/// 清单摘要：对**全部**条目算稳定指纹（排序后 join，sha256）。
+///
+/// 为什么不用"逐条比较"做变更检测：明细会被上限截断，而摘要覆盖全集——
+/// 网关只看 digest 是否变化，就知道"软件清单有没有变"，不必记住每一条。
+fn package_digest(entries: &[super::package_windows::PackageEntry]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut lines: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "{}|{}|{}",
+                entry.source,
+                entry.name.to_lowercase(),
+                entry.version.as_deref().unwrap_or_default()
+            )
+        })
+        .collect();
+    lines.sort();
+    let mut hasher = Sha256::new();
+    for line in lines {
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("sha256:{:x}", hasher.finalize())
 }
 
 #[cfg(test)]
@@ -178,12 +248,71 @@ mod tests {
         for resource in &output.resources {
             assert_eq!(resource.kind, "package");
             assert!(
-                ["application", "os"].contains(&resource.attributes["package.kind"].as_str()),
+                ["application", "os", "appx", "os_update", "summary"]
+                    .contains(&resource.attributes["package.kind"].as_str()),
                 "{:?}",
                 resource.attributes
             );
             assert!(!resource.attributes["package.name"].is_empty());
         }
+    }
+
+    /// 摘要必须**稳定**且与顺序无关：同一批事实换个顺序，digest 不变。
+    #[cfg(windows)]
+    #[test]
+    fn digest_is_stable_and_order_independent() {
+        use crate::discovery::package_windows::PackageEntry;
+
+        let make = |name: &str, version: &str| PackageEntry {
+            kind: "application",
+            name: name.to_string(),
+            version: Some(version.to_string()),
+            publisher: None,
+            install_date: None,
+            install_location: None,
+            source: "registry_uninstall",
+            signature_kind: None,
+            architecture: None,
+        };
+        let forward = vec![make("A", "1.0"), make("b", "2.0")];
+        let reversed = vec![make("b", "2.0"), make("A", "1.0")];
+        assert_eq!(package_digest(&forward), package_digest(&reversed));
+
+        // 名字大小写不敏感：只换大小写不算变化
+        let upper = vec![make("a", "1.0"), make("B", "2.0")];
+        assert_eq!(package_digest(&forward), package_digest(&upper));
+
+        // 版本变化必须改变指纹
+        let bumped = vec![make("A", "1.1"), make("b", "2.0")];
+        assert_ne!(package_digest(&forward), package_digest(&bumped));
+    }
+
+    /// 明细上限：超出时截断，但**摘要的 count 与 digest 仍覆盖全集**，并标 truncated。
+    #[cfg(windows)]
+    #[test]
+    fn listing_is_capped_but_summary_covers_everything() {
+        let output = PackageDiscoveryProbe
+            .refresh(std::time::SystemTime::now())
+            .expect("probe");
+        let summary = output
+            .resources
+            .iter()
+            .find(|resource| resource.attributes.contains_key("package.summary_kind"))
+            .expect("摘要资源必须存在");
+        let count: usize = summary.attributes["package.count"].parse().expect("count");
+        let listed = output
+            .resources
+            .iter()
+            .filter(|resource| resource.attributes.get("package.summary_kind").is_none())
+            .count();
+        assert_eq!(
+            listed,
+            count.min(MAX_PACKAGE_RESOURCES),
+            "明细条数必须等于 min(count, cap)"
+        );
+        let truncated = summary.attributes["package.truncated"] == "true";
+        assert_eq!(truncated, count > MAX_PACKAGE_RESOURCES);
+        assert!(summary.attributes["package.digest"].starts_with("sha256:"));
     }
 
     /// 非 Windows：明确说"没实现"，不冒充"没装软件"。
