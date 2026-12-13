@@ -21,6 +21,8 @@ fn main() {
 }
 
 async fn run_main() {
+    #[cfg(windows)]
+    wist_agentd::win_console::init();
     match wist_agentd::run().await {
         // 0 时正常返回（让 Rust 刷新标准输出缓冲）；doctor 等命令用非零退出码表达「有 FAIL」。
         Ok(0) => {}

@@ -304,6 +304,9 @@ pub(crate) async fn run(config_root: &Path, json: bool, offline: bool) -> Agentd
     if !text.ends_with('\n') {
         text.push('\n');
     }
+    #[cfg(windows)]
+    crate::win_console::write_stdout(&text);
+    #[cfg(not(windows))]
     let _ = write!(std::io::stdout(), "{text}");
     Ok(report.exit_code())
 }
@@ -3179,7 +3182,10 @@ mod tests {
             checks: vec![Check::fail("network.tcp", "TCP 连不上", "refused").hint("看端口")],
         };
         let text = report.render_text(false);
-        assert!(text.contains("[FAIL] TCP 连不上"), "{text}");
+        assert!(
+            text.contains("[FAIL] network.tcp TCP 连不上"),
+            "行里必须带检查项 id（现场要能 grep）：{text}"
+        );
         assert!(text.contains("→ 看端口"), "{text}");
         assert!(text.contains("结论:"), "{text}");
     }

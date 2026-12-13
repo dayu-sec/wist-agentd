@@ -46,10 +46,13 @@ pub(crate) mod sys_sockets;
 pub(crate) mod telemetry;
 /// 升级执行体（`wist-upgrader` 二进制的全部逻辑；见模块注释里的取向说明）。
 pub mod upgrade;
-/// 持久化（重启后还有什么会自己跑起来）。
 /// Windows 私有目录/文件 ACL 加固（私钥不能被本地用户读走）。
 #[cfg(windows)]
 pub(crate) mod win_acl;
+/// 持久化（重启后还有什么会自己跑起来）。
+/// Windows 控制台输出编码（UTF-8 → 控制台代码页，避免中文乱码）。
+#[cfg(windows)]
+pub mod win_console;
 
 pub use config::config_runtime;
 pub use control::enrollment;
