@@ -22,7 +22,7 @@ use std::io;
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS};
 use windows_sys::Win32::System::EventLog::{
     EVT_HANDLE, EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryForwardDirection,
-    EvtRender, EvtRenderEventXml,
+    EvtQueryReverseDirection, EvtRender, EvtRenderEventXml,
 };
 
 use super::eventlog::{self, CursorGap, RawEvent};
@@ -178,7 +178,13 @@ pub(crate) fn collect(
             format!("*[System[EventRecordID > {record_id}]]"),
             EvtQueryChannelPath | EvtQueryForwardDirection,
         ),
-        None => ("*".to_string(), EvtQueryChannelPath),
+        // 首轮：**反向**取最新的 limit 条。没有这个标志，`*` 会从**最旧**的记录开始，
+        // 等于把整本历史日志以 500 条/轮的速度灌进网关（注释写的是“取最新”，之前没落实）。
+        // 取回来的批次会按 `record_id` 升序排（见文件下部），所以游标推进到最后一条即最新。
+        None => (
+            "*".to_string(),
+            EvtQueryChannelPath | EvtQueryReverseDirection,
+        ),
     };
     let result = unsafe { evt_query(channel, &query_text, flags) }?;
 

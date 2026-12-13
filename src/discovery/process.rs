@@ -498,6 +498,37 @@ fn list_processes_with_extras() -> io::Result<(Vec<ObservedProcess>, BTreeMap<u3
     Ok((processes, extras))
 }
 
+/// Windows 端点面回填进程身份用：`pid → (身份令牌, 进程名)`。
+///
+/// 令牌必须与 [`list_processes_with_extras`] **同一条规则**（`start_time > 0 →
+/// start_time.to_string()`）：`process.ref` 是精确 join 键，两个面各写一份就会对不上，
+/// 在 Windows 上表现出来就是“端点挂不到进程”（Linux / macOS 两端用的是同一份令牌）。
+#[cfg(windows)]
+pub(crate) fn process_identities_by_pid()
+-> std::collections::BTreeMap<u32, (Option<String>, Option<String>)> {
+    use sysinfo::{ProcessesToUpdate, System};
+
+    let mut system = System::new();
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    system
+        .processes()
+        .iter()
+        // pid 0 是“空闲进程”，不是实体（与进程面同一口径）。
+        .filter(|(pid, _)| pid.as_u32() != 0)
+        .map(|(pid, process)| {
+            let start_time = process.start_time();
+            let name = process.name().to_string_lossy().to_string();
+            (
+                pid.as_u32(),
+                (
+                    (start_time > 0).then(|| start_time.to_string()),
+                    (!name.is_empty()).then_some(name),
+                ),
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(any(target_os = "linux", test))]

@@ -387,6 +387,21 @@ pub(super) enum ExporterFailureKind {
     InvalidSpec,
 }
 
+/// 把事件日志的失败细节映射成失败类别。
+///
+/// 归类**只靠稳定前缀** `eventlog:<tag>:`（见 `telemetry::eventlog::failure_tag`），
+/// 不看本地化文本；`None` = 这不是事件日志的分类错误（外部命令导出器的普通失败等）。
+fn eventlog_failure_kind(detail: &str) -> Option<ExporterFailureKind> {
+    Some(match crate::telemetry::eventlog::failure_tag(detail)? {
+        "permission" => ExporterFailureKind::Permission,
+        "channel_missing" => ExporterFailureKind::ChannelMissing,
+        "channel_disabled" => ExporterFailureKind::ChannelDisabled,
+        "audit_policy_off" => ExporterFailureKind::AuditPolicyOff,
+        "invalid_spec" => ExporterFailureKind::InvalidSpec,
+        _ => return None,
+    })
+}
+
 /// 一次导出器运行的失败（本轮没采成 / 没送达）。
 ///
 /// 单独一条而不并进 [`TelemetryFailure`]：导出器按运行而不是按文件句柄计，
@@ -482,14 +497,8 @@ pub(super) async fn process_exporters(
                 Err(err) => {
                     // 事件日志的三类失败各自保留原因，不要都塌成"运行失败"：
                     // 归类靠稳定前缀（`eventlog:<tag>:`），不依赖本地化文本。
-                    let kind = match crate::telemetry::eventlog::failure_tag(&err.to_string()) {
-                        Some("permission") => ExporterFailureKind::Permission,
-                        Some("channel_missing") => ExporterFailureKind::ChannelMissing,
-                        Some("channel_disabled") => ExporterFailureKind::ChannelDisabled,
-                        Some("audit_policy_off") => ExporterFailureKind::AuditPolicyOff,
-                        Some("invalid_spec") => ExporterFailureKind::InvalidSpec,
-                        _ => ExporterFailureKind::Run,
-                    };
+                    let kind =
+                        eventlog_failure_kind(&err.to_string()).unwrap_or(ExporterFailureKind::Run);
                     report.failures.push(ExporterFailure {
                         work_id: run.work_id.clone(),
                         input_id: run.input_id.clone(),
@@ -498,13 +507,6 @@ pub(super) async fn process_exporters(
                         detail: err.to_string(),
                     });
                     log::error!("wist-agentd exporter {} failed: {err}", run.exporter_id);
-                    report.failures.push(ExporterFailure {
-                        work_id: run.work_id,
-                        input_id: run.input_id,
-                        exporter_id: run.exporter_id,
-                        kind: ExporterFailureKind::Run,
-                        detail: err.to_string(),
-                    });
                     continue;
                 }
             };
@@ -642,6 +644,18 @@ pub(super) async fn process_exporters(
                         "event=ExporterCursorReset exporter={} reason=timeout action=\"游标可能指向已不存在的旧位置（重读整份 journal 超时）；已清游标，下一轮从 --since 重读\"",
                         run.exporter_id
                     );
+                }
+                // 进程内（EvtApi）那条路的失败以前**只打日志**：`CollectionHealth` 永远
+                // 收不到 permission / channel_disabled / audit_policy_off，页面上只剩一行
+                // 日志，健康面还可能继续报 ok。只补事件日志的分类错误，其余错误保持原行为。
+                if let Some(kind) = eventlog_failure_kind(&err.to_string()) {
+                    report.failures.push(ExporterFailure {
+                        work_id: run.work_id.clone(),
+                        input_id: run.input_id.clone(),
+                        exporter_id: run.exporter_id.clone(),
+                        kind,
+                        detail: err.to_string(),
+                    });
                 }
                 log::error!("wist-agentd exporter {} failed: {err}", run.exporter_id)
             }
@@ -1114,8 +1128,9 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use super::{
-        CATCHUP_STALL_TICKS, CatchupBudget, CatchupStalls, InputTickReports, LogInputRuntime,
-        TelemetrySinkSlot, UplinkHealth, uplink_framing_forced,
+        CATCHUP_STALL_TICKS, CatchupBudget, CatchupStalls, ExporterFailureKind, InputTickReports,
+        LogInputRuntime, TelemetrySinkSlot, UplinkHealth, eventlog_failure_kind,
+        uplink_framing_forced,
     };
     use crate::config::agent_config::{
         AgentConfig, AgentSection, ControlPlaneSection, ExecutionSection, LogFileInputSection,
@@ -1127,6 +1142,27 @@ mod tests {
     use wist_api::work::WorkGrant;
     use wist_contracts::telemetry_record::DataFrame;
     use wist_contracts::work::{StandingWork, WorkSpec, WorkSpecSource, WorkSpecUnit};
+
+    /// 事件日志的失败分类只靠稳定前缀，不看本地化文本；其它错误不分档。
+    ///
+    /// 这条守的是“分类码生成了却没人消费”：`CollectionHealth` 只认这里到得了的 kind。
+    #[test]
+    fn eventlog_failure_tags_map_to_failure_kinds() {
+        for (tag, expected) in [
+            ("permission", ExporterFailureKind::Permission),
+            ("channel_missing", ExporterFailureKind::ChannelMissing),
+            ("channel_disabled", ExporterFailureKind::ChannelDisabled),
+            ("audit_policy_off", ExporterFailureKind::AuditPolicyOff),
+            ("invalid_spec", ExporterFailureKind::InvalidSpec),
+        ] {
+            let detail = format!("eventlog:{tag}: detail");
+            assert_eq!(eventlog_failure_kind(&detail), Some(expected), "{tag}");
+        }
+        // 未知 tag / 空 tag / 非事件日志：都不该被归成某个具体原因。
+        assert_eq!(eventlog_failure_kind("eventlog:bogus: x"), None);
+        assert_eq!(eventlog_failure_kind("eventlog:"), None);
+        assert_eq!(eventlog_failure_kind("journalctl: timed out"), None);
+    }
 
     /// 一个“本批读了 N 行”的来源批次；其余字段默认空，用例按需覆盖。
     fn outcome(read_lines: usize) -> ProcessOutcome {

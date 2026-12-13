@@ -201,7 +201,34 @@ fn discover_service_endpoints() -> std::io::Result<Vec<ObservedServiceEndpoint>>
 fn discover_service_endpoints() -> std::io::Result<Vec<ObservedServiceEndpoint>> {
     // Windows 的端点表直接给 PID；"同一 (proto, ip, port) 有几个所有者"由这里统一判，
     // 与 Linux 的 `shared_socket` 口径保持一致。
-    Ok(apply_owner_groups(endpoint_windows::discover()?))
+    let mut endpoints = apply_owner_groups(endpoint_windows::discover()?);
+    // 回填进程身份：`process.ref` 是**精确 join 键**，少了 `:{start_time}` 就指不到
+    // 进程资源（Linux / macOS 两个面也是用与进程侧同一份令牌）。
+    if endpoints.iter().any(|endpoint| endpoint.pid.is_some()) {
+        let identities = crate::discovery::process::process_identities_by_pid();
+        apply_process_identities(&mut endpoints, &identities);
+    }
+    Ok(endpoints)
+}
+
+/// 把进程身份回填到端点上。
+///
+/// 抽成与平台无关的纯函数：Windows 是唯一需要"后置回填"的平台（它的端点表直接给 PID，
+/// 不像 Linux/macOS 那样能当场拿到身份），而这段逻辑本身可以跨平台验证。
+#[cfg(any(windows, test))]
+fn apply_process_identities(
+    endpoints: &mut [ObservedServiceEndpoint],
+    identities: &std::collections::BTreeMap<u32, (Option<String>, Option<String>)>,
+) {
+    for endpoint in endpoints {
+        let Some(pid) = endpoint.pid else {
+            continue;
+        };
+        if let Some((identity, name)) = identities.get(&pid) {
+            endpoint.process_identity = identity.clone();
+            endpoint.process_name = name.clone();
+        }
+    }
 }
 
 #[cfg(all(not(unix), not(windows)))]
@@ -292,6 +319,59 @@ mod tests {
     use super::ObservedServiceEndpoint;
     #[cfg(any(windows, test))]
     use super::apply_owner_groups;
+    #[cfg(any(windows, test))]
+    use super::apply_process_identities;
+
+    fn endpoint_with_pid(pid: Option<u32>) -> ObservedServiceEndpoint {
+        ObservedServiceEndpoint {
+            protocol: "tcp".to_string(),
+            local_ip: "0.0.0.0".to_string(),
+            local_port: 8080,
+            socket_inode: format!("pid:{}", pid.unwrap_or(0)),
+            pid,
+            process_identity: None,
+            process_name: None,
+            cgroup_path: None,
+            container_id: None,
+            owner_count: None,
+            binding_confidence: None,
+        }
+    }
+
+    #[test]
+    fn windows_process_identity_backfill_keeps_the_join_key_shape() {
+        // Windows 端点表只给 PID：身份必须回填成与进程资源**同一个**令牌，
+        // 否则 `process.ref`（`{host}:pid:{pid}:{identity}`）永远 join 不上进程。
+        let mut endpoints = vec![
+            endpoint_with_pid(Some(42)),
+            endpoint_with_pid(Some(43)),
+            endpoint_with_pid(None),
+        ];
+        let identities = std::collections::BTreeMap::from([
+            (
+                42u32,
+                (Some("1700000000".to_string()), Some("nginx".to_string())),
+            ),
+            // 启动时间读不到（`start_time == 0`）→ 令牌为 None，与进程侧同一口径。
+            (43u32, (None, Some("svchost".to_string()))),
+        ]);
+
+        apply_process_identities(&mut endpoints, &identities);
+
+        assert_eq!(endpoints[0].process_identity.as_deref(), Some("1700000000"));
+        assert_eq!(endpoints[0].process_name.as_deref(), Some("nginx"));
+        assert_eq!(
+            endpoints[0].process_ref("host-a").as_deref(),
+            Some("host-a:pid:42:1700000000")
+        );
+        // 令牌缺失时与进程资源 ID 的无身份形态一致（`{host}:pid:{pid}`）。
+        assert_eq!(endpoints[1].process_identity, None);
+        assert_eq!(
+            endpoints[1].process_ref("host-a").as_deref(),
+            Some("host-a:pid:43")
+        );
+        assert_eq!(endpoints[2].process_ref("host-a"), None);
+    }
 
     #[test]
     fn endpoint_resource_id_contains_socket_identity() {
