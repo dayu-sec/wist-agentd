@@ -236,6 +236,29 @@ agentd 用「wall clock 与 monotonic 时钟的偏差」判断睡眠：
 - **发现面**（进程/会话/自启/软件）不会再等满 15 分钟；
 - 阈值 90s 是为了不把 NTP 校时当成睡眠；报一次就清，不会连续多拍强制刷新。
 
+## 7.8 安装验收脚本（装完一条命令出 PASS/FAIL）
+
+```powershell
+# 管理员 PowerShell
+pwsh dev\verify-windows-install.ps1 -InstallDir "C:\Wist\wist-agentd-0.62.2-x86_64-pc-windows-msvc"
+```
+
+逐项验证，退出码：`0` 全 PASS / `1` 有 FAIL / `2` 只有 WARN。
+
+| 项 | 验什么 |
+|---|---|
+| `files.*` | 三件 exe + `compat.json` 是否在位；`--version` 是否自证成功；可选 `-ExpectedAgentdSha256` 核对哈希 |
+| `files.signature` | 未签名只报 WARN（企业环境需注意） |
+| `service.*` | 服务在不在、是否 Running、`StartMode=Auto`、`StartName=LocalSystem` |
+| `acl.state_dir` | 私钥目录有没有对 `Users/Authenticated Users/Everyone` 开放；**连目录都读不到 = PASS**（那正是加固目标） |
+| `diagnose.windows.*` | 四项采集通道（PowerShell / Appx / KB / BitLocker） |
+| `collect.discovery` | `resources.json` 是否在 30 分钟内更新过（发现面真的在跑） |
+
+`ConfigDir` 默认从服务 `ImagePath` 里的 `--config-dir` 推导——装在别的路径也能验。
+
+**它能抓到的典型问题**：装的是旧制品（`diagnose.windows` 缺项）、服务没起来、ACL 没加固、
+采集通道降级（黄项带原因）。
+
 ## 8. 排障
 
 ```powershell
