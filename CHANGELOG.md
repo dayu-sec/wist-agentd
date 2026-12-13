@@ -3,6 +3,37 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.62.2-alpha] - 2026-12-13
+
+**Docker 宿主机上的容器指标不再「采集成功、一条序列都没有」。**
+
+现场（`dev-int-datafield-01`，Docker 宿主）的账是矛盾的：
+`agent_collect_targets{target_kind="container",outcome="succeeded"}=9`，但 VictoriaMetrics 里
+`container_pid` 一条也没有；日志只剩一条 `MetricsFactUnregistered fact_key=container.runtime`。
+
+两个原因叠在一起：
+
+- **pid 没取到**：Docker（moby）的任务目录 `/run/docker/runtime-runc/moby/<id>/` **只有
+  `state.json`**，pid 在 `init_process_pid`（更老的 runc 叫 `pid`）；探针只读 `init.pid`，
+  而那是 containerd（shim v2）的写法。
+- **假绿**：容器探针只要 facts 非空就判 `succeeded` —— 仅有的几条是身份 hints
+  （`container.runtime` / `cgroup.path` / `k8s.*`），注册表里没有对应指标，于是全部被丢。
+
+### 修复
+
+- `discover_container_pid` 加 `state.json` 回退：`init.pid` 优先，其次 `init_process_pid` /
+  `pid`（两者都读不到才算没有 pid）。
+- 容器探针**没有 pid（含 pid 非法）一律 `failed`**，错误文案直说「缺 pid 提示」；
+  进程已退出仍是 `partial`（带身份 hints）。不再用「有 hints 就算成功」。
+
+### 影响与兼容
+
+- k8s（containerd）节点行为不变（`init.pid` 一直在）。Docker 宿主升级后开始产出
+  `container_*` 序列。
+- 升级前 Docker 宿主上的容器目标会从「假绿」变成 `failed` —— 这是如实上报：修好之前
+  本来就没采到数据。
+- 只动发现侧的 pid 读取与容器域的成功判定，不涉及采集内容与指标口径。
+
 ## [0.62.1-alpha] - 2026-12-13
 
 **Windows 服务可以正式装成 SCM 服务了；依赖对齐 contracts 0.17.11。**
