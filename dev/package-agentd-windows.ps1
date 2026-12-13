@@ -113,13 +113,69 @@ Compress-Archive -Path $stage -DestinationPath $zip
 Write-Host "   $zip"
 
 # ---------------------------------------------------------------- MSI（可选）
-Step "MSI 打包"
-$wix = Get-Command wix -ErrorAction SilentlyContinue
+Step "MSI 源预检（不依赖编译器）"
 $wxs = Join-Path $PSScriptRoot "windows/agentd.wxs"
 if (-not (Test-Path $wxs)) { Fail "缺 WiX 源：$wxs" }
+
+# 发布机上第一次编译最常卡在三处：schema 版本不对、Source 路径不存在、同一文件登记两次。
+# 这三件都能在**没有 WiX 的机器**上查出来，所以先查，别等 cargo/wix 报一屏错。
+# 必须显式 UTF-8：Windows PowerShell 5.1 默认按 ANSI(936) 读，中文注释会被读坏，
+# 进而解析出"无效的特性字符"这种莫名其妙的错误（文件本身没问题，WiX 按 XML 声明读 UTF-8）。
+[xml]$wixDoc = Get-Content -Raw -Encoding UTF8 $wxs
+$ns = New-Object System.Xml.XmlNamespaceManager($wixDoc.NameTable)
+$ns.AddNamespace("w", $wixDoc.DocumentElement.NamespaceURI)
+
+$rootNs = $wixDoc.DocumentElement.NamespaceURI
+if ($rootNs -ne "http://wixtoolset.org/schemas/v4/wxs") {
+    Fail "WiX 源不是 v4 schema（当前 $rootNs）——v3 与 v4 不兼容，见文件头注释"
+}
+
+$files = $wixDoc.SelectNodes("//w:File", $ns)
+if (-not $files -or $files.Count -eq 0) { Fail "WiX 源里没有 <File> 元素" }
+
+# 1) Source 必须存在
+foreach ($file in $files) {
+    $source = [string]$file.GetAttribute("Source")
+    if ($source -match '\$\(var\.') {
+        # 变量拼接的路径：用已知变量还原后检查
+        $expanded = $source -replace '\$\(var\.BinDir\)', $resolvedBin
+        $expanded = $expanded -replace '\$\(var\.CompatFile\)', $compat
+    } else {
+        $expanded = $source
+    }
+    if (-not (Test-Path $expanded)) { Fail "WiX 源引用的文件不存在：$source -> $expanded" }
+}
+
+# 2) 同一文件不能登记两次（这是重复文件 ICE 警告的来源）
+$sources = $files | ForEach-Object { [string]$_.GetAttribute("Source") }
+$dupes = $sources | Group-Object | Where-Object { $_.Count -gt 1 }
+if ($dupes) {
+    Fail ("同一个文件被登记了多次：" + (($dupes | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ", "))
+}
+
+# 3) 服务定义必须齐全
+$services = $wixDoc.SelectNodes("//w:ServiceInstall", $ns)
+if ($services -and $services.Count -gt 0) {
+    foreach ($service in $services) {
+        foreach ($attr in @("Name", "Start", "Account", "Arguments")) {
+            if ([string]::IsNullOrWhiteSpace($service.GetAttribute($attr))) {
+                Fail "ServiceInstall 缺属性 $attr"
+            }
+        }
+    }
+}
+Write-Host ("   ok: {0} 个 File / {1} 个 ServiceInstall，schema=v4" -f $files.Count, @($services).Count)
+
+Step "MSI 打包"
+$wix = Get-Command wix -ErrorAction SilentlyContinue
 $msi = Join-Path $OutDir "$name.msi"
 $msiBuilt = $false
 if ($wix) {
+    $wixVersion = (& $wix.Source --version 2>&1 | Select-Object -First 1)
+    if ([string]$wixVersion -match '^3\.') {
+        Fail "检测到 WiX v3（$wixVersion），本项目源是 v4 schema。升级：dotnet tool update --global wix --version 4.* 或装 WiX Toolset v4"
+    }
+    Write-Host "   wix: $wixVersion"
     & $wix.Source build -arch x64 `
         "-dVersion=$Version" `
         "-dBinDir=$resolvedBin" `

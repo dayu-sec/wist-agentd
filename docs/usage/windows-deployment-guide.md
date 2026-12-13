@@ -17,6 +17,14 @@
 
 ### 1.1 MSI（推荐，适合 Intune / GPO）
 
+> **构建 MSI 需要 WiX Toolset v4**（v3 不兼容：root 命名空间与 Product/Package 元素都不同）。
+> 打包脚本会先探版本，v3 直接报错并给升级命令；正式包请走 `dev/package-agentd-windows.ps1`。
+>
+> 脚本在**没有 WiX 的机器上**也会做"源预检"，拦住三类最常见的首编失败：
+> ① schema 不是 v4；② `Source` 指向的文件不存在；③ **同一个文件登记了两次**（重复文件 ICE 警告）。
+
+
+
 ```powershell
 msiexec /i wist-agentd-<version>-x86_64-pc-windows-msvc.msi /qn /norestart
 ```
