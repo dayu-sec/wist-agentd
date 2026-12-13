@@ -47,7 +47,7 @@
 | 项 | 结果 |
 |---|---|
 | `cargo check --all-targets` | 0 错误 |
-| `cargo test --lib` | **2275 passed / 0 failed / 19 ignored**（基线 2194 → +81） |
+| `cargo test --lib` | **2288 passed / 0 failed / 19 ignored**（基线 2194 → +81） |
 | 制品自证 | `wist-agentd --version` 输出与 `Cargo.toml` 一致 |
 | 静态 CRT | `dumpbin` 无 `vcruntime140` / `ucrtbase`；打包脚本自动断言 |
 | 打包脚本 | zip 15.2 MB，SHA256 `cd37942e…a3d8`，退出码 0；`-BuildMsi` 缺 WiX 时明确失败 |
@@ -107,13 +107,35 @@ SYSTEM 把 mTLS 客户端**私钥**写在 `C:\ProgramData\wist-agentd\state` —
 
 ---
 
+## 6.6 本轮追加的加固与自检
+
+| 项 | 内容 |
+|---|---|
+| **控制台编码** | Rust stdout 恒为 UTF-8，而中文 Windows 管道按 GBK(936) 解码 → 中文乱码。新增 `win_console`：启动设 65001，输出前按**当前控制台代码页**转码（cmd/PS5.1/PS7 都能读对） |
+| **采集通道自检** | `diagnose` 新增四项：`windows.powershell` / `windows.package.appx` / `windows.package.hotfix` / `windows.bitlocker`。红/黄都带原因，避免"空 = 没有" |
+| **检查项 id 可见** | 人类可读行改为 `[OK] windows.powershell …`，现场可 `Select-String "windows\."`，与文档 id 对齐 |
+| **package 子源状态** | Appx/KB 失败不再是空列表：状态进 `unobserved` + 摘要属性 `package.appx_status/hotfix_status` |
+| **Appx 误判修复** | 去掉全局 `$ErrorActionPreference='Stop'`（它会把单包非终止错误升级成终止错误，把"能读"误判成"没权限"） |
+| **stdout 捕获 bug** | `try_wait` 后 `wait_with_output()` 读到空串 → 改为轮询前先取管道、另起线程 `read_to_end`；超时不 join（孙进程握管道会让 join 等 19s） |
+
+**管理员机实测（用户执行）**
+
+```
+[OK] windows.powershell      PowerShell 通道可用
+[OK] windows.package.appx    101 条
+[OK] windows.package.hotfix  6 条
+[OK] windows.bitlocker       读到 3 个卷
+```
+
+---
+
 ## 7. 剩余风险（按严重度）
 
 | 风险 | 影响 | 现状 |
 |---|---|---|
 | **无代码签名证书** | SmartScreen/EDR 拦截，企业可能直接拒装 | 打包脚本已支持签名，缺证书 |
 | **WiX 源未编译**（本机无 WiX） | 首次在发布机构建可能报 schema 拼写错 | 已通过 XML 合法性校验；需发布机首编 |
-| **无管理员机器验证 BitLocker 正向路径** | 只能验“无权限→permission”，未验“真读到 on/off” | 需一个提权环境跑一次 |
+| ~~无管理员机器验证 BitLocker 正向路径~~ | — | ✅ 已关闭：管理员机上四项自检全绿（Appx 101 / KB 6 / BitLocker 3 卷） |
 | **macOS 全部未实现** | 桌面方案只覆盖一半 | 计划见 `work-endpoint-delivery-plan.md` |
 | **清单上限 200 条** | 软件极多的机器明细不全（摘要仍完整） | 后续做按需分页拉取 |
 | **网关/K 库分支未合** | 三面已下发但网关默认表与策略行在分支上 | 合并顺序：contracts → 网关 → 知识库 → agentd |
