@@ -66,9 +66,10 @@ impl DiscoveryProbe for SessionDiscoveryProbe {
                 },
                 resources: Vec::new(),
                 targets: Vec::new(),
-                unobserved: vec![wist_contracts::discovery::UnobservedSource {
+                unobserved: vec![super::UnobservedSource {
                     subject: self.name().to_string(),
-                    reason: "session discovery is not implemented on this platform yet".to_string(),
+                    location: String::new(),
+                    detail: "session discovery is not implemented on this platform yet".to_string(),
                 }],
             });
         };

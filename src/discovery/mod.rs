@@ -28,9 +28,13 @@ pub mod doris_source;
 pub mod policy;
 pub mod process;
 // Windows 服务清单（独立实体面：启动类型/账户/可执行路径）。
+/// 自启动/持久化点面：**为什么它开机就会自己跑**（事件账单的高价值面）。
+pub mod autostart;
 /// 安全软件（AV/EDR）健康事实：`host.av.*`。定位见 docs/design/windows-av-coexistence.md。
 #[cfg(windows)]
 pub(crate) mod av_windows;
+/// 外设/可移动存储面：**数据是怎么出去的**（事件账单的第一现场）。
+pub mod device;
 #[cfg(windows)]
 pub mod service;
 #[cfg(windows)]
