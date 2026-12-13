@@ -768,7 +768,17 @@ pub async fn execute(
             crate::investigate_accounts::investigate(&request, config_for_task.as_ref())
         }
         TOPIC_PERSISTENCE => {
-            crate::investigate_persistence::investigate(&request, config_for_task.as_ref())
+            #[cfg(windows)]
+            {
+                crate::investigate_persistence_windows::investigate(
+                    &request,
+                    config_for_task.as_ref(),
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                crate::investigate_persistence::investigate(&request, config_for_task.as_ref())
+            }
         }
         TOPIC_EXPOSURE => {
             crate::investigate_exposure::investigate(&request, config_for_task.as_ref())
@@ -873,8 +883,15 @@ pub fn capabilities() -> wist_contracts::capability_report::InvestigationCapabil
 /// 不一致就会出现“上报说会、下发就失败”。两者都改在同一处时最安全。
 pub(crate) fn topic_supported_here(topic: &str) -> bool {
     /// 先只做 Linux 的题（macOS 的用户库 / launchd 域需要另一条只读查询白名单）。
-    const LINUX_ONLY: &[&str] = &[TOPIC_ACCOUNTS, TOPIC_PERSISTENCE, TOPIC_EXPOSURE];
-    !LINUX_ONLY.contains(&topic) || cfg!(target_os = "linux")
+    const LINUX_ONLY: &[&str] = &[TOPIC_ACCOUNTS, TOPIC_EXPOSURE];
+    if LINUX_ONLY.contains(&topic) {
+        return cfg!(target_os = "linux");
+    }
+    // persistence 两平台各有实现：Linux 看 systemd/cron，Windows 看注册表/计划任务/服务。
+    if topic == TOPIC_PERSISTENCE {
+        return cfg!(target_os = "linux") || cfg!(target_os = "windows");
+    }
+    true
 }
 
 #[cfg(unix)]
@@ -1506,7 +1523,12 @@ mod tests {
     fn platform_only_topics_are_advertised_only_where_supported() {
         let surfaces = capabilities().surfaces;
         for topic in [TOPIC_ACCOUNTS, TOPIC_PERSISTENCE, TOPIC_EXPOSURE] {
-            let supported = cfg!(target_os = "linux");
+            // persistence 两平台各有实现（Linux: systemd/cron；Windows: 注册表/计划任务/服务）
+            let supported = if topic == TOPIC_PERSISTENCE {
+                cfg!(target_os = "linux") || cfg!(target_os = "windows")
+            } else {
+                cfg!(target_os = "linux")
+            };
             assert_eq!(
                 surfaces.iter().any(|surface| surface == topic),
                 supported,

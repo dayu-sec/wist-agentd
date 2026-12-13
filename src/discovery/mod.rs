@@ -31,7 +31,7 @@ pub mod process;
 /// 自启动/持久化点面：**为什么它开机就会自己跑**（事件账单的高价值面）。
 pub mod autostart;
 #[cfg(windows)]
-mod autostart_windows;
+pub(crate) mod autostart_windows;
 /// 安全软件（AV/EDR）健康事实：`host.av.*`。定位见 docs/design/windows-av-coexistence.md。
 #[cfg(windows)]
 pub(crate) mod av_windows;
