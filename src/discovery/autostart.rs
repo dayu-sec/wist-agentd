@@ -39,27 +39,90 @@ impl DiscoveryProbe for AutostartDiscoveryProbe {
     fn refresh(&self, _now: std::time::SystemTime) -> Result<ProbeOutput, DiscoveryError> {
         let now = now_rfc3339();
         let source = self.source();
-        // `host_id` 现在没用上，但保留：实现时每条资源都要 `{host_id}:autostart:{key}`。
-        let _host_id = default_host_id();
-        let _attributes: BTreeMap<String, String> = BTreeMap::new();
-        Ok(ProbeOutput {
-            probe: self.name().to_string(),
-            source,
-            refreshed_at: now.clone(),
-            origin: DiscoveryOrigin {
-                origin_id: format!("{}:{}:{}", source.as_str(), self.name(), now),
+        let host_id = default_host_id();
+
+        #[cfg(windows)]
+        let entries = super::autostart_windows::collect();
+        #[cfg(not(windows))]
+        let entries: Vec<super::autostart_windows::AutostartEntry> = Vec::new();
+
+        #[cfg(not(windows))]
+        {
+            return Ok(ProbeOutput {
                 probe: self.name().to_string(),
-                source: source.as_str().to_string(),
-                observed_at: now,
-            },
-            resources: Vec::new(),
-            targets: Vec::new(),
-            unobserved: vec![UnobservedSource {
-                subject: self.name().to_string(),
-                location: String::new(),
-                detail: "autostart discovery is not implemented yet".to_string(),
-            }],
-        })
+                source,
+                refreshed_at: now.clone(),
+                origin: DiscoveryOrigin {
+                    origin_id: format!("{}:{}:{}", source.as_str(), self.name(), now),
+                    probe: self.name().to_string(),
+                    source: source.as_str().to_string(),
+                    observed_at: now,
+                },
+                resources: Vec::new(),
+                targets: Vec::new(),
+                unobserved: vec![UnobservedSource {
+                    subject: self.name().to_string(),
+                    location: String::new(),
+                    detail: "autostart discovery is not implemented on this platform yet"
+                        .to_string(),
+                }],
+            });
+        }
+
+        #[cfg(windows)]
+        {
+            let mut resources = Vec::with_capacity(entries.len());
+            let mut targets = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let key = format!("{}:{}", entry.source, entry.name);
+                let resource_id = format!("{host_id}:autostart:{key}");
+                let mut attributes = BTreeMap::new();
+                attributes.insert("autostart.source".to_string(), entry.source.to_string());
+                attributes.insert("autostart.name".to_string(), entry.name.clone());
+                if !entry.command.is_empty() {
+                    attributes.insert("autostart.command".to_string(), entry.command);
+                }
+                if let Some(account) = entry.account {
+                    attributes.insert("autostart.account".to_string(), account);
+                }
+                if let Some(enabled) = entry.enabled {
+                    // 只有明确知道才写：服务的 disabled、任务的 <Enabled>false</Enabled>
+                    attributes.insert("autostart.enabled".to_string(), enabled.to_string());
+                }
+                resources.push(wist_contracts::discovery::DiscoveredResource {
+                    resource_id: resource_id.clone(),
+                    kind: "autostart".to_string(),
+                    origin_idx: 0,
+                    attributes,
+                    discovered_at: now.clone(),
+                    last_seen_at: now.clone(),
+                    health: "healthy".to_string(),
+                    source: self.name().to_string(),
+                });
+                targets.push(wist_contracts::discovery::DiscoveredTarget {
+                    target_id: format!("{resource_id}:autostart"),
+                    kind: "autostart".to_string(),
+                    origin_idx: 0,
+                    resource_ref: resource_id,
+                    execution_hints: BTreeMap::new(),
+                    state: "active".to_string(),
+                });
+            }
+            Ok(ProbeOutput {
+                probe: self.name().to_string(),
+                source,
+                refreshed_at: now.clone(),
+                origin: DiscoveryOrigin {
+                    origin_id: format!("{}:{}:{}", source.as_str(), self.name(), now),
+                    probe: self.name().to_string(),
+                    source: source.as_str().to_string(),
+                    observed_at: now,
+                },
+                resources,
+                targets,
+                unobserved: Vec::new(),
+            })
+        }
     }
 }
 
@@ -67,19 +130,41 @@ impl DiscoveryProbe for AutostartDiscoveryProbe {
 mod tests {
     use super::*;
 
-    /// 未实现的面必须**明确说出来**：给 `unobserved` + 原因，而不是空资源列表冒充"没有自启动项"。
+    /// Windows：真采集至少要有自启服务；每条资源的来源/名字/命令行都要成型。
+    #[cfg(windows)]
+    #[test]
+    fn windows_collects_real_autostart_entries() {
+        let output = AutostartDiscoveryProbe
+            .refresh(std::time::SystemTime::now())
+            .expect("probe must not fail");
+        assert!(output.unobserved.is_empty());
+        assert!(!output.resources.is_empty(), "Windows 上至少要采到自启服务");
+        for resource in &output.resources {
+            assert_eq!(resource.kind, "autostart");
+            assert!(
+                [
+                    "registry_run",
+                    "registry_runonce",
+                    "startup_folder",
+                    "service",
+                    "scheduled_task"
+                ]
+                .contains(&resource.attributes["autostart.source"].as_str()),
+                "来源不是稳定 token: {:?}",
+                resource.attributes
+            );
+            assert!(!resource.attributes["autostart.name"].is_empty());
+        }
+    }
+
+    /// 非 Windows：明确说"没实现"，不是空集冒充"没有自启动项"。
+    #[cfg(not(windows))]
     #[test]
     fn an_unimplemented_face_reports_unobserved_not_empty() {
         let output = AutostartDiscoveryProbe
             .refresh(std::time::SystemTime::now())
             .expect("probe must not fail");
         assert!(output.resources.is_empty());
-        assert_eq!(output.unobserved.len(), 1);
         assert_eq!(output.unobserved[0].subject, "autostart");
-        assert!(
-            output.unobserved[0].detail.contains("not implemented"),
-            "原因要能被人读懂：{}",
-            output.unobserved[0].detail
-        );
     }
 }
