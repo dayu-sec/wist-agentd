@@ -33,8 +33,12 @@ pub(crate) struct PackageEntry {
     /// 归一成 `YYYY-MM-DD`（注册表里常见的是 `20240131`）。
     pub install_date: Option<String>,
     pub install_location: Option<String>,
-    /// `registry_uninstall` / `os`
+    /// `registry_uninstall` / `appx` / `os`
     pub source: &'static str,
+    /// Appx：`store` / `system` / `developer` / `enterprise` / `none` / `unknown`
+    pub signature_kind: Option<&'static str>,
+    /// Appx：`x64` / `x86` / `arm64` / `neutral` / `unknown`
+    pub architecture: Option<String>,
 }
 
 /// 安装位置最多保留这么多字符（够认出装在哪个盘/目录，又不至于一条记录几 KB）。
@@ -48,6 +52,8 @@ fn wide(text: &str) -> Vec<u16> {
 pub(crate) fn collect() -> Vec<PackageEntry> {
     let mut entries = Vec::new();
     entries.extend(uninstall_entries());
+    // Appx/MSIX：不写 Uninstall 注册表，必须单独取；失败就当没有（不整体失败）
+    entries.extend(appx_entries().unwrap_or_default());
     if let Some(os) = os_release() {
         entries.push(os);
     }
@@ -88,10 +94,125 @@ fn uninstall_entries() -> Vec<PackageEntry> {
                     .filter(|v| !v.trim().is_empty())
                     .map(|v| truncate(&v, MAX_LOCATION_CHARS)),
                 source: "registry_uninstall",
+                signature_kind: None,
+                architecture: None,
             });
         }
     }
     entries
+}
+
+/// Appx / MSIX 应用（商店应用、打包应用）。
+///
+/// 这类应用**不写** Uninstall 注册表，只能靠 `Get-AppxPackage` 取。
+/// 先试 `-AllUsers`（agentd 以 SYSTEM 运行时有权限，能看全机器）；失败/为空则退回
+/// 当前用户视角——**不猜**，也不因此让整个 package 面失败。
+fn appx_entries() -> Result<Vec<PackageEntry>, String> {
+    const FIELDS: &str =
+        "Name,Version,Publisher,Architecture,SignatureKind,IsFramework,InstallLocation";
+    for all_users in [true, false] {
+        let scope = if all_users { "-AllUsers" } else { "" };
+        let script =
+            format!("Get-AppxPackage {scope} | Select-Object {FIELDS} | ConvertTo-Json -Compress");
+        let output = super::win_cmd::run_with_timeout(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", &script],
+            std::time::Duration::from_secs(10),
+        )
+        .map_err(|err| format!("run powershell: {err}"))?;
+        let Some(stdout) = output else {
+            continue; // 超时：换下一种范围再试
+        };
+        let Ok(entries) = parse_appx_json(&stdout) else {
+            continue;
+        };
+        if !entries.is_empty() {
+            return Ok(entries);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// 解析 `Get-AppxPackage` 的 JSON。框架包（`IsFramework=true`）不是"应用"，过滤掉。
+fn parse_appx_json(stdout: &str) -> Result<Vec<PackageEntry>, ()> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Err(());
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|_| ())?;
+    let items: Vec<&serde_json::Value> = match &value {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        serde_json::Value::Object(_) => vec![&value],
+        _ => return Err(()),
+    };
+    let mut entries = Vec::new();
+    for item in items {
+        if item
+            .get("IsFramework")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            continue; // 运行库/框架包不是"装了什么应用"
+        }
+        let Some(name) = item
+            .get("Name")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        entries.push(PackageEntry {
+            kind: "appx",
+            name: name.to_string(),
+            version: item
+                .get("Version")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            publisher: item
+                .get("Publisher")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            install_date: None,
+            install_location: item
+                .get("InstallLocation")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| truncate(value, MAX_LOCATION_CHARS)),
+            source: "appx",
+            signature_kind: Some(signature_kind_token(
+                item.get("SignatureKind").and_then(|value| value.as_str()),
+            )),
+            architecture: item
+                .get("Architecture")
+                .and_then(|value| value.as_str())
+                .map(|value| value.to_ascii_lowercase()),
+        });
+    }
+    if entries.is_empty() {
+        return Err(());
+    }
+    Ok(entries)
+}
+
+/// `SignatureKind` → 稳定 token。
+///
+/// `Developer`（开发者旁加载）在合规上是要单独看一眼的：它意味着这台机器接受过
+/// 未签名/自签名的包。
+fn signature_kind_token(value: Option<&str>) -> &'static str {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("store") => "store",
+        Some("system") => "system",
+        Some("developer") => "developer",
+        Some("enterprise") => "enterprise",
+        Some("none") => "none",
+        _ => "unknown",
+    }
 }
 
 /// 系统版本与补丁水平：`24H2 (26100.2314)` 这种形状。
@@ -113,6 +234,8 @@ fn os_release() -> Option<PackageEntry> {
         install_date: None,
         install_location: None,
         source: "os",
+        signature_kind: None,
+        architecture: None,
     })
 }
 
@@ -314,10 +437,35 @@ mod tests {
             install_date: None,
             install_location: None,
             source: "registry_uninstall",
+            signature_kind: None,
+            architecture: None,
         };
         let mut entries = vec![make("App"), make("app"), make("Other")];
         sort_and_dedup(&mut entries);
         assert_eq!(entries.len(), 2, "{entries:?}");
+    }
+
+    /// Appx 解析：框架包要过滤，签名来源要成 token，空输出要报错（交给上层判读不到）。
+    #[test]
+    fn appx_json_filters_frameworks_and_maps_signature_kind() {
+        let json = r#"[{"Name":"Microsoft.VCLibs.140.00","Version":"14.0.30704.0","IsFramework":true,"SignatureKind":"Store"},
+                       {"Name":"Contoso.Lob","Version":"1.2.3.0","Publisher":"CN=Contoso","Architecture":"X64","SignatureKind":"Developer","IsFramework":false,"InstallLocation":"C:\\Apps\\Contoso"}]"#;
+        let entries = parse_appx_json(json).expect("parsed");
+        assert_eq!(entries.len(), 1, "框架包不该算应用");
+        let entry = &entries[0];
+        assert_eq!(entry.kind, "appx");
+        assert_eq!(entry.name, "Contoso.Lob");
+        assert_eq!(entry.version.as_deref(), Some("1.2.3.0"));
+        assert_eq!(entry.signature_kind, Some("developer"));
+        assert_eq!(entry.architecture.as_deref(), Some("x64"));
+        assert_eq!(entry.source, "appx");
+
+        assert!(parse_appx_json("").is_err());
+        assert!(
+            parse_appx_json("[]").is_err(),
+            "全是框架包也要报错，由上层判读不到"
+        );
+        assert!(parse_appx_json("拒绝访问").is_err());
     }
 
     /// 真机：至少能采到一条应用，且系统版本记录带 build 数字。

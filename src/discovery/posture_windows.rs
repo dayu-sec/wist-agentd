@@ -16,10 +16,10 @@
 //! **不采什么**：恢复密钥（recovery password）永不读取、永不外传——只报"是否已托管"这类
 //! 布尔事实。
 
-use std::io;
-use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use super::win_cmd::{cached_result, run_with_timeout};
 
 /// 一条卷的加密状态（平台无关中间形态，便于单测）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,29 +89,6 @@ pub(crate) struct JoinState {
 const POWERSHELL_TIMEOUT: Duration = Duration::from_secs(8);
 const DSREGCMD_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 一次命令执行结果：`None` = 超时（已 kill）。
-fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> io::Result<Option<String>> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        if child.try_wait()?.is_some() {
-            let output = child.wait_with_output()?;
-            return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 /// 成功结果缓存 1 小时、失败缓存 5 分钟。
 ///
 /// 为什么必须缓存：主机探针每次 refresh 都会问一次，而 `Get-BitLockerVolume` 要起
@@ -120,30 +97,17 @@ fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> io::Resu
 const TTL_OK: Duration = Duration::from_secs(3600);
 const TTL_FAILED: Duration = Duration::from_secs(300);
 
-fn cached<T: Clone>(
-    cache: &Mutex<Option<(Instant, Result<T, PostureError>)>>,
-    collect: impl FnOnce() -> Result<T, PostureError>,
-) -> Result<T, PostureError> {
-    if let Ok(guard) = cache.lock()
-        && let Some((at, value)) = guard.as_ref()
-    {
-        let ttl = if value.is_ok() { TTL_OK } else { TTL_FAILED };
-        if at.elapsed() < ttl {
-            return value.clone();
-        }
-    }
-    let fresh = collect();
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), fresh.clone()));
-    }
-    fresh
-}
-
 /// BitLocker 卷状态（带缓存）。失败时给出**可区分的原因**，调用方据此报 `unobserved`。
 pub(crate) fn encryption_volumes() -> Result<Vec<EncryptedVolume>, PostureError> {
-    static CACHE: Mutex<Option<(Instant, Result<Vec<EncryptedVolume>, PostureError>)>> =
-        Mutex::new(None);
-    cached(&CACHE, encryption_volumes_uncached)
+    static CACHE: Mutex<Option<(Instant, Result<Vec<EncryptedVolume>, String>)>> = Mutex::new(None);
+    cached_result(&CACHE, || {
+        encryption_volumes_uncached().map_err(|err| err.token().to_string())
+    })
+    .map_err(|token| match token.as_str() {
+        "permission" => PostureError::Permission,
+        "unsupported" => PostureError::Unsupported,
+        _ => PostureError::Unavailable(token),
+    })
 }
 
 fn encryption_volumes_uncached() -> Result<Vec<EncryptedVolume>, PostureError> {
@@ -268,8 +232,11 @@ fn encryption_method_token(value: &str) -> String {
 
 /// 加入状态（带缓存）：`dsregcmd /status`。
 pub(crate) fn join_state() -> Result<JoinState, PostureError> {
-    static CACHE: Mutex<Option<(Instant, Result<JoinState, PostureError>)>> = Mutex::new(None);
-    cached(&CACHE, join_state_uncached)
+    static CACHE: Mutex<Option<(Instant, Result<JoinState, String>)>> = Mutex::new(None);
+    cached_result(&CACHE, || {
+        join_state_uncached().map_err(|err| err.token().to_string())
+    })
+    .map_err(PostureError::Unavailable)
 }
 
 fn join_state_uncached() -> Result<JoinState, PostureError> {

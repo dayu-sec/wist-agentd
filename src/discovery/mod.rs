@@ -55,6 +55,9 @@ mod service_windows;
 pub mod session;
 #[cfg(windows)]
 pub(crate) mod session_windows;
+/// Windows 命令行小工具：带超时 + 带缓存（BitLocker / 域加入 / Appx 共用）。
+#[cfg(windows)]
+pub(crate) mod win_cmd;
 
 pub mod runtime;
 // 触发规则（倒计时 / 重启归零 / 策略表覆盖周期）：纯决策，不做 I/O，便于单测。

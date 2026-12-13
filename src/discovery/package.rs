@@ -111,6 +111,13 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
                 if let Some(location) = entry.install_location {
                     attributes.insert("package.install_location".to_string(), location);
                 }
+                if let Some(signature) = entry.signature_kind {
+                    // Appx 的签名来源：`developer`（旁加载）值得单独看
+                    attributes.insert("package.signature_kind".to_string(), signature.to_string());
+                }
+                if let Some(architecture) = entry.architecture {
+                    attributes.insert("package.architecture".to_string(), architecture);
+                }
                 resources.push(DiscoveredResource {
                     resource_id: resource_id.clone(),
                     kind: "package".to_string(),
