@@ -17,6 +17,34 @@
 | 关键路径 | 签名/公证、MDM+PPPC、contracts 0.18.0 三仓联动 |
 | 不做什么 | 屏幕/键盘/剪贴板、读内存、扫个人文件、Windows 桌面启用 exec |
 
+## 0.5 进展（滚动更新）
+
+| 里程碑 | 状态 | 说明 |
+|---|---|---|
+| **M0 决策与前置** | ⏳ | D1–D8 待签字；签名/MDM/ESET 四项外部前置未启动 |
+| **M1 共享地基** | ✅ 代码侧完成 | contracts 0.18.0 发布；api 0.17 / metrics 0.25 / validate 0.16 联动发布；agentd 四依赖同步抬版；三个探针全部注册 |
+| **M2 Windows 资产** | 🟡 部分 | `session`（WTS）、`autostart`（注册表/启动文件夹/服务/计划任务）、`device`（USBSTOR + SetupAPI 在位）已实现；`package`（软件/补丁）、BitLocker 未做 |
+| **M3 macOS 资产** | ⬜ 未开始 | unified log / 会话 / package / FileVault 均未做 |
+| **M4 事件与持久化** | 🟡 部分 | Windows `persistence` 与 `sessions` 两题已可用；USB 排障题未做 |
+| **M5 集成** | ⬜ 未开始 | ESET syslog / lslog 未接 |
+| **M6 硬化** | ⬜ 未开始 | — |
+
+**已落地能力（Windows，真机验证）**
+
+| 面/题 | 数据来源 | 备注 |
+|---|---|---|
+| `session` 面 | WTS API | 每会话一条；不含 SID（需 SYSTEM，后续用进程表反查） |
+| `autostart` 面 | Run/RunOnce×6 + 启动文件夹 + 自启服务 + 任务 XML | 计划任务读 XML 而非 schtasks（避开本地化） |
+| `device` 面 | USBSTOR + SetupAPI | `last_seen_at`（历史）与 `present`（在位）分列，三值语义 |
+| `investigate persistence` | 复用 autostart | 4 类可疑 token（未加引号的服务路径/LOLBin/编码 PowerShell/用户可写目录） |
+| `investigate sessions` | 复用 session | 并发用户 + RDP 会话两节 |
+
+**评审发现并已修复**：`autostart` / `device` 的非 Windows 分支引用了 windows-only 类型
+（`version::Entry`），在 macOS/Linux 上编译会失败——Windows CI 抓不到，属于"只在另一个平台暴露"的
+一类问题。已改为只在 `#[cfg(windows)]` 分支内绑定。
+
+---
+
 ## 1. 开工前必须签字的决策（D1–D8）
 
 没有这 8 条，第一周就会返工。建议一次性开会过完，结论写回本文。

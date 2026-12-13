@@ -44,9 +44,6 @@ impl DiscoveryProbe for AutostartDiscoveryProbe {
         #[cfg(windows)]
         let entries = super::autostart_windows::collect();
         #[cfg(not(windows))]
-        let entries: Vec<super::autostart_windows::AutostartEntry> = Vec::new();
-
-        #[cfg(not(windows))]
         {
             return Ok(ProbeOutput {
                 probe: self.name().to_string(),

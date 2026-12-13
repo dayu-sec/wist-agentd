@@ -39,9 +39,6 @@ impl DiscoveryProbe for DeviceDiscoveryProbe {
         #[cfg(windows)]
         let entries = super::device_windows::collect();
         #[cfg(not(windows))]
-        let entries: Vec<super::device_windows::DeviceEntry> = Vec::new();
-
-        #[cfg(not(windows))]
         {
             return Ok(ProbeOutput {
                 probe: self.name().to_string(),

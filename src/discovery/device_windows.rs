@@ -69,9 +69,12 @@ pub(crate) fn collect() -> Vec<DeviceEntry> {
                 serial: normalize_serial(&serial_key),
                 friendly_name: query_string(HKEY_LOCAL_MACHINE, &device_path, "FriendlyName"),
                 last_write_at: key_last_write(HKEY_LOCAL_MACHINE, &device_path),
-                present: present_serials
-                    .as_ref()
-                    .map(|serials| serials.contains(&serial_key)),
+                // 大小写不敏感：SetupAPI 的实例 ID 与 USBSTOR 键的大小写不保证一致
+                present: present_serials.as_ref().map(|serials| {
+                    serials
+                        .iter()
+                        .any(|serial| serial.eq_ignore_ascii_case(&serial_key))
+                }),
             });
         }
     }
