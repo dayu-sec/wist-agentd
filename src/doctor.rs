@@ -54,6 +54,7 @@ const SPOOL_WARN_BYTES: u64 = 8 * 1024 * 1024;
 
 /// ANSI 样式码（不引依赖；终端不支持时不会走到这里——
 /// [`should_color`] 已经是 TTY 才开）。
+const DIM: &str = "2";
 const BOLD: &str = "1";
 const RED: &str = "31";
 const GREEN: &str = "32";
@@ -245,7 +246,10 @@ impl Report {
             // 标签按状态上色加粗（一眼扫到 FAIL/WARN）；标题加粗；提示用青色，跟“是什么毛病”区分开。
             let tag = paint(&format!("1;{}", check.status.color()), check.status.tag());
             let title = paint(BOLD, &check.title);
-            let _ = writeln!(out, "{tag} {title}\n       {}", check.detail);
+            // 带上检查项 id：现场排查要能 `Select-String "windows\."` 直接捞出来，
+            // 文档里写的也是 id，两边对得上。
+            let id = paint(DIM, &check.id);
+            let _ = writeln!(out, "{tag} {id} {title}\n       {}", check.detail);
             if let Some(hint) = &check.hint {
                 // 提示词可能是多行的（例如「按 code 分条给处置」）—— 每行都缩进对齐，
                 // 否则第二行会顶到行首、看起来像另一条检查。只有第一行带箭头。
