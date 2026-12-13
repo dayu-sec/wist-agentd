@@ -22,6 +22,7 @@
 | **SYSTEM 身份 / 提权路径** | runner 的工作负载不是服务身份 | Security 通道权限、PPL 进程、服务安装/卸载都会变 |
 | **SCM 安装卸载** | 已实现（`service install/uninstall/status/print`），但只在非管理员环境下验过「拒绝路径」 | 真实 install→start→stop→uninstall 与失败重启未验证；发布前需一台管理员机器按 §3 复跑 |
 | **代码签名** | 没有证书 | SmartScreen / 杀软告警；企业环境可能直接拦截 |
+| **自升级端到端** | 单元测试覆盖了换件/清理/重启计划，但没有"两个真实版本之间升一次" | 换件失败会留下 `<name>.old` + 半套二进制；真实升级必须在一台可写安装目录的机器上验 |
 
 ## 3. 每次 Windows 发布前的人工步骤（约 15 分钟）
 
@@ -52,7 +53,10 @@ $LASTEXITCODE                          # 期望：1（有 FAIL 项），不是 0
 sc.exe query wist-agentd               # 期望：STATE = RUNNING
 .\wist-agentd.exe service uninstall    # 期望：停止并删除
 
-# 5) 以 SYSTEM 再跑一次自检（提权路径与 Security 通道权限）
+# 5) 自升级：拿上一版制品做一次真实升级（换件 + 重启 + 版本号前进）
+#    期望：wist-agentd --version 变成目标版本；bin 目录里最多留 *.old，不留 *.new
+
+# 6) 以 SYSTEM 再跑一次自检（提权路径与 Security 通道权限）
 #    计划任务或 psexec -s；期望：不崩、Security 相关项不再报权限不足
 ```
 

@@ -443,6 +443,11 @@ fn looks_gzipped(bytes: &[u8]) -> bool {
     bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
 }
 
+/// zip 的本地文件头魔数（`PK\x03\x04`）：Windows 制品是 zip。
+fn looks_zipped(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[..4] == [0x50, 0x4b, 0x03, 0x04]
+}
+
 /// 给暂存件补执行位（`0755`）。
 fn set_executable(path: &Path) -> Result<(), UpgradeError> {
     #[cfg(unix)]
@@ -460,7 +465,18 @@ fn set_executable(path: &Path) -> Result<(), UpgradeError> {
 }
 
 fn is_known_binary(name: &str) -> bool {
-    matches!(name, AGENTD_BIN_NAME | EXEC_BIN_NAME | UPGRADER_BIN_NAME)
+    matches!(
+        binary_stem(name),
+        AGENTD_BIN_NAME | EXEC_BIN_NAME | UPGRADER_BIN_NAME
+    )
+}
+
+/// 去掉 Windows 的 `.exe` 后缀：制品里是 `wist-agentd.exe`，逻辑上仍是 `wist-agentd`。
+///
+/// 两个方向都要用：识别制品里的件（`is_known_binary`）、以及判断"三件是否齐"
+/// （`brings`）。只在 Windows 制品上带后缀，Linux / macOS 上名字原样。
+fn binary_stem(name: &str) -> &str {
+    name.strip_suffix(".exe").unwrap_or(name)
 }
 
 /// 在解包目录里找已知二进制（制品常带一层 `wist-agentd-<ver>-<target>/`）。
@@ -496,7 +512,10 @@ fn find_binaries(root: &Path) -> Result<Vec<StagedBinary>, UpgradeError> {
             if is_known_binary(&name) {
                 // 同名多份：制品有歧义（哪一份才是要装的？），正规产出不会这样 —— 拒，
                 // 而不是「先遍历到谁就装谁」。
-                if found.iter().any(|item| item.name == name) {
+                if found
+                    .iter()
+                    .any(|item| binary_stem(&item.name) == binary_stem(&name))
+                {
                     return Err(fail(
                         "artifact_invalid",
                         format!("artifact carries more than one {name}"),
@@ -506,7 +525,10 @@ fn find_binaries(root: &Path) -> Result<Vec<StagedBinary>, UpgradeError> {
             }
         }
     }
-    if !found.iter().any(|item| item.name == AGENTD_BIN_NAME) {
+    if !found
+        .iter()
+        .any(|item| binary_stem(&item.name) == AGENTD_BIN_NAME)
+    {
         return Err(fail(
             "artifact_invalid",
             format!("{AGENTD_BIN_NAME} not found in the artifact"),
@@ -535,7 +557,7 @@ fn check_upgrade_keeps_bin_directory_consistent(
     staged: &[StagedBinary],
     bin_dir: &Path,
 ) -> Result<(), UpgradeError> {
-    let brings = |name: &str| staged.iter().any(|item| item.name == name);
+    let brings = |name: &str| staged.iter().any(|item| binary_stem(&item.name) == name);
     let exec = brings(EXEC_BIN_NAME);
     let upgrader = brings(UPGRADER_BIN_NAME);
 
@@ -585,7 +607,10 @@ fn stage_package(bytes: &[u8], staging_dir: &Path) -> Result<Vec<StagedBinary>, 
         )
     })?;
 
-    if !looks_gzipped(bytes) {
+    // 三种形态：gzip tar（Linux/macOS 制品）、zip（Windows 制品）、裸二进制。
+    // zip 必须**先**认出来：否则它会被当成"裸二进制"写成 wis t-agentd，后面自报版本直接失败。
+    let zipped = looks_zipped(bytes);
+    if !looks_gzipped(bytes) && !zipped {
         let path = staging_dir.join(AGENTD_BIN_NAME);
         std::fs::write(&path, bytes)
             .map_err(|err| fail("staging_failed", format!("write {}: {err}", path.display())))?;
@@ -597,7 +622,11 @@ fn stage_package(bytes: &[u8], staging_dir: &Path) -> Result<Vec<StagedBinary>, 
         }]);
     }
 
-    let archive = staging_dir.join("package.tar.gz");
+    let archive = staging_dir.join(if zipped {
+        "package.zip"
+    } else {
+        "package.tar.gz"
+    });
     std::fs::write(&archive, bytes).map_err(|err| {
         fail(
             "staging_failed",
@@ -612,8 +641,10 @@ fn stage_package(bytes: &[u8], staging_dir: &Path) -> Result<Vec<StagedBinary>, 
         )
     })?;
     // 用系统的 tar：与 install.sh 同一动作、同一失败面，且不必为此给 agentd 加解包依赖。
+    // `-xf` 让 tar 自己认格式：Windows 自带的是 bsdtar，zip / tar.gz 都能解；
+    // Linux 上的 GNU tar 从 1.15 起读取时也会自动识别压缩。
     let status = std::process::Command::new("tar")
-        .arg("-xzf")
+        .arg("-xf")
         .arg(&archive)
         .arg("-C")
         .arg(&unpacked)
@@ -622,7 +653,7 @@ fn stage_package(bytes: &[u8], staging_dir: &Path) -> Result<Vec<StagedBinary>, 
     if !status.success() {
         return Err(fail(
             "staging_failed",
-            format!("tar -xzf exited with {status}"),
+            format!("tar -xf exited with {status}"),
         ));
     }
     find_binaries(&unpacked)
@@ -746,19 +777,29 @@ fn install_binaries(
                     )
                 })?;
             }
-            let mode_args = vec![
-                "-m".to_string(),
-                "0755".to_string(),
-                item.path.display().to_string(),
-                new_path.display().to_string(),
-            ];
-            run_command("install", &mode_args)?;
-            let move_args = vec![
-                "-f".to_string(),
-                new_path.display().to_string(),
-                installed.display().to_string(),
-            ];
-            run_command("mv", &move_args)
+            // unix：`install -m 0755` 先落到 `.new`（权限一并设好），再 `mv -f` 覆盖。
+            // 覆盖运行中的二进制在 unix 上是合法的（旧 inode 由进程继续持有）。
+            #[cfg(unix)]
+            {
+                let mode_args = vec![
+                    "-m".to_string(),
+                    "0755".to_string(),
+                    item.path.display().to_string(),
+                    new_path.display().to_string(),
+                ];
+                run_command("install", &mode_args)?;
+                let move_args = vec![
+                    "-f".to_string(),
+                    new_path.display().to_string(),
+                    installed.display().to_string(),
+                ];
+                run_command("mv", &move_args)
+            }
+            // Windows：**不能覆盖正在运行的映像**，但可以给它改名。
+            #[cfg(windows)]
+            {
+                swap_binary_windows(&item.path, &installed)
+            }
         })();
 
         if let Err(err) = attempt {
@@ -781,6 +822,57 @@ fn install_binaries(
         });
     }
     Ok(backups)
+}
+
+/// Windows 的换件：**给正在运行的映像改名**，再把新文件放到正式路径。
+///
+/// 为什么不能像 unix 那样直接覆盖：Windows 不允许改写/删除正在映射的映像
+/// （`ERROR_ACCESS_DENIED`），但 `MoveFile` 改名是允许的 —— 这是自升级器的通用一招。
+/// 被改名的旧映像要等旧进程退出后才能删，所以留给下次启动清理。
+#[cfg(windows)]
+fn swap_binary_windows(new_file: &Path, installed: &Path) -> Result<(), UpgradeError> {
+    let retired = retired_path(installed);
+    if installed.is_file() {
+        // 上一轮残留（旧进程已退出）能删就删；删不掉说明还有进程映射它，无害
+        let _ = std::fs::remove_file(&retired);
+        std::fs::rename(installed, &retired).map_err(|err| {
+            fail(
+                "install_failed",
+                format!("retire {}: {err}", installed.display()),
+            )
+        })?;
+    }
+    std::fs::rename(new_file, installed).map_err(|err| {
+        fail(
+            "install_failed",
+            format!("place {}: {err}", installed.display()),
+        )
+    })
+}
+
+/// 被换下来的旧映像文件名：`wist-agentd.exe` → `wist-agentd.exe.old`。
+#[cfg(windows)]
+fn retired_path(installed: &Path) -> PathBuf {
+    let mut name = installed.file_name().unwrap_or_default().to_os_string();
+    name.push(".old");
+    installed.with_file_name(name)
+}
+
+/// 清理上次升级留下的 `*.old`（旧进程那时还映射着，删不掉）。
+///
+/// 启动时调用一次；删不掉只是留一份垃圾，不影响升级。
+pub fn cleanup_retired_binaries(bin_dir: &Path) {
+    #[cfg(windows)]
+    if let Ok(entries) = std::fs::read_dir(bin_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "old") {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = bin_dir;
 }
 
 /// 回滚：把备份放回去（备份本身保留，事后要能取证）。
@@ -896,6 +988,13 @@ fn spawn_heartbeat(state_dir: PathBuf) {
 /// 按平台给默认重启手段（系统级）。
 ///
 /// 只做**重启**（定义不动）：换的是二进制，不是服务定义。
+/// Windows 的重启手段：装了服务就交给 SCM（`sc.exe start`），没装就直接拉二进制。
+#[cfg(windows)]
+pub fn default_restart_plan() -> RestartPlan {
+    crate::service::windows::restart_plan()
+}
+
+#[cfg(not(windows))]
 pub fn default_restart_plan() -> RestartPlan {
     // 重启的必须是**这台机器上真正在管 agentd 的那个服务管理器**：CentOS 6 / RHEL 6
     // 没有 systemctl，写死 `systemctl restart` 会让「换完二进制重启」必失败，
@@ -1057,6 +1156,16 @@ pub fn launch_detached(launch: &UpgradeLaunch, log_path: &Path) -> std::io::Resu
                 Ok(())
             });
         }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS：不继承 agentd 的控制台/服务会话 —— 服务停掉时
+        // 控制台一关会把同控制台的子进程一起带走，升级器必须在那个窗口里活着。
+        // CREATE_NO_WINDOW：即使 agentd 跑在控制台里也不要弹出新窗口。
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
     }
     let child = command.spawn()?;
     // 不 `wait`：它的生命周期比本次调用长得多（要活到新版 agentd 起来）。
@@ -2572,7 +2681,26 @@ mod tests {
                         "{args:?}"
                     );
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(windows)]
+                {
+                    // 装了服务 → `sc.exe start wist-agentd`；没装 → 直接拉 agentd。
+                    // 两种都是合法结果，取决于这台机器有没有 `service install` 过。
+                    if program == "sc.exe" {
+                        assert_eq!(
+                            args,
+                            vec![
+                                "start".to_string(),
+                                crate::service::SERVICE_NAME.to_string()
+                            ]
+                        );
+                    } else {
+                        assert!(
+                            program.to_lowercase().contains("wist-agentd"),
+                            "unexpected program: {program}"
+                        );
+                    }
+                }
+                #[cfg(all(not(target_os = "macos"), not(windows)))]
                 {
                     // 具体是哪个由 `ServicePlatform::current()` 决定（systemd / upstart），
                     // 这里只断言「它确实是 restart <service>」。
@@ -2668,6 +2796,61 @@ mod tests {
     }
 
     #[test]
+    /// zip 魔数必须被认出来：认不出来它会被当成裸二进制写成 agentd，后面自报版本直接失败。
+    #[test]
+    fn looks_zipped_detects_the_zip_magic() {
+        assert!(looks_zipped(b"PK\x03\x04rest"));
+        assert!(!looks_zipped(b"PK\x05\x06"));
+        assert!(!looks_zipped(b"\x1f\x8b"));
+        assert!(!looks_zipped(b"x"));
+    }
+
+    /// 制品里是 `wist-agentd.exe`，逻辑上是 `wist-agentd`：两处判定都要认。
+    #[test]
+    fn binary_stem_strips_only_the_exe_suffix() {
+        assert_eq!(binary_stem("wist-agentd.exe"), AGENTD_BIN_NAME);
+        assert_eq!(binary_stem("wist-exec.exe"), EXEC_BIN_NAME);
+        assert_eq!(binary_stem("wist-upgrader.exe"), UPGRADER_BIN_NAME);
+        assert_eq!(binary_stem("wist-agentd"), AGENTD_BIN_NAME);
+        assert_eq!(binary_stem("notes.txt"), "notes.txt");
+    }
+
+    /// Windows 制品是 zip：`stage_package` 要走系统 tar（bsdtar 能解 zip）。
+    ///
+    /// zip 用 bsdtar 现造（`tar -a -cf x.zip dir`）：手工拼 zip 结构容易拼错，
+    /// 而这里要验证的是**我方解包路径**，不是 zip 编码器。
+    #[cfg(windows)]
+    #[test]
+    fn stage_package_unpacks_a_zip_artifact() {
+        let dir = temp_dir("stage-zip");
+        let payload = dir.join("payload").join("wist-agentd-0.1.4");
+        fs::create_dir_all(&payload).expect("payload dir");
+        fs::write(payload.join("wist-agentd.exe"), b"fake-agentd").expect("agentd");
+        fs::write(payload.join("wist-exec.exe"), b"fake-exec").expect("exec");
+        let archive = dir.join("package.zip");
+        let status = std::process::Command::new("tar")
+            .arg("-a")
+            .arg("-cf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(dir.join("payload"))
+            .arg("wist-agentd-0.1.4")
+            .status();
+        let Ok(status) = status else {
+            eprintln!("skip: 本机没有 tar");
+            return;
+        };
+        assert!(status.success(), "造 zip 失败: {status}");
+
+        let bytes = fs::read(&archive).expect("read zip");
+        assert!(looks_zipped(&bytes), "造出来的不是 zip？");
+        let staged = stage_package(&bytes, &dir.join("upgrade")).expect("stage zip");
+        let mut names: Vec<&str> = staged.iter().map(|item| item.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["wist-agentd.exe", "wist-exec.exe"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     fn stage_package_treats_a_bare_binary_as_agentd() {
         let dir = temp_dir("stage-bare");
         let staging = dir.join("upgrade");
@@ -2849,6 +3032,43 @@ mod tests {
     /// `existed` 但备份文件不在（备份那一步没成功 / 被占位）：回滚必须报 `rollback_failed`，
     /// 而不是假装放回了旧件 —— 否则机器停在一个没人核对过的状态，却对外声称「已回到原样」。
     #[test]
+    /// Windows 换件：先把在跑的映像改名，再把新文件放到正式路径。
+    ///
+    /// 关键点是**运行中的 exe 不能覆盖、但能改名**——这正是 swap 依赖的那条语义。
+    #[cfg(windows)]
+    #[test]
+    fn windows_swap_retires_the_old_image_and_places_the_new_one() {
+        let dir = temp_dir("win-swap");
+        let installed = dir.join("wist-agentd.exe");
+        let staged = dir.join("wist-agentd.exe.new");
+        fs::write(&installed, b"OLD").expect("old image");
+        fs::write(&staged, b"NEW").expect("new image");
+
+        swap_binary_windows(&staged, &installed).expect("swap");
+
+        assert_eq!(fs::read(&installed).expect("installed"), b"NEW");
+        let retired = retired_path(&installed);
+        assert_eq!(fs::read(&retired).expect("retired"), b"OLD");
+        assert!(!staged.exists(), "新件应该被改名走了，不该留副本");
+    }
+
+    /// 旧映像被占用时删不掉是常态，清理只能尽力而为；不能因此报错。
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_retired_binaries_removes_what_it_can() {
+        let dir = temp_dir("win-cleanup");
+        fs::create_dir_all(&dir).expect("dir");
+        let retired = dir.join("wist-agentd.exe.old");
+        let live = dir.join("wist-exec.exe");
+        fs::write(&retired, b"OLD").expect("retired");
+        fs::write(&live, b"LIVE").expect("live");
+
+        cleanup_retired_binaries(&dir);
+
+        assert!(!retired.exists(), "*.old 应该被清掉");
+        assert!(live.exists(), "绝不能碰正式文件");
+    }
+
     fn restore_backups_reports_a_missing_backup() {
         let dir = temp_dir("restore-missing-backup");
         let bin_dir = dir.join("bin");

@@ -355,6 +355,46 @@ pub fn status() -> AgentdResult<()> {
     }
 }
 
+/// 服务是否已安装且可查询（升级重启时用来决定走 SCM 还是直接拉二进制）。
+pub(crate) fn service_installed() -> bool {
+    let name = wide(SERVICE_NAME);
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return false;
+        }
+        let service = OpenServiceW(scm, name.as_ptr(), SERVICE_QUERY_STATUS);
+        let installed = !service.is_null();
+        if installed {
+            CloseServiceHandle(service);
+        }
+        CloseServiceHandle(scm);
+        installed
+    }
+}
+
+/// 升级后的重启手段：装了服务交给 SCM，没装就直接拉新二进制。
+///
+/// 为什么不一律 `sc.exe start`：手工托管（前台跑、计划任务）的机器上没有服务，
+/// 硬发 start 会让升级停在"换完件但没起来"。反过来，装了服务的机器上直接拉
+/// 二进制会**绕过 SCM** —— 之后再 stop 就找不到它了。
+pub(crate) fn restart_plan() -> crate::upgrade::RestartPlan {
+    if service_installed() {
+        return crate::upgrade::RestartPlan::Command {
+            program: "sc.exe".to_string(),
+            args: vec!["start".to_string(), SERVICE_NAME.to_string()],
+        };
+    }
+    let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(AGENTD_EXE));
+    crate::upgrade::RestartPlan::Command {
+        program: bin.display().to_string(),
+        args: Vec::new(),
+    }
+}
+
+/// 未装服务时按这个文件名拉起来（`current_exe` 理论上不会失败）。
+const AGENTD_EXE: &str = "wist-agentd.exe";
+
 fn state_name(state: u32) -> &'static str {
     match state {
         SERVICE_STOPPED => "stopped",

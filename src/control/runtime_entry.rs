@@ -1341,6 +1341,14 @@ fn require_install_action(action: ServiceAction, flag: &str) -> io::Result<()> {
 }
 
 async fn run_daemon(root: PathBuf, config_dir: Option<&Path>) -> AgentdResult<()> {
+    // 上次自升级留下的 `*.old`（旧进程当时还映射着，删不掉）：启动时清一次。
+    // 删不掉只是留一份垃圾，不影响任何事。
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        crate::upgrade::cleanup_retired_binaries(dir);
+    }
+
     let config_root = match config_dir {
         Some(path) => resolve_config_dir_arg(&root, path),
         None => default_config_root(),

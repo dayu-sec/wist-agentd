@@ -496,6 +496,38 @@ tokio runtime 上（dispatcher 会阻塞它的线程），SCM 的 Stop/Shutdown 
 **未验证**（需要一台管理员权限的机器）：真实 install → start → stop → uninstall 全链路，
 以及 SCM 的失败重启是否按 5s/30s/60s 生效。
 
+### 8.11 P6 自升级（`wist-upgrader` 在 Windows 上）
+
+升级不是"再写一个安装器"：制品还是同一份（网关缓存的那一个 + 同一个 sha256），动作还是
+取包 → 校验摘要 → 按形态解包 → 先写 `.new` 再换 → 重启。Windows 上真正不同的是三处，
+都在 `src/upgrade.rs` 里按平台分叉：
+
+| 环节 | unix | Windows |
+|---|---|---|
+| 解包 | `tar -xzf`（gzip tar） | `tar -xf`（`PK\x03\x04` 魔数 → zip；Windows 自带 bsdtar 能解） |
+| 换件 | `install -m 0755` + `mv -f`（unix 允许覆盖运行中的映像） | **不能覆盖**运行中的映像 → 先把旧件改名成 `<name>.old`，再把新件放到正式路径；`.old` 由下次启动清理（`cleanup_retired_binaries`） |
+| 重启 | `systemctl restart` / `initctl restart` / `launchctl kickstart` | 装了服务 → `sc.exe start wist-agentd`；没装 → 直接拉起新二进制 |
+| 拉起升级器 | `systemd-run` 瞬态 unit（`setsid` 兜底） | `CreateProcess` + `DETACHED_PROCESS \| CREATE_NO_WINDOW`（服务停止时控制台一关不会把它一起带走） |
+
+另外两处兼容：
+- 制品里的件名是 `wist-agentd.exe` / `wist-exec.exe` / `wist-upgrader.exe`，
+  识别与"三件是否齐"的判定统一走 `binary_stem()`（去掉 `.exe`）；
+- `wist-upgrader.exe` 自己也在制品里 —— 换自己同样靠"改名再落位"。
+
+**已验证**（本机）：
+- `stage_package` 解真实 zip（bsdtar 现造）→ 认出 `wist-agentd.exe` + `wist-exec.exe`；
+- `swap_binary_windows`：旧件变 `<name>.old`、新件落到正式路径、`.new` 不残留；
+- `cleanup_retired_binaries` 清 `*.old` 且不碰正式文件；
+- `default_restart_plan()`：装了服务给出 `sc.exe start wist-agentd`，没装给出 agentd 路径；
+- `cargo test --lib` 全绿。
+
+**未验证 / 未打通的**：
+1. **端到端真升级**（两个版本之间实际换件 + 重启 + 回滚）——需要一份真实旧版制品与一台
+   可写安装目录的机器；
+2. **网关侧还认不出 Windows 制品**：`agent_target_triple()` 只映射 linux/macos，
+   且网关按 `.tar.gz` 组织制品名 —— 这两处不改，Windows agent 收不到升级工作。
+   属网关仓改动，已记在 `wist-gateway/docs/windows-service-handover.md`。
+
 ### 8.7 P2 进度（事件日志）
 
 * **切片 A（纯函数层）**：记录映射、级别映射、参数抽取、游标推进/缺口判定，10 个测试。
