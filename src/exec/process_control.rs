@@ -13,7 +13,7 @@ use crate::state_store::running;
 mod support;
 
 use support::{ProcessIdentityState, derive_running_state_status, process_identity_state};
-pub(crate) use support::{force_kill, process_exists, process_identity, send_terminate};
+pub(crate) use support::{force_kill, process_identity, send_terminate};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SignalRequestKind {

@@ -512,7 +512,7 @@ mod tests {
     /// 没有执行面的平台（Windows 首版）：能力表为空，因此**任何要求具体 op 的计划**
     /// 都必须在排队前被拒。这是"能力位为空"这条设计的可执行版本——
     /// 它保证网关不会把一条注定 `unsupported_platform` 的计划排进来。
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn plans_requiring_an_op_are_rejected_where_there_is_no_exec() {
         let mut plan = plan("2030-01-01T00:00:00Z");
