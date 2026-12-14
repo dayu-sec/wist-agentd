@@ -71,8 +71,10 @@ pub(crate) fn send_terminate(pid: u32) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn send_terminate(_pid: u32) -> io::Result<()> {
-    Ok(())
+pub(crate) fn send_terminate(pid: u32) -> io::Result<()> {
+    // Windows 没有 SIGTERM 语义：直接 TerminateProcess（调用方自己负责
+    // 「先问后杀」——process.kill 会先做身份校验与风险闸门）。
+    terminate_windows(pid).map(|_| ())
 }
 
 #[cfg(unix)]
@@ -90,12 +92,16 @@ pub(crate) fn force_kill(pid: u32) -> io::Result<bool> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn force_kill(_pid: u32) -> io::Result<bool> {
-    Ok(false)
+pub(crate) fn force_kill(pid: u32) -> io::Result<bool> {
+    // 返回"是否真的把它结束了"：进程本来就不在了 → false
+    if !process_exists(pid)? {
+        return Ok(false);
+    }
+    terminate_windows(pid).map(|_| true)
 }
 
 #[cfg(unix)]
-pub(super) fn process_exists(pid: u32) -> io::Result<bool> {
+pub(crate) fn process_exists(pid: u32) -> io::Result<bool> {
     if pid == 0 {
         return Ok(false);
     }
@@ -119,8 +125,8 @@ fn classify_existence_error(err: io::Error) -> io::Result<bool> {
 }
 
 #[cfg(not(unix))]
-pub(super) fn process_exists(_pid: u32) -> io::Result<bool> {
-    Ok(false)
+pub(crate) fn process_exists(pid: u32) -> io::Result<bool> {
+    windows_process_exists(pid)
 }
 
 #[cfg(unix)]
@@ -253,4 +259,75 @@ pub(super) fn process_is_zombie_via_ps(pid: u32, program: &str) -> io::Result<bo
 #[cfg(not(unix))]
 fn process_is_zombie(_pid: u32) -> io::Result<bool> {
     Ok(false)
+}
+
+/// Windows：结束一个进程。返回是否成功请求了终止。
+#[cfg(not(unix))]
+fn terminate_windows(pid: u32) -> io::Result<()> {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+    if pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pid 0 不是可终止的进程",
+        ));
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let ok = TerminateProcess(handle, 1);
+        let err = if ok == 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        windows_sys::Win32::Foundation::CloseHandle(handle);
+        match err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Windows：进程是否还存在。
+#[cfg(not(unix))]
+pub(crate) fn windows_process_exists(pid: u32) -> io::Result<bool> {
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // windows-sys 没有导出 STILL_ACTIVE（它在 NTSTATUS 里是 STATUS_PENDING）
+    const STILL_ACTIVE: u32 = 259;
+
+    if pid == 0 {
+        return Ok(false);
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            let err = io::Error::last_os_error();
+            // ERROR_ACCESS_DENIED：进程存在但没权限读 → 视为存在
+            if err.raw_os_error() == Some(5) {
+                return Ok(true);
+            }
+            // ERROR_INVALID_PARAMETER（87）：pid 不存在
+            if err.raw_os_error() == Some(87) {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        let err = if ok == 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        windows_sys::Win32::Foundation::CloseHandle(handle);
+        if let Some(err) = err {
+            return Err(err);
+        }
+        Ok(code == STILL_ACTIVE)
+    }
 }

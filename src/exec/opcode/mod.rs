@@ -189,7 +189,10 @@ const PROD_REGISTRY: &[OpSpec] = &[
     process::LIST_SPEC,
     process::TREE_SPEC,
     process::OPEN_FILES_SPEC,
+    // 写操作：R2（需审批 / 预算 / 审计走同一道闸门）
+    process::KILL_SPEC,
     service::STATUS_SPEC,
+    service::RESTART_SPEC,
     socket::LIST_SPEC,
 ];
 
@@ -263,6 +266,8 @@ pub fn current_platform() -> Option<&'static str> {
         Some("linux")
     } else if cfg!(target_os = "macos") {
         Some("macos")
+    } else if cfg!(target_os = "windows") {
+        Some("windows")
     } else {
         None
     }
@@ -435,7 +440,7 @@ mod tests {
     /// 这条与上面的 `capabilities_report_exactly_what_this_platform_can_run` 互补：
     /// 那条在 unix 上跑，这条在「没有执行面」的平台上跑。它锁的是**诚实上报**——
     /// 宁可网关什么都不下发，也不要下发一条注定 `unsupported_platform` 的活。
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     #[test]
     fn unsupported_platform_advertises_nothing_and_rejects_every_op() {
         assert!(

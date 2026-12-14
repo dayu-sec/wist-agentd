@@ -65,7 +65,7 @@ const OTHER_SUFFIXES: &[&str] = &[
 pub const STATUS_SPEC: OpSpec = OpSpec {
     id: "service.status",
     risk: RiskLevel::R0,
-    platforms: &["linux"],
+    platforms: &["linux", "windows"],
     budget: OpBudget::new(3_000, MAX_LIMIT, 0),
     handler: status,
 };
@@ -303,7 +303,19 @@ fn default_dirs() -> Vec<PathBuf> {
     UNIT_DIRS.iter().map(PathBuf::from).collect()
 }
 
+/// 平台分派：Windows 走 SCM（服务清单），其它走 systemd 只读查询。
 fn status(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
+    #[cfg(windows)]
+    {
+        status_windows(input)
+    }
+    #[cfg(not(windows))]
+    {
+        status_unix(input)
+    }
+}
+
+fn status_unix(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
     let args: StatusArgs = parse_args(input.args)?;
     let limit = args
         .limit
@@ -397,6 +409,227 @@ fn inspect(
         "limits": { "pids_per_unit": MAX_PIDS, "enabled_by": MAX_ENABLED_BY },
         "notes": notes,
     }))
+}
+
+/// Windows：SCM 服务清单（名字 / 状态 / 启动类型）。
+///
+/// 与 Linux 版的差异如实写在模块文档里：Windows 能给出**服务自身状态**
+/// （running / stopped / start_pending…）与启动类型，但没有 systemd 的
+/// "被哪个 target 启用" 概念。
+#[cfg(windows)]
+fn status_windows(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
+    let args: StatusArgs = parse_args(input.args)?;
+    let limit = args
+        .limit
+        .unwrap_or(DEFAULT_LIMIT)
+        .clamp(1, input.budget.max_items.clamp(1, MAX_LIMIT));
+    if let Some(name) = args.name.as_deref()
+        && name.trim().is_empty()
+    {
+        return Err(invalid("name 不能是空串"));
+    }
+    let services = crate::discovery::service_windows::list_services()
+        .map_err(|err| OpError::new(codes::OP_FAILED, format!("枚举服务失败：{err}")))?;
+    let filter = args.name.as_deref().map(|name| name.trim().to_lowercase());
+    let mut rows: Vec<_> = services
+        .into_iter()
+        .filter(|service| match &filter {
+            Some(needle) => service.name.to_lowercase().contains(needle),
+            None => true,
+        })
+        .collect();
+    let total = rows.len();
+    rows.truncate(limit);
+    let units: Vec<Value> = rows
+        .iter()
+        .map(|service| {
+            json!({
+                "name": service.name,
+                "display_name": service.display_name,
+                "state": service.state,
+                "start_type": service.start_type,
+                "account": service.account,
+            })
+        })
+        .collect();
+    Ok(OpOutput {
+        value: json!({
+            "schema": SCHEMA,
+            "platform": "windows",
+            "units": units,
+            "total": total,
+        }),
+    })
+}
+
+pub const RESTART_SPEC: OpSpec = OpSpec {
+    id: "service.restart",
+    risk: RiskLevel::R2,
+    platforms: &["linux", "macos", "windows"],
+    budget: OpBudget::new(30_000, 1, 0),
+    handler: restart,
+};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestartArgs {
+    name: String,
+}
+
+/// 重启一个**其它服务**（不是 agentd 自己）。
+///
+/// R2：危险动作，走审批 / 预算 / 审计同一道闸门。
+fn restart(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
+    let args: RestartArgs = parse_args(input.args)?;
+    let name = args.name.trim();
+    if name.is_empty() {
+        return Err(invalid("name 不能是空串"));
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(invalid("name 超过 128 个字符"));
+    }
+    if name.chars().any(|ch| {
+        ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '$' | '`' | '<' | '>' | '"' | '\'')
+    }) {
+        return Err(invalid("name 含非法字符（空白或 shell 元字符）"));
+    }
+
+    #[cfg(windows)]
+    {
+        restart_windows(name)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        restart_command(name, "systemctl", &["restart", name])
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let target = if name.contains('/') {
+            name.to_string()
+        } else {
+            format!("system/{name}")
+        };
+        restart_command(name, "launchctl", &["kickstart", "-k", &target])
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Err(OpError::new(
+            codes::UNSUPPORTED_PLATFORM,
+            format!("service.restart 未在 {name} 所在平台实现"),
+        ))
+    }
+}
+
+/// 走系统工具重启（Linux systemctl / macOS launchctl）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn restart_command(name: &str, program: &str, args: &[&str]) -> Result<OpOutput, OpError> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|err| OpError::new(codes::OP_FAILED, format!("调用 {program} 失败：{err}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(OpError::new(
+            codes::OP_FAILED,
+            format!(
+                "{program} 重启 {name} 失败（{}）：{}",
+                output.status,
+                stderr.trim()
+            ),
+        ));
+    }
+    Ok(OpOutput {
+        value: json!({
+            "name": name,
+            "platform": if cfg!(target_os = "linux") { "linux" } else { "macos" },
+            "restarted": true,
+        }),
+    })
+}
+
+/// Windows：SCM 停 → 等停稳 → 启 → 等运行。
+#[cfg(windows)]
+fn restart_windows(name: &str) -> Result<OpOutput, OpError> {
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+        SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+        SERVICE_START, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED, StartServiceW,
+    };
+
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return Err(OpError::new(
+                codes::OP_FAILED,
+                format!("OpenSCManager 失败：{}", std::io::Error::last_os_error()),
+            ));
+        }
+        let service = OpenServiceW(
+            scm,
+            wide.as_ptr(),
+            SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS,
+        );
+        if service.is_null() {
+            let err = std::io::Error::last_os_error();
+            CloseServiceHandle(scm);
+            return Err(OpError::new(
+                codes::OP_FAILED,
+                format!("打开服务 {name} 失败：{err}"),
+            ));
+        }
+
+        let mut status: SERVICE_STATUS = std::mem::zeroed();
+        let _ = QueryServiceStatus(service, &mut status);
+        if status.dwCurrentState != SERVICE_STOPPED {
+            let mut ignored: SERVICE_STATUS = std::mem::zeroed();
+            let _ = ControlService(service, SERVICE_CONTROL_STOP, &mut ignored);
+            wait_service_state(service, SERVICE_STOPPED, 15_000);
+        }
+
+        let started = StartServiceW(service, 0, std::ptr::null());
+        if started == 0 {
+            let err = std::io::Error::last_os_error();
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+            return Err(OpError::new(
+                codes::OP_FAILED,
+                format!("启动服务 {name} 失败：{err}"),
+            ));
+        }
+        let running = wait_service_state(service, SERVICE_RUNNING, 15_000);
+        CloseServiceHandle(service);
+        CloseServiceHandle(scm);
+        Ok(OpOutput {
+            value: json!({
+                "name": name,
+                "platform": "windows",
+                "restarted": true,
+                "running": running,
+            }),
+        })
+    }
+}
+
+/// 等 SCM 状态收敛（超时返回 false 而不是报错：调用方自己决定怎么说）。
+#[cfg(windows)]
+unsafe fn wait_service_state(
+    service: windows_sys::Win32::System::Services::SC_HANDLE,
+    wanted: u32,
+    timeout_ms: u64,
+) -> bool {
+    use windows_sys::Win32::System::Services::{QueryServiceStatus, SERVICE_STATUS};
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    while std::time::Instant::now() < deadline {
+        let mut status: SERVICE_STATUS = std::mem::zeroed();
+        if unsafe { QueryServiceStatus(service, &mut status) } != 0
+            && status.dwCurrentState == wanted
+        {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
 }
 
 #[cfg(test)]
@@ -672,8 +905,70 @@ mod tests {
     }
 
     #[test]
-    fn op_metadata_is_read_only_and_linux_only() {
+    fn op_metadata_is_read_only_and_covers_windows() {
         assert_eq!(STATUS_SPEC.risk, RiskLevel::R0);
-        assert_eq!(STATUS_SPEC.platforms, &["linux"]);
+        assert_eq!(STATUS_SPEC.platforms, &["linux", "windows"]);
+        // 危险动作：R2（审批/审计走同一道闸门），三平台都要有
+        assert_eq!(RESTART_SPEC.risk, RiskLevel::R2);
+        assert!(RESTART_SPEC.platforms.contains(&"windows"));
+        assert!(RESTART_SPEC.platforms.contains(&"linux"));
+        assert!(RESTART_SPEC.platforms.contains(&"macos"));
+    }
+}
+
+#[cfg(all(windows, test))]
+mod windows_service_tests {
+    use super::*;
+
+    fn input<'a>(args: &'a serde_json::Value, spec: &OpSpec) -> OpInput<'a> {
+        OpInput {
+            args,
+            requested_by: "tester",
+            config: None,
+            allow_paths: &[],
+            budget: spec.budget,
+            step_timeout_ms: 30_000,
+            backups: None,
+        }
+    }
+
+    /// 真机：Windows 上 service.status 走 SCM，返回服务清单。
+    #[test]
+    fn status_lists_services_via_scm() {
+        let output = status(&input(&json!({ "limit": 5 }), &STATUS_SPEC)).expect("status");
+        let value = output.value;
+        assert_eq!(value["platform"], json!("windows"));
+        assert!(
+            value["units"].as_array().expect("units").len() > 0,
+            "{value}"
+        );
+        assert_eq!(value["total"].as_u64().unwrap() >= 5, true);
+        let first = &value["units"][0];
+        assert!(!first["name"].as_str().unwrap_or("").is_empty());
+        assert!(first["state"].is_string());
+    }
+
+    /// 不存在的服务：失败信息要能看出是"打开服务失败"，而不是一个笼统错误。
+    #[test]
+    fn restart_reports_missing_service_clearly() {
+        let err = restart(&input(
+            &json!({ "name": "wist-agentd-no-such-service" }),
+            &RESTART_SPEC,
+        ))
+        .expect_err("must fail");
+        assert_eq!(err.code, codes::OP_FAILED);
+        assert!(err.detail.contains("打开服务"), "{}", err.detail);
+    }
+
+    /// 参数校验：空名与 shell 元字符一律拒绝；R2 风险等级。
+    #[test]
+    fn restart_validates_name_and_risk() {
+        for bad in ["", "  ", "a;b", "a b", "a|b"] {
+            let err =
+                restart(&input(&json!({ "name": bad }), &RESTART_SPEC)).expect_err("must reject");
+            assert_eq!(err.code, codes::INVALID_ARGS, "{bad}");
+        }
+        assert_eq!(crate::exec::opcode::risk_rank(RESTART_SPEC.risk), 2);
+        assert!(RESTART_SPEC.platforms.contains(&"windows"));
     }
 }

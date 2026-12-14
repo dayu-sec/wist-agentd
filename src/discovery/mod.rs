@@ -50,7 +50,7 @@ pub(crate) mod posture_windows;
 pub mod service;
 #[cfg(windows)]
 #[path = "service_windows.rs"]
-mod service_windows;
+pub(crate) mod service_windows;
 /// 用户会话面：**谁在用这台机器**（办公终端资产账单的地基）。
 pub mod session;
 #[cfg(windows)]

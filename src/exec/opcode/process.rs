@@ -45,7 +45,7 @@ const MAX_FD_ENTRIES: usize = 200_000;
 pub const LIST_SPEC: OpSpec = OpSpec {
     id: "process.list",
     risk: RiskLevel::R0,
-    platforms: &["linux", "macos"],
+    platforms: &["linux", "macos", "windows"],
     budget: OpBudget::new(5_000, MAX_TOP, 0),
     handler: list,
 };
@@ -53,10 +53,105 @@ pub const LIST_SPEC: OpSpec = OpSpec {
 pub const TREE_SPEC: OpSpec = OpSpec {
     id: "process.tree",
     risk: RiskLevel::R0,
-    platforms: &["linux", "macos"],
+    platforms: &["linux", "macos", "windows"],
     budget: OpBudget::new(5_000, MAX_TREE_ITEMS, 0),
     handler: tree,
 };
+
+/// 结束一个**其它进程**（不是 agentd 自己）。
+///
+/// R2：危险动作，走审批 / 预算 / 审计同一道闸门。
+/// 拒绝：pid 0、agentd 自己的 pid、Windows 的系统 pid（≤4）。
+/// 语义：先请求终止（Windows 即 TerminateProcess；unix 是 SIGTERM），
+/// 等待最多 `wait_ms` 仍未退出且 `force=true` 时强杀。
+pub const KILL_SPEC: OpSpec = OpSpec {
+    id: "process.kill",
+    risk: RiskLevel::R2,
+    platforms: &["linux", "macos", "windows"],
+    budget: OpBudget::new(10_000, 1, 0),
+    handler: kill,
+};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KillArgs {
+    pid: u32,
+    #[serde(default)]
+    force: bool,
+}
+
+fn kill(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
+    let args: KillArgs = parse_args(input.args)?;
+    let pid = args.pid;
+
+    // 安全阀：0、自己、Windows 的系统 pid 一律拒绝
+    if pid == 0 {
+        return Err(OpError::new(codes::INVALID_ARGS, "pid 0 不是可结束的进程"));
+    }
+    if pid == std::process::id() {
+        return Err(OpError::new(
+            codes::INVALID_ARGS,
+            "拒绝结束 agentd 自身（自升级要停自己请走 upgrade 流程）",
+        ));
+    }
+    #[cfg(windows)]
+    if pid <= 4 {
+        return Err(OpError::new(
+            codes::INVALID_ARGS,
+            "拒绝结束 Windows 系统 pid（Idle/System，≤4）",
+        ));
+    }
+
+    let existed = crate::exec::process_control::process_exists(pid)
+        .map_err(|err| OpError::new(codes::OP_FAILED, format!("查询进程是否存在失败：{err}")))?;
+    if !existed {
+        return Ok(OpOutput {
+            value: json!({ "pid": pid, "killed": false, "forced": false, "was_running": false }),
+        });
+    }
+
+    crate::exec::process_control::send_terminate(pid)
+        .map_err(|err| OpError::new(codes::OP_FAILED, format!("请求终止失败：{err}")))?;
+
+    // 等最多 2s 看它是否自己退出；再决定是否强杀
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2_000);
+    let mut still_alive = true;
+    while std::time::Instant::now() < deadline {
+        match crate::exec::process_control::process_exists(pid) {
+            Ok(false) => {
+                still_alive = false;
+                break;
+            }
+            Ok(true) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => break,
+        }
+    }
+
+    if still_alive && args.force {
+        crate::exec::process_control::force_kill(pid)
+            .map_err(|err| OpError::new(codes::OP_FAILED, format!("强杀失败：{err}")))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_000);
+        while std::time::Instant::now() < deadline {
+            match crate::exec::process_control::process_exists(pid) {
+                Ok(false) => {
+                    still_alive = false;
+                    break;
+                }
+                Ok(true) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+    }
+
+    Ok(OpOutput {
+        value: json!({
+            "pid": pid,
+            "killed": !still_alive,
+            "forced": args.force && still_alive == false,
+            "was_running": true,
+        }),
+    })
+}
 
 pub const OPEN_FILES_SPEC: OpSpec = OpSpec {
     id: "process.open_files",
@@ -915,5 +1010,69 @@ mod tests {
     fn open_files_of_a_missing_pid_is_target_not_found() {
         let err = open_files(&input(&json!({ "pid": 4_000_000_000u32 }))).expect_err("missing");
         assert_eq!(err.code, codes::TARGET_NOT_FOUND);
+    }
+}
+
+#[cfg(all(windows, test))]
+mod windows_kill_tests {
+    use super::*;
+
+    fn input(args: &serde_json::Value) -> OpInput<'_> {
+        OpInput {
+            args,
+            requested_by: "tester",
+            config: None,
+            allow_paths: &[],
+            budget: KILL_SPEC.budget,
+            step_timeout_ms: 10_000,
+            backups: None,
+        }
+    }
+
+    /// 真机：结束 agentd 自己拉起的子进程（安全目标），确认 terminat 生效。
+    #[test]
+    fn kill_terminates_a_child_process() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping", "-n", "20", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id();
+
+        let output = kill(&input(&json!({ "pid": pid, "force": true })))
+            .expect("kill")
+            .value;
+        assert_eq!(output["was_running"], json!(true));
+        assert_eq!(output["killed"], json!(true), "{output}");
+
+        // 进程确实不在了（最多等 2s）
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut alive = true;
+        while std::time::Instant::now() < deadline {
+            alive = crate::exec::process_control::process_exists(pid).unwrap_or(false);
+            if !alive {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!alive, "进程仍存活 pid={pid}");
+        let _ = child.wait();
+    }
+
+    /// 拒绝结束 agentd 自身与 pid 0。
+    #[test]
+    fn kill_refuses_self_and_zero() {
+        for args in [json!({"pid": 0}), json!({"pid": std::process::id()})] {
+            let err = kill(&input(&args)).expect_err("must refuse");
+            assert_eq!(err.code, codes::INVALID_ARGS, "{args}");
+        }
+    }
+
+    /// R2：危险动作必须带风险等级（审批/审计走同一道闸门）。
+    #[test]
+    fn kill_spec_is_r2_and_covers_windows() {
+        assert_eq!(crate::exec::opcode::risk_rank(KILL_SPEC.risk), 2);
+        assert!(KILL_SPEC.platforms.contains(&"windows"));
     }
 }
