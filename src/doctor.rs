@@ -2603,6 +2603,44 @@ fn windows_collector_checks() -> Vec<Check> {
         ),
     });
 
+    // Sysmon = Windows 网络流的安全基线（决策见 docs/design/windows-flow-decision.md）
+    checks.push(match crate::discovery::sysmon_windows::detect() {
+        Ok(facts) if facts.baseline_met() => Check::ok(
+            "windows.sysmon",
+            "Sysmon 基线满足",
+            format!(
+                "服务 {} 运行中，驱动在，通道启用",
+                facts.service.as_deref().unwrap_or("?")
+            ),
+        ),
+        Ok(facts) if !facts.installed => Check::warn(
+            "windows.sysmon",
+            "Sysmon 未安装（安全基线未满足）",
+            "网络流依赖 Sysmon 的 Event ID 3；没装这条线整个是空的",
+        )
+        .hint("安装 Sysmon64 并启用 Microsoft-Windows-Sysmon/Operational 通道"),
+        Ok(facts) => Check::warn(
+            "windows.sysmon",
+            "Sysmon 已安装但基线未满足",
+            format!(
+                "state={:?} driver={} channel={}",
+                facts.state,
+                if facts.driver_present {
+                    "present"
+                } else {
+                    "absent"
+                },
+                facts.channel
+            ),
+        )
+        .hint("确认服务在运行、SysmonDrv 驱动在、事件日志通道启用"),
+        Err(err) => Check::fail(
+            "windows.sysmon",
+            "Sysmon 状态读不到",
+            format!("枚举服务失败：{err}"),
+        ),
+    });
+
     checks
 }
 

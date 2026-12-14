@@ -86,6 +86,11 @@ impl DiscoveryProbe for HostDiscoveryProbe {
             for (key, value) in super::av_windows::collect_attributes() {
                 attributes.insert(key, value);
             }
+            // Sysmon 安全基线：Windows 网络流依赖它（Event ID 3），没装就是"基线未满足"，
+            // 不是"这台机器很干净"。检测失败写 host.sysmon.unobserved，不写 installed=false。
+            for (key, value) in super::sysmon_windows::collect_attributes() {
+                attributes.insert(key, value);
+            }
             // 合规事实：加密状态与加入状态。加密读不到时写**原因**（permission/unsupported/
             // unavailable），绝不写"没加密"——那会让合规报告凭空变红。
             if let Ok(join) = super::posture_windows::join_state() {

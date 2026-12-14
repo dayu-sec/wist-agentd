@@ -55,6 +55,9 @@ mod service_windows;
 pub mod session;
 #[cfg(windows)]
 pub(crate) mod session_windows;
+/// Sysmon 安全基线事实（装了没 / 活着没 / 通道开没）。
+#[cfg(windows)]
+pub(crate) mod sysmon_windows;
 /// Windows 命令行小工具：带超时 + 带缓存（BitLocker / 域加入 / Appx 共用）。
 #[cfg(windows)]
 pub(crate) mod win_cmd;

@@ -107,6 +107,8 @@ agentd 内置三个事件日志导出器（进程内执行，无需额外二进�
 | `win-evtx-channel:<通道名>` | 任意通道（如 `Security`、Sysmon） | 视通道而定 |
 
 **Sysmon** 是 Windows 桌面上最重要的安全日志源（进程创建、网络连接、镜像加载、注册表改动）。
+**它是安全基线的一部分**（与磁盘加密、域/AAD 加入、AV 健康同级）：网络流复用 Sysmon 的事件，
+没有它这条线就是空的。`diagnose` 的 `windows.sysmon` 会给出基线判定（未安装 = WARN）。
 它**不是 Windows 自带**，需要单独安装：
 
 ```powershell
