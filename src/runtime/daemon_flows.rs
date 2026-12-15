@@ -1143,6 +1143,7 @@ impl FlowRuntime {
         let now_bucket = bucket_at(now_secs);
         let (
             flushed,
+            metered_traffic,
             deferred,
             deferred_by_plane,
             kernel_dropped,
@@ -1163,6 +1164,7 @@ impl FlowRuntime {
             let late = collector.take_late_dropped();
             (
                 batch.flows,
+                batch.traffic,
                 batch.deferred,
                 batch.deferred_by_plane,
                 batch.dropped,
@@ -1198,29 +1200,29 @@ impl FlowRuntime {
                 "event=HostFlowFlushCapped limit={MAX_FLOWS_PER_FLUSH} detail=\"本拍到达批量上限，剩余窗口留在 BPF 表里下拍照着取\""
             );
         }
+        // 主机指标流量**不依赖五元组记录**：BPF 侧按 (窗口, 网卡, 方向, 面) 单独累计，
+        // 五元组 LRU 淘汰 / 批量上限 / 协议闭集都不影响它。即使这一拍没有可取出的 FLOW 记录，
+        // 也要先把到水位的字节并进指标计数器。
+        //
+        // 两个面各进自己的序列：公网面 → `host.net.internet_*`，全流量面 →
+        // `host.net.interface_*`。绝不在 `internet` 名下混入东西向字节。
+        for plane in FlowPlane::ALL {
+            let windows: Vec<flows::traffic::WindowTraffic> = metered_traffic
+                .iter()
+                .filter(|entry| entry.plane == plane)
+                .map(|entry| (entry.ifindex, entry.direction, entry.bytes))
+                .collect();
+            if !windows.is_empty() {
+                flows::traffic::record(plane, &flows::traffic::sum_windows(&windows, &watched));
+            }
+        }
+
         if flushed.is_empty() {
             return;
         }
         // 本批覆盖了哪些面：现场看到“只出 internet、不出 full”时，这一行就能区分
         // 「没下发全流量面」与「下发了但一条没采到」。
         let planes = planes_label(&flushed);
-
-        // 同一批窗口的字节数顺手进主机指标（与 FLOW 记录同一份数据、同一口径）。
-        // 这是**观测到的**流量：上送失败只丢记录，不撤回计量。拿不到网卡的窗口
-        // 已经会被记录侧计 `lost_records`，这里同样不计入序列。
-        //
-        // 两个面各进自己的序列（`traffic` 内部按面分账）：公网面 → `host.net.internet_*`，
-        // 全流量面 → `host.net.interface_*`。绝不在 `internet` 名下混入东西向字节。
-        for plane in FlowPlane::ALL {
-            let windows: Vec<flows::traffic::WindowTraffic> = flushed
-                .iter()
-                .filter(|flow| flow.plane == plane)
-                .map(|flow| (flow.ifindex, flow.key.direction, flow.agg.bytes))
-                .collect();
-            if !windows.is_empty() {
-                flows::traffic::record(plane, &flows::traffic::sum_windows(&windows, &watched));
-            }
-        }
 
         let mut records = Vec::with_capacity(flushed.len());
         let mut lost = [0usize; 2];

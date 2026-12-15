@@ -324,10 +324,11 @@ tc clsact 的 egress 与 ingress 两个 hook，分别对应 `direction=out` / `i
 - `packets` 是**估算的 L3 报文数**，不是"逐包相同"；
 - 与云侧对比时，优先与云侧同为 L3 口径的量比；口径不明时只比**窗口级总量与方向**，且允许固定比例的偏差，不做逐条比较。
 
-同一批窗口的 `bytes` 还按 `(网卡, 方向)` 累加成主机指标
-`system_network_internet_{receive,transmit}_bytes_total`（见
-[`metrics-data-spec.md`](./metrics-data-spec.md) §10.1）：指标与记录**同一口径、同一份数据**，
-也同样是 `bytes`（L3）而不是线缆字节；窗口 settle 的滞后同样适用于指标。
+BPF 另外按 `(窗口, 网卡, 方向, 面)` 维护一份独立的 L3 字节计数（`traffic_map`），
+用户态取走后累加成主机指标 `system_network_internet_{receive,transmit}_bytes_total`
+（见 [`metrics-data-spec.md`](./metrics-data-spec.md) §10.1）：与记录**同一次解析、同一 L3 字节口径、
+同一范围过滤**，但**不经过五元组聚合表** —— 繁忙主机上 LRU 淘汰与 FLOW 批量上限不会让带宽指标偏低；
+ GRE/ESP 等不产出五元组记录的协议也计入带宽字节。窗口 settle 的滞后同样适用于指标。
 
 ## 9. 实现建议
 

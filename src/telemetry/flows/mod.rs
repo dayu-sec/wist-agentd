@@ -90,10 +90,27 @@ pub(crate) struct FlushedFlow {
     pub plane: FlowPlane,
 }
 
+/// 一个窗口里某张网卡、某个方向、某个面的 L3 字节总流量（主机指标专用）。
+///
+/// 与 [`FlushedFlow`] 分开：它由 BPF 的 per-(窗口, 网卡, 方向, 面) 计数器直接给出，
+/// 不经过五元组 LRU 聚合表，也不受 FLOW 批量上限/协议闭集影响（GRE/ESP 等也计入）。
+///
+/// `direction` 是相对被观测网卡的方向（与流记录同一个词表）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FlushedTraffic {
+    pub window_bucket: u64,
+    pub ifindex: u32,
+    pub direction: record::Direction,
+    pub plane: FlowPlane,
+    pub bytes: u64,
+}
+
 /// 一次 flush 的结果。
 #[derive(Debug, Default)]
 pub(crate) struct FlushBatch {
     pub flows: Vec<FlushedFlow>,
+    /// 本批取走的按 (网卡, 方向, 面) 汇总字节（与 `flows` 同一批窗口水位）。
+    pub traffic: Vec<FlushedTraffic>,
     /// 还有桶没取走（这一拍到了批量上限）：桶留在 BPF 表里，下一拍照着取。
     /// 不是丢数据，只是分拍 —— 见 [`record::plan_take`]。
     pub deferred: bool,

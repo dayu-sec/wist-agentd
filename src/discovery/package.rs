@@ -47,6 +47,7 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
 
         #[cfg(windows)]
         let scan = super::package_windows::collect();
+        #[cfg(windows)]
         let entries = scan.entries.clone();
 
         #[cfg(not(windows))]
@@ -213,6 +214,7 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
 ///
 /// 为什么不用"逐条比较"做变更检测：明细会被上限截断，而摘要覆盖全集——
 /// 网关只看 digest 是否变化，就知道"软件清单有没有变"，不必记住每一条。
+#[cfg(windows)]
 pub(crate) fn package_digest(entries: &[super::package_windows::PackageEntry]) -> String {
     use sha2::{Digest, Sha256};
 

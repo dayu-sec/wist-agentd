@@ -151,6 +151,7 @@ impl DiscoveryProbe for DeviceDiscoveryProbe {
 
 /// 同一型号可能有多支（不同序列号）；**没有序列号时用序号占位**，保证 id 唯一——
 /// 否则两支同型号无序列号的 U 盘会撞成同一条资源。
+#[cfg(windows)]
 fn resource_key(entry: &super::device_windows::DeviceEntry, index: usize) -> String {
     match &entry.serial {
         Some(serial) => format!("{}:{serial}", entry.name),

@@ -52,7 +52,7 @@ impl DiscoveryProbe for SessionDiscoveryProbe {
             }
         };
         #[cfg(not(windows))]
-        let rows = {
+        let rows: Vec<SessionRow> = {
             // 明确声明"这台机器上这个面还没有实现"，而不是假装"没有会话"。
             return Ok(ProbeOutput {
                 probe: self.name().to_string(),

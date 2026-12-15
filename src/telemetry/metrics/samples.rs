@@ -970,6 +970,31 @@ mod tests {
         assert_eq!(lines[0].timestamps, vec![1_776_556_800_000]);
     }
 
+    /// BUG-05 回归：样本时间就是 `collected_at` 的精确毫秒，**不**按整分/桶边界对齐或平移。
+    #[test]
+    fn vm_timestamps_keep_arbitrary_collection_instants_without_bucket_rounding() {
+        let snapshot = MetricsSamplesSnapshot {
+            batch_seq: 0,
+            collected_at: "2026-04-19T00:00:07.123Z".to_string(),
+            groups: vec![MetricsSampleGroup {
+                instance: "host-1".to_string(),
+                samples: vec![MetricsSampleRecord {
+                    name: "system_uptime_seconds".to_string(),
+                    value: serde_json::json!(42.0),
+                    value_type: "gauge_f64".to_string(),
+                    const_labels: Vec::new(),
+                    labels: Vec::new(),
+                }],
+            }],
+        };
+        let lines = build_vm_metric_lines_with(&snapshot, "agent-1", &BTreeMap::new());
+        assert_eq!(
+            lines[0].timestamps,
+            vec![1_776_556_807_123],
+            "样本时间应为采集完成时刻（带毫秒），不得对齐到整分或窗口边界"
+        );
+    }
+
     #[test]
     fn collect_targets_are_reported_per_kind_and_outcome() {
         let runtime = MetricsRuntimeSnapshot {

@@ -503,6 +503,40 @@ mod tests {
         assert_eq!(times.last().expect("last").mode, "steal");
     }
 
+    /// CPU 口径回归：`iowait` / `steal` 都是独立 mode，不算 idle；
+    /// `1 - idle` 会把它们计为忙（与文档一致，便于和云监控口径对照）。
+    #[test]
+    fn iowait_and_steal_count_as_busy_but_are_reported_as_their_own_modes() {
+        let text = "cpu0 100 10 20 800 70 10 20 30 0 0\n";
+        let times = parse_proc_stat(text, 100.0);
+        let seconds = |mode: &str| -> f64 {
+            times
+                .iter()
+                .find(|time| time.mode == mode)
+                .map(|time| time.seconds)
+                .expect("mode present")
+        };
+        assert!((seconds("idle") - 8.0).abs() < 1e-9);
+        assert!((seconds("iowait") - 0.7).abs() < 1e-9);
+        assert!((seconds("steal") - 0.3).abs() < 1e-9);
+        assert_eq!(
+            idle_total(&times),
+            (8.0, 1),
+            "只有 mode=idle 计入 idle，iowait/steal 不算"
+        );
+
+        let mut window = CpuUsageWindow::new();
+        let t0 = Instant::now();
+        window.observe(t0, 8.0, 1, USAGE_WINDOW);
+        let usage = window
+            .observe(t0 + Duration::from_secs(1), 8.8, 1, USAGE_WINDOW)
+            .expect("sample");
+        assert!(
+            (usage - 0.2).abs() < 1e-9,
+            "只增 0.8s idle 时整机使用率是 20%（其余 0.2s 含 iowait/steal 均算忙）；got {usage}"
+        );
+    }
+
     #[test]
     fn ignores_short_or_malformed_lines() {
         let text = "cpu0 1 2 3\ncpu1 1 2 3 4 5 6 7 8\ncpuX 1 2 3 4 5 6 7 8\nintr 0\n";

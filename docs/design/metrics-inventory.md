@@ -15,12 +15,18 @@
 |---|---|
 | 主机三域采集周期 | **3s**（`scheduler::HOST_ROUND_INTERVAL`） |
 | 指标上送周期 | 由网关 `collect_metrics` 授权下发，缺省 **15s**（`DEFAULT_METRICS_UPLINK_SECONDS`） |
-| 样本时间 | 本轮采集完成时刻（UTC，毫秒）；不是发送时刻 |
+| 样本时间 | 本轮采集完成时刻（UTC，毫秒）；**点采样**，不是发送时刻，也不是 60s 桶的结束时刻 |
 | 序列身份 | `(name, agent, instance)` + 按需 label；选择类 label（`env` / `cluster` / …）由控制面下发 |
 | `tenant_id` | **不由 agentd 写入**；下游按业务单元附加 |
 | 前提 | 发现层产出采集目标 + 指标采集授权 + 上送通道启用；缺一不产生指标帧 |
 
 每个上送步取最近一轮采集结果；`system_cpu_usage_ratio` 的值本身是最近 **60s** 窗口的派生量。
+
+**时间桶约定**：主机采集每 3s 一轮、上送周期由 `MetricInterval` 决定（缺省 15s），
+样本时间戳是采集完成时刻，**不对齐整分钟**。展示层按 1 分钟聚合时，若对照源（如云监控）
+以「分钟窗口结束时刻」标注桶，需要把本侧样本归到所在分钟桶的结束时刻（两侧用同一种
+桶标记约定）；采集侧不把样本时间前移或后移到未来/过去的整分，否则会破坏 `rate()`、
+阈值告警时效与跨源 join。
 
 ## 2. 主机域（`system_*`）
 
@@ -29,10 +35,16 @@
 | 指标 | 类型 | 单位 | label | 说明 |
 |---|---|---|---|---|
 | `system_cpu_seconds_total` | counter_f64 | s | `cpu`,`mode` | 逐核逐 mode 的累计秒（`user` / `nice` / `system` / `idle` / `iowait` / `irq` / `softirq` / `steal`）；权威源 |
-| `system_cpu_usage_ratio` | gauge_f64 | 1 | — | **整机**使用率 0–1：`1 - idle 增量 / (经过时间 × 核数)`，60s 窗口 |
+| `system_cpu_usage_ratio` | gauge_f64 | 1 | — | **整机**使用率 0–1：`1 - idle 增量 / (经过时间 × 核数)`，60s 窗口；非 idle 的口径见下 |
 | `system_load_average_1m` | gauge_f64 | 1 | — | 1 分钟负载 |
 | `system_load_average_5m` | gauge_f64 | 1 | — | 5 分钟负载 |
 | `system_load_average_15m` | gauge_f64 | 1 | — | 15 分钟负载 |
+
+- **CPU 口径**：`1 - idle 占比` 与参考 PromQL `1 - avg(rate(system_cpu_seconds_total{mode="idle"}))`
+  都把 `iowait` / `steal` / `irq` / `softirq` 计为「非 idle」。对照云监控若其口径不含 `iowait`，
+  查询侧需写成 `1 - (rate(idle) + rate(iowait)) / (经过时间 × 核数)` 再比较；
+  低负载主机上 ~1% 的固定差先看 `agent_cpu_ratio`（agent 自身开销）以及 `iowait` / `steal` 分量，
+  不要归因到采样取整。
 
 ### 2.2 内存
 
@@ -72,6 +84,14 @@ IOPS 是**采集端按 60s 固定窗口**从 `system_disk_{reads,writes}_total` 
 累计量仍是权威源，查询层可用 `rate()` 重算。Linux 从 `/proc/diskstats` 取读写操作数；macOS 的
 `sysinfo` 只给累计字节、不给操作数，因此**不出** IOPS（不用字节数 / 块大小去猜）。
 
+- **磁盘 I/O 口径**：`system_disk_io_time_seconds_total` 来自 Linux `/proc/diskstats` 的**第 13 列**
+  （1-based，`io_ticks`，单位毫秒）÷ 1000，**不是**第 14 列 weighted `time_in_queue`；
+  读写字节按第 6/10 列扇区数 × 512 B。解析实现在 `runtime/host.rs::parse_diskstats`，
+  回归测试同时给了 `io_ticks=40ms` 与 `weighted=60ms` 并断言输出 `0.040`。
+  因此如果主机空闲时原始计数器仍按固定比例增长，应直接在目标机读 `/proc/diskstats`
+  第 13 列（以及第 7/11 列的读写耗时）复核，属于内核对 `io_ticks` 的统计口径/实际 I/O，
+  采集侧不做补偿。
+
 ### 2.5 流采集出入流量（两个采集面）
 
 | 指标 | 类型 | 单位 | label | 说明 |
@@ -87,10 +107,18 @@ IOPS 是**采集端按 60s 固定窗口**从 `system_disk_{reads,writes}_total` 
 - **`device` 是流采集观测的网卡**：`internet` 面是默认路由出口（多默认路由 / ECMP 会同时有
   多张）；`interface` 面是平台下发的 `iface:<name>`（包括 `wt0` 这类没有默认路由的覆盖网
   接口）。它**不是**主机全部网卡。
+- **观测点**：Linux `tc` clsact ingress/egress（eBPF），不是 `/proc/net/dev`；经过被观测网卡的
+  转发/NAT 流量且地址命中范围就会计入。多网卡 / 桥接 / 透明代理主机若业务公网卡不是默认路由
+  出口，需授权 `InterfaceFlow:iface:<name>` 并读 `interface_*` 全流量族。`internet_*` 按主机
+  可见 IP 判断公网；云 CLB/NAT/EIP 之后主机只看到私网地址的流量会按东西向过滤，与云侧公网
+  带宽口径不能直接等同。
 - 口径来自流采集（`FlowScope::Internet`：`src` / `dst` **任意一端是公网**，含入站；东西向不采，
   见 [`host-ebpf-flow-collection.md`](./host-ebpf-flow-collection.md) §10.2）。
 - 数据是 60s 窗口的 `bytes`（Σ `skb->len`，**L3、不含 L2**，也不是线缆字节）；窗口要 settle
   `FLUSH_LAG_WINDOWS = 2` 个窗口后才 flush，所以指标最多滞后约 2 分钟——查询用 `rate(...[5m])`。
+- 指标由 BPF 侧独立的 `(窗口, 网卡, 方向, 面)` 字节计数器累加，**不再从五元组聚合表/FLOW 记录**
+  反推：高连接数主机上五元组 LRU（65536）淘汰、FLOW 每拍 4096 条的上限都不会让带宽指标偏低；
+  带宽计数字节覆盖所有正常 IP 报文（含 GRE / ESP；链路本地/组播与 ICMPv6 ND/MLD 等噪声仍排除；FLOW 记录仍只出 TCP/UDP/ICMP/ICMPv6）。
 - **只在流采集运行时累计**：无授权 / 内核不支持 / 权限不足 / 还没有 settled 窗口都**没有序列**
   （不补 0）；**采集停止后也不再重发冻结值**（否则 `rate()` 会把「没在采」读成 0 带宽），
   网卡热插拔后旧网卡的序列也停止，进程重启计数器归零。上送 FLOW 记录失败不影响计量
@@ -98,15 +126,17 @@ IOPS 是**采集端按 60s 固定窗口**从 `system_disk_{reads,writes}_total` 
 - **暂停 / 停机边界**：`stop()` 会把在途窗口强制 flush 并计入累计，但 `collecting = false` 后
   不再导出；恢复后计数器接续累加（跨空窗会有一次跳变）。那一窗的 FLOW 记录照常发出
   （`partial = paused | shutdown`），所以暂停点上「记录有、指标没导出」是预期行为。
-- 统计范围是流采集支持的协议（**TCP / UDP / ICMP / ICMPv6**）；GRE / ESP 等其它 IP 协议不在
-  BPF 聚合里，不计入。BPF 聚合表淘汰（窗口 `truncated`）与迟到包（`late_dropped`）与记录同口径，
-  会偏低或不计。
+- **流记录**的统计范围是 **TCP / UDP / ICMP / ICMPv6**；GRE / ESP 等其它 IP 协议不在五元组
+  聚合里（记录不计入，只进 `kernel_dropped_packets`/可见性计数），但**带宽指标计入**。
+  聚合表淘汰（窗口 `truncated`）与迟到包（`late_dropped`）会影响记录；带宽指标走独立字节计数器，
+  不受表淘汰与批量上限影响。
 - 生产口径：`HostFlow:auto` 固定出 `internet` 面；`InterfaceFlow:iface:<name>` 出 `full` 面。
   **不得**在 `internet` 名下混入东西向流量（那是另一族序列）。
-- **与流记录对账**：同一窗口内，某 `(device, direction)` 的指标增量 = 该窗口 FLOW 记录按
-  `device`/`direction` 求和（前提：记录未上送丢失、网卡可解析）。指标是累计量且样本时间在窗口
-  之后，只能按区间 `increase()` / 求和比，不能拿单点逐窗对齐。指标帧失败只丢一个采样点
-  （下次快照自动补上），FLOW 记录失败则永久丢。
+- **与流记录对账**：一般情况下同一窗口内某 `(device, direction)` 的指标增量 ≈ 该窗口 FLOW 记录按
+  `device`/`direction` 求和；差额来自**指标计入但记录不产出**的部分（GRE/ESP 等协议、五元组表
+  淘汰/批量推迟、记录上送丢失）。指标是累计量且样本时间在窗口之后，只能按区间
+  `increase()` / 求和比，不能拿单点逐窗对齐。指标帧失败只丢一个采样点（下次快照自动补上），
+  FLOW 记录失败则永久丢。
 
 ### 2.6 文件系统（逐挂载点）
 

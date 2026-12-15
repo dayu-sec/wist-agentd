@@ -1971,6 +1971,24 @@ mod tests {
         assert_eq!(stats[1].device, "sda1");
     }
 
+    /// BUG-02 回归：`system_disk_io_time_seconds_total` 取第 13 列 `io_ticks`（ms）÷ 1000，
+    /// 不是第 14 列 weighted `time_in_queue`；内核 4.19 起的 17 列（带 discard 尾列）也要能解析。
+    #[test]
+    fn diskstats_parser_uses_io_ticks_not_weighted_time() {
+        let text = " 252       0 vda 10 0 200 15 20 0 400 25 0 40 60 0 0 0 0\n";
+        let stats = super::parse_diskstats(text);
+        assert_eq!(stats.len(), 1);
+        let vda = &stats[0];
+        assert_eq!(vda.device, "vda");
+        assert_eq!(vda.read_bytes, 200 * 512);
+        assert_eq!(vda.written_bytes, 400 * 512);
+        assert!(
+            (vda.io_seconds - 0.040).abs() < 1e-9,
+            "io_ticks=40ms → 0.040s；取成 weighted=60ms 就会变成 0.060；got {}",
+            vda.io_seconds
+        );
+    }
+
     #[test]
     fn diskstats_parser_ignores_short_lines() {
         assert!(super::parse_diskstats("8 0 sda 1 2 3\n").is_empty());

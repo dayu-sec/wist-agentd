@@ -261,9 +261,11 @@ rule agent_uplink_flow {
 - 与云侧 VPC 流日志对账时，**先按对端是否为公网过滤云侧记录**再比；
 - 本机被口径丢弃的包数只进本机诊断（`state/flows/status.json` 的 `filtered`，
   以及 `agentd diagnose` 的 `flows.status`），**不上行**；
-- 同一批窗口的 `bytes` 还会按 `(网卡, 方向)` 累加成主机指标
-  `system_network_internet_{receive,transmit}_bytes_total`。两者的对账口径（同窗口求和、
-  暂停/停机边界、指标帧失败可自愈）见 [`metrics-data-spec.md`](./metrics-data-spec.md) §10.1。
+- BPF 还按 `(窗口, 网卡, 方向, 面)` 独立累计 L3 字节，导出主机指标
+  `system_network_internet_{receive,transmit}_bytes_total`；它不经过五元组表，
+  因此不受 `truncated` / FLOW 批量上限影响，并计入 GRE/ESP 等不产出流记录的正常 IP 报文（链路本地/组播/ICMPv6 ND·MLD 仍排除）。
+  两者的对账口径（一般同窗口求和、差额来源、暂停/停机边界、指标帧失败可自愈）见
+  [`metrics-data-spec.md`](./metrics-data-spec.md) §10.1。
   全流量面的另一族指标**不可与这一族相加**，见 §8.5。
 
 ### 8.2 `coverage = host_partial` 覆盖的两类缺口
@@ -302,8 +304,8 @@ rule agent_uplink_flow {
 
 | 指标族 | 来自 |
 |---|---|
-| `system_network_internet_{receive,transmit}_bytes_total`（事实键 `host.net.internet_*`） | `wist.host_flow/v1` 的记录量累加 |
-| `system_network_interface_{receive,transmit}_bytes_total`（事实键 `host.net.interface_*`） | `wist.nic_flow/v1` 的记录量累加（按网卡 label） |
+| `system_network_internet_{receive,transmit}_bytes_total`（事实键 `host.net.internet_*`） | `internet` 面的 BPF 字节计数器（与 `wist.host_flow/v1` 同解析、同范围/字节口径，不受五元组表淘汰影响） |
+| `system_network_interface_{receive,transmit}_bytes_total`（事实键 `host.net.interface_*`） | `full` 面的 BPF 字节计数器（同上，按网卡 label） |
 
 同一张网卡同时被两个面授权时，**同一批字节会被计两次** —— 这是刻意的：两族各自回答
 「这台机器跟公网传了多少」与「这张卡上一共走了多少」，**不是**两个可以求和的分解项。

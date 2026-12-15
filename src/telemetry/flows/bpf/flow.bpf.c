@@ -83,6 +83,21 @@ struct flow_val {
     __u32 flags;
 } __attribute__((packed));
 
+/* 主机指标（`system_network_*_bytes_total`）专用的按窗口字节计数键。
+ *
+ * 为什么与五元组聚合表分开：五元组表是 LRU（65536），高连接数网关上会
+ * 静默淘汰旧条目、且 flush 有批量上限；拿它累加指标会让带宽在繁忙主机上
+ * 系统性偏低（告警漏报），而指标只需要 (窗口, 网卡, 方向, 面) 四个维度。
+ * 这张表条目数极少（每网卡每窗口每方向每面 1 条），不会再淘汰。
+ * 与 Rust 侧 `RawTrafficKey` 逐字节一致。 */
+struct traffic_key {
+    __u64 window_id;
+    __u32 ifindex;
+    __u8 direction;
+    __u8 plane; /* PLANE_INTERNET_IDX / PLANE_FULL_IDX */
+    __u16 pad;
+} __attribute__((packed));
+
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 65536);
@@ -98,6 +113,15 @@ struct {
     __type(key, struct flow_key);
     __type(value, struct flow_val);
 } flow_map_full SEC(".maps");
+
+/* 每 (窗口, 网卡, 方向, 面) 的 L3 字节累计（per-CPU 写，用户态按窗口取走）。
+ * 上限 1024 = 64 张卡 × 2 方向 × 2 面 × 4 个在途窗口，足够覆盖 `iface_cfg` 的上限。 */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+    __uint(max_entries, 1024);
+    __type(key, struct traffic_key);
+    __type(value, __u64);
+} traffic_map SEC(".maps");
 
 /* 每张卡的观测计划（attach 前由用户态写入，按 `skb->ifindex` 取）：
  * - `l2_len`：14 = 以太网（要剥 VLAN），0 = L3 设备（tun / wireguard，包从 IP 头开始）；
@@ -332,6 +356,25 @@ static __always_inline int accumulate_full(struct flow_key *key, __u32 segments,
     return bpf_map_update_elem(&flow_map_full, key, &fresh, BPF_ANY) == 0;
 }
 
+/* 往指标字节计数表累加。per-CPU 表不能用 BPF_ANY 覆盖初始化：
+ * 别的 CPU 可能已经在同一键上累加过；先 NOEXIST 建键，撞键再 lookup 累加。 */
+static __always_inline int add_traffic(struct traffic_key *tkey, __u64 bytes)
+{
+    __u64 *value = bpf_map_lookup_elem(&traffic_map, tkey);
+    if (value) {
+        *value += bytes;
+        return 1;
+    }
+    __u64 fresh = bytes;
+    if (bpf_map_update_elem(&traffic_map, tkey, &fresh, BPF_NOEXIST) == 0)
+        return 1;
+    value = bpf_map_lookup_elem(&traffic_map, tkey);
+    if (!value)
+        return 0;
+    *value += bytes;
+    return 1;
+}
+
 /* 一次解析、按面入账。两个面共享同一份 skb 计数 —— 同一条公网流在两个面的记录里
  * `packets` / `bytes` 必须逐字段相同（下游不得相加，但可以互相校验）。
  *
@@ -339,9 +382,12 @@ static __always_inline int accumulate_full(struct flow_key *key, __u32 segments,
  * 不能传 `iface_cfg.l2_len`：那只是「这张卡有没有以太头」（14 / 0），
  * 拿它减带 tag 的包会每层少减 4 字节，`bytes` 因此偏大（真机用例钉着这条）。
  * L3 设备上它是 0，`skb->len` 本来就不含 L2，别硬减 14。
- * inline 函数最多 5 个参数（多了 clang 会退化成栈传参而拒绝编译），这里 4 个。 */
+ * inline 函数最多 5 个参数（多了 clang 会退化成栈传参而拒绝编译），这里 5 个。
+ * `record_flow` = 1 时同时进五元组聚合表（TCP/UDP/ICMP/ICMPv6）；= 0 时只进
+ * 指标字节计数表（GRE/ESP 等其它 IP 协议、IPv6 扩展头）：带宽指标按 IP 字节算，
+ * 不应因为流记录不解析该协议就漏掉；五元组记录仍守协议闭集。 */
 static __always_inline int account(struct __sk_buff *skb, struct flow_key *key,
-                                   __u32 l2_hdr_len, __u32 planes)
+                                   __u32 l2_hdr_len, __u32 planes, int record_flow)
 {
     key->window_id = wall_window_id(planes);
     key->ifindex = skb->ifindex;
@@ -349,19 +395,32 @@ static __always_inline int account(struct __sk_buff *skb, struct flow_key *key,
     __u32 segments = skb->gso_segs ? skb->gso_segs : 1;
     __u32 l3_len = skb->len > l2_hdr_len ? skb->len - l2_hdr_len : skb->len;
 
-    if (planes & PLANE_FULL) {
-        if (!accumulate_full(key, segments, l3_len))
-            note_drop(PLANE_FULL);
+    struct traffic_key tkey = {};
+    tkey.window_id = key->window_id;
+    tkey.ifindex = key->ifindex;
+    tkey.direction = key->direction;
+
+    int internet_kept = 0;
+    if (planes & PLANE_INTERNET) {
+        /* 范围过滤在**聚合之前**：东西向的包根本不进公网表，也就不会被每拍扫到、
+         * 不会挤掉对外流（LRU 淘汰按写入顺序，这条顺序很重要）。 */
+        internet_kept = keep_in_scope(key);
+        if (!internet_kept)
+            note_filtered();
     }
 
-    /* 范围过滤在**聚合之前**：东西向的包根本不进公网表，也就不会被每拍扫到、
-     * 不会挤掉对外流（LRU 淘汰按写入顺序，这条顺序很重要）。 */
-    if (planes & PLANE_INTERNET) {
-        if (!keep_in_scope(key)) {
-            note_filtered();
-            return TC_ACT_OK;
-        }
-        if (!accumulate_net(key, segments, l3_len))
+    if (planes & PLANE_FULL) {
+        tkey.plane = PLANE_FULL_IDX;
+        if (!add_traffic(&tkey, l3_len))
+            note_drop(PLANE_FULL);
+        if (record_flow && !accumulate_full(key, segments, l3_len))
+            note_drop(PLANE_FULL);
+    }
+    if ((planes & PLANE_INTERNET) && internet_kept) {
+        tkey.plane = PLANE_INTERNET_IDX;
+        if (!add_traffic(&tkey, l3_len))
+            note_drop(PLANE_INTERNET);
+        if (record_flow && !accumulate_net(key, segments, l3_len))
             note_drop(PLANE_INTERNET);
     }
     return TC_ACT_OK;
@@ -454,18 +513,22 @@ static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
         if (ihl < 20 || ihl > 40)
             return TC_ACT_OK;
         __u8 protocol = buf[l3 + 9];
-        if (!proto_collected(protocol))
-            return TC_ACT_OK;
         const __u8 *src = &buf[l3 + 12];
         const __u8 *dst = &buf[l3 + 16];
         if (v4_noise(src) || v4_noise(dst)) {
-            note_drop(planes);
+            /* 与改前一致：只有进采集集的协议把噪声计到 drops；非采集协议静默略过，
+             * 避免把 IGMP 等组播计入 drops 后把同批正常流全部标成 truncated。 */
+            if (proto_collected(protocol))
+                note_drop(planes);
             return TC_ACT_OK;
         }
         key.family = 4;
         key.protocol = protocol;
         __builtin_memcpy(key.src, src, 4);
         __builtin_memcpy(key.dst, dst, 4);
+        /* 不认识的协议（GRE / ESP 等）不进五元组记录，但带宽指标仍按 IP 字节计入。 */
+        if (!proto_collected(protocol))
+            return account(skb, &key, l3, planes, 0);
 
         /* 分片：非首片没有端口，仍记录字节/报文，但标 port_unavailable（不做重组）。 */
         __u16 frag = (__u16)(((buf[l3 + 6] & 0x1f) << 8) | buf[l3 + 7]);
@@ -481,36 +544,39 @@ static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
                 key.icmp_code = buf[port_at + 1];
             }
         }
-        return account(skb, &key, l3, planes);
+        return account(skb, &key, l3, planes, 1);
     }
 
     if (eth_proto == ETH_P_IPV6 && version == 6) {
         if (have < l3 + 40)
             return TC_ACT_OK;
         __u8 protocol = buf[l3 + 6];
-        if (!proto_collected(protocol)) {
-            /* 扩展头（0 hop-by-hop / 43 routing / 44 fragment / 60 dest-opts）本版不解析。
-             * 但要让这部分**可见**（进 drops）：否则 v6 主机上这段流量会无声消失。 */
-            if (protocol == 0 || protocol == 43 || protocol == 44 || protocol == 60)
-                note_drop(planes);
-            return TC_ACT_OK;
-        }
         const __u8 *src = &buf[l3 + 8];
         const __u8 *dst = &buf[l3 + 24];
         if (v6_noise(src) || v6_noise(dst)) {
-            note_drop(planes);
+            if (proto_collected(protocol) || protocol == 0 || protocol == 43 ||
+                protocol == 44 || protocol == 60)
+                note_drop(planes);
             return TC_ACT_OK;
         }
         key.family = 6;
         key.protocol = protocol;
         __builtin_memcpy(key.src, src, 16);
         __builtin_memcpy(key.dst, dst, 16);
+        if (!proto_collected(protocol)) {
+            /* 扩展头（0 hop-by-hop / 43 routing / 44 fragment / 60 dest-opts）本版不解析。
+             * 但要让这部分**可见**（进 drops）：否则 v6 主机上这段流量会无声消失。
+             * 带宽指标按 IP 总长计入，五元组记录不产出。 */
+            if (protocol == 0 || protocol == 43 || protocol == 44 || protocol == 60)
+                note_drop(planes);
+            return account(skb, &key, l3, planes, 0);
+        }
 
         /* 不做扩展头解析：端口只在「直接是 TCP/UDP/ICMPv6」时可得（见设计 §7.5）。 */
         __u32 port_at = l3 + 40;
         if (port_at + 4 > have) {
             key.flags |= FLAG_PORT_UNAVAILABLE;
-            return account(skb, &key, l3, planes);
+            return account(skb, &key, l3, planes, 1);
         }
         if (proto_has_ports(protocol)) {
             __builtin_memcpy(&key.src_port, &buf[port_at], 2);
@@ -524,7 +590,7 @@ static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
                 return TC_ACT_OK;
             }
         }
-        return account(skb, &key, l3, planes);
+        return account(skb, &key, l3, planes, 1);
     }
 
     return TC_ACT_OK;

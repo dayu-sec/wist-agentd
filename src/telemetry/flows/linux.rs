@@ -13,8 +13,10 @@ use crate::telemetry::flows::record::{
     proto_is_collected,
 };
 use crate::telemetry::flows::support::{FlowSupport, Unavailable};
-use crate::telemetry::flows::{CaptureIface, FlowPlane, FlushBatch, FlushedFlow, WatchedIface};
-use aya::maps::{Array, HashMap, MapData, PerCpuArray};
+use crate::telemetry::flows::{
+    CaptureIface, FlowPlane, FlushBatch, FlushedFlow, FlushedTraffic, WatchedIface,
+};
+use aya::maps::{Array, HashMap, MapData, PerCpuArray, PerCpuHashMap};
 use aya::programs::ProgramError;
 use aya::programs::tc::{
     NlOptions, SchedClassifier, TcAttach, TcAttachType, TcError, qdisc_add_clsact,
@@ -35,6 +37,7 @@ const PROG_EGRESS: &str = "flow_egress";
 const PROG_INGRESS: &str = "flow_ingress";
 const MAP_NAME: &str = "flow_map";
 const MAP_NAME_FULL: &str = "flow_map_full";
+const MAP_TRAFFIC: &str = "traffic_map";
 const MAP_DROPS: &str = "drops";
 const MAP_IFACE_CFG: &str = "iface_cfg";
 const MAP_FILTERED: &str = "filtered";
@@ -85,6 +88,19 @@ pub(crate) struct RawFlowVal {
 }
 // SAFETY: 同上。
 unsafe impl aya::Pod for RawFlowVal {}
+
+/// 指标字节计数表的键（与 `flow.bpf.c` 的 `struct traffic_key` 逐字节一致）。
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct RawTrafficKey {
+    window_id: u64,
+    ifindex: u32,
+    direction: u8,
+    plane: u8,
+    pad: u16,
+}
+// SAFETY: `repr(C, packed)`、字段全是整数，没有指针也没有未初始化字节。
+unsafe impl aya::Pod for RawTrafficKey {}
 
 const FLAG_PORT_UNAVAILABLE: u8 = 1;
 const FLAG_WIRE_BYTES_MISSING: u32 = 2;
@@ -496,7 +512,9 @@ impl Collector {
     /// [`plan_take`] 的两条性质。
     pub(crate) fn flush(&mut self, now_bucket: u64, max: usize) -> FlushBatch {
         let horizon = now_bucket.saturating_sub(FLUSH_LAG_WINDOWS);
-        self.take_buckets(&|window| window <= horizon, horizon, max)
+        let mut batch = self.take_buckets(&|window| window <= horizon, horizon, max);
+        batch.traffic = self.take_traffic(&|window| window <= horizon);
+        batch
     }
 
     /// 把**所有**桶都取出来（含还没 settle 的当前窗口），**不限量**。
@@ -505,7 +523,50 @@ impl Collector {
     /// 丢掉它等于让这一分钟凭空少一段。分批只会把数据留给一个马上要被 drop 的采集器，
     /// 所以这里宁可一次取完（停采是一次性事件，不是每 3s 的稳态开销）。
     pub(crate) fn flush_all(&mut self, now_bucket: u64) -> FlushBatch {
-        self.take_buckets(&|_| true, now_bucket, 0)
+        let mut batch = self.take_buckets(&|_| true, now_bucket, 0);
+        batch.traffic = self.take_traffic(&|_| true);
+        batch
+    }
+
+    /// 取走满足 `want(window_id)` 的按 (网卡, 方向, 面) 字节累计。
+    ///
+    /// 每张卡每个窗口每方向每面在 BPF 侧只有一条记录，数量很小，因此不分批。
+    /// 取走即删除：迟到的包会重新建键，留到下一个窗口水位再收（与流记录同口径）。
+    fn take_traffic(&mut self, want: &dyn Fn(u64) -> bool) -> Vec<FlushedTraffic> {
+        let Some(map) = self.bpf.map_mut(MAP_TRAFFIC) else {
+            return Vec::new();
+        };
+        let Ok(mut hash) = PerCpuHashMap::<&mut MapData, RawTrafficKey, u64>::try_from(map) else {
+            return Vec::new();
+        };
+        let candidates: Vec<(RawTrafficKey, u64)> = {
+            let mut found = Vec::new();
+            for entry in hash.iter() {
+                let Ok((key, values)) = entry else { continue };
+                if !want(key.window_id) {
+                    continue;
+                }
+                let bytes = values.iter().copied().fold(0u64, u64::saturating_add);
+                found.push((key, bytes));
+            }
+            found
+        };
+        let mut out = Vec::with_capacity(candidates.len());
+        for (key, bytes) in candidates {
+            let _ = hash.remove(&key);
+            if let Some(entry) = decode_traffic(&key, bytes) {
+                out.push(entry);
+            }
+        }
+        out.sort_unstable_by_key(|entry| {
+            (
+                entry.window_bucket,
+                entry.plane.index(),
+                entry.ifindex,
+                entry.direction == Direction::Out,
+            )
+        });
+        out
     }
 
     /// 刷新 BPF 侧的「墙钟 − 单调」偏移（每拍一次）。
@@ -688,6 +749,37 @@ impl Collector {
     }
 }
 
+fn decode_traffic(key: &RawTrafficKey, bytes: u64) -> Option<FlushedTraffic> {
+    if bytes == 0 {
+        return None;
+    }
+    let direction = decode_direction(key.direction)?;
+    let plane = decode_plane(key.plane)?;
+    Some(FlushedTraffic {
+        window_bucket: key.window_id,
+        ifindex: key.ifindex,
+        direction,
+        plane,
+        bytes,
+    })
+}
+
+fn decode_direction(raw: u8) -> Option<Direction> {
+    match raw {
+        0 => Some(Direction::In),
+        1 => Some(Direction::Out),
+        _ => None,
+    }
+}
+
+fn decode_plane(raw: u8) -> Option<FlowPlane> {
+    match raw {
+        0 => Some(FlowPlane::Internet),
+        1 => Some(FlowPlane::Full),
+        _ => None,
+    }
+}
+
 fn decode_key(raw: &RawFlowKey) -> Option<FlowKey> {
     // BPF 侧已经把不在采集集里的协议丢了；这里再守一道：契约只认 TCP/UDP/ICMP/ICMPv6，
     // 其余协议号落到记录里下游无法解释（宁可少一条，也不要一条看不懂的）。
@@ -709,11 +801,7 @@ fn decode_key(raw: &RawFlowKey) -> Option<FlowKey> {
         6 => IpAddr::V6(Ipv6Addr::from(raw.dst)),
         _ => return None,
     };
-    let direction = match raw.direction {
-        0 => Direction::In,
-        1 => Direction::Out,
-        _ => return None,
-    };
+    let direction = decode_direction(raw.direction)?;
     let icmp =
         matches!(raw.protocol, PROTO_ICMP | PROTO_ICMPV6).then_some((raw.icmp_type, raw.icmp_code));
     Some(FlowKey {
@@ -934,6 +1022,53 @@ fn build_tagged_udp4(
     frame
 }
 
+/// 非 TCP/UDP/ICMP 协议的 IPv4 帧（例：ESP=50）：流记录不解析该协议，
+/// 但带宽字节计数应当计入。
+#[cfg(test)]
+fn build_raw_ipv4_proto(
+    src_mac: [u8; 6],
+    src: std::net::Ipv4Addr,
+    dst: std::net::Ipv4Addr,
+    protocol: u8,
+    payload_len: usize,
+) -> Vec<u8> {
+    let mut frame = tagged_head(src_mac, &[], 0x0800);
+    let total_len = (20 + payload_len) as u16;
+    frame.push(0x45);
+    frame.push(0);
+    frame.extend_from_slice(&total_len.to_be_bytes());
+    frame.extend_from_slice(&0u16.to_be_bytes());
+    frame.extend_from_slice(&0x4000u16.to_be_bytes());
+    frame.push(64);
+    frame.push(protocol);
+    frame.extend_from_slice(&0u16.to_be_bytes());
+    frame.extend_from_slice(&src.octets());
+    frame.extend_from_slice(&dst.octets());
+    frame.extend(std::iter::repeat_n(b'e', payload_len));
+    frame
+}
+
+/// 非 L4 识别协议的 IPv6 帧（例：ESP=50）：只进带宽字节，不进流记录。
+#[cfg(test)]
+fn build_raw_ipv6_proto(
+    src_mac: [u8; 6],
+    src: std::net::Ipv6Addr,
+    dst: std::net::Ipv6Addr,
+    next_header: u8,
+    payload_len: usize,
+) -> Vec<u8> {
+    let mut frame = tagged_head(src_mac, &[], 0x86dd);
+    frame.push(0x60);
+    frame.extend_from_slice(&[0, 0, 0]);
+    frame.extend_from_slice(&(payload_len as u16).to_be_bytes());
+    frame.push(next_header);
+    frame.push(64);
+    frame.extend_from_slice(&src.octets());
+    frame.extend_from_slice(&dst.octets());
+    frame.extend(std::iter::repeat_n(b'e', payload_len));
+    frame
+}
+
 #[cfg(test)]
 fn build_tagged_udp6(
     src_mac: [u8; 6],
@@ -984,6 +1119,12 @@ mod tests {
     fn raw_struct_layout_matches_the_bpf_object() {
         assert_eq!(size_of::<RawFlowKey>(), 60, "flow_key 大小");
         assert_eq!(size_of::<RawFlowVal>(), 48, "flow_val 大小");
+        assert_eq!(size_of::<RawTrafficKey>(), 16, "traffic_key 大小");
+        assert_eq!(offset_of!(RawTrafficKey, window_id), 0);
+        assert_eq!(offset_of!(RawTrafficKey, ifindex), 8);
+        assert_eq!(offset_of!(RawTrafficKey, direction), 12);
+        assert_eq!(offset_of!(RawTrafficKey, plane), 13);
+        assert_eq!(offset_of!(RawTrafficKey, pad), 14);
         assert_eq!(offset_of!(RawFlowKey, window_id), 0);
         assert_eq!(offset_of!(RawFlowKey, ifindex), 8);
         assert_eq!(offset_of!(RawFlowKey, direction), 12);
@@ -1051,6 +1192,39 @@ mod tests {
         assert_eq!(key.icmp_type, Some(128));
         assert_eq!(key.icmp_code, Some(1));
         assert!(key.port_unavailable);
+    }
+
+    #[test]
+    fn decodes_traffic_entries_and_rejects_bad_fields() {
+        let key = RawTrafficKey {
+            window_id: 123,
+            ifindex: 7,
+            direction: 1,
+            plane: 0,
+            pad: 0,
+        };
+        let entry = decode_traffic(&key, 512).expect("valid traffic entry");
+        assert_eq!(entry.window_bucket, 123);
+        assert_eq!(entry.ifindex, 7);
+        assert_eq!(entry.direction, Direction::Out);
+        assert_eq!(entry.plane, FlowPlane::Internet);
+        assert_eq!(entry.bytes, 512);
+        assert!(decode_traffic(&key, 0).is_none(), "零字节不出条目");
+        assert!(
+            decode_traffic(
+                &RawTrafficKey {
+                    direction: 2,
+                    ..key
+                },
+                1
+            )
+            .is_none(),
+            "方向非法要丢"
+        );
+        assert!(
+            decode_traffic(&RawTrafficKey { plane: 9, ..key }, 1).is_none(),
+            "面非法要丢"
+        );
     }
 
     #[test]
@@ -1586,6 +1760,10 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
+        // 非 L4 可识别协议（ESP=50）：不产生流记录，但带宽指标字节要计入。
+        let esp_payload = 8usize;
+        let esp = build_raw_ipv4_proto(src_mac, src_ip, peer_ip, 50, esp_payload);
+        send_raw(ifindex, &esp).expect("send esp");
         std::thread::sleep(std::time::Duration::from_millis(300));
 
         let flows = collector.snapshot_all();
@@ -1614,6 +1792,143 @@ mod tests {
                 "{name} 的 L3 字节（14 字节以太头与 tag 都不计入）"
             );
         }
+        assert!(
+            !flows.iter().any(|flow| flow.key.protocol == 50),
+            "ESP 不应进入五元组流记录（协议闭集）"
+        );
+
+        // 指标字节计数：所有 UDP 形状 + ESP 全算，且与五元组记录无关。
+        let traffic = collector.flush_all(0).traffic;
+        let full_out: u64 = traffic
+            .iter()
+            .filter(|entry| entry.plane == FlowPlane::Full && entry.ifindex == ifindex)
+            .map(|entry| entry.bytes)
+            .sum();
+        let expected_udp: u64 = shapes
+            .iter()
+            .map(|(_, _, _, count)| *count * (20 + 8 + payload_len) as u64)
+            .sum();
+        assert_eq!(
+            full_out,
+            expected_udp + (20 + esp_payload) as u64,
+            "带宽字节应包含 UDP 与 ESP 的全部 L3 字节；traffic={traffic:?}"
+        );
+        assert!(
+            collector.flush_all(0).traffic.is_empty(),
+            "取走后不得重复累计同一批字节"
+        );
+    }
+
+    /// 带宽字节计数与范围过滤：两个面共卡时各自按自己的口径计数，
+    /// 且 GRE/ESP 等不产出流记录的协议也要计入带宽字节。
+    #[test]
+    #[ignore = "需要 root + ip 命令（在 Linux 真机上跑）"]
+    fn veth_traffic_counters_separate_planes_and_include_non_flow_protocols() {
+        let _exclusive = crate::telemetry::flows::REAL_NIC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(_guard) = setup_veth() else {
+            eprintln!("skip: 建不了 / 配不上 veth（需要 CAP_NET_ADMIN）");
+            return;
+        };
+        let Some(iface) = veth_host_iface() else {
+            eprintln!("skip: 读不到 {} 的 ifindex", VETH_HOST);
+            return;
+        };
+        let ifindex = iface.ifindex;
+        let captures = vec![CaptureIface {
+            iface: iface.clone(),
+            planes: FlowPlane::Internet.bit() | FlowPlane::Full.bit(),
+        }];
+        let mut collector = Collector::start(&captures).expect("attach tc on veth");
+
+        let src_mac = veth_src_mac();
+        let local: Ipv4Addr = Ipv4Addr::new(192, 168, 99, 1);
+        let peer: Ipv4Addr = Ipv4Addr::new(192, 168, 99, 2);
+        let public: Ipv4Addr = "198.51.100.7".parse().expect("public ip");
+        let payload = 16usize;
+        let udp_l3 = (20 + 8 + payload) as u64;
+        let esp_payload = 8usize;
+        let esp_l3 = (20 + esp_payload) as u64;
+        let public_v6: std::net::Ipv6Addr = "2001:db8::7".parse().expect("public v6");
+        let local_v6: std::net::Ipv6Addr = "fd00::1".parse().expect("local v6");
+        let esp_v6_l3 = (40 + esp_payload) as u64;
+        let frames = [
+            // 内网→内网 UDP：full 计，internet 过滤。
+            build_tagged_udp4(src_mac, &[], local, peer, 41001, 9001, payload),
+            // 本机→公网 UDP：两个面都计。
+            build_tagged_udp4(src_mac, &[], local, public, 41002, 9002, payload),
+            // 公网→本机 ESP（协议 50）：不产出流记录，但两个面的带宽都计。
+            build_raw_ipv4_proto(src_mac, public, local, 50, esp_payload),
+            // 内网→内网 ESP：只进 full 的带宽。
+            build_raw_ipv4_proto(src_mac, local, peer, 50, esp_payload),
+            // IPv6 ESP（next header 50）：同样只进带宽字节。
+            build_raw_ipv6_proto(src_mac, public_v6, local_v6, 50, esp_payload),
+        ];
+        for frame in &frames {
+            send_raw(ifindex, frame).expect("send across veth");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let batch = collector.flush_all(0);
+        let plane_bytes = |plane: FlowPlane| -> u64 {
+            batch
+                .traffic
+                .iter()
+                .filter(|entry| {
+                    entry.ifindex == ifindex
+                        && entry.direction == Direction::Out
+                        && entry.plane == plane
+                })
+                .map(|entry| entry.bytes)
+                .sum()
+        };
+        assert_eq!(
+            plane_bytes(FlowPlane::Full),
+            2 * udp_l3 + 2 * esp_l3 + esp_v6_l3,
+            "full 面应计入全部 IP 字节（含 ESP）；traffic={:?}",
+            batch.traffic
+        );
+        assert_eq!(
+            plane_bytes(FlowPlane::Internet),
+            udp_l3 + esp_l3 + esp_v6_l3,
+            "internet 面只留涉公网字节（ESP 也计入）；traffic={:?}",
+            batch.traffic
+        );
+        assert!(
+            collector.flush_all(0).traffic.is_empty(),
+            "取走后不得重复累计同一批字节"
+        );
+
+        let flow_has = |plane: FlowPlane, protocol: u8, dst_port: u16| {
+            batch.flows.iter().any(|flow| {
+                flow.ifindex == ifindex
+                    && flow.plane == plane
+                    && flow.key.protocol == protocol
+                    && flow.key.dst_port == dst_port
+            })
+        };
+        assert!(
+            flow_has(FlowPlane::Full, 17, 9001),
+            "full 应保留内网 UDP 记录"
+        );
+        assert!(
+            flow_has(FlowPlane::Full, 17, 9002),
+            "full 应保留公网 UDP 记录"
+        );
+        assert!(
+            !flow_has(FlowPlane::Internet, 17, 9001),
+            "internet 不应保留内网 UDP 记录"
+        );
+        assert!(
+            flow_has(FlowPlane::Internet, 17, 9002),
+            "internet 应保留公网 UDP 记录"
+        );
+        assert!(
+            !batch.flows.iter().any(|flow| flow.key.protocol == 50),
+            "ESP 不应产出流记录"
+        );
     }
 
     /// veth 的兜底清理：测试提前 return / panic 都不会把设备留在机器上。

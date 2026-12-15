@@ -3,6 +3,20 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.62.3-alpha] - 2026-12-15
+
+**繁忙网关主机的外网带宽指标不再被少计；指标口径与运维核对结论已对齐（issue #63）。**
+
+### 修复
+
+- 主机网络流量指标（`system_network_internet_*` / `system_network_interface_*`）改为独立的按窗口字节计数：繁忙 WAF / ZTNA 等网关主机连接数很多时，不再因五元组聚合表淘汰或批量上限而静默少计。
+- 带宽字节统计覆盖正常 IP 报文（含 GRE / ESP 等不产出流记录的协议）；流记录仍保持 TCP / UDP / ICMP / ICMPv6 协议范围。
+- 修复非 Windows 平台构建（Windows 专用发现模块缺少平台门控）。
+
+### 说明
+
+- 明确磁盘 I/O 时间指标取自 `/proc/diskstats` 第 13 列 `io_ticks`（毫秒 ÷ 1000）；CPU 使用率 `1 - idle` 口径与样本时间戳为“采集完成时刻（点采样）”的约定已写入指标规范，便于与云监控逐分钟核对。
+
 ## [0.62.2-alpha] - 2026-12-13
 
 **Docker 宿主机上的容器指标不再「采集成功、一条序列都没有」。**
