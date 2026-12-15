@@ -11,13 +11,19 @@ pub(crate) mod fs_async;
 pub(crate) mod investigate;
 /// 账号与授权（谁能在本机登录、谁能提权）。
 pub(crate) mod investigate_accounts;
+#[cfg(windows)]
+pub(crate) mod investigate_accounts_windows;
 pub(crate) mod investigate_diagnose;
 pub(crate) mod investigate_disk;
 /// 暴露面（谁在听）。只出证据，不做安全判定。
 pub(crate) mod investigate_exposure;
+#[cfg(windows)]
+pub(crate) mod investigate_exposure_windows;
 pub(crate) mod investigate_load;
 /// 登录历史（成功 / 失败 / 最后登录 / 当前会话）。
 pub(crate) mod investigate_logins;
+#[cfg(windows)]
+pub(crate) mod investigate_logins_windows;
 #[cfg(windows)]
 pub(crate) mod investigate_packages_windows;
 pub(crate) mod investigate_persistence;

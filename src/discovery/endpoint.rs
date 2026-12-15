@@ -95,18 +95,18 @@ impl DiscoveryProbe for EndpointDiscoveryProbe {
 
 #[derive(Debug, Clone, PartialEq, Eq, ::jumo_derive::Jumo)]
 #[jumo(kind = "struct", domain = "Observed", module = "Observed.Entity")]
-pub(super) struct ObservedServiceEndpoint {
-    pub(super) protocol: String,
-    pub(super) local_ip: String,
-    pub(super) local_port: u16,
-    pub(super) socket_inode: String,
-    pub(super) pid: Option<u32>,
-    pub(super) process_identity: Option<String>,
-    pub(super) process_name: Option<String>,
-    pub(super) cgroup_path: Option<String>,
-    pub(super) container_id: Option<String>,
-    pub(super) owner_count: Option<usize>,
-    pub(super) binding_confidence: Option<String>,
+pub(crate) struct ObservedServiceEndpoint {
+    pub(crate) protocol: String,
+    pub(crate) local_ip: String,
+    pub(crate) local_port: u16,
+    pub(crate) socket_inode: String,
+    pub(crate) pid: Option<u32>,
+    pub(crate) process_identity: Option<String>,
+    pub(crate) process_name: Option<String>,
+    pub(crate) cgroup_path: Option<String>,
+    pub(crate) container_id: Option<String>,
+    pub(crate) owner_count: Option<usize>,
+    pub(crate) binding_confidence: Option<String>,
 }
 
 impl ObservedServiceEndpoint {
@@ -188,17 +188,17 @@ fn encode_id_segment(value: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn discover_service_endpoints() -> std::io::Result<Vec<ObservedServiceEndpoint>> {
+pub(crate) fn discover_service_endpoints() -> std::io::Result<Vec<ObservedServiceEndpoint>> {
     endpoint_linux::discover_service_endpoints()
 }
 
 #[cfg(target_os = "macos")]
-fn discover_service_endpoints() -> std::io::Result<Vec<ObservedServiceEndpoint>> {
+pub(crate) fn discover_service_endpoints() -> std::io::Result<Vec<ObservedServiceEndpoint>> {
     endpoint_macos::discover_service_endpoints()
 }
 
 #[cfg(windows)]
-fn discover_service_endpoints() -> std::io::Result<Vec<ObservedServiceEndpoint>> {
+pub(crate) fn discover_service_endpoints() -> std::io::Result<Vec<ObservedServiceEndpoint>> {
     // Windows 的端点表直接给 PID；"同一 (proto, ip, port) 有几个所有者"由这里统一判，
     // 与 Linux 的 `shared_socket` 口径保持一致。
     let mut endpoints = apply_owner_groups(endpoint_windows::discover()?);
@@ -232,7 +232,7 @@ fn apply_process_identities(
 }
 
 #[cfg(all(not(unix), not(windows)))]
-fn discover_service_endpoints() -> std::io::Result<Vec<ObservedServiceEndpoint>> {
+pub(crate) fn discover_service_endpoints() -> std::io::Result<Vec<ObservedServiceEndpoint>> {
     // 既没有 `/proc`、也没有 libproc，也没有 IP Helper 的平台：诚实空集。
     Ok(Vec::new())
 }

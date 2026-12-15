@@ -802,7 +802,14 @@ pub async fn execute(
         TOPIC_DISK => crate::investigate_disk::investigate(&request, config_for_task.as_ref()),
         TOPIC_LOAD => crate::investigate_load::investigate(&request, config_for_task.as_ref()),
         TOPIC_ACCOUNTS => {
-            crate::investigate_accounts::investigate(&request, config_for_task.as_ref())
+            #[cfg(windows)]
+            {
+                crate::investigate_accounts_windows::investigate(&request, config_for_task.as_ref())
+            }
+            #[cfg(not(windows))]
+            {
+                crate::investigate_accounts::investigate(&request, config_for_task.as_ref())
+            }
         }
         TOPIC_PACKAGES => {
             #[cfg(windows)]
@@ -838,12 +845,28 @@ pub async fn execute(
             }
         }
         TOPIC_EXPOSURE => {
-            crate::investigate_exposure::investigate(&request, config_for_task.as_ref())
+            #[cfg(windows)]
+            {
+                crate::investigate_exposure_windows::investigate(&request, config_for_task.as_ref())
+            }
+            #[cfg(not(windows))]
+            {
+                crate::investigate_exposure::investigate(&request, config_for_task.as_ref())
+            }
         }
         TOPIC_TELEMETRY => {
             crate::investigate_telemetry::investigate(&request, config_for_task.as_ref())
         }
-        TOPIC_LOGINS => crate::investigate_logins::investigate(&request, config_for_task.as_ref()),
+        TOPIC_LOGINS => {
+            #[cfg(windows)]
+            {
+                crate::investigate_logins_windows::investigate(&request, config_for_task.as_ref())
+            }
+            #[cfg(not(windows))]
+            {
+                crate::investigate_logins::investigate(&request, config_for_task.as_ref())
+            }
+        }
         other => Err(format!("unknown investigation topic `{other}`")),
     })
     .await
@@ -941,9 +964,15 @@ pub fn capabilities() -> wist_contracts::capability_report::InvestigationCapabil
 /// 不一致就会出现“上报说会、下发就失败”。两者都改在同一处时最安全。
 pub(crate) fn topic_supported_here(topic: &str) -> bool {
     /// 先只做 Linux 的题（macOS 的用户库 / launchd 域需要另一条只读查询白名单）。
-    const LINUX_ONLY: &[&str] = &[TOPIC_ACCOUNTS, TOPIC_EXPOSURE, TOPIC_LOGINS];
+    // 目前只剩这些题仍仅 Linux（其余在 Linux + Windows 都有实现）。
+    const LINUX_ONLY: &[&str] = &[];
     if LINUX_ONLY.contains(&topic) {
         return cfg!(target_os = "linux");
+    }
+    // accounts / exposure / logins：Windows 版走 Win32（NetUserEnum / GetExtendedTcpTable /
+    // Security 通道），Linux 版是原有实现；macOS 仍未实现。
+    if [TOPIC_ACCOUNTS, TOPIC_EXPOSURE, TOPIC_LOGINS].contains(&topic) {
+        return cfg!(target_os = "linux") || cfg!(target_os = "windows");
     }
     // persistence 两平台各有实现：Linux 看 systemd/cron，Windows 看注册表/计划任务/服务。
     if topic == TOPIC_PERSISTENCE {
@@ -1617,8 +1646,12 @@ mod tests {
             TOPIC_EXPOSURE,
             TOPIC_LOGINS,
         ] {
-            // persistence 两平台各有实现（Linux: systemd/cron；Windows: 注册表/计划任务/服务）
-            let supported = if topic == TOPIC_PERSISTENCE {
+            // persistence / accounts / exposure / logins 两平台各有实现（Linux + Windows）
+            let supported = if topic == TOPIC_PERSISTENCE
+                || topic == TOPIC_ACCOUNTS
+                || topic == TOPIC_EXPOSURE
+                || topic == TOPIC_LOGINS
+            {
                 cfg!(target_os = "linux") || cfg!(target_os = "windows")
             } else {
                 cfg!(target_os = "linux")

@@ -145,13 +145,13 @@ SYSTEM 把 mTLS 客户端**私钥**写在 `C:\ProgramData\wist-agentd\state` —
 > 只列**事实**；"要不要做、什么时候做"由范围与优先级决定（见 `windows-exec-v1-decision.md`
 > 的教训：缺口 ≠ 该做）。
 
-**调查题（Linux-only，Windows 还没有）**
+**调查题（已补齐 Windows 版）**
 
-| 题 | 给什么 | 估工 |
+| 题 | Windows 取数 | 状态 |
 |---|---|---|
-| `accounts` | 本地账户 / 管理员组 / 空密码 / 无过期账户 | 2–3 人日 |
-| `exposure` | 监听端口 / 防火墙画像 / 共享 | 2–3 人日 |
-| `logins` | 登录历史 / 失败登录 / 当前会话（新拉入的 issue #64，先做了 Linux） | 2–3 人日 |
+| `accounts` | `NetUserEnum`（本地账户）+ 已知 SID 查管理员组 | ✅ |
+| `exposure` | `discover_service_endpoints`（监听端点）+ 防火墙三配置 | ✅（SMB 共享未做） |
+| `logins` | Security 4624/4625 + WTS 会话 | ✅（依赖审核策略 × SeSecurityPrivilege） |
 
 **合规事实补全**
 
