@@ -420,7 +420,7 @@ launchd 域与 `netstat` 走的是另一套“只读查询命令白名单”，�
 | 题 | 一句话 | 主要来源 |
 | --- | --- | --- |
 | `accounts` | 谁能在本机登录、谁能提权 | `/etc/passwd`、`/etc/shadow`、`/etc/sudoers{,.d}`、`~/.ssh/authorized_keys`、`sshd_config`（含 `Include`） |
-| `persistence` | 重启后还有什么会自己跑 | `/etc/systemd/system/*.wants`、cron/at、`ld.so.preload`、`rc.local`、`profile.d` |
+| `persistence` | 重启后还有什么会自己跑 | `/etc/systemd/system/*.wants`、cron/at、`ld.so.preload`、`rc.local`、`profile.d`、登录账号家目录的 shell rc 文件 |
 | `exposure` | 谁在听、绑在哪 | `/proc/net/{tcp,tcp6,udp,udp6}` + `/proc/<pid>/fd` |
 
 ### 10.2 三条契约（跨题，且对所有题成立）
@@ -448,11 +448,24 @@ launchd 域与 `netstat` 走的是另一套“只读查询命令白名单”，�
 这一点极容易写反（大多数配置是后者覆盖），代码与单测都钉住了它。
 
 **`persistence`**：`units`（本地/非包管理单元优先列；enable 状态 = `.wants` 符号链接，
-不调 `systemctl`；已启用行的时间是链接的启用时刻，不是单元文件内容）、
-`scheduled`（cron/at；只报程序与是否“下载并执行”）、
+不调 `systemctl`；已启用行的时间是链接的启用时刻，不是单元文件内容；附 `ExecStart` /
+`ExecStartPre` 并过脱敏策略）、
+`scheduled`（cron/at/anacron；给出完整命令行（已脱敏），`program` 字段保留；用户 crontab
+读不到时标 `denied`，区分“没有用户 crontab”与“读不到”）、
+`shell_rc`（`/etc/passwd` 中可登录账号家目录下的 `.bashrc` / `.bash_profile` / `.bash_login` /
+`.profile` / `.zshrc` / `.zprofile`，以及 `/etc/bash.bashrc`、`/etc/profile`；每项给路径、属主、
+权限、大小、mtime/ctime 与 sha256，**不回传正文**；近 7 天变更同时进 `recent`）、
 `hooks`（`ld.so.preload` 非空 → FAIL；`rc.local` 与 `profile.d` **每个脚本一行**）、
 `recent`（近 7 天新增汇总）。各节中能对到文件的证据行都带 `source` / `mtime` / `ctime`，
 超过 7 天的项也带绝对时间。
+
+**非 root 读用户 crontab**（`/var/spool/cron/crontabs` / `/var/spool/cron`）：不要为了调查把
+agentd 整机提成 root，二选一即可：
+
+* 给 systemd 服务加 `AmbientCapabilities=CAP_DAC_READ_SEARCH`（并设 `CapabilityBoundingSet=CAP_DAC_READ_SEARCH`）；
+* 或给 agentd 运行用户对 `/var/spool/cron*` 只读 ACL（`setfacl -R -m u:<user>:rX /var/spool/cron`）。
+
+未授予时 `persistence.scheduled` 的 `coverage.denied > 0`（状态 `unknown`，不是“没有用户 crontab”）。
 
 **`exposure`**：`listeners`（`bind_scope` 分 `all` / `specific` / `loopback`）。
 它是 `EVIDENCE_ONLY_TOPICS` 里唯一的题：`0.0.0.0` 是好是坏取决于拓扑与漏洞，主机答不了。
@@ -460,6 +473,7 @@ launchd 域与 `netstat` 走的是另一套“只读查询命令白名单”，�
 ### 10.4 只读与预算
 
 * 不 exec：不跑 `systemctl` / `sshd -T` / `ss` / `netstat` / `dscl`；不碰网络；不写盘。
+  定时任务与 `ExecStart` 命令行为证据元数据，只读文件后按出口脱敏策略整值替换。
 * 单文件读上限（`authorized_keys` 1 MiB / 200 条）、`Include` 递归深度、
   `/proc/<pid>/fd` 扫描 20 万条上限。
 * 出口仍走 §6.2 的脱敏策略；三题都已在 `investigation/redaction-policy.toml` 登记，

@@ -18,7 +18,7 @@ pub(crate) fn process_cgroup_path(pid: u32) -> Option<String> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn cgroup_path_from_proc_content(content: &str) -> Option<String> {
+pub(crate) fn cgroup_path_from_proc_content(content: &str) -> Option<String> {
     let paths: Vec<_> = content
         .lines()
         .filter_map(|line| line.rsplit_once(':').map(|(_, path)| path.trim()))

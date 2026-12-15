@@ -2,11 +2,14 @@
 //!
 //! 四条共同纪律：
 //!
-//! 1. **不含 argv**：只给可执行文件路径 / pid / ppid / uid / 状态 / CPU / RSS；
+//! 1. **默认不含 argv**：只给可执行文件路径 / pid / ppid / uid / 状态 / CPU / RSS；
+//!    调用方显式传 `with_cmdline: true` 才追加按 `redaction-policy.toml` 脱敏后的
+//!    `cmdline`（敏感度 `commandlines` 档）与 `cmdline_truncated`；
 //! 2. 取数复用 `investigate_load` 的同一份映射（`ProcessSample`），不另写一套；
 //! 3. 都有预算与条数上限，结果里的 `truncated` 必须如实；
 //! 4. **读不到的写 `null` 并说出来**：`exe` 读不到不回退 comm，`exe_deleted` 不知道就是
-//!    `null`，`notes` 里说明原因（与 `socket.list` 的 `owners_visible` 同一口径）。
+//!    `null`，`cmdline` 读不到（权限 / 内核线程 / 已退出）也是 `null`，`notes` 里说明原因
+//!    （与 `socket.list` 的 `owners_visible` 同一口径）。
 //!
 //! 为什么要 `exe` / `exe_deleted`：挖矿木马常把进程起名成 `kworker`、`systemd-cache`，
 //! 但二进制落在 `/tmp`、`/dev/shm`，或者跑起来之后就把文件删了。只看 `name` 看不出来 ——
@@ -41,6 +44,8 @@ const MAX_TREE_ITEMS: usize = 256;
 const DEFAULT_SUBTREE_DEPTH: usize = 4;
 const DEFAULT_SUBTREE_LIMIT: usize = 100;
 const MAX_FD_ENTRIES: usize = 200_000;
+/// 命令行输出上限：超出截断并标 `cmdline_truncated`。
+const MAX_CMDLINE_BYTES: usize = 4 * 1024;
 
 pub const LIST_SPEC: OpSpec = OpSpec {
     id: "process.list",
@@ -80,6 +85,9 @@ struct ListArgs {
     account: Option<String>,
     #[serde(default)]
     state: Option<String>,
+    /// 显式要求才返回脱敏后的命令行（默认 false，保持旧输出）。
+    #[serde(default)]
+    with_cmdline: bool,
 }
 
 fn sample_all() -> Result<(Vec<ProcessSample>, u64), OpError> {
@@ -115,8 +123,71 @@ fn row_account(process: &ProcessSample) -> Value {
     }
 }
 
-fn row(process: &ProcessSample) -> Value {
-    json!({
+/// 读 `/proc/<pid>/cmdline`（不 exec ps），按策略脱敏后输出。
+struct ProcessCmdline {
+    text: Option<String>,
+    truncated: bool,
+}
+
+fn read_process_cmdline(pid: u32) -> ProcessCmdline {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read as _;
+        let Ok(file) = std::fs::File::open(format!("/proc/{pid}/cmdline")) else {
+            return ProcessCmdline {
+                text: None,
+                truncated: false,
+            };
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take((MAX_CMDLINE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return ProcessCmdline {
+                text: None,
+                truncated: false,
+            };
+        }
+        cmdline_from_read(bytes)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        ProcessCmdline {
+            text: None,
+            truncated: false,
+        }
+    }
+}
+
+fn cmdline_from_read(mut bytes: Vec<u8>) -> ProcessCmdline {
+    let truncated = bytes.len() > MAX_CMDLINE_BYTES;
+    if truncated {
+        bytes.truncate(MAX_CMDLINE_BYTES);
+    }
+    ProcessCmdline {
+        text: parse_cmdline_bytes(&bytes),
+        truncated,
+    }
+}
+
+/// `/proc/<pid>/cmdline` 是 NUL 分隔的字节串：内核线程 / 僵尸为空文件 → `None`。
+fn parse_cmdline_bytes(bytes: &[u8]) -> Option<String> {
+    let argv: Vec<String> = bytes
+        .split(|byte| *byte == 0)
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| String::from_utf8_lossy(chunk).to_string())
+        .collect();
+    if argv.is_empty() {
+        return None;
+    }
+    Some(crate::investigate_safety::sanitize_argv(&argv))
+}
+
+fn row(process: &ProcessSample, with_cmdline: bool) -> Value {
+    let mut value = json!({
         "pid": process.pid,
         "ppid": process.ppid,
         "name": process.name,
@@ -135,13 +206,26 @@ fn row(process: &ProcessSample) -> Value {
         "cpu_percent": process.cpu,
         "rss_bytes": process.rss,
         "run_time_seconds": process.run_time,
+        "start_time_unix": process.start_time_unix,
+        "container_id": process.container_id,
         "agent": process.agent,
-    })
+    });
+    if with_cmdline {
+        let cmdline = read_process_cmdline(process.pid);
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "cmdline".to_string(),
+                cmdline.text.map(Value::String).unwrap_or(Value::Null),
+            );
+            object.insert("cmdline_truncated".to_string(), json!(cmdline.truncated));
+        }
+    }
+    value
 }
 
 /// 子树里的行：比 `process.list` 的行多一个 `depth`（1 = 直接子进程）。
-fn row_with_depth(process: &ProcessSample, depth: usize) -> Value {
-    let mut value = row(process);
+fn row_with_depth(process: &ProcessSample, depth: usize, with_cmdline: bool) -> Value {
+    let mut value = row(process, with_cmdline);
     if let Some(object) = value.as_object_mut() {
         object.insert("depth".to_string(), json!(depth));
     }
@@ -188,7 +272,7 @@ fn boundary_notes(
     {
         notes.push(format!(
             "进程数超过服务归属的读取预算（{limit}）：超出部分的 `service_source` 退化为按可执行名 / \
-             进程名，不是「没有 cgroup」"
+             进程名，`container_id` 为 null，不是「没有 cgroup」"
         ));
     }
     notes
@@ -237,7 +321,18 @@ fn list(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
         processes.retain(|process| process.state == state);
     }
     let matched = processes.len() as u64;
-    let rows: Vec<Value> = processes.iter().take(top).map(row).collect();
+    let rows: Vec<Value> = processes
+        .iter()
+        .take(top)
+        .map(|process| row(process, args.with_cmdline))
+        .collect();
+    let mut notes = Vec::new();
+    if args.with_cmdline {
+        notes.push(
+            "`cmdline` 读不到时是 null（内核线程 / 已退出 / 无权限）；超过 4 KiB 截断并标 `cmdline_truncated`"
+                .to_string(),
+        );
+    }
 
     Ok(OpOutput {
         value: json!({
@@ -251,7 +346,7 @@ fn list(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
             "exe_visible": running_as_root(),
             "processes": rows,
             // 服务归属按**全量**进程表算，所以用 `total` 而不是过滤后的条数。
-            "notes": boundary_notes(total as usize, threads, true, Vec::new()),
+            "notes": boundary_notes(total as usize, threads, true, notes),
         }),
     })
 }
@@ -272,6 +367,9 @@ struct TreeArgs {
     /// 子树最多返回多少行。只在 `descendants=true` 时有意义。
     #[serde(default)]
     limit: Option<usize>,
+    /// 显式要求才返回脱敏后的命令行（默认 false，保持旧输出）。
+    #[serde(default)]
+    with_cmdline: bool,
 }
 
 fn tree(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
@@ -332,7 +430,7 @@ fn tree(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
             }
             break;
         };
-        chain.push(row(process));
+        chain.push(row(process, args.with_cmdline));
         match process.ppid {
             Some(parent) if parent != 0 && parent != current => current = parent,
             _ => break,
@@ -358,6 +456,12 @@ fn tree(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
 
     let mut truncated = chain_truncated;
     let mut notes = Vec::new();
+    if args.with_cmdline {
+        notes.push(
+            "`cmdline` 读不到时是 null（内核线程 / 已退出 / 无权限）；超过 4 KiB 截断并标 `cmdline_truncated`"
+                .to_string(),
+        );
+    }
     if chain.first().and_then(|row| row["thread"].as_bool()) == Some(true) {
         // 传入的是 tid：父链上一级是**所属进程**（不是进程的父进程），
         // 子进程要看那个进程自己的 pid。
@@ -390,7 +494,7 @@ fn tree(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
             subtree
                 .rows
                 .iter()
-                .map(|(process, depth)| row_with_depth(process, *depth))
+                .map(|(process, depth)| row_with_depth(process, *depth, args.with_cmdline))
                 .collect(),
         )
     });
@@ -649,6 +753,8 @@ mod tests {
             rss: 0,
             state: "S".to_string(),
             run_time: 1,
+            start_time_unix: Some(1_700_000_000),
+            container_id: None,
             agent: false,
             thread: false,
             exe: Some(format!("/usr/bin/p{pid}")),
@@ -767,27 +873,86 @@ mod tests {
     #[test]
     fn a_row_keeps_unknown_exe_as_null() {
         let mut process = sample(42, Some(1));
-        let value = row(&process);
+        let value = row(&process, false);
         assert_eq!(value["exe"], json!("/usr/bin/p42"));
         assert_eq!(value["exe_deleted"], json!(false));
         assert_eq!(value["thread"], json!(false));
         assert_eq!(value["service"], json!("p42"));
         assert_eq!(value["service_source"], json!("exe"));
+        assert_eq!(value["start_time_unix"], json!(1_700_000_000));
+        assert!(value["container_id"].is_null());
+        assert!(value.get("cmdline").is_none());
+        assert!(value.get("cmdline_truncated").is_none());
 
         // 读不到 exe（内核线程 / 没权限）：两个字段都是 null，不能写成 false。
         process.exe = None;
         process.exe_deleted = None;
-        let value = row(&process);
+        let value = row(&process, false);
         assert!(value["exe"].is_null());
         assert!(value["exe_deleted"].is_null());
     }
 
     #[test]
+    fn a_row_can_carry_container_id_and_start_time() {
+        let mut process = sample(42, Some(1));
+        process.container_id = Some("3f2c9f3c1b8e".to_string());
+        process.start_time_unix = None;
+        let value = row(&process, false);
+        assert_eq!(value["container_id"], json!("3f2c9f3c1b8e"));
+        assert!(value["start_time_unix"].is_null());
+    }
+
+    #[test]
     fn a_subtree_row_carries_its_depth_without_losing_the_rest() {
-        let value = row_with_depth(&sample(42, Some(1)), 3);
+        let value = row_with_depth(&sample(42, Some(1)), 3, false);
         assert_eq!(value["depth"], json!(3));
         assert_eq!(value["pid"], json!(42));
         assert_eq!(value["exe"], json!("/usr/bin/p42"));
+    }
+
+    #[test]
+    fn cmdline_bytes_are_split_and_redacted_without_losing_context() {
+        let cmdline = cmdline_from_read(b"sh\0-c\0sleep 600 # --password=abc\0".to_vec());
+        assert_eq!(
+            cmdline.text.as_deref(),
+            Some("sh -c sleep 600 # [redacted:cred.flag]")
+        );
+        assert!(!cmdline.truncated);
+        assert!(!cmdline.text.as_deref().unwrap_or("").contains("abc"));
+
+        let cmdline = cmdline_from_read(b"python3\0/tmp/x.py\0arg\0".to_vec());
+        assert_eq!(cmdline.text.as_deref(), Some("python3 /tmp/x.py arg"));
+
+        // 内核线程 / 僵尸：空 cmdline → null，不拿 comm 冒充。
+        assert_eq!(parse_cmdline_bytes(b""), None);
+        assert_eq!(parse_cmdline_bytes(b"\0\0"), None);
+        let empty = cmdline_from_read(vec![0u8; 1]);
+        assert_eq!(empty.text, None);
+        assert!(!empty.truncated);
+    }
+
+    #[test]
+    fn oversize_cmdline_is_truncated_at_the_limit() {
+        let cmdline = cmdline_from_read(vec![b'a'; MAX_CMDLINE_BYTES + 1]);
+        assert!(cmdline.truncated);
+        assert_eq!(
+            cmdline.text.as_deref().map(str::len),
+            Some(MAX_CMDLINE_BYTES),
+            "必须按上限截断并标 truncated"
+        );
+        let exact = cmdline_from_read(vec![b'a'; MAX_CMDLINE_BYTES]);
+        assert!(!exact.truncated);
+        assert_eq!(exact.text.as_deref().map(str::len), Some(MAX_CMDLINE_BYTES));
+    }
+
+    #[test]
+    fn with_cmdline_adds_the_fields_only_when_requested() {
+        // 合成一个不存在的 pid：读不到 cmdline 时必须给 null，而不是报错或拿 name 冒充。
+        let process = sample(4_000_000_000, Some(1));
+        let value = row(&process, true);
+        assert!(value["cmdline"].is_null(), "{value}");
+        assert_eq!(value["cmdline_truncated"], json!(false));
+        assert!(value.get("cmdline_truncated").is_some());
     }
 
     #[test]
@@ -799,6 +964,34 @@ mod tests {
         assert!(output.value["limits"].is_null());
         assert!(output.value["notes"].is_array());
         assert!(output.value["exe_visible"].is_boolean());
+        let root = &output.value["chain"][0];
+        assert!(root.get("cmdline").is_none(), "默认不带 argv：{root}");
+        assert!(root.get("cmdline_truncated").is_none());
+        assert!(root.get("start_time_unix").is_some(), "{root}");
+        assert!(root.get("container_id").is_some(), "{root}");
+    }
+
+    #[test]
+    fn tree_with_cmdline_adds_the_field_to_chain_rows() {
+        let output = tree(&input(
+            &json!({ "pid": std::process::id(), "with_cmdline": true }),
+        ))
+        .expect("tree");
+        let root = &output.value["chain"][0];
+        assert!(root.get("cmdline").is_some(), "{root}");
+        assert!(root["cmdline_truncated"].is_boolean(), "{root}");
+        if let Some(cmdline) = root["cmdline"].as_str() {
+            assert!(!cmdline.is_empty());
+        }
+        assert!(
+            output.value["notes"]
+                .as_array()
+                .expect("notes")
+                .iter()
+                .any(|note| note.as_str().unwrap_or("").contains("cmdline")),
+            "{}",
+            output.value["notes"]
+        );
     }
 
     #[test]
@@ -807,9 +1000,24 @@ mod tests {
         assert!(output.value["exe_visible"].is_boolean());
         assert!(output.value["notes"].is_array());
         let row = &output.value["processes"][0];
-        for key in ["exe", "exe_deleted", "service", "service_source"] {
+        for key in [
+            "exe",
+            "exe_deleted",
+            "service",
+            "service_source",
+            "start_time_unix",
+            "container_id",
+        ] {
             assert!(row.get(key).is_some(), "缺少 {key}：{row}");
         }
+        assert!(
+            row["start_time_unix"].is_u64() || row["start_time_unix"].is_null(),
+            "{row}"
+        );
+        assert!(
+            row["container_id"].is_null() || row["container_id"].is_string(),
+            "{row}"
+        );
         assert!(row["thread"].is_boolean(), "{row}");
         // exe 要么是路径、要么是 null（内核线程 / 没权限），不能是空串。
         assert!(
@@ -819,6 +1027,24 @@ mod tests {
         assert!(
             row["exe_deleted"].is_null() || row["exe_deleted"].is_boolean(),
             "{row}"
+        );
+        assert!(row.get("cmdline").is_none());
+    }
+
+    #[test]
+    fn list_with_cmdline_returns_the_redacted_field() {
+        let output = list(&input(&json!({ "top": 1, "with_cmdline": true }))).expect("list");
+        let row = &output.value["processes"][0];
+        assert!(row.get("cmdline").is_some(), "{row}");
+        assert!(row["cmdline_truncated"].is_boolean(), "{row}");
+        assert!(
+            output.value["notes"]
+                .as_array()
+                .expect("notes")
+                .iter()
+                .any(|note| note.as_str().unwrap_or("").contains("cmdline")),
+            "{}",
+            output.value["notes"]
         );
     }
 

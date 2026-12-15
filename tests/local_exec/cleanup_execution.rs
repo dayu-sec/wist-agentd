@@ -230,8 +230,11 @@ fn process_list_reports_real_rows() {
     let rows = value["processes"].as_array().expect("process rows");
     assert!(!rows.is_empty());
     assert!(rows[0]["pid"].is_u64());
-    // 输出永远不带 argv。
+    // 默认输出永远不带 argv；但便宜的绝对时间与容器归属始终在。
     assert!(rows[0].get("cmdline").is_none());
+    assert!(rows[0].get("cmdline_truncated").is_none());
+    assert!(rows[0].get("start_time_unix").is_some(), "{rows:?}");
+    assert!(rows[0].get("container_id").is_some(), "{rows:?}");
 }
 
 #[cfg(target_os = "linux")]
@@ -362,6 +365,102 @@ fn process_ops_name_the_exe_and_flag_a_deleted_binary() {
     let _ = child.kill();
     let _ = child.wait();
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// issue dayu-sec/wist-agentd#66：with_cmdline=true 才给脱敏后的命令行，
+/// 且保留参数上下文；同时给出绝对启动时间与容器归属。
+#[cfg(target_os = "linux")]
+#[test]
+fn process_tree_with_cmdline_reports_redacted_argv_script_and_start_time() {
+    use std::fs;
+    use std::process::{Command, Stdio};
+
+    let dir = temp_dir("process-cmdline");
+    // 用 `sleep 600; true # --password=abc` 让 sh 在前台等子进程（避免 dash 优化成 exec sleep），
+    // 这样 /proc/<sh>/cmdline 里才会留下 shell 参数与密码选项。
+    let mut shell = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("sleep 600; true # --password=abc")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sh");
+    let value = run_invoke(
+        "proc-cmdline",
+        "process.tree",
+        serde_json::json!({ "pid": shell.id(), "with_cmdline": true }),
+    );
+    let row = &value["chain"][0];
+    let cmdline = row["cmdline"].as_str().expect("cmdline");
+    assert!(cmdline.contains("sleep 600"), "{cmdline}");
+    assert!(cmdline.contains("[redacted:cred.flag]"), "{cmdline}");
+    assert!(!cmdline.contains("abc"), "{cmdline}");
+    assert_eq!(row["cmdline_truncated"], serde_json::json!(false));
+    let start = row["start_time_unix"]
+        .as_u64()
+        .expect("start_time_unix 必须是绝对 Unix 秒");
+    assert!(start > 1_600_000_000, "start_time_unix={start}");
+    assert!(
+        row["container_id"].is_null() || row["container_id"].is_string(),
+        "{row}"
+    );
+    let _ = shell.kill();
+    let _ = shell.wait();
+
+    // 解释器进程：cmdline 要包含脚本路径与参数。
+    let script = dir.join("worker.sh");
+    fs::write(&script, "sleep 600; true\n").expect("write script");
+    let mut interpreter = Command::new("/bin/sh")
+        .arg(&script)
+        .arg("arg-one")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn interpreter");
+    let value = run_invoke(
+        "proc-cmdline-interp",
+        "process.tree",
+        serde_json::json!({ "pid": interpreter.id(), "with_cmdline": true }),
+    );
+    let row = &value["chain"][0];
+    let cmdline = row["cmdline"].as_str().expect("cmdline");
+    assert!(
+        cmdline.contains(&script.to_string_lossy().to_string()),
+        "{cmdline}"
+    );
+    assert!(cmdline.contains("arg-one"), "{cmdline}");
+    let _ = interpreter.kill();
+    let _ = interpreter.wait();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 超长命令行必须截断并标 `cmdline_truncated`。
+#[cfg(target_os = "linux")]
+#[test]
+fn process_tree_with_cmdline_marks_truncation() {
+    use std::process::{Command, Stdio};
+
+    let huge = "x".repeat(5000);
+    let mut big = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("sleep 600; true")
+        .arg(&huge)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn process with huge arg");
+    let value = run_invoke(
+        "proc-cmdline-truncated",
+        "process.tree",
+        serde_json::json!({ "pid": big.id(), "with_cmdline": true }),
+    );
+    let row = &value["chain"][0];
+    assert_eq!(row["cmdline_truncated"], serde_json::json!(true), "{row}");
+    let cmdline = row["cmdline"].as_str().expect("cmdline");
+    assert!(cmdline.contains("sleep 600"), "{cmdline}");
+    assert!(cmdline.len() <= 4096, "{} > 4096", cmdline.len());
+    let _ = big.kill();
+    let _ = big.wait();
 }
 
 #[cfg(unix)]

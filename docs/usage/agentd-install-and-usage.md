@@ -476,7 +476,7 @@ sudo wist-agentd diagnose                   # 一屏诊断（配置/身份/服�
 wist-agentd investigate disk                # 一次性调查（磁盘满：哪几大文件、多大了）；只读、有界
 # 安全向三题（Linux）：读不到的节会显示 [UNKNOWN]，不是 [OK]
 sudo wist-agentd investigate accounts       # 谁能在本机登录、谁能提权（uid0 别名 / 空口令 / sudo / authorized_keys / sshd）
-sudo wist-agentd investigate persistence    # 重启后还有什么会自己跑（systemd enable / cron / ld.so.preload / profile.d）
+sudo wist-agentd investigate persistence    # 重启后还有什么会自己跑（systemd enable / cron / shell rc / ld.so.preload / profile.d）
 sudo wist-agentd investigate exposure       # 谁在听、绑在哪（0.0.0.0 / 具体地址 / 仅本机）
 sudo wist-agentd investigate logins         # 登录历史：成功/失败登录、最后登录、当前会话（wtmp/btmp/lastlog/utmp）
 ```
@@ -711,10 +711,31 @@ wist-agentd investigate logins --source 10.0.0.0/24 --limit 20 --since 180000000
   下一步是 `investigate disk`，而不是扩容 CPU。
 
 报告**不放进程 argv**（常有密码/令牌），只给 pid + 进程名；要看完整命令行对着 pid 自己 `ps`。
+执行器的 `process.list` / `process.tree` 默认也不带 argv；只有显式传 `with_cmdline: true` 时
+才返回按 `redaction-policy.toml` 脱敏后的 `cmdline`（`commandlines` 敏感度档，默认不外发）；
+行上始终附 `start_time_unix` 与 `container_id`。
 
 它**只读**、不需要守护进程在跑、读不到配置也能用（只是少一节 `disk.agent_dirs` / `load.agent_processes`）。
 扫描不跟随符号链接、不跨文件系统、有三重上限（条目 3M / 时长 / 深度），不会把一台已经在
 扛业务的机器再压一遍。
+
+**非 root 看用户 crontab（`persistence.scheduled`）**：`/var/spool/cron*` 通常只有 root 可读，
+未授权时该节会显示 `coverage.denied > 0`（`unknown`）。不需要整机 root，二选一即可：
+
+```bash
+# 方案 A：systemd 服务加只读权限位（推荐）
+sudo systemctl edit wist-agentd
+# 在 [Service] 下加：
+# AmbientCapabilities=CAP_DAC_READ_SEARCH
+# CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+sudo systemctl daemon-reload && sudo systemctl restart wist-agentd
+
+# 方案 B：给运行用户只读 ACL
+sudo setfacl -R -m u:<agentd用户>:rX /var/spool/cron
+```
+
+`persistence.shell_rc` 对 `/etc/passwd` 中可登录账号的家目录枚举 shell 启动文件（不递归），
+只回传元数据与 sha256，不回传正文；最近 7 天有改动同时进入 `persistence.recent`。
 
 网关也可以以**一次性命令**触发（`kind = investigate`）：执行完 ack 回结论摘要，**完整报告走数据面**
 （` IVSREP: ` 帧，正文带 `command_id`，网关靠它把报告接回那次命令），本机另留一份

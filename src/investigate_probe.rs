@@ -60,7 +60,7 @@ impl Tally {
         self.count_error(err);
     }
 
-    fn count_error(&mut self, err: &io::Error) {
+    pub(crate) fn count_error(&mut self, err: &io::Error) {
         if err.kind() == io::ErrorKind::PermissionDenied {
             self.denied += 1;
         } else {

@@ -428,6 +428,8 @@ mod tests {
             rss,
             state: "S".to_string(),
             run_time: 60,
+            start_time_unix: Some(1_700_000_000),
+            container_id: None,
             agent: false,
             thread: false,
             exe: Some("/usr/sbin/nginx".to_string()),

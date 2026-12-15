@@ -3,6 +3,18 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.64.0-alpha] - 2026-12-15
+
+**持久化调查补齐用户级落点（issue #65）；进程表支持可选脱敏命令行与容器归属（issue #66）。**
+
+### 新增
+
+- `wist-agentd investigate persistence` 新增 `persistence.shell_rc`：枚举可登录账号家目录下的 shell 启动文件及 `/etc/bash.bashrc`、`/etc/profile`，给出属主、权限、大小、时间与 `sha256`（不回传正文）；近 7 天变更同步进入 `persistence.recent`。
+- 定时任务与 systemd 单元给出完整执行命令：cron / at / anacron 行保留 `program` 并输出完整命令行，systemd 单元附 `ExecStart` / `ExecStartPre`；命令均经过脱敏策略处理。
+- 非 root 读不到用户 crontab 时明确区分 `denied` 与“无用户 crontab”（该节状态为 `unknown`）；文档补充 `CAP_DAC_READ_SEARCH` / 只读 ACL 的授权方式。
+- `process.list` / `process.tree` 新增可选参数 `with_cmdline`（默认 `false`，旧输出不变）：为 `true` 时每行给出按脱敏策略处理后的 `cmdline` 与 `cmdline_truncated`（4 KiB 上限），保留同一参数里的非敏感上下文；读不到（内核线程 / 已退出 / 无权限）为 `null`。命令行按 `commandlines` 敏感度档处理，默认不外发。
+- `process.list` / `process.tree` 每行新增 `start_time_unix`（绝对启动时间）与 `container_id`（从 `/proc/<pid>/cgroup` 解析的容器归属，宿主进程为 `null`）。
+
 ## [0.63.0-alpha] - 2026-12-15
 
 **新增调查题 `logins`：查清告警来源 IP 有没有登录成功过、失败过，当前会话还在不在（issue #64）。**

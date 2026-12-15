@@ -138,7 +138,7 @@ wist-agentd investigate load --top 20 --json           # 列前 20 个进程，�
 ```bash
 wist-agentd investigate accounts        # 谁能在本机登录、谁能提权（uid 0 别名 / 空口令 / sudo NOPASSWD / authorized_keys / sshd）
 wist-agentd investigate accounts --json # 机器可读（含 coverage：读到 / 被拒 / 跳过）
-wist-agentd investigate persistence     # 重启后还有什么会自己跑（systemd enable / cron / ld.so.preload / profile.d）
+wist-agentd investigate persistence     # 重启后还有什么会自己跑（systemd enable / cron / shell rc / ld.so.preload / profile.d）
 wist-agentd investigate exposure        # 谁在听、绑在哪（0.0.0.0 / 某个地址 / 只看本机）
 wist-agentd investigate logins          # 登录历史：成功/失败登录、最后登录、当前会话（wtmp/btmp/lastlog/utmp）
 wist-agentd investigate logins --source 203.0.113.0/24 --since 1800000000 --limit 20

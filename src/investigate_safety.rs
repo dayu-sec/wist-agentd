@@ -220,6 +220,52 @@ pub fn sanitize_owned(text: String) -> String {
     }
 }
 
+/// 命令行 argv 脱敏：沿用同一份值规则，但保留参数里的非敏感上下文。
+///
+/// `sh -c 'sleep 600 # --password=abc'` 里的参数同时带「动作」和「选项」：
+/// 整值替换会把 `sleep 600` 一起掩掉，只剩 `[redacted:cred.flag]`。这里对 `cred.flag`
+/// 只替换命中的 `--password=abc` 片段；其余规则（私钥 header、argon2 前缀、JWT 等）
+/// 仍按整值替换（命中整个 argv token；跨 token 命中时掩掉整条命令行），
+/// 避免只替掉开头却把私钥正文 / 哈希主体留在输出里。
+pub fn sanitize_argv(argv: &[String]) -> String {
+    let policy = policy();
+    let tokens: Vec<String> = argv
+        .iter()
+        .map(
+            |arg| match first_matching_rule_except(policy, arg, "cred.flag") {
+                Some(rule) => format!("[redacted:{}]", rule.id),
+                _ => arg.clone(),
+            },
+        )
+        .collect();
+    let joined = tokens.join(" ");
+    if let Some(rule) = first_matching_rule_except(policy, &joined, "cred.flag") {
+        return format!("[redacted:{}]", rule.id);
+    }
+    let Some(flag_rule) = policy
+        .value_rules
+        .iter()
+        .find(|rule| rule.id == "cred.flag")
+    else {
+        return joined;
+    };
+    flag_rule
+        .regex
+        .replace_all(&joined, "[redacted:cred.flag]")
+        .into_owned()
+}
+
+fn first_matching_rule_except<'a>(
+    policy: &'a Policy,
+    text: &str,
+    skip_id: &str,
+) -> Option<&'a Rule> {
+    policy
+        .value_rules
+        .iter()
+        .find(|rule| rule.id != skip_id && rule.regex.is_match(text))
+}
+
 /// 递归脱敏整个 JSON 值。返回被替换的字段数。
 ///
 /// 除了字符串值，也处理**键名**：命中 `forbidden_key_names` 的键，其值整体替换。
@@ -467,6 +513,69 @@ mod tests {
         assert_eq!(
             sanitize_text("DB_PASSWORD=hunter2"),
             "[redacted:cred.env_assignment]"
+        );
+    }
+
+    #[test]
+    fn commandline_keeps_context_but_masks_the_secret_flag() {
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "sleep 600 # --password=abc".to_string(),
+        ];
+        let masked = sanitize_argv(&argv);
+        assert_eq!(masked, "sh -c sleep 600 # [redacted:cred.flag]");
+        assert!(!masked.contains("abc"));
+        // 分开传参的 `--password abc` 也要掩码。
+        assert_eq!(
+            sanitize_argv(&["--password".to_string(), "abc".to_string()]),
+            "[redacted:cred.flag]"
+        );
+        // 普通命令原样保留。
+        assert_eq!(
+            sanitize_argv(&[
+                "python3".to_string(),
+                "/tmp/x.py".to_string(),
+                "arg".to_string()
+            ]),
+            "python3 /tmp/x.py arg"
+        );
+        // 同一参数里的多个凭据都要掩码。
+        assert_eq!(
+            sanitize_argv(&[
+                "sh".to_string(),
+                "-c".to_string(),
+                "run --password=abc --token=def".to_string()
+            ]),
+            "sh -c run [redacted:cred.flag] [redacted:cred.flag]"
+        );
+        // 非 cred.flag 规则命中整个 token 时整值替换，不把参数上下文当成秘密留出去。
+        assert_eq!(
+            sanitize_argv(&[
+                "echo".to_string(),
+                "ghp_0123456789abcdefghijklmnopqrstuvwxyz".to_string(),
+                "--password=abc".to_string()
+            ]),
+            "echo [redacted:token.github] [redacted:cred.flag]"
+        );
+    }
+
+    #[test]
+    fn commandline_fully_masks_multi_token_and_prefix_only_secrets() {
+        // 私钥 / authorized_keys / argon2 哈希只匹配到头部时不能把正文留在行尾。
+        assert_eq!(
+            sanitize_argv(&[
+                "-----BEGIN".to_string(),
+                "RSA".to_string(),
+                "PRIVATE".to_string(),
+                "KEY-----".to_string(),
+                "secret-body".to_string()
+            ]),
+            "[redacted:pem.private_key]"
+        );
+        assert_eq!(
+            sanitize_argv(&["$argon2id$v=19$m=65536,t=3,p=4$salt$hash".to_string()]),
+            "[redacted:hash.argon2]"
         );
     }
 

@@ -62,15 +62,15 @@ pub(crate) fn investigate(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PasswdEntry {
-    name: String,
-    uid: u32,
-    home: String,
-    shell: String,
+pub(crate) struct PasswdEntry {
+    pub(crate) name: String,
+    pub(crate) uid: u32,
+    pub(crate) home: String,
+    pub(crate) shell: String,
 }
 
 /// 解析 `/etc/passwd`。跳过注释与 NIS 兼容行（`+` / `-` 开头），字段坏的行直接丢。
-fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
+pub(crate) fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim_end();
@@ -120,7 +120,7 @@ fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
 }
 
 /// 能交互登录的 shell。空 shell 与 `nologin` / `false` 一类都算不能登录。
-fn is_login_shell(shell: &str) -> bool {
+pub(crate) fn is_login_shell(shell: &str) -> bool {
     const NON_LOGIN: &[&str] = &[
         "",
         "/bin/false",

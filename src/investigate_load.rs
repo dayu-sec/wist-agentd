@@ -133,6 +133,10 @@ pub(crate) struct ProcessSample {
     pub state: String,
     /// 已运行秒数。
     pub run_time: u64,
+    /// 绝对启动时间（Unix 秒）；读不到时 `None`（不编造）。
+    pub start_time_unix: Option<u64>,
+    /// 所属容器 id（`/proc/<pid>/cgroup` 解析）；宿主进程 / 读不到为 `None`。
+    pub container_id: Option<String>,
     /// 是不是我们自己的进程。
     pub agent: bool,
     /// 这一行是不是**同一进程的线程**（不是独立进程）。
@@ -363,7 +367,8 @@ fn collect_processes(system: &System, config: Option<&AgentConfig>) -> (Vec<Proc
         let (exe, exe_deleted) = exe_of(pid.as_u32(), process.exe());
         let exe_path = exe.as_deref().map(std::path::Path::new);
         let agent = is_agent_process(&name, exe_path, config);
-        let (service, service_source) = labels.get(pid.as_u32(), &name, exe_path);
+        let (service, service_source, container_id) = labels.get(pid.as_u32(), &name, exe_path);
+        let start_time = process.start_time();
         processes.push(ProcessSample {
             pid: pid.as_u32(),
             name: if name.is_empty() {
@@ -382,6 +387,8 @@ fn collect_processes(system: &System, config: Option<&AgentConfig>) -> (Vec<Proc
             rss: process.memory(),
             state: state.to_string(),
             run_time: process.run_time(),
+            start_time_unix: (start_time > 0).then_some(start_time),
+            container_id,
             agent,
             thread: matches!(process.thread_kind(), Some(sysinfo::ThreadKind::Userland)),
             exe,
@@ -570,15 +577,49 @@ fn is_agent_process(
 /// Linux 上取 cgroup：`systemd` unit、`docker-<id>.scope`、`kubepods…/pod<uid>` ——
 /// 这才是“服务”的**权威身份**（进程名会重名，容器里的 `java` 更是到处都有）。
 /// 其它平台拿不到这个口径，只能按可执行名聚合，渲染层会**明说**这个局限。
-fn service_of(pid: u32, name: &str, exe: Option<&std::path::Path>) -> (String, &'static str) {
+fn service_of(
+    pid: u32,
+    name: &str,
+    exe: Option<&std::path::Path>,
+) -> (String, &'static str, Option<String>) {
     #[cfg(target_os = "linux")]
-    if let Some(path) = cgroup_path_of(pid)
-        && let Some(label) = service_label_from_cgroup(&path)
-    {
-        return (label, "cgroup");
+    if let Some(found) = cgroup_service_of(pid, name, exe) {
+        return found;
     }
     let _ = pid;
-    exe_service(name, exe)
+    let (label, source) = exe_service(name, exe);
+    (label, source, None)
+}
+
+/// 一次读取 `/proc/<pid>/cgroup`，同时得到服务归属与容器 id。
+#[cfg(target_os = "linux")]
+fn cgroup_service_of(
+    pid: u32,
+    name: &str,
+    exe: Option<&std::path::Path>,
+) -> Option<(String, &'static str, Option<String>)> {
+    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    Some(labels_from_cgroup_text(&text, name, exe))
+}
+
+/// 从 `/proc/<pid>/cgroup` 的内容同时派生服务归属与容器 id。
+///
+/// 两者可能来自不同行（cgroup v1：`cpuset` 行带容器 id，`name=systemd` 行带单元名）：
+/// 服务归属优先 systemd 单元，容器 id 取能识别容器路径的那一行，互不覆盖。
+#[cfg(any(target_os = "linux", test))]
+fn labels_from_cgroup_text(
+    text: &str,
+    name: &str,
+    exe: Option<&std::path::Path>,
+) -> (String, &'static str, Option<String>) {
+    let container_id = crate::discovery::cgroup::cgroup_path_from_proc_content(text)
+        .and_then(|path| crate::discovery::cgroup::container_id_from_cgroup_path(&path));
+    let (label, source) = parse_cgroup_path(text)
+        .as_deref()
+        .and_then(service_label_from_cgroup)
+        .map(|label| (label, "cgroup"))
+        .unwrap_or_else(|| exe_service(name, exe));
+    (label, source, container_id)
 }
 
 /// 归属的**退路**：按可执行名（拿不到 cgroup，或读次数超限时用）。
@@ -601,7 +642,7 @@ fn exe_service(name: &str, exe: Option<&std::path::Path>) -> (String, &'static s
 /// 总量封顶 [`CGROUP_PID_LIMIT`]（超了退回可执行名）。
 #[derive(Default)]
 struct LabelCache {
-    labels: std::collections::HashMap<u32, (String, &'static str)>,
+    labels: std::collections::HashMap<u32, (String, &'static str, Option<String>)>,
     reads: usize,
 }
 
@@ -611,7 +652,7 @@ impl LabelCache {
         pid: u32,
         name: &str,
         exe: Option<&std::path::Path>,
-    ) -> (String, &'static str) {
+    ) -> (String, &'static str, Option<String>) {
         if let Some(hit) = self.labels.get(&pid) {
             return hit.clone();
         }
@@ -619,7 +660,8 @@ impl LabelCache {
             self.reads += 1;
             service_of(pid, name, exe)
         } else {
-            exe_service(name, exe)
+            let (label, source) = exe_service(name, exe);
+            (label, source, None)
         };
         self.labels.insert(pid, value.clone());
         value
@@ -1739,6 +1781,8 @@ mod tests {
             rss,
             state: "R".to_string(),
             run_time: 90,
+            start_time_unix: Some(1_700_000_000),
+            container_id: None,
             agent: false,
             thread: false,
             exe: Some(format!("/usr/sbin/{name}")),
@@ -2301,6 +2345,44 @@ mod tests {
     }
 
     #[test]
+    fn cgroup_text_yields_service_and_container_id_together() {
+        let (label, source, container) = labels_from_cgroup_text(
+            "0::/system.slice/docker-7a1b2c3d4e5f6a7b.scope\n",
+            "nginx",
+            None,
+        );
+        assert_eq!(label, "docker:7a1b2c3d4e5f");
+        assert_eq!(source, "cgroup");
+        assert_eq!(container.as_deref(), Some("7a1b2c3d4e5f6a7b"));
+
+        let (label, source, container) =
+            labels_from_cgroup_text("0::/system.slice/nginx.service\n", "nginx", None);
+        assert_eq!(label, "nginx.service");
+        assert_eq!(source, "cgroup");
+        assert_eq!(container, None, "宿主进程没有容器归属");
+
+        // cgroup v1：容器 id 在 cpuset 行，systemd 单元在 name=systemd 行，两者都要拿到。
+        let (label, source, container) = labels_from_cgroup_text(
+            "12:cpuset:/docker/3f2c9f3c1b8e\n1:name=systemd:/system.slice/app.service\n",
+            "app",
+            None,
+        );
+        assert_eq!(label, "app.service");
+        assert_eq!(source, "cgroup");
+        assert_eq!(container.as_deref(), Some("3f2c9f3c1b8e"));
+
+        // 没有 systemd 行时服务归属退回可执行名，但容器 id 不能跟着丢。
+        let (label, source, container) = labels_from_cgroup_text(
+            "12:cpuset:/docker/3f2c9f3c1b8e\n",
+            "app",
+            Some(std::path::Path::new("/usr/bin/app")),
+        );
+        assert_eq!(label, "app");
+        assert_eq!(source, "exe");
+        assert_eq!(container.as_deref(), Some("3f2c9f3c1b8e"));
+    }
+
+    #[test]
     fn the_label_cache_reads_each_pid_at_most_once() {
         let mut cache = LabelCache::default();
         let first = cache.get(42, "nginx", None);
@@ -2315,9 +2397,10 @@ mod tests {
             labels: std::collections::HashMap::new(),
             reads: CGROUP_PID_LIMIT,
         };
-        let (label, source) = cache.get(7, "nginx", None);
+        let (label, source, container_id) = cache.get(7, "nginx", None);
         assert_eq!(label, "nginx");
         assert_eq!(source, "name", "超预算后必须退回 comm，不能继续读 /proc");
+        assert_eq!(container_id, None);
     }
 
     #[test]
