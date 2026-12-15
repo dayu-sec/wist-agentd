@@ -8,11 +8,18 @@
 //! | `logins.failed` | Security 通道 4625（失败登录） |
 //! | `logins.sessions` | WTS（`discovery::session_windows::list_sessions`，与 `sessions` 题同一份数据） |
 //!
+//! ## 请求参数（与 Linux 版语义一致）
+//!
+//! - `limit`：每节最多多少条（默认 50，`normalize()` 已钳到 1..=200）；
+//! - `since`：只看该 unix 秒（含）之后的事件；
+//! - `source`：只保留来源 IP / CIDR 命中的记录（复用 Linux 版的 [`SourceFilter`]）。
+//!
 //! ## 三条边界（写进 limits，不假装覆盖）
 //!
 //! 1. **依赖审核策略**：没开"审核登录事件"时，Security 通道里**根本不会产生** 4624/4625 ——
 //!    空结果不等于"没有登录"。读不到（无权限/通道缺失）给 `unknown` + 原因，不给空集。
-//! 2. **只读最近 limit 条**：一次 `EvtQuery` 反向取最新；更早的用事件日志本身归档查。
+//! 2. **按 EventID 过滤是在取回之后做的**：一次 `EvtQuery` 反向取最新 `limit × 5` 条（封顶 500），
+//!    再从里面挑 4624 / 4625。极端混合的通道（大量其它事件）可能让本页条数偏少。
 //! 3. 只解析标准字段（`TargetUserName` / `LogonType` / `IpAddress` / `WorkstationName`），
 //!    不解析 4688 的命令行、不做行为判定。
 
@@ -20,20 +27,22 @@ use std::collections::BTreeMap;
 
 use crate::doctor::Status;
 use crate::investigate::{Coverage, Finding, InvestigateRequest, Row};
+use crate::investigate_logins::SourceFilter;
 
 const SECURITY_CHANNEL: &str = "Security";
 const EVENT_LOGON_SUCCESS: u32 = 4624;
 const EVENT_LOGON_FAILURE: u32 = 4625;
-const DEFAULT_LIMIT: usize = 50;
+/// 一次取回的事件数 = `limit × 5`，封顶（`EvtQuery` 单批上限远高于此）。
+const MAX_FETCH: usize = 500;
 
-/// 一次 Events 读取的结果。
+/// 一次 Security 事件读取的结果。
 enum SecurityEvents {
     Events(Vec<crate::telemetry::eventlog::RawEvent>),
     Unreadable(String),
 }
 
-fn read_security_events(limit: usize) -> SecurityEvents {
-    match crate::telemetry::eventlog_windows::collect(SECURITY_CHANNEL, None, limit) {
+fn read_security_events(fetch: usize) -> SecurityEvents {
+    match crate::telemetry::eventlog_windows::collect(SECURITY_CHANNEL, None, fetch) {
         Ok(batch) => SecurityEvents::Events(batch.events),
         Err(failure) => SecurityEvents::Unreadable(failure.tag().to_string()),
     }
@@ -59,19 +68,57 @@ fn field<'a>(fields: &'a BTreeMap<String, String>, key: &str) -> &'a str {
     fields.get(key).map(String::as_str).unwrap_or("")
 }
 
+/// `time_created`（RFC3339 UTC）→ unix 秒；解析不了返回 `None`。
+fn event_unix_seconds(event: &crate::telemetry::eventlog::RawEvent) -> Option<i64> {
+    let text = event.time_created.as_deref()?;
+    time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|dt| dt.unix_timestamp())
+}
+
+/// 事件是否满足 `since` / `source` 两个过滤（都缺省 = 全要）。
+fn event_matches(
+    event: &crate::telemetry::eventlog::RawEvent,
+    since: Option<u64>,
+    source: Option<&SourceFilter>,
+) -> bool {
+    if let Some(since) = since {
+        match event_unix_seconds(event) {
+            // 没有时间的记录不猜：保留（事件本身就是证据），由调用方在 limits 里说明
+            Some(unix) => {
+                if unix < since as i64 {
+                    return false;
+                }
+            }
+            None => {}
+        }
+    }
+    if let Some(filter) = source {
+        let ip_text = field(&event.data_fields, "IpAddress");
+        let Ok(ip) = ip_text.trim().parse::<std::net::IpAddr>() else {
+            return false;
+        };
+        if !filter.matches(ip) {
+            return false;
+        }
+    }
+    true
+}
+
 /// 4624 / 4625 的一行证据。
 fn event_row(event: &crate::telemetry::eventlog::RawEvent) -> Row {
     let user = field(&event.data_fields, "TargetUserName");
     let domain = field(&event.data_fields, "TargetDomainName");
-    let user_label = if domain.is_empty() {
-        user.to_string()
-    } else {
-        format!("{domain}\\{user}")
+    let user_label = match (domain.is_empty(), user.is_empty()) {
+        (true, true) => "<未知用户>".to_string(),
+        (true, false) => user.to_string(),
+        (false, true) => domain.to_string(),
+        (false, false) => format!("{domain}\\{user}"),
     };
     let logon_type = logon_type_name(field(&event.data_fields, "LogonType"));
     let ip = field(&event.data_fields, "IpAddress");
     let workstation = field(&event.data_fields, "WorkstationName");
-    let mut note = format!("{logon_type}");
+    let mut note = logon_type.to_string();
     if !ip.is_empty() && ip != "-" {
         note.push_str(&format!(" from {ip}"));
     }
@@ -85,8 +132,30 @@ fn event_row(event: &crate::telemetry::eventlog::RawEvent) -> Row {
     Row::new(user_label, when, note)
 }
 
-fn recent_finding(limit: usize) -> Finding {
-    match read_security_events(limit) {
+fn select_rows(
+    events: &[crate::telemetry::eventlog::RawEvent],
+    event_id: u32,
+    limit: usize,
+    since: Option<u64>,
+    source: Option<&SourceFilter>,
+) -> Vec<Row> {
+    events
+        .iter()
+        .filter(|event| event.event_id == event_id)
+        .filter(|event| event_matches(event, since, source))
+        .rev()
+        .take(limit)
+        .map(event_row)
+        .collect()
+}
+
+fn recent_finding(
+    limit: usize,
+    since: Option<u64>,
+    source: Option<&SourceFilter>,
+    fetched: usize,
+) -> Finding {
+    match read_security_events(fetched) {
         SecurityEvents::Unreadable(tag) => Finding::new(
             "logins.recent",
             Status::Unknown,
@@ -96,13 +165,7 @@ fn recent_finding(limit: usize) -> Finding {
         .coverage(Coverage::new(0, 0, 0))
         .limit("只读 Security 通道；4624 需要审核策略（Audit logon）开启"),
         SecurityEvents::Events(events) => {
-            let rows: Vec<Row> = events
-                .iter()
-                .filter(|event| event.event_id == EVENT_LOGON_SUCCESS)
-                .rev()
-                .take(limit)
-                .map(event_row)
-                .collect();
+            let rows = select_rows(&events, EVENT_LOGON_SUCCESS, limit, since, source);
             let total = rows.len();
             Finding::new(
                 "logins.recent",
@@ -112,18 +175,28 @@ fn recent_finding(limit: usize) -> Finding {
                 } else {
                     "最近的登录记录".to_string()
                 },
-                format!("共 {total} 条 4624（取自 Security 通道最近 {limit} 条事件）"),
+                format!(
+                    "共 {total} 条 4624（取自 Security 通道最近 {fetched} 条事件，按 EventID 过滤）"
+                ),
             )
             .rows(rows)
             .coverage(Coverage::new(total, 0, 0))
-            .limit("只读 Security 通道最近 limit 条事件；更早的需看事件日志归档")
+            .limit("只读 Security 通道最近一批事件；更早的需看事件日志归档")
             .limit("若审核策略没开（Audit logon），4624 根本不会产生——空结果不等于没有登录")
+            .limit(format!(
+                "按 EventID 过滤在取回之后做：一次取最近 {fetched} 条，再挑 4624；其它事件很多时本页可能偏少"
+            ))
         }
     }
 }
 
-fn failed_finding(limit: usize) -> Finding {
-    match read_security_events(limit) {
+fn failed_finding(
+    limit: usize,
+    since: Option<u64>,
+    source: Option<&SourceFilter>,
+    fetched: usize,
+) -> Finding {
+    match read_security_events(fetched) {
         SecurityEvents::Unreadable(tag) => Finding::new(
             "logins.failed",
             Status::Unknown,
@@ -133,13 +206,7 @@ fn failed_finding(limit: usize) -> Finding {
         .coverage(Coverage::new(0, 0, 0))
         .limit("只读 Security 通道；4625 需要审核策略（Audit logon failure）开启"),
         SecurityEvents::Events(events) => {
-            let rows: Vec<Row> = events
-                .iter()
-                .filter(|event| event.event_id == EVENT_LOGON_FAILURE)
-                .rev()
-                .take(limit)
-                .map(event_row)
-                .collect();
+            let rows = select_rows(&events, EVENT_LOGON_FAILURE, limit, since, source);
             let total = rows.len();
             let mut finding = Finding::new(
                 "logins.failed",
@@ -149,13 +216,18 @@ fn failed_finding(limit: usize) -> Finding {
                 } else {
                     format!("最近有 {total} 条失败登录")
                 },
-                format!("共 {total} 条 4625（取自 Security 通道最近 {limit} 条事件）"),
+                format!(
+                    "共 {total} 条 4625（取自 Security 通道最近 {fetched} 条事件，按 EventID 过滤）"
+                ),
             )
             .rows(rows)
             .coverage(Coverage::new(total, 0, 0))
-            .limit("只读 Security 通道最近 limit 条事件；按来源 IP 的聚合留给规则层")
-            .limit("若审核策略没开（Audit logon failure），4625 根本不会产生");
-            finding = finding.limit("失败登录的来源 IP 是证据本身；不做封禁动作");
+            .limit("只读 Security 通道最近一批事件；按来源 IP 的聚合留给规则层")
+            .limit("若审核策略没开（Audit logon failure），4625 根本不会产生")
+            .limit("失败登录的来源 IP 是证据本身；不做封禁动作");
+            finding = finding.limit(format!(
+                "按 EventID 过滤在取回之后做：一次取最近 {fetched} 条，再挑 4625"
+            ));
             finding
         }
     }
@@ -191,9 +263,10 @@ fn sessions_finding(limit: usize) -> Finding {
             )
             .rows(rows)
             .coverage(Coverage::new(total, 0, 0))
-            .limit("与 `sessions` 题同一份 WTS 数据；只列本机交互/服务会话");
+            .limit("与 `sessions` 题同一份 WTS 数据；只列本机交互/服务会话")
+            .limit("`since` / `source` 不作用于当前会话：那是此刻的清单，不是历史事件");
             if hidden > 0 {
-                finding = finding.limit(format!("另有 {hidden} 个会话未展示（用 `--top` 调大）"));
+                finding = finding.limit(format!("另有 {hidden} 个会话未展示（用 `--limit` 调大）"));
             }
             finding
         }
@@ -211,10 +284,16 @@ pub(crate) fn investigate(
     request: &InvestigateRequest,
     _config: Option<&crate::config::agent_config::AgentConfig>,
 ) -> Result<Vec<Finding>, String> {
-    let limit = request.top.max(1).min(500);
+    // 与 Linux 版一致：用 `limit`（每节条数），不是 `top`
+    let limit = request.limit.max(1).min(200);
+    let source = match request.source.as_deref() {
+        Some(text) => Some(SourceFilter::parse(text)?),
+        None => None,
+    };
+    let fetched = limit.saturating_mul(5).min(MAX_FETCH);
     Ok(vec![
-        recent_finding(limit),
-        failed_finding(limit),
+        recent_finding(limit, request.since, source.as_ref(), fetched),
+        failed_finding(limit, request.since, source.as_ref(), fetched),
         sessions_finding(limit),
     ])
 }
@@ -229,6 +308,7 @@ mod tests {
         domain: &str,
         logon_type: &str,
         ip: &str,
+        time: Option<&str>,
     ) -> crate::telemetry::eventlog::RawEvent {
         let mut data_fields = BTreeMap::new();
         data_fields.insert("TargetUserName".to_string(), user.to_string());
@@ -242,7 +322,7 @@ mod tests {
             provider_guid: None,
             event_id: id,
             level: 0,
-            time_created: Some("2026-12-14T01:02:03Z".to_string()),
+            time_created: time.map(str::to_string),
             computer: None,
             user_sid: None,
             process_id: None,
@@ -262,11 +342,95 @@ mod tests {
 
     #[test]
     fn event_row_renders_user_time_and_source() {
-        let row = event_row(&event(4624, "alice", "CORP", "3", "10.0.0.5"));
+        let row = event_row(&event(
+            4624,
+            "alice",
+            "CORP",
+            "3",
+            "10.0.0.5",
+            Some("2026-12-14T01:02:03Z"),
+        ));
         assert_eq!(row.label, "CORP\\alice");
         assert_eq!(row.value, "2026-12-14T01:02:03Z");
         assert!(row.note.contains("network(3)"));
         assert!(row.note.contains("from 10.0.0.5"));
+    }
+
+    /// 空用户名不冒充一个用户（显示 <未知用户>）。
+    #[test]
+    fn empty_user_is_labelled_unknown() {
+        let row = event_row(&event(4625, "", "", "3", "10.0.0.9", None));
+        assert_eq!(row.label, "<未知用户>");
+        assert_eq!(row.value, "-");
+    }
+
+    /// since 过滤：早于 since 的记录被移除，时间解析不了的记录保留（不猜）。
+    #[test]
+    fn since_filters_older_events_and_keeps_untimed() {
+        let events = vec![
+            event(
+                4624,
+                "a",
+                "D",
+                "3",
+                "10.0.0.1",
+                Some("2026-12-14T00:00:00Z"),
+            ),
+            event(
+                4624,
+                "b",
+                "D",
+                "3",
+                "10.0.0.2",
+                Some("2026-12-15T00:00:00Z"),
+            ),
+            event(4624, "c", "D", "3", "10.0.0.3", None),
+        ];
+        // 2026-12-15T00:00:00Z 的 unix 秒
+        // 2026-12-15T00:00:00Z 的 unix 秒
+        let since = 1797292800u64;
+        let rows = select_rows(&events, 4624, 10, Some(since), None);
+        let labels: Vec<&str> = rows.iter().map(|row| row.label.as_str()).collect();
+        assert!(labels.contains(&"D\\c"), "没有时间的记录保留：{labels:?}");
+        assert!(labels.contains(&"D\\b"), "{labels:?}");
+        assert!(
+            !labels.contains(&"D\\a"),
+            "早于 since 的应被移除：{labels:?}"
+        );
+    }
+
+    /// source 过滤：IP / CIDR 命中才保留。
+    #[test]
+    fn source_filter_matches_ip_and_cidr() {
+        let filter = SourceFilter::parse("10.0.0.0/24").expect("parse cidr");
+        let events = vec![
+            event(
+                4625,
+                "a",
+                "D",
+                "3",
+                "10.0.0.5",
+                Some("2026-12-15T00:00:00Z"),
+            ),
+            event(
+                4625,
+                "b",
+                "D",
+                "3",
+                "10.0.1.5",
+                Some("2026-12-15T00:00:00Z"),
+            ),
+            event(4625, "c", "D", "3", "-", Some("2026-12-15T00:00:00Z")),
+        ];
+        let rows = select_rows(&events, 4625, 10, None, Some(&filter));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "D\\a");
+    }
+
+    /// 非法 source 要报错（而不是静默不匹配）。
+    #[test]
+    fn invalid_source_is_rejected() {
+        assert!(SourceFilter::parse("not-an-ip").is_err());
     }
 
     /// 真机：三节齐全；Security 读不到时必须是 Unknown（带原因），不是空 + Ok。
@@ -274,7 +438,7 @@ mod tests {
     fn live_logins_never_pretends_empty_is_clean() {
         let request = InvestigateRequest {
             topic: "logins".to_string(),
-            top: 20,
+            limit: 20,
             ..InvestigateRequest::default()
         };
         let findings = investigate(&request, None).expect("logins");

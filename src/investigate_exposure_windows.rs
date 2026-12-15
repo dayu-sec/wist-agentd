@@ -120,7 +120,7 @@ fn firewall_finding() -> Finding {
         }
     }
     let all_unreadable = unreadable == PROFILES.len();
-    let mut finding = Finding::new(
+    let finding = Finding::new(
         "exposure.firewall",
         if all_unreadable {
             Status::Unknown
@@ -167,7 +167,12 @@ fn read_dword(subkey: &str, value_name: &str) -> Option<u32> {
             &mut size,
         )
     };
-    if status == 0 { Some(value) } else { None }
+    // 只有真读到 4 字节 DWORD 才算成功（size 被改说明值类型/长度不对）
+    if status == 0 && size == std::mem::size_of::<u32>() as u32 {
+        Some(value)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -186,9 +191,13 @@ mod tests {
         assert_eq!(findings.len(), 2);
         assert_eq!(findings[0].id, "exposure.listeners");
         assert_eq!(findings[1].id, "exposure.firewall");
-        // 监听：要么有行，要么明确 Unknown（不能空 + Ok）
-        if findings[0].rows.is_empty() {
-            assert_eq!(findings[0].status, Status::Unknown);
+        // 监听：读得到时即使 0 条也是 Ok（"查过了、没有"）；读不到才是 Unknown
+        // —— 两态不能混（这一条对应实现里的两分支，测试跟着它走）
+        if findings[0].status == Status::Unknown {
+            assert!(findings[0].detail.contains("endpoint") || findings[0].detail.contains("监听"));
+        } else {
+            assert_eq!(findings[0].status, Status::Ok);
+            assert!(findings[0].rows.len() <= 10);
         }
         // 防火墙：三个配置各一行
         assert_eq!(findings[1].rows.len(), 3);

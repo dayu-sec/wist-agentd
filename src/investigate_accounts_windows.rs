@@ -18,9 +18,6 @@
 use crate::doctor::Status;
 use crate::investigate::{Coverage, Finding, InvestigateRequest, Row};
 
-/// 默认列多少条。
-const DEFAULT_LIMIT: usize = 40;
-
 pub(crate) fn investigate(
     request: &InvestigateRequest,
     _config: Option<&crate::config::agent_config::AgentConfig>,
@@ -31,12 +28,10 @@ pub(crate) fn investigate(
 
 /// 账户标志位（`USER_INFO_3.usri3_flags`）→ 稳定 token。
 fn flag_tokens(flags: u32) -> Vec<&'static str> {
+    use windows_sys::Win32::NetworkManagement::NetManagement::{
+        UF_ACCOUNTDISABLE, UF_DONT_EXPIRE_PASSWD, UF_LOCKOUT, UF_PASSWD_NOTREQD,
+    };
     let mut tokens = Vec::new();
-    // 值来自 Win32 的 UF_* 常量（windows-sys 已导出其中常用的几个）
-    const UF_ACCOUNTDISABLE: u32 = 0x0002;
-    const UF_LOCKOUT: u32 = 0x0010;
-    const UF_PASSWD_NOTREQD: u32 = 0x0020;
-    const UF_DONT_EXPIRE_PASSWD: u32 = 0x1_0000;
     if flags & UF_ACCOUNTDISABLE != 0 {
         tokens.push("disabled");
     }
@@ -69,9 +64,11 @@ fn pwstr_to_string(ptr: *const u16) -> String {
     if ptr.is_null() {
         return String::new();
     }
+    // 上限 4096：正常用户名远小于此；防止异常指针把进程读挂
+    const MAX: usize = 4096;
     let mut len = 0usize;
     unsafe {
-        while *ptr.add(len) != 0 {
+        while len < MAX && *ptr.add(len) != 0 {
             len += 1;
         }
         String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
@@ -102,6 +99,9 @@ fn local_users() -> Result<Vec<UserRow>, String> {
         )
     };
     if status != NERR_Success {
+        if !buffer.is_null() {
+            unsafe { NetApiBufferFree(buffer as *const core::ffi::c_void) };
+        }
         return Err(format!("NetUserEnum 失败：status={status}"));
     }
 
@@ -169,6 +169,7 @@ fn admin_members() -> Result<Vec<String>, String> {
             .unwrap_or(slice.len());
         String::from_utf16_lossy(&slice[..end])
     } else {
+        unsafe { windows_sys::Win32::Foundation::LocalFree(sid as *mut core::ffi::c_void) };
         return Err("LookupAccountSidW 解析 Administrators 组名失败".to_string());
     };
     unsafe { windows_sys::Win32::Foundation::LocalFree(sid as *mut core::ffi::c_void) };
@@ -192,6 +193,9 @@ fn admin_members() -> Result<Vec<String>, String> {
         )
     };
     if status != NERR_Success {
+        if !buffer.is_null() {
+            unsafe { NetApiBufferFree(buffer as *const core::ffi::c_void) };
+        }
         return Err(format!("NetLocalGroupGetMembers 失败：status={status}"));
     }
 
@@ -328,10 +332,7 @@ mod tests {
         }
         match admin_members() {
             Ok(members) => assert!(!members.is_empty(), "Administrators 组至少有一个成员"),
-            Err(err) => assert!(
-                err.contains("Administrators") || err.contains("NetLocalGroup"),
-                "{err}"
-            ),
+            Err(err) => panic!("管理员组应能枚举：{err}"),
         }
     }
 }

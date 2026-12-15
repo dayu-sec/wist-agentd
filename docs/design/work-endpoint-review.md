@@ -82,3 +82,88 @@ if value_type != REG_SZ && ...  {
 
 六轮里 **4 个真缺陷**（其中 1 个是静默漏采、1 个是跨平台编译失败），全部已修并有测试锁住；
 新增 6 条测试后全量 **2258 passed / 0 failed**。
+
+---
+
+# 第二轮：accounts / exposure / logins（Windows 版）五轮 review
+
+> 范围：`982ad80` 引入的三个 Windows 调查模块（`investigate_{accounts,exposure,logins}_windows.rs`
+> 及配套的 `investigate.rs` 平台闸/分派、`discovery/endpoint.rs` 可见性、Cargo 特性）。
+> 每轮只记**真问题**与**改了什么**。
+
+## 轮次与发现
+
+| 轮 | 视角 | 结论 |
+|---|---|---|
+| 1 | 语义 / 参数一致性 | **2 个真缺陷**：logins 忽略 `limit`/`since`/`source`；exposure 测试与实现自相矛盾 |
+| 2 | FFI / 内存安全 | **1 个泄漏**（SID 错误路径）+ 2 处防御加强 |
+| 3 | 编译 / 告警 / cfg | 3 个告警（unused const ×2、unused mut）清理；非 Windows 分支未受影响 |
+| 4 | 安全 / 隐私 | 无缺陷；确认不读密码字段、不落原始 XML、脱敏前缀齐全 |
+| 5 | 测试质量 | 补 4 条 + 改 2 条（含一条我自己算错 unix 秒的测试） |
+
+## 真缺陷与修复
+
+### 1. logins（Windows）忽略请求参数（轮 1）
+
+`investigate_logins_windows::investigate` 只用 `request.top` 当 limit，**丢掉了 `limit` / `since` /
+`source`** —— 而 Linux 版、CLI `--since/--limit/--source`、网关 `params` 都支持这三个参数。
+后果：网关下发 `{"topic":"logins","since":…,"source":"10.0.0.0/24"}` 时，Windows 会**返回未过滤的结果**。
+
+修复：
+- 用 `request.limit`（钳到 1..=200，与 `normalize()` 一致），不是 `top`；
+- `since`：按 `time_created`（RFC3339→unix）过滤，**没有时间的记录保留**（不猜）；
+- `source`：复用 Linux 的 `SourceFilter`（IP / CIDR，IPv4-mapped 归一）；
+- 取回窗口 = `limit × 5`（封顶 500）：先取回再按 EventID 挑 4624/4625，避免两种事件互相挤占；
+  这一点写进 `limits`，不假装是"最近 N 条登录"。
+
+### 2. exposure 测试与实现自相矛盾（轮 1）
+
+测试断言"监听为空 ⇒ Unknown"，可实现里**读得到但 0 条**是 Ok（"查过了、没有"）。
+两条路只能选一条：`Ok + 空` 是合法结论（对照：读不到才 Unknown），改测试跟着实现走。
+
+### 3. SID 在错误路径上泄漏（轮 2）
+
+`admin_members()`：`ConvertStringSidToSidW` 成功后，若 `LookupAccountSidW` 失败会直接 `return Err`，
+**没有 LocalFree(sid)**。修复：失败分支先释放再返回。
+同轮补：`NetUserEnum` / `NetLocalGroupGetMembers` 的非成功分支若已分配 buffer 也先释放；
+`pwstr_to_string` 加 4096 长度上限（异常指针不会把进程读挂）；
+`RegGetValueW` 成功后校验 `size == 4` 才算读到 DWORD。
+
+### 4. 告警与常量重复（轮 3）
+
+- `DEFAULT_LIMIT` 在 accounts/logins 两处定义但从未使用 → 删；
+- exposure 的
+  `let mut finding` → 去掉 mut；
+- accounts 的 `UF_*` 用本地字面量重复了 windows-sys 常量 → 改为直接 use 常量（版本漂移时跟着走）。
+- 非 Windows 路径只多了一处 `pub(crate)` 可见性（`discover_service_endpoints`），无行为变化。
+
+## 安全 / 隐私复核（轮 4，无缺陷）
+
+- accounts：**不读 `usri3_password`**；管理员组按已知 SID `S-1-5-32-544` 解析本地化组名（不写死）；
+- logins：只取 `TargetUserName/LogonType/IpAddress/WorkstationName`，不落原始事件 XML（`data_raw`）；
+- exposure：`EVIDENCE_ONLY_TOPICS` 语义不变（不做安全判定），`shared_socket` 下标出多进程共享；
+- 脱敏策略：`accounts.` / `exposure.` / `logins.` 前缀已在 `investigation/redaction-policy.toml`
+  （由 `topics_cover_registry` 锁定）。
+
+## 补充 / 修正的测试（轮 5）
+
+| 测试 | 锁住什么 |
+|---|---|
+| `since_filters_older_events_and_keeps_untimed` | since 过滤且不丢无时间记录（**用例第一版的 unix 秒算错，被自己抓到并改正**） |
+| `source_filter_matches_ip_and_cidr` | CIDR 匹配，非命中与 `-` 来源被排除 |
+| `invalid_source_is_rejected` | 非法 source 报错而不是静默不匹配 |
+| `empty_user_is_labelled_unknown` | 空用户名不冒充一个用户 |
+| `live_exposure_findings_are_present`（改） | Ok+空/Unknown 两态区分 |
+| `live_account_enumeration_reports_or_explains`（改） | 管理员组必须真的能枚举（本机已验证） |
+
+## 已知边界（写进报告 limits，不假装覆盖）
+
+- exposure：**SMB 共享未做**（`NetShareEnum` 不在当前 windows-sys 特性里）；快照一次、只看本机；
+- logins：依赖审核策略 + `SeSecurityPrivilege`；只取最近一批事件后按 EventID 过滤；
+  `since`/`source` 不作用于 `logins.sessions`（那是"此刻"，不是历史）；
+- accounts：只含本地账户（不含域账户 / 服务账户）；管理员组含内置 Administrator。
+
+## 结论
+
+五轮里 **2 个真缺陷 + 1 个 FFI 泄漏**，全部已修；新增/修正 6 条测试；
+全量 **2362 passed / 0 failed / 19 ignored**。
