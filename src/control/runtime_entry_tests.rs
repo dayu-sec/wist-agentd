@@ -1259,6 +1259,7 @@ fn parse_command_accepts_investigate_options_in_any_order() {
                 min_size: 8 * 1024 * 1024,
                 depth: 4,
                 max_seconds: 2,
+                ..crate::investigate::InvestigateRequest::default()
             },
             json: true,
         },
@@ -1329,6 +1330,32 @@ fn parse_command_clamps_investigate_ranges() {
 }
 
 #[test]
+fn parse_command_accepts_logins_options_and_rejects_bad_source() {
+    let parsed = parse_command([
+        "investigate",
+        "logins",
+        "--since",
+        "1800000000",
+        "--limit",
+        "9999",
+        "--source",
+        "10.0.0.0/24",
+    ])
+    .expect("parse");
+    let super::Command::Investigate { request, .. } = parsed.command else {
+        panic!("expected investigate");
+    };
+    assert_eq!(request.topic, crate::investigate::TOPIC_LOGINS);
+    assert_eq!(request.since, Some(1_800_000_000));
+    assert_eq!(request.limit, crate::investigate::MAX_LIMIT);
+    assert_eq!(request.source.as_deref(), Some("10.0.0.0/24"));
+
+    let err =
+        parse_command(["investigate", "logins", "--source", "not-an-ip"]).expect_err("bad source");
+    assert!(err.to_string().contains("--source"), "{err}");
+}
+
+#[test]
 fn parse_command_rejects_invalid_investigate_arguments() {
     let err = parse_command(["investigate", "memory"]).expect_err("unknown topic");
     assert!(
@@ -1353,7 +1380,16 @@ fn parse_command_rejects_invalid_investigate_arguments() {
     );
 
     // 选项不能脱离 investigate 使用（与 --wait / --no-wait 同一道门）。
-    for flag in ["--path", "--top", "--min-size", "--depth", "--max-seconds"] {
+    for flag in [
+        "--path",
+        "--top",
+        "--min-size",
+        "--depth",
+        "--max-seconds",
+        "--since",
+        "--limit",
+        "--source",
+    ] {
         let err = parse_command([flag, "1"]).expect_err("flag without investigate");
         assert!(
             err.to_string().contains("only supported with investigate"),

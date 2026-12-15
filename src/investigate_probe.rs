@@ -54,6 +54,12 @@ impl Tally {
         }
     }
 
+    /// 记录一次自己打开的失败（需要 stat / seek / open 的自定义读取路径用）。
+    pub(crate) fn observe_error(&mut self, err: &io::Error) {
+        self.checked += 1;
+        self.count_error(err);
+    }
+
     fn count_error(&mut self, err: &io::Error) {
         if err.kind() == io::ErrorKind::PermissionDenied {
             self.denied += 1;

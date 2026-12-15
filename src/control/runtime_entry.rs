@@ -983,6 +983,9 @@ const INVESTIGATE_VALUE_FLAGS: &[&str] = &[
     "--min-size",
     "--depth",
     "--max-seconds",
+    "--since",
+    "--limit",
+    "--source",
 ];
 
 /// `probe` 的取值参数（单次采集）。
@@ -1027,6 +1030,14 @@ fn apply_investigate_option(
         "--offset" => request.offset = parse_investigate_number(flag, text)? as usize,
         "--depth" => request.depth = parse_investigate_number(flag, text)? as usize,
         "--max-seconds" => request.max_seconds = parse_investigate_number(flag, text)?,
+        "--since" => request.since = Some(parse_investigate_number(flag, text)?),
+        "--limit" => request.limit = parse_investigate_number(flag, text)? as usize,
+        "--source" => {
+            crate::investigate_logins::SourceFilter::parse(text).map_err(|detail| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("--source: {detail}"))
+            })?;
+            request.source = Some(text.trim().to_string());
+        }
         "--min-size" => {
             request.min_size = crate::investigate::parse_size(text).map_err(|detail| {
                 io::Error::new(io::ErrorKind::InvalidInput, format!("--min-size: {detail}"))
@@ -1134,9 +1145,13 @@ fn looks_like_option(value: &OsString) -> bool {
                 | "--no-wait"
                 | "--path"
                 | "--top"
+                | "--offset"
                 | "--min-size"
                 | "--depth"
                 | "--max-seconds"
+                | "--since"
+                | "--limit"
+                | "--source"
                 | "--plan"
                 | "--run-dir"
                 | "--state-dir"
@@ -2205,8 +2220,9 @@ fn usage_message() -> &'static str {
         "  wist-agentd refresh-facts [--wait <secs> | --no-wait] [--config-dir <path>]\n",
         "  wist-agentd refresh <--all | --only <kinds>> [--wait <secs> | --no-wait] [--config-dir <path>]\n",
         "  wist-agentd metrics-labels <show|refresh|clear-cache> [--config-dir <path>]\n",
-        "  wist-agentd investigate [disk|load|accounts|persistence|exposure] [--path <dir>]\n",
-        "                                 [--top <n>] [--min-size <size>] [--depth <n>]\n",
+        "  wist-agentd investigate [disk|load|accounts|persistence|exposure|logins] [--path <dir>]\n",
+        "                                 [--top <n>] [--limit <n>] [--since <unix>] [--source <ip|cidr>]\n",
+        "                                 [--min-size <size>] [--depth <n>]\n",
         "                                 [--max-seconds <n>] [--json] [--config-dir <path>]\n",
         "  wist-agentd probe <pg|mysql|doris|kafka> [--addr <host:port>] [--password-file <path>]\n",
         "                                 [--out <dir|file>] [--timeout-ms <n>] [--json]\n",
@@ -2239,8 +2255,8 @@ fn usage_message() -> &'static str {
         "                       in-memory copy until it restarts or fetches again.\n",
         "  investigate [topic]  One-shot, read-only investigation of this host; prints evidence\n",
         "                       (paths + sizes), not just a verdict.\n",
-        "                       Topics: disk (default) | load | accounts | persistence | exposure\n",
-        "                       (the last three are Linux-only for now).\n",
+        "                       Topics: disk (default) | load | accounts | persistence | exposure | logins\n",
+        "                       (accounts / exposure / logins are Linux-only for now; persistence is Linux+Windows).\n",
         "                       Exits nonzero when anything FAILs.\n",
         "  probe <domain>       Run ONE collection round and write a JSON report (no service,\n",
         "                       no enrollment, no gateway authorization needed).\n",
@@ -2260,6 +2276,9 @@ fn usage_message() -> &'static str {
         "  --min-size <size>    Only list files at least this big (e.g. 8MiB; default 0).\n",
         "  --depth <n>          Descend at most N levels (default 16, max 64).\n",
         "  --max-seconds <n>    Time budget for the scan (default 5, max 30).\n",
+        "  --limit <n>          Rows per section for list topics (`logins`; default 50, max 200).\n",
+        "  --since <unix>       Only include login events at/after this unix timestamp (`logins`).\n",
+        "  --source <ip|cidr>   Only include sources matching this IP or CIDR (`logins`).\n",
         "\n",
         "Probe options (one-shot collection; the password is read from a file, never printed):\n",
         "  --addr <host:port>   Probe this instance instead of discovery (omit port = domain default).\n",

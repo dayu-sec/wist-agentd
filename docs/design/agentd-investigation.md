@@ -518,3 +518,28 @@ launchd 域与 `netstat` 走的是另一套“只读查询命令白名单”，�
 | `boot_time` | `sysinfo::System::boot_time()` | 只有 `observed_at` 时，时钟被改过就再也对不上 |
 
 两者都可能缺失（非 Linux / 读不到）—— 缺失时如实省略，不编一个数。
+
+## 12. 登录历史（`logins`）：登录成功过没有、现在还在不在
+
+SSH 爆破、口令喷洒、异常登录告警最常问的是「告警来源 IP 有没有登录成功过？用的哪个账号、
+什么时候、会话现在还在不在？」`accounts` 只看当前配置，认证日志的采集面又因客户而异。
+`logins` 直接读本机的登录记账文件（Linux），自己解析 utmp 二进制结构，**不 exec**
+`last` / `lastb` / `who`：
+
+| 节 | 内容 | 来源 |
+| --- | --- | --- |
+| `logins.recent` | 最近 N 条成功登录：用户、来源、终端、登录/登出或 `still logged in` | `/var/log/wtmp`（含 `wtmp.1`） |
+| `logins.failed` | 最近 N 条失败登录按来源 IP 聚合（次数、首末时间、尝试过的用户名） | `/var/log/btmp` |
+| `logins.last` | 每个可登录账号的最后一次登录时间与来源 | `/var/log/lastlog` + `/etc/passwd` |
+| `logins.sessions` | 当前会话：用户、来源、登录时间、空闲时长、会话首进程 pid | `/var/run/utmp` |
+| `logins.integrity` | `wtmp` 存在但为空，或最早记录晚于系统启动时间 | 单独一条 finding |
+
+参数：`since`（unix 秒，可选）、`limit`（每节条数，默认 50，上限 200）、`source`（IP 或 CIDR，可选，
+非法值返回参数错误）。
+
+四条边界：**只读**（R1）；非 root 读不到 `btmp` 时 `logins.failed` 是 `unknown` 并写明需要 root；
+来源 IP 是证据本身、不掩码（用户名按 `identities` 档处理）；单文件上限 8 MiB，截断如实写进 `limits`。
+轮转后的 `wtmp.1` 与当前 `wtmp` 一起配对（登录/登出按终端匹配，重启时未闭合会话记到 `BOOT_TIME`）。
+
+已在 `investigation/redaction-policy.toml` 登记（`[topics.logins] id_prefixes = ["logins."]`），
+样本：`tests/fixtures/investigation/good-report-logins.json`。

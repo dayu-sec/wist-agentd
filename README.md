@@ -133,13 +133,15 @@ wist-agentd investigate load --top 20 --json           # 列前 20 个进程，�
 其它平台按可执行名聚合（报告会说明这是下界）。
 报告**不放进程 argv**（常有密码/令牌），只给 pid + 进程名，要看自己 `ps`。
 
-**安全向三题（先只做 Linux）**：
+**安全向题目（先只做 Linux）**：
 
 ```bash
 wist-agentd investigate accounts        # 谁能在本机登录、谁能提权（uid 0 别名 / 空口令 / sudo NOPASSWD / authorized_keys / sshd）
 wist-agentd investigate accounts --json # 机器可读（含 coverage：读到 / 被拒 / 跳过）
 wist-agentd investigate persistence     # 重启后还有什么会自己跑（systemd enable / cron / ld.so.preload / profile.d）
 wist-agentd investigate exposure        # 谁在听、绑在哪（0.0.0.0 / 某个地址 / 只看本机）
+wist-agentd investigate logins          # 登录历史：成功/失败登录、最后登录、当前会话（wtmp/btmp/lastlog/utmp）
+wist-agentd investigate logins --source 203.0.113.0/24 --since 1800000000 --limit 20
 ```
 
 三题都**只出证据**；`exposure` 连安全判定都不做（报告里 `judged=false`）——
@@ -156,7 +158,7 @@ wist-agentd investigate telemetry-health # 我们瞎了多久：源还活着吗�
 spool 积压、输出闸门与全局 seq 高水位。静默 ≥15 分钟 WARN、≥24 小时 FAIL；
 没有 checkpoint / 读不到状态是 `[UNKNOWN]`（不等于正常）。只读 agentd 自己的状态，不读日志正文。
 
-六道题（`disk` / `load` / `accounts` / `persistence` / `exposure` / `telemetry-health`）都**只读**、
+七道题（`disk` / `load` / `accounts` / `persistence` / `exposure` / `telemetry-health` / `logins`）都**只读**、
 不需要守护进程在跑、读不到配置也能用。详见
 [`docs/design/agentd-investigation.md`](docs/design/agentd-investigation.md)。
 
@@ -276,7 +278,7 @@ Usage:
   wist-agentd service print --for <systemd|upstart|launchd>   (render for another platform)
   wist-agentd enroll [--token <token> | --token-stdin] [--config-dir <path>]
   wist-agentd diagnose [--json] [--offline] [--config-dir <path>]
-  wist-agentd investigate [disk|load|accounts|persistence|exposure] [--path <dir>] [--top <n>] [--min-size <size>] [--depth <n>] [--max-seconds <n>] [--json] [--config-dir <path>]
+  investigate [disk|load|accounts|persistence|exposure|logins] [--path <dir>] [--top <n>] [--limit <n>] [--since <unix>] [--source <ip|cidr>] [--min-size <size>] [--depth <n>] [--max-seconds <n>] [--json] [--config-dir <path>]
 
 Commands:
   help                 Show this help message.

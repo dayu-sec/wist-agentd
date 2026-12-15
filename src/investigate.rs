@@ -48,6 +48,8 @@ pub const TOPIC_PACKAGES: &str = "packages";
 pub const TOPIC_EXPOSURE: &str = "exposure";
 /// 遥测健康：配好的安全日志源还活着吗（“我们瞎了多久”）。
 pub const TOPIC_TELEMETRY: &str = "telemetry-health";
+/// 登录历史：成功登录、失败登录、每个账号的最后登录与当前会话（Linux）。
+pub const TOPIC_LOGINS: &str = "logins";
 /// 全量本机诊断：`wist-agentd diagnose` 的那一套检查，搬成网关可下发的调查。
 ///
 /// 为什么要它：`diagnose` 只能在目标机上跑，而排障的人常常只有网关 Web；
@@ -63,6 +65,7 @@ pub const TOPICS: &[&str] = &[
     TOPIC_PACKAGES,
     TOPIC_EXPOSURE,
     TOPIC_TELEMETRY,
+    TOPIC_LOGINS,
     TOPIC_DIAGNOSE,
 ];
 
@@ -86,6 +89,10 @@ pub const MAX_TOP: usize = 50;
 /// 扫描深度上限（相对扫描根）。默认 16 层：`/var/lib/docker/overlay2/<id>/diff/...` 能数到。
 pub const DEFAULT_DEPTH: usize = 16;
 pub const MAX_DEPTH: usize = 64;
+
+/// `logins` 等清单类题目的每节条数：默认 50，上限 200。
+pub const DEFAULT_LIMIT: usize = 50;
+pub const MAX_LIMIT: usize = 200;
 
 /// 单次扫描的时长上限（秒）。
 ///
@@ -130,6 +137,12 @@ pub struct InvestigateRequest {
     pub min_size: u64,
     pub depth: usize,
     pub max_seconds: u64,
+    /// 只看该 unix 秒（含）之后的事件（`logins` 用）。
+    pub since: Option<u64>,
+    /// 每节最多返回多少条（`logins` 用；默认 50，上限 200）。
+    pub limit: usize,
+    /// 只看来源命中的记录：IP 或 CIDR（`logins` 用）。
+    pub source: Option<String>,
 }
 
 impl Default for InvestigateRequest {
@@ -142,6 +155,9 @@ impl Default for InvestigateRequest {
             min_size: 0,
             depth: DEFAULT_DEPTH,
             max_seconds: DEFAULT_MAX_SCAN_SECONDS,
+            since: None,
+            limit: DEFAULT_LIMIT,
+            source: None,
         }
     }
 }
@@ -170,6 +186,7 @@ impl InvestigateRequest {
         self.top = self.top.clamp(1, MAX_TOP);
         self.depth = self.depth.clamp(1, MAX_DEPTH);
         self.max_seconds = self.max_seconds.clamp(1, MAX_SCAN_SECONDS);
+        self.limit = self.limit.clamp(1, MAX_LIMIT);
     }
 
     /// 解析网关下发的 `params`（JSON 文本）。
@@ -213,6 +230,17 @@ impl InvestigateRequest {
             .and_then(serde_json::Value::as_u64)
         {
             request.max_seconds = max_seconds;
+        }
+        if let Some(since) = object.get("since").and_then(serde_json::Value::as_u64) {
+            request.since = Some(since);
+        }
+        if let Some(limit) = object.get("limit").and_then(serde_json::Value::as_u64) {
+            request.limit = limit as usize;
+        }
+        if let Some(source) = object.get("source").and_then(serde_json::Value::as_str) {
+            let source = source.trim();
+            crate::investigate_logins::SourceFilter::parse(source)?;
+            request.source = Some(source.to_string());
         }
         request.normalize();
         Ok(request)
@@ -815,6 +843,7 @@ pub async fn execute(
         TOPIC_TELEMETRY => {
             crate::investigate_telemetry::investigate(&request, config_for_task.as_ref())
         }
+        TOPIC_LOGINS => crate::investigate_logins::investigate(&request, config_for_task.as_ref()),
         other => Err(format!("unknown investigation topic `{other}`")),
     })
     .await
@@ -912,7 +941,7 @@ pub fn capabilities() -> wist_contracts::capability_report::InvestigationCapabil
 /// 不一致就会出现“上报说会、下发就失败”。两者都改在同一处时最安全。
 pub(crate) fn topic_supported_here(topic: &str) -> bool {
     /// 先只做 Linux 的题（macOS 的用户库 / launchd 域需要另一条只读查询白名单）。
-    const LINUX_ONLY: &[&str] = &[TOPIC_ACCOUNTS, TOPIC_EXPOSURE];
+    const LINUX_ONLY: &[&str] = &[TOPIC_ACCOUNTS, TOPIC_EXPOSURE, TOPIC_LOGINS];
     if LINUX_ONLY.contains(&topic) {
         return cfg!(target_os = "linux");
     }
@@ -1140,6 +1169,29 @@ mod tests {
         assert_eq!(request.top, MAX_TOP);
         assert_eq!(request.depth, 1);
         assert_eq!(request.max_seconds, MAX_SCAN_SECONDS);
+    }
+
+    #[test]
+    fn logins_params_parse_and_validate_source() {
+        let request = InvestigateRequest::from_params(
+            r#"{"topic":"logins","since":1800000000,"limit":9999,"source":"10.0.0.0/24"}"#,
+        )
+        .expect("logins params");
+        assert_eq!(request.topic, TOPIC_LOGINS);
+        assert_eq!(request.since, Some(1_800_000_000));
+        assert_eq!(request.limit, MAX_LIMIT);
+        assert_eq!(request.source.as_deref(), Some("10.0.0.0/24"));
+
+        let err = InvestigateRequest::from_params(r#"{"topic":"logins","source":"bad"}"#)
+            .expect_err("invalid source");
+        assert!(err.contains("source"), "{err}");
+
+        let clamped = InvestigateRequest::from_params(
+            r#"{"topic":"logins","limit":0,"source":"2001:db8::/32"}"#,
+        )
+        .expect("ipv6 source");
+        assert_eq!(clamped.limit, 1);
+        assert_eq!(clamped.source.as_deref(), Some("2001:db8::/32"));
     }
 
     #[test]
@@ -1559,7 +1611,12 @@ mod tests {
     #[test]
     fn platform_only_topics_are_advertised_only_where_supported() {
         let surfaces = capabilities().surfaces;
-        for topic in [TOPIC_ACCOUNTS, TOPIC_PERSISTENCE, TOPIC_EXPOSURE] {
+        for topic in [
+            TOPIC_ACCOUNTS,
+            TOPIC_PERSISTENCE,
+            TOPIC_EXPOSURE,
+            TOPIC_LOGINS,
+        ] {
             // persistence 两平台各有实现（Linux: systemd/cron；Windows: 注册表/计划任务/服务）
             let supported = if topic == TOPIC_PERSISTENCE {
                 cfg!(target_os = "linux") || cfg!(target_os = "windows")
@@ -1581,7 +1638,12 @@ mod tests {
     /// 空集冒充"查过了、没有"，正是本仓一直在防的那类失败。
     #[tokio::test]
     async fn unsupported_topics_fail_loudly_instead_of_returning_an_empty_report() {
-        for topic in [TOPIC_ACCOUNTS, TOPIC_PERSISTENCE, TOPIC_EXPOSURE] {
+        for topic in [
+            TOPIC_ACCOUNTS,
+            TOPIC_PERSISTENCE,
+            TOPIC_EXPOSURE,
+            TOPIC_LOGINS,
+        ] {
             let request = InvestigateRequest::for_topic(topic).expect("known topic");
             match execute(&request, None, None).await {
                 Ok(_report) => assert!(

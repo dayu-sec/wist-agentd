@@ -478,6 +478,7 @@ wist-agentd investigate disk                # 一次性调查（磁盘满：哪�
 sudo wist-agentd investigate accounts       # 谁能在本机登录、谁能提权（uid0 别名 / 空口令 / sudo / authorized_keys / sshd）
 sudo wist-agentd investigate persistence    # 重启后还有什么会自己跑（systemd enable / cron / ld.so.preload / profile.d）
 sudo wist-agentd investigate exposure       # 谁在听、绑在哪（0.0.0.0 / 具体地址 / 仅本机）
+sudo wist-agentd investigate logins         # 登录历史：成功/失败登录、最后登录、当前会话（wtmp/btmp/lastlog/utmp）
 ```
 
 | 平台 | 服务状态 | 日志 |
@@ -652,6 +653,9 @@ wist-agentd investigate disk --json                      # 机器可读（脚本
 
 wist-agentd investigate load                             # 负载高了，是谁在吃 CPU / 内存 / IO
 wist-agentd investigate load --top 20 --json             # 列前 20 个进程
+
+wist-agentd investigate logins                           # 登录历史：成功/失败登录、最后登录、当前会话
+wist-agentd investigate logins --source 10.0.0.0/24 --limit 20 --since 1800000000
 ```
 
 | 选项 | 说明 |
@@ -661,6 +665,9 @@ wist-agentd investigate load --top 20 --json             # 列前 20 个进程
 | `--min-size <size>` | 只列 ≥ 该体量的文件（`512k` / `8MiB` / `2G`，默认 0；仅 `disk`） |
 | `--depth <n>` | 最多下钻 N 层（默认 16，上限 64；仅 `disk`） |
 | `--max-seconds <n>` | 扫描时长预算（默认 120，上限 300）；扫完会提前结束 |
+| `--limit <n>` | 清单类题目每节条数（`logins`；默认 50，上限 200） |
+| `--since <unix>` | 只看该 unix 秒（含）之后的登录事件（仅 `logins`） |
+| `--source <ip|cidr>` | 只返回命中的来源 IP/CIDR（仅 `logins`） |
 | `--json` | 机器可读输出（与落盘报告同一份） |
 
 它给五节：

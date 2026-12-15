@@ -62,6 +62,10 @@ id_prefixes = ["telemetry."]
 [topics.diagnose]
 id_prefixes = ["diagnose."]
 
+# 登录历史（wtmp / btmp / lastlog / utmp）：成功登录、失败登录、最后登录、当前会话与完整性。
+[topics.logins]
+id_prefixes = ["logins."]
+
 # ---------------------------------------------------------------------------
 # 字段名黑名单
 #

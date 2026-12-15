@@ -16,6 +16,8 @@ pub(crate) mod investigate_disk;
 /// 暴露面（谁在听）。只出证据，不做安全判定。
 pub(crate) mod investigate_exposure;
 pub(crate) mod investigate_load;
+/// 登录历史（成功 / 失败 / 最后登录 / 当前会话）。
+pub(crate) mod investigate_logins;
 #[cfg(windows)]
 pub(crate) mod investigate_packages_windows;
 pub(crate) mod investigate_persistence;

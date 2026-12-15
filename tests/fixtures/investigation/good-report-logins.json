@@ -1,0 +1,117 @@
+{
+  "command": "investigate",
+  "topic": "logins",
+  "report_schema": "wist.investigation.logins/v1",
+  "version": "0.62.3",
+  "observed_at": "2026-12-15T09:00:00Z",
+  "boot_id": "0f5d1f2e-9c4a-4a55-9b1e-6d2c3f7a8b10",
+  "boot_time": "2026-12-14T03:12:41Z",
+  "judged": true,
+  "limits": [
+    "只解析 wtmp 二进制记录，不执行 last/who；只覆盖 wtmp 与轮转后的 wtmp.1",
+    "只解析 btmp 二进制记录，不执行 lastb、不读 auth.log/secure 正文；轮转后的 btmp.* 未覆盖",
+    "只覆盖 /etc/passwd 中的本地可登录账号；LDAP/SSSD/NIS 账号不在其中",
+    "只解析 /var/run/utmp 快照，不执行 who；空闲时长取自终端设备（/dev/<line>）的访问时间，取不到时为 unknown"
+  ],
+  "findings": [
+    {
+      "id": "logins.recent",
+      "status": "ok",
+      "title": "最近 2 条成功登录",
+      "detail": "成功登录记录 2 条；展示最近 2 条",
+      "hint": null,
+      "rows": [
+        {
+          "label": "alice",
+          "value": "2026-12-15T08:40:00Z",
+          "note": "from 203.0.113.7 · tty pts/0 · still logged in",
+          "source": "/var/log/wtmp",
+          "mtime": "2026-12-15T08:40:01Z",
+          "ctime": "2026-12-15T08:40:01Z"
+        },
+        {
+          "label": "deploy",
+          "value": "2026-12-14T10:00:00Z",
+          "note": "from 10.0.0.5 · tty pts/1 · logout 2026-12-14T10:30:00Z",
+          "source": "/var/log/wtmp.1",
+          "mtime": "2026-12-14T10:30:00Z",
+          "ctime": "2026-12-14T10:30:00Z"
+        }
+      ],
+      "coverage": { "checked": 2, "denied": 0, "skipped": 0 }
+    },
+    {
+      "id": "logins.failed",
+      "status": "warn",
+      "title": "3 条失败登录来自 1 个来源",
+      "detail": "btmp 记录 3 条；取最近 3 条按来源聚合为 1 个来源",
+      "hint": "同一来源连续失败是 SSH 爆破/口令喷洒的信号：核对告警来源 IP 是否在 recent 里成功登录过",
+      "rows": [
+        {
+          "label": "203.0.113.9",
+          "value": "3 次",
+          "note": "首次 2026-12-15T07:55:00Z；末次 2026-12-15T07:58:00Z；用户名 admin, root",
+          "source": "/var/log/btmp",
+          "mtime": "2026-12-15T07:58:00Z",
+          "ctime": "2026-12-15T07:58:00Z"
+        }
+      ],
+      "coverage": { "checked": 1, "denied": 0, "skipped": 0 }
+    },
+    {
+      "id": "logins.last",
+      "status": "ok",
+      "title": "2 个可登录账号的最后登录",
+      "detail": "可登录账号 2 个；匹配 2 个（其中从未登录 1 个）",
+      "hint": null,
+      "rows": [
+        {
+          "label": "alice",
+          "value": "2026-12-15T08:40:00Z",
+          "note": "from 203.0.113.7 · tty pts/0",
+          "source": "/var/log/lastlog",
+          "mtime": "2026-12-15T08:40:01Z",
+          "ctime": "2026-12-15T08:40:01Z"
+        },
+        {
+          "label": "deploy",
+          "value": "never",
+          "note": "从未登录",
+          "source": "/var/log/lastlog",
+          "mtime": "2026-12-15T08:40:01Z",
+          "ctime": "2026-12-15T08:40:01Z"
+        }
+      ],
+      "coverage": { "checked": 2, "denied": 0, "skipped": 0 }
+    },
+    {
+      "id": "logins.sessions",
+      "status": "ok",
+      "title": "当前 1 个会话",
+      "detail": "当前会话 1 个；展示 1 个",
+      "hint": null,
+      "rows": [
+        {
+          "label": "alice",
+          "value": "2026-12-15T08:40:00Z",
+          "note": "from 203.0.113.7 · tty pts/0 · idle 2m · pid 4321",
+          "source": "/var/run/utmp",
+          "mtime": "2026-12-15T08:40:01Z",
+          "ctime": "2026-12-15T08:40:01Z"
+        }
+      ],
+      "coverage": { "checked": 1, "denied": 0, "skipped": 0 }
+    },
+    {
+      "id": "logins.integrity",
+      "status": "ok",
+      "title": "登录记录时间线完整",
+      "detail": "最早记录 2026-12-14T03:12:45Z；本次系统启动于 2026-12-14T03:12:41Z",
+      "hint": null,
+      "rows": [],
+      "coverage": { "checked": 2, "denied": 0, "skipped": 0 }
+    }
+  ],
+  "summary": { "ok": 4, "warn": 1, "fail": 0, "unknown": 0, "overall": "warn" },
+  "verdict": "4 项正常 / 1 项警告 / 0 项失败；首要问题：3 条失败登录来自 1 个来源"
+}

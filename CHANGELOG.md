@@ -3,6 +3,15 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.63.0-alpha] - 2026-12-15
+
+**新增调查题 `logins`：查清告警来源 IP 有没有登录成功过、失败过，当前会话还在不在（issue #64）。**
+
+### 新增
+
+- `wist-agentd investigate logins`：只读解析本机登录记账文件（`wtmp` / `btmp` / `lastlog` / `utmp`），输出最近成功登录（含轮转 `wtmp.1` 与 `still logged in`）、失败登录按来源 IP 聚合、每个可登录账号的最后登录、当前会话（来源 / 空闲时长 / 会话首进程 pid），以及 `wtmp` 被清空或最早记录晚于开机的完整性提示。
+- 支持 `since` / `limit` / `source`（IP 或 CIDR）筛选；非 root 读不到 `btmp` 时 `logins.failed` 明确为 `unknown` 并说明原因。
+
 ## [0.62.3-alpha] - 2026-12-15
 
 **繁忙网关主机的外网带宽指标不再被少计；指标口径与运维核对结论已对齐（issue #63）。**
