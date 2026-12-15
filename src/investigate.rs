@@ -1863,3 +1863,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 }
+
+#[cfg(all(windows, test))]
+mod windows_topic_gate_tests {
+    use super::*;
+
+    /// Windows 上三题必须出现在能力表里且 `topic_supported_here` 为真
+    /// （对应范围文档 §7.5：三题已补齐 Windows 版）。
+    #[test]
+    fn windows_advertises_accounts_exposure_logins() {
+        let surfaces = capabilities().surfaces;
+        for topic in [TOPIC_ACCOUNTS, TOPIC_EXPOSURE, TOPIC_LOGINS] {
+            assert!(
+                surfaces.iter().any(|surface| surface == topic),
+                "能力表缺 {topic}: {surfaces:?}"
+            );
+            assert!(topic_supported_here(topic), "{topic} 应在本平台受支持");
+        }
+    }
+}

@@ -35,6 +35,11 @@ const EVENT_LOGON_FAILURE: u32 = 4625;
 /// 一次取回的事件数 = `limit × 5`，封顶（`EvtQuery` 单批上限远高于此）。
 const MAX_FETCH: usize = 500;
 
+/// 一次取回多少条事件：`limit × 5`，封顶 500。
+fn fetch_window(limit: usize) -> usize {
+    limit.saturating_mul(5).min(MAX_FETCH)
+}
+
 /// 一次 Security 事件读取的结果。
 enum SecurityEvents {
     Events(Vec<crate::telemetry::eventlog::RawEvent>),
@@ -290,7 +295,7 @@ pub(crate) fn investigate(
         Some(text) => Some(SourceFilter::parse(text)?),
         None => None,
     };
-    let fetched = limit.saturating_mul(5).min(MAX_FETCH);
+    let fetched = fetch_window(limit);
     Ok(vec![
         recent_finding(limit, request.since, source.as_ref(), fetched),
         failed_finding(limit, request.since, source.as_ref(), fetched),
@@ -455,5 +460,102 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    fn event(id: u32, ip: &str, time: Option<&str>) -> crate::telemetry::eventlog::RawEvent {
+        let mut data_fields = BTreeMap::new();
+        data_fields.insert("TargetUserName".to_string(), "u".to_string());
+        data_fields.insert("TargetDomainName".to_string(), "D".to_string());
+        data_fields.insert("LogonType".to_string(), "3".to_string());
+        data_fields.insert("IpAddress".to_string(), ip.to_string());
+        crate::telemetry::eventlog::RawEvent {
+            channel: SECURITY_CHANNEL.to_string(),
+            record_id: 1,
+            provider: "Microsoft-Windows-Security-Auditing".to_string(),
+            provider_guid: None,
+            event_id: id,
+            level: 0,
+            time_created: time.map(str::to_string),
+            computer: None,
+            user_sid: None,
+            process_id: None,
+            thread_id: None,
+            data_raw: None,
+            data_fields,
+            data_parse_error: None,
+        }
+    }
+
+    #[test]
+    fn fetch_window_is_five_times_limit_capped_at_500() {
+        assert_eq!(fetch_window(1), 5);
+        assert_eq!(fetch_window(20), 100);
+        assert_eq!(fetch_window(100), 500);
+        assert_eq!(fetch_window(200), 500);
+        assert_eq!(fetch_window(usize::MAX), 500);
+    }
+
+    #[test]
+    fn every_known_logon_type_is_mapped() {
+        let cases = [
+            ("2", "interactive(2)"),
+            ("3", "network(3)"),
+            ("4", "batch(4)"),
+            ("5", "service(5)"),
+            ("7", "unlock(7)"),
+            ("8", "network_cleartext(8)"),
+            ("9", "new_credentials(9)"),
+            ("10", "remote_interactive(10)"),
+            ("11", "cached_interactive(11)"),
+            ("99", "other/unknown"),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(logon_type_name(code), expected, "{code}");
+        }
+    }
+
+    #[test]
+    fn since_boundary_is_inclusive() {
+        // 2026-12-15T00:00:00Z = 1797292800
+        let at = event(4624, "10.0.0.1", Some("2026-12-15T00:00:00Z"));
+        let before = event(4624, "10.0.0.1", Some("2026-12-14T23:59:59Z"));
+        assert!(
+            event_matches(&at, Some(1797292800), None),
+            "等于 since 要保留"
+        );
+        assert!(!event_matches(&before, Some(1797292800), None));
+    }
+
+    #[test]
+    fn select_rows_is_newest_first_and_limited() {
+        let events = vec![
+            event(4624, "10.0.0.1", Some("2026-12-15T01:00:00Z")),
+            event(4625, "10.0.0.2", Some("2026-12-15T02:00:00Z")),
+            event(4624, "10.0.0.3", Some("2026-12-15T03:00:00Z")),
+        ];
+        let rows = select_rows(&events, 4624, 10, None, None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].value, "2026-12-15T03:00:00Z", "最新的在前");
+        assert_eq!(rows[1].value, "2026-12-15T01:00:00Z");
+        let one = select_rows(&events, 4624, 1, None, None);
+        assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn empty_events_select_nothing() {
+        assert!(select_rows(&[], 4624, 10, None, None).is_empty());
+    }
+
+    #[test]
+    fn source_filter_without_ip_field_is_excluded() {
+        let filter = SourceFilter::parse("10.0.0.0/8").expect("cidr");
+        // IpAddress 是 `-` → 不算命中
+        let no_ip = event(4625, "-", Some("2026-12-15T00:00:00Z"));
+        assert!(!event_matches(&no_ip, None, Some(&filter)));
     }
 }

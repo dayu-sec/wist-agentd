@@ -217,35 +217,58 @@ fn admin_members() -> Result<Vec<String>, String> {
     Ok(members)
 }
 
+/// `last_logon`（unix 秒；0 = 从未登录）→ 可读时间。
+fn format_last_logon(last_logon: u32) -> String {
+    if last_logon == 0 {
+        return "从未登录".to_string();
+    }
+    time::OffsetDateTime::from_unix_timestamp(last_logon as i64)
+        .ok()
+        .and_then(|dt| {
+            dt.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| format!("epoch {last_logon}"))
+}
+
+/// 纯逻辑：本地账户 → 行（截断与隐藏计数在这里，可单测）。
+fn rows_for_users(users: &[UserRow], limit: usize) -> (Vec<Row>, usize) {
+    let rows: Vec<Row> = users
+        .iter()
+        .take(limit)
+        .map(|user| {
+            let flags = if user.flags.is_empty() {
+                "-".to_string()
+            } else {
+                user.flags.join(",")
+            };
+            Row::new(
+                user.name.clone(),
+                flags,
+                format!("最后登录 {}", format_last_logon(user.last_logon)),
+            )
+        })
+        .collect();
+    let hidden = users.len().saturating_sub(rows.len());
+    (rows, hidden)
+}
+
+/// 纯逻辑：管理员组成员 → 行。
+fn rows_for_admins(members: &[String], limit: usize) -> (Vec<Row>, usize) {
+    let rows: Vec<Row> = members
+        .iter()
+        .take(limit)
+        .map(|member| Row::new(member.clone(), "administrator", "本地管理员组成员"))
+        .collect();
+    let hidden = members.len().saturating_sub(rows.len());
+    (rows, hidden)
+}
+
 fn users_finding(limit: usize) -> Finding {
     match local_users() {
         Ok(users) => {
             let total = users.len();
-            let mut rows: Vec<Row> = users
-                .iter()
-                .take(limit)
-                .map(|user| {
-                    let flags = if user.flags.is_empty() {
-                        "-".to_string()
-                    } else {
-                        user.flags.join(",")
-                    };
-                    let last_logon = if user.last_logon == 0 {
-                        "从未登录".to_string()
-                    } else {
-                        time::OffsetDateTime::from_unix_timestamp(user.last_logon as i64)
-                            .ok()
-                            .and_then(|dt| {
-                                dt.format(&time::format_description::well_known::Rfc3339)
-                                    .ok()
-                            })
-                            .unwrap_or_else(|| format!("epoch {}", user.last_logon))
-                    };
-                    Row::new(user.name.clone(), flags, format!("最后登录 {last_logon}"))
-                })
-                .collect();
-            let hidden = total.saturating_sub(rows.len());
-            rows.truncate(limit);
+            let (rows, hidden) = rows_for_users(&users, limit);
             let mut finding = Finding::new(
                 "accounts.local",
                 Status::Ok,
@@ -276,12 +299,7 @@ fn admins_finding(limit: usize) -> Finding {
     match admin_members() {
         Ok(members) => {
             let total = members.len();
-            let rows: Vec<Row> = members
-                .iter()
-                .take(limit)
-                .map(|member| Row::new(member.clone(), "administrator", "本地管理员组成员"))
-                .collect();
-            let hidden = total.saturating_sub(rows.len());
+            let (rows, hidden) = rows_for_admins(&members, limit);
             let mut finding = Finding::new(
                 "accounts.admins",
                 Status::Ok,
@@ -334,5 +352,92 @@ mod tests {
             Ok(members) => assert!(!members.is_empty(), "Administrators 组至少有一个成员"),
             Err(err) => panic!("管理员组应能枚举：{err}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    fn user(name: &str, flags: Vec<&'static str>, last_logon: u32) -> UserRow {
+        UserRow {
+            name: name.to_string(),
+            flags,
+            last_logon,
+        }
+    }
+
+    #[test]
+    fn last_logon_zero_means_never_and_unix_formats_rfc3339() {
+        assert_eq!(format_last_logon(0), "从未登录");
+        assert_eq!(format_last_logon(1), "1970-01-01T00:00:01Z");
+        let text = format_last_logon(1797292800);
+        assert!(text.starts_with("2026-12-15T"), "{text}");
+    }
+
+    #[test]
+    fn user_rows_join_flags_and_count_hidden() {
+        let users = vec![
+            user("a", vec!["disabled"], 0),
+            user("b", vec!["locked_out", "password_never_expires"], 1),
+            user("c", vec![], 0),
+        ];
+        let (rows, hidden) = rows_for_users(&users, 2);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(hidden, 1, "第 3 个用户被隐藏");
+        assert_eq!(rows[0].label, "a");
+        assert_eq!(rows[0].value, "disabled");
+        assert!(rows[0].note.contains("从未登录"), "{}", rows[0].note);
+        assert_eq!(rows[1].value, "locked_out,password_never_expires");
+        assert!(
+            rows[1].note.contains("1970-01-01T00:00:01Z"),
+            "{}",
+            rows[1].note
+        );
+    }
+
+    #[test]
+    fn user_rows_no_flags_render_dash() {
+        let (rows, hidden) = rows_for_users(&[user("c", vec![], 0)], 5);
+        assert_eq!(hidden, 0);
+        assert_eq!(rows[0].value, "-");
+    }
+
+    #[test]
+    fn admin_rows_limit_and_hidden_count() {
+        let members = vec!["D\\a".to_string(), "D\\b".to_string(), "D\\c".to_string()];
+        let (rows, hidden) = rows_for_admins(&members, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(hidden, 2);
+        assert_eq!(rows[0].label, "D\\a");
+        assert_eq!(rows[0].value, "administrator");
+    }
+
+    #[test]
+    fn flag_tokens_all_four_in_stable_order() {
+        let flags = 0x0002 | 0x0010 | 0x0020 | 0x1_0000;
+        assert_eq!(
+            flag_tokens(flags),
+            vec![
+                "disabled",
+                "locked_out",
+                "password_not_required",
+                "password_never_expires"
+            ]
+        );
+        // 未定义的位不产生 token
+        assert!(flag_tokens(0x8000_0000).is_empty());
+    }
+
+    #[test]
+    fn pwstr_to_string_handles_null_empty_and_bounded_input() {
+        assert_eq!(pwstr_to_string(std::ptr::null()), "");
+        let empty = [0u16; 1];
+        assert_eq!(pwstr_to_string(empty.as_ptr()), "");
+        let text: Vec<u16> = "alice".encode_utf16().chain(std::iter::once(0)).collect();
+        assert_eq!(pwstr_to_string(text.as_ptr()), "alice");
+        // 4096 上限：超长输入被截断，不会无限读
+        let huge: Vec<u16> = "x".repeat(5000).encode_utf16().collect();
+        assert_eq!(pwstr_to_string(huge.as_ptr()).chars().count(), 4096);
     }
 }
