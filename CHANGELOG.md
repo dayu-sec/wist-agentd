@@ -3,6 +3,20 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.66.0-alpha] - 2026-12-17
+
+**新增 `process` 调查题：产出进程扩展事实并合并进 Atlas 进程视图（issue #6）。**
+
+### 新增
+
+- `wist-agentd investigate process`：只读采样本机进程，产出可读报告（`process.summary` / `process.list`）
+  及结构化扩展事实 `wist.extfact.process/v1`（`pid` / `identity` / `executable` / `ppid` / `account` /
+  `start_time`）；取不到 `identity` 或 `executable` 的进程不产出条目。
+- 调查任务完成时随报告一起上送一帧 ` DSNAP: `（信封 `schema=atlas.in.extfact.v1`，
+  与 `IVSREP` 共用同一 sink / `seq` 空间），由 Atlas 合并进进程视图；
+  调查报告与脱敏策略（新增 `process` 主题登记）保持原通道。
+- 本机调查能力上报新增 `process`；Windows 进程账号复用 SID 取数。
+
 ## [0.65.0-alpha] - 2026-12-16
 
 **`file.find` 支持按时间窗找新增或改动的文件（issue #67）。**
