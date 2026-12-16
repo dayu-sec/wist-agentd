@@ -1152,7 +1152,7 @@ impl CommandSource {
 struct InflightInvestigation {
     command: AgentCommand,
     source: CommandSource,
-    task: tokio::task::JoinHandle<Result<(crate::investigate::Report, PathBuf), String>>,
+    task: tokio::task::JoinHandle<Result<crate::investigate::InvestigationOutcome, String>>,
 }
 
 /// 这条调查是否**已经在跑**。
@@ -1378,23 +1378,24 @@ fn record_command(
 async fn deliver_investigation(
     config: &AgentConfig,
     command: &AgentCommand,
-    report: &crate::investigate::Report,
-    path: &Path,
+    outcome: &crate::investigate::InvestigationOutcome,
     uplink: &AppliedUplink,
     state_dir: &Path,
 ) -> (&'static str, String) {
+    let report = &outcome.report;
+    let path = &outcome.path;
     let mut detail = report.summary();
     let stored = format!("；完整报告：{}", path.display());
 
     let output = effective_output(config, uplink.grant());
     let delivery = match build_telemetry_sink(&output) {
-        Ok(mut sink) if sink.carries_investigation_frames() => {
+        Ok(mut sink) if sink.carries_investigation_frames() && sink.carries_discovery_frames() => {
             let seq_path = log_seq_state::path_for(state_dir);
             // 与日志/指标/事实共用同一个 seq 空间（`(agent, seq)` 是数据面的去重键）。
             let mut next_seq = log_seq_state::load_or_default_async(&seq_path)
                 .await
                 .unwrap_or(0);
-            match send_investigation_frame(
+            let mut delivery = match send_investigation_frame(
                 &mut sink,
                 config,
                 &command.command_id,
@@ -1412,7 +1413,34 @@ async fn deliver_investigation(
                     );
                     format!("；报告回传失败：{err}")
                 }
+            };
+            // 扩展事实（只有 `process` 调查题产出）：与报告共用同一 sink / seq 空间，
+            // 复用 ` DSNAP: ` 帧标记（见设计文档 §8.3）；失败不改变调查本身的结果。
+            if let Some(draft) = outcome.extended_fact.as_ref() {
+                match send_extended_fact_frame(
+                    &mut sink,
+                    config,
+                    &command.command_id,
+                    draft,
+                    &mut next_seq,
+                    &seq_path,
+                )
+                .await
+                {
+                    Ok(()) => delivery.push_str(&format!(
+                        "；扩展事实已回传（DSNAP，seq={}）",
+                        next_seq.saturating_sub(1)
+                    )),
+                    Err(err) => {
+                        log::warn!(
+                            "event=InvestigationExtendedFactUplinkFailed command_id={} detail=\"{err}\"",
+                            command.command_id
+                        );
+                        delivery.push_str(&format!("；扩展事实回传失败：{err}"));
+                    }
+                }
             }
+            delivery
         }
         Ok(_) => "；无数据面上送通道（output kind ≠ tcp），报告只在本机".to_string(),
         Err(err) => format!("；出口配置不可用（{err}），报告只在本机"),
@@ -1440,9 +1468,7 @@ async fn run_investigation(
     state_dir: &Path,
 ) -> (&'static str, String) {
     match crate::investigate::run_for_command(config, request, None).await {
-        Ok((report, path)) => {
-            deliver_investigation(config, command, &report, &path, uplink, state_dir).await
-        }
+        Ok(outcome) => deliver_investigation(config, command, &outcome, uplink, state_dir).await,
         Err(detail) => (command_outcome::FAILED, detail),
     }
 }
@@ -1470,8 +1496,8 @@ async fn drain_finished_investigations(
         }
         let done = inflight.remove(index);
         let (outcome, detail) = match done.task.await {
-            Ok(Ok((report, path))) => {
-                deliver_investigation(config, &done.command, &report, &path, uplink, state_dir)
+            Ok(Ok(investigation)) => {
+                deliver_investigation(config, &done.command, &investigation, uplink, state_dir)
                     .await
             }
             Ok(Err(detail)) => (command_outcome::FAILED, detail),
@@ -1904,6 +1930,44 @@ async fn send_investigation_frame(
         // WPL/OML 要解 JSON 就得先把 `body` 原文拆掉，而网关读报告用的正是 `body`。
         .with_command_id(command_id);
     sink.write_investigation(&envelope, &body)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// 扩展事实帧（` DSNAP: `）的信封 schema。
+///
+/// 数据面 OML 会把信封 `schema` 原样抄进 sink 记录，Atlas ingest 按它分发到
+/// extfact 适配器（`atlas-wist-ingest`）；沿用 DSNAP 帧标记是为了不新增帧路由。
+const EXTENDED_FACT_FRAME_SCHEMA: &str = "atlas.in.extfact.v1";
+
+/// 发一帧进程扩展事实（` DSNAP: ` + `wist.extfact.process/v1` 正文）。
+///
+/// 与调查报告共用 sink / `seq` 空间；信封 `schema` 必须改成 Atlas 的输入 schema
+/// （不是默认的 `v1`）—— 数据面就是靠它把这条 DSNAP 记录分给扩展事实适配器的。
+async fn send_extended_fact_frame(
+    sink: &mut TelemetryRecordSink,
+    config: &AgentConfig,
+    command_id: &str,
+    draft: &crate::investigate_process::ProcessExtendedFactDraft,
+    next_seq: &mut u64,
+    seq_path: &Path,
+) -> Result<(), String> {
+    let Some(agent_id) = config.agent.agent_id.as_deref() else {
+        return Err("not enrolled (agent.agent_id is empty)".to_string());
+    };
+    let fact = draft.clone().into_fact(command_id);
+    fact.validate()?;
+    let body = serde_json::to_vec(&fact).map_err(|err| format!("扩展事实序列化失败：{err}"))?;
+    let seq = *next_seq;
+    *next_seq += 1;
+    // 先持久化高水位再发：跳号可以，撞号不行。
+    log_seq_state::store_async(seq_path, *next_seq)
+        .await
+        .map_err(|err| err.to_string())?;
+    let mut envelope =
+        DataFrame::new(agent_id, fact.observed_at.clone(), seq).with_command_id(command_id);
+    envelope.schema_version = EXTENDED_FACT_FRAME_SCHEMA.to_string();
+    sink.write_discovery(&envelope, &body)
         .await
         .map_err(|err| err.to_string())
 }
@@ -5791,6 +5855,26 @@ mod tests {
         }
     }
 
+    /// 把 `len` 分帧的拼接文本拆成单帧（`{len} {frame}{len} {frame}`）。
+    fn split_len_frames(body: &str) -> Vec<&str> {
+        let mut frames = Vec::new();
+        let mut rest = body;
+        while !rest.is_empty() {
+            let Some((len, tail)) = rest.split_once(' ') else {
+                break;
+            };
+            let Ok(len) = len.parse::<usize>() else {
+                break;
+            };
+            if len == 0 || tail.len() < len {
+                break;
+            }
+            frames.push(&tail[..len]);
+            rest = &tail[len..];
+        }
+        frames
+    }
+
     /// 收**一帧**后返回文本（正文自带的 `\n` 会原样出现在 `len` 前缀之后）。
     ///
     /// 不读到 EOF：sink 会把连接留着复用，读 EOF 会挂到测试结束。
@@ -7755,6 +7839,178 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// `process` 调查题完成时：报告（IVSREP）与扩展事实（DSNAP）各一帧，共用同一个 `seq` 空间。
+    ///
+    /// 钉住三件事：
+    /// * 扩展事实帧复用 ` DSNAP: ` 标记，但信封 `schema` 必须是 `atlas.in.extfact.v1`（数据面靠它分发）；
+    /// * 正文是 `wist.extfact.process/v1`，能反序列化并通过契约 `validate()`；
+    /// * 两帧 `seq` 不撞号（`(agent, seq)` 是数据面去重键）。
+    #[tokio::test]
+    async fn a_process_investigation_returns_the_extended_fact_over_the_data_plane() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = frame_server(listener);
+
+        let root = local_state_dir("investigate-extfact-uplink");
+        let mut config = test_config();
+        config.paths.root_dir = root.display().to_string();
+        config.paths.run_dir = root.join("run").display().to_string();
+        config.paths.state_dir = root.join("state").display().to_string();
+        config.paths.log_dir = root.join("log").display().to_string();
+        config.telemetry.logs.output.kind = "tcp".to_string();
+        config.telemetry.logs.output.tcp.addr = "127.0.0.1".to_string();
+        config.telemetry.logs.output.tcp.port = port;
+
+        let command = sample_command("cmd-proc", crate::investigate::COMMAND_KIND, now_ts_ms());
+        let request =
+            crate::investigate::InvestigateRequest::for_topic(crate::investigate::TOPIC_PROCESS)
+                .expect("process topic");
+        let (outcome, detail) = run_investigation(
+            &config,
+            &command,
+            &request,
+            &AppliedUplink::default(),
+            std::path::Path::new(&config.paths.state_dir),
+        )
+        .await;
+
+        assert_eq!(outcome, command_outcome::SUCCEEDED);
+        assert!(detail.contains("报告已回传（IVSREP"), "{detail}");
+        assert!(detail.contains("扩展事实已回传（DSNAP"), "{detail}");
+
+        let text = server.await.expect("server task");
+        let frames = split_len_frames(&text);
+        assert_eq!(frames.len(), 2, "应回传报告 + 扩展事实两帧: {text}");
+
+        let report_frame = frames
+            .iter()
+            .find(|frame| frame.contains(" IVSREP: "))
+            .expect("IVSREP frame");
+        let (report_envelope, report_body) =
+            report_frame.split_once(" IVSREP: ").expect("IVSREP marker");
+        let report_envelope: serde_json::Value =
+            serde_json::from_str(report_envelope).expect("report envelope");
+        assert_eq!(report_envelope["command_id"], "cmd-proc");
+        let report_body: serde_json::Value =
+            serde_json::from_str(report_body).expect("report body");
+        assert_eq!(report_body["topic"], "process");
+        assert_eq!(
+            report_body["report_schema"],
+            "wist.investigation.process/v1"
+        );
+
+        let fact_frame = frames
+            .iter()
+            .find(|frame| frame.contains(" DSNAP: "))
+            .expect("DSNAP frame");
+        let (fact_envelope, fact_body) = fact_frame.split_once(" DSNAP: ").expect("DSNAP marker");
+        let fact_envelope: serde_json::Value =
+            serde_json::from_str(fact_envelope).expect("fact envelope");
+        assert_eq!(fact_envelope["schema"], "atlas.in.extfact.v1");
+        assert_eq!(fact_envelope["agent"], "agent-x");
+        assert_eq!(fact_envelope["command_id"], "cmd-proc");
+        assert_ne!(
+            report_envelope["seq"], fact_envelope["seq"],
+            "报告与扩展事实不能共用同一个 seq"
+        );
+        let fact: wist_contracts::extended_fact::ProcessExtendedFact =
+            serde_json::from_str(fact_body).expect("extfact body");
+        fact.validate().expect("扩展事实必须通过契约校验");
+        assert_eq!(fact.command_id, "cmd-proc");
+        assert_eq!(fact.topic, "process");
+        assert!(
+            fact.processes
+                .iter()
+                .any(|process| process.pid == std::process::id() as i32),
+            "当前测试进程应出现在扩展事实里"
+        );
+        let seq_path = log_seq_state::path_for(std::path::Path::new(&config.paths.state_dir));
+        assert_eq!(
+            log_seq_state::load_or_default_async(&seq_path)
+                .await
+                .expect("load seq high water"),
+            2,
+            "报告与扩展事实两帧要推进同一个 seq 高水位"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 校验不过的扩展事实不能上线，也不能消耗 `seq` 或写高水位。
+    #[tokio::test]
+    async fn an_invalid_extended_fact_is_not_sent_and_does_not_consume_a_seq() {
+        let root = local_state_dir("investigate-extfact-invalid");
+        let seq_path = log_seq_state::path_for(&root.join("state"));
+        let mut next_seq = 7u64;
+        let draft = crate::investigate_process::ProcessExtendedFactDraft {
+            observed_at: String::new(),
+            host: wist_contracts::extended_fact::ExtendedFactHost {
+                host_name: "node-02".to_string(),
+                machine_id: None,
+            },
+            processes: Vec::new(),
+        };
+        let mut sink = tcp_sink(closed_port().await);
+
+        let err = send_extended_fact_frame(
+            &mut sink,
+            &test_config(),
+            "cmd-invalid",
+            &draft,
+            &mut next_seq,
+            &seq_path,
+        )
+        .await
+        .expect_err("空 observed_at 必须被契约校验拦下");
+        assert!(err.contains("observed_at"), "{err}");
+        assert_eq!(next_seq, 7, "校验失败不能消耗 seq");
+        assert!(!seq_path.exists(), "校验失败不能写高水位");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `process` 题在无 TCP 通道时：报告仍算查成、扩展事实只留在本机且 ack 不说谎。
+    #[tokio::test]
+    async fn a_process_investigation_without_a_tcp_uplink_keeps_the_extended_fact_local() {
+        let root = local_state_dir("investigate-extfact-file-output");
+        let mut config = test_config();
+        config.paths.root_dir = root.display().to_string();
+        config.paths.state_dir = root.join("state").display().to_string();
+        config.paths.log_dir = root.join("log").display().to_string();
+        config.telemetry.logs.output.kind = "file".to_string();
+
+        let command = sample_command(
+            "cmd-proc-local",
+            crate::investigate::COMMAND_KIND,
+            now_ts_ms(),
+        );
+        let request =
+            crate::investigate::InvestigateRequest::for_topic(crate::investigate::TOPIC_PROCESS)
+                .expect("process topic");
+        let (outcome, detail) = run_investigation(
+            &config,
+            &command,
+            &request,
+            &AppliedUplink::default(),
+            std::path::Path::new(&config.paths.state_dir),
+        )
+        .await;
+
+        assert_eq!(outcome, command_outcome::SUCCEEDED, "无通道不影响调查本身");
+        assert!(detail.contains("无数据面上送通道"), "{detail}");
+        assert!(
+            !detail.contains("扩展事实回传"),
+            "无 TCP 时不该声称回传了扩展事实: {detail}"
+        );
+        assert!(
+            std::path::Path::new(&config.paths.state_dir)
+                .join("investigations")
+                .join("process.json")
+                .exists(),
+            "报告仍要落本机"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// 无数据面上送通道（`kind = file`）：调查报告只在本机，但**仍算查成了**。
     ///
     /// 为什么必须钉住：本机调试 / standalone 就是这个形态 —— 把“没通道”当成调查失败，
@@ -7793,6 +8049,10 @@ mod tests {
         assert_eq!(outcome, command_outcome::SUCCEEDED);
         assert!(detail.contains("无数据面上送通道"), "{detail}");
         assert!(detail.contains("完整报告"), "{detail}");
+        assert!(
+            !detail.contains("扩展事实回传"),
+            "无 TCP 时不该声称回传了扩展事实: {detail}"
+        );
         assert!(
             std::path::Path::new(&config.paths.state_dir)
                 .join("investigations")
@@ -7846,6 +8106,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// 未注册身份时 `process` 题：报告与扩展事实都发不出去，但调查仍算成功且两段失败都可见。
+    #[tokio::test]
+    async fn a_process_investigation_without_an_identity_reports_both_delivery_failures() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+
+        let root = local_state_dir("investigate-extfact-no-agent");
+        let mut config = test_config();
+        config.agent.agent_id = None;
+        config.paths.state_dir = root.join("state").display().to_string();
+        config.telemetry.logs.output.kind = "tcp".to_string();
+        config.telemetry.logs.output.tcp.addr = "127.0.0.1".to_string();
+        config.telemetry.logs.output.tcp.port = port;
+
+        let command = sample_command(
+            "cmd-proc-anon",
+            crate::investigate::COMMAND_KIND,
+            now_ts_ms(),
+        );
+        let request =
+            crate::investigate::InvestigateRequest::for_topic(crate::investigate::TOPIC_PROCESS)
+                .expect("process topic");
+        let (outcome, detail) = run_investigation(
+            &config,
+            &command,
+            &request,
+            &AppliedUplink::default(),
+            std::path::Path::new(&config.paths.state_dir),
+        )
+        .await;
+
+        assert_eq!(outcome, command_outcome::SUCCEEDED, "调查本身做完了");
+        assert!(detail.contains("报告回传失败"), "{detail}");
+        assert!(detail.contains("扩展事实回传失败"), "{detail}");
+        assert!(detail.contains("not enrolled"), "{detail}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// 两个调查**各自独立跑**：互不等待，报告也各落各的题目文件（`<topic>.json`）。
     ///
     /// 为什么钉住：磁盘题默认要扫 120s，之前它是在主循环里 `.await` 的 —— 一次调查
@@ -7883,14 +8182,14 @@ mod tests {
                 async move { crate::investigate::run_for_command(&config, &load, None).await }
             }),
         );
-        let (disk_report, disk_path) = disk_done.expect("disk join").expect("disk scan");
-        let (load_report, load_path) = load_done.expect("load join").expect("load scan");
+        let disk = disk_done.expect("disk join").expect("disk scan");
+        let load = load_done.expect("load join").expect("load scan");
 
-        assert_eq!(disk_report.topic, crate::investigate::TOPIC_DISK);
-        assert_eq!(load_report.topic, crate::investigate::TOPIC_LOAD);
-        assert_ne!(disk_path, load_path, "每个题目一份报告，不能互相覆盖");
-        assert!(disk_path.exists(), "disk 报告要落盘");
-        assert!(load_path.exists(), "load 报告要落盘");
+        assert_eq!(disk.report.topic, crate::investigate::TOPIC_DISK);
+        assert_eq!(load.report.topic, crate::investigate::TOPIC_LOAD);
+        assert_ne!(disk.path, load.path, "每个题目一份报告，不能互相覆盖");
+        assert!(disk.path.exists(), "disk 报告要落盘");
+        assert!(load.path.exists(), "load 报告要落盘");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -7911,7 +8210,7 @@ mod tests {
             command: sample_command("cmd-done", crate::investigate::COMMAND_KIND, now_ts_ms()),
             source: CommandSource::Remote,
             task: tokio::spawn(async {
-                Err::<(crate::investigate::Report, PathBuf), String>("scan failed".to_string())
+                Err::<crate::investigate::InvestigationOutcome, String>("scan failed".to_string())
             }),
         });
         // ② 已完成 + 本机来源：只进台账，**不能**回 ack（否则本机请求会被当网关命令回传）。
@@ -7919,14 +8218,14 @@ mod tests {
             command: sample_command("cmd-local", crate::investigate::COMMAND_KIND, now_ts_ms()),
             source: CommandSource::Local,
             task: tokio::spawn(async {
-                Err::<(crate::investigate::Report, PathBuf), String>(
+                Err::<crate::investigate::InvestigationOutcome, String>(
                     "local scan failed".to_string(),
                 )
             }),
         });
         // ③ 任务被 abort（等价于 panic / 外部取消）：要如实回 failed，不能沉默。
         let aborted = tokio::spawn(async {
-            std::future::pending::<Result<(crate::investigate::Report, PathBuf), String>>().await
+            std::future::pending::<Result<crate::investigate::InvestigationOutcome, String>>().await
         });
         aborted.abort();
         inflight.push(InflightInvestigation {
@@ -7941,7 +8240,7 @@ mod tests {
             source: CommandSource::Remote,
             task: tokio::spawn(async move {
                 let _ = wait.await;
-                Err::<(crate::investigate::Report, PathBuf), String>("never".to_string())
+                Err::<crate::investigate::InvestigationOutcome, String>("never".to_string())
             }),
         });
 
@@ -8031,7 +8330,7 @@ mod tests {
             source: CommandSource::Remote,
             task: tokio::spawn(async move {
                 let _ = wait.await;
-                Err::<(crate::investigate::Report, PathBuf), String>("never".to_string())
+                Err::<crate::investigate::InvestigationOutcome, String>("never".to_string())
             }),
         };
         let inflight = vec![running];
@@ -8204,7 +8503,7 @@ mod tests {
             source: CommandSource::Remote,
             task: tokio::spawn(async move {
                 let _ = wait.await;
-                Err::<(crate::investigate::Report, PathBuf), String>("never".to_string())
+                Err::<crate::investigate::InvestigationOutcome, String>("never".to_string())
             }),
         }];
         let mut history = commands::CommandHistory::default();
@@ -8324,7 +8623,7 @@ mod tests {
             command: sample_command("cmd-persist", crate::investigate::COMMAND_KIND, now_ts_ms()),
             source: CommandSource::Remote,
             task: tokio::spawn(async {
-                Err::<(crate::investigate::Report, PathBuf), String>("scan failed".to_string())
+                Err::<crate::investigate::InvestigationOutcome, String>("scan failed".to_string())
             }),
         }];
         for _ in 0..100 {

@@ -66,6 +66,10 @@ id_prefixes = ["diagnose."]
 [topics.logins]
 id_prefixes = ["logins."]
 
+# 进程面（调查任务产出扩展事实：pid / identity / executable / ppid / account / start_time）。
+[topics.process]
+id_prefixes = ["process."]
+
 # ---------------------------------------------------------------------------
 # 字段名黑名单
 #

@@ -31,6 +31,8 @@ pub(crate) mod investigate_persistence;
 pub(crate) mod investigate_persistence_windows;
 /// 安全向题目共用的小工具（有界读取 / 覆盖三态 / 时间）。
 pub(crate) mod investigate_probe;
+/// 进程面（调查任务产出扩展事实 `wist.extfact.process/v1`）。
+pub(crate) mod investigate_process;
 /// 调查报告的出口脱敏与结构校验（策略：`investigation/redaction-policy.toml`）。
 pub mod investigate_safety;
 #[cfg(windows)]

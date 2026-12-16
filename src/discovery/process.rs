@@ -438,6 +438,15 @@ fn list_processes() -> io::Result<Vec<ObservedProcess>> {
     Ok(Vec::new())
 }
 
+/// 进程调查（扩展事实）用：取进程执行账号 SID；打不开令牌（PPL / 系统进程）返回 `None`。
+///
+/// 与 discovery 的 `ProcessExtras.account_sid` 同一条取数路径（`process_windows::process_sid`），
+/// 不另写一份 Windows 令牌查询。
+#[cfg(windows)]
+pub(crate) fn process_account_sid(pid: u32) -> Option<String> {
+    process_windows::process_sid(pid).ok()
+}
+
 /// Windows 进程表：`sysinfo` 一次刷新同时拿基础字段与额外字段。
 ///
 /// 为什么**同一趟**里把 SID 一起取：两次刷新等于把进程表枚举两遍，而 SID 要逐进程开令牌，

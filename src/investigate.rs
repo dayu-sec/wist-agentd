@@ -55,6 +55,9 @@ pub const TOPIC_LOGINS: &str = "logins";
 /// 为什么要它：`diagnose` 只能在目标机上跑，而排障的人常常只有网关 Web；
 /// v1 状态报文是 `deny_unknown_fields` 的，加字段会让旧读取方整份拒收，所以走调查通道。
 pub const TOPIC_DIAGNOSE: &str = "diagnose";
+/// 进程面：产出扩展事实（`wist.extfact.process/v1`），合并进 Atlas 进程视图。
+/// 值取自契约常量，避免两处字面量漂移。
+pub const TOPIC_PROCESS: &str = wist_contracts::extended_fact::TOPIC_PROCESS;
 
 pub const TOPICS: &[&str] = &[
     TOPIC_DISK,
@@ -67,13 +70,14 @@ pub const TOPICS: &[&str] = &[
     TOPIC_TELEMETRY,
     TOPIC_LOGINS,
     TOPIC_DIAGNOSE,
+    TOPIC_PROCESS,
 ];
 
 /// 只出证据、不做安全判定的题：`verdict` 必须说“N 项证据”，不能说“全部正常”。
 ///
 /// 名单显式维护：漏登记一道这类题，报告就会把“我只是列了几行事实”说成“全正常”——
 /// 而那正好是安全类报告最不能给的那句话。
-pub const EVIDENCE_ONLY_TOPICS: &[&str] = &[TOPIC_EXPOSURE];
+pub const EVIDENCE_ONLY_TOPICS: &[&str] = &[TOPIC_EXPOSURE, TOPIC_PROCESS];
 
 /// 网关下发的一次性命令 `kind`（词表的家在 `wist_api::status::command_kind`）。
 ///
@@ -772,12 +776,40 @@ const BOLD: &str = "1";
 const CYAN: &str = "36";
 const RESET: &str = "\x1b[0m";
 
+/// 一次调查的执行结果：报告 + 可选的扩展事实草稿（目前只有 `process` 题有）。
+#[derive(Debug, Clone)]
+pub(crate) struct InvestigationExecution {
+    pub report: Report,
+    pub extended_fact: Option<crate::investigate_process::ProcessExtendedFactDraft>,
+}
+
+/// 守护进程收尾回传用的完整产出：报告 + 落盘路径 + 可选扩展事实草稿。
+pub(crate) struct InvestigationOutcome {
+    pub report: Report,
+    pub path: PathBuf,
+    pub extended_fact: Option<crate::investigate_process::ProcessExtendedFactDraft>,
+}
+
 /// 跑一次调查（**不含 IO 输出**）。CLI 与一次性命令都从这里进。
 pub async fn execute(
     request: &InvestigateRequest,
     config: Option<&AgentConfig>,
     config_dir: Option<&Path>,
 ) -> Result<Report, String> {
+    Ok(execute_with_extended_fact(request, config, config_dir)
+        .await?
+        .report)
+}
+
+/// 跑一次调查并带回扩展事实草稿（只有 `process` 题产出）。
+///
+/// 与 [`execute`] 分开，避免把扩展事实塞进会被 redaction policy 校验的 `Report` 字段：
+/// 报告仍是纯 evidence，扩展事实是随调查任务完成的结构化资产事实。
+pub(crate) async fn execute_with_extended_fact(
+    request: &InvestigateRequest,
+    config: Option<&AgentConfig>,
+    config_dir: Option<&Path>,
+) -> Result<InvestigationExecution, String> {
     let mut request = request.clone();
     request.normalize();
     let topic = request.topic.clone();
@@ -788,93 +820,132 @@ pub async fn execute(
             return Err("`diagnose` 需要本机配置：配置没读出来就无从诊断".to_string());
         };
         let findings = crate::investigate_diagnose::investigate(config, config_dir).await?;
-        return Ok(Report {
-            topic,
-            observed_at: now_rfc3339(),
-            findings,
+        return Ok(InvestigationExecution {
+            report: Report {
+                topic,
+                observed_at: now_rfc3339(),
+                findings,
+            },
+            extended_fact: None,
         });
     }
     let topic_for_task = topic.clone();
     let config_for_task = config.cloned();
     // 扫描是**同步阻塞**的（目录遍历 + stat），而守护进程跑在同一套 tokio 运行时上：
     // 留在 async 线程里会把 3s 的心跳/上报一起拖住。丢到 blocking 池，tick 照常走。
-    let findings = tokio::task::spawn_blocking(move || match topic_for_task.as_str() {
-        TOPIC_DISK => crate::investigate_disk::investigate(&request, config_for_task.as_ref()),
-        TOPIC_LOAD => crate::investigate_load::investigate(&request, config_for_task.as_ref()),
-        TOPIC_ACCOUNTS => {
-            #[cfg(windows)]
-            {
-                crate::investigate_accounts_windows::investigate(&request, config_for_task.as_ref())
+    let (findings, extended_fact) =
+        tokio::task::spawn_blocking(move || match topic_for_task.as_str() {
+            TOPIC_DISK => crate::investigate_disk::investigate(&request, config_for_task.as_ref())
+                .map(|findings| (findings, None)),
+            TOPIC_LOAD => crate::investigate_load::investigate(&request, config_for_task.as_ref())
+                .map(|findings| (findings, None)),
+            TOPIC_ACCOUNTS => {
+                #[cfg(windows)]
+                {
+                    crate::investigate_accounts_windows::investigate(
+                        &request,
+                        config_for_task.as_ref(),
+                    )
+                    .map(|findings| (findings, None))
+                }
+                #[cfg(not(windows))]
+                {
+                    crate::investigate_accounts::investigate(&request, config_for_task.as_ref())
+                        .map(|findings| (findings, None))
+                }
             }
-            #[cfg(not(windows))]
-            {
-                crate::investigate_accounts::investigate(&request, config_for_task.as_ref())
+            TOPIC_PACKAGES => {
+                #[cfg(windows)]
+                {
+                    crate::investigate_packages_windows::investigate(
+                        &request,
+                        config_for_task.as_ref(),
+                    )
+                    .map(|findings| (findings, None))
+                }
+                #[cfg(not(windows))]
+                {
+                    Err("packages 这一题只在 Windows 上实现".to_string())
+                }
             }
-        }
-        TOPIC_PACKAGES => {
-            #[cfg(windows)]
-            {
-                crate::investigate_packages_windows::investigate(&request, config_for_task.as_ref())
+            TOPIC_SESSIONS => {
+                #[cfg(windows)]
+                {
+                    crate::investigate_sessions_windows::investigate(
+                        &request,
+                        config_for_task.as_ref(),
+                    )
+                    .map(|findings| (findings, None))
+                }
+                #[cfg(not(windows))]
+                {
+                    Err("sessions 这一题只在 Windows 上实现".to_string())
+                }
             }
-            #[cfg(not(windows))]
-            {
-                Err("packages 这一题只在 Windows 上实现".to_string())
+            TOPIC_PERSISTENCE => {
+                #[cfg(windows)]
+                {
+                    crate::investigate_persistence_windows::investigate(
+                        &request,
+                        config_for_task.as_ref(),
+                    )
+                    .map(|findings| (findings, None))
+                }
+                #[cfg(not(windows))]
+                {
+                    crate::investigate_persistence::investigate(&request, config_for_task.as_ref())
+                        .map(|findings| (findings, None))
+                }
             }
-        }
-        TOPIC_SESSIONS => {
-            #[cfg(windows)]
-            {
-                crate::investigate_sessions_windows::investigate(&request, config_for_task.as_ref())
+            TOPIC_EXPOSURE => {
+                #[cfg(windows)]
+                {
+                    crate::investigate_exposure_windows::investigate(
+                        &request,
+                        config_for_task.as_ref(),
+                    )
+                    .map(|findings| (findings, None))
+                }
+                #[cfg(not(windows))]
+                {
+                    crate::investigate_exposure::investigate(&request, config_for_task.as_ref())
+                        .map(|findings| (findings, None))
+                }
             }
-            #[cfg(not(windows))]
-            {
-                Err("sessions 这一题只在 Windows 上实现".to_string())
+            TOPIC_TELEMETRY => {
+                crate::investigate_telemetry::investigate(&request, config_for_task.as_ref())
+                    .map(|findings| (findings, None))
             }
-        }
-        TOPIC_PERSISTENCE => {
-            #[cfg(windows)]
-            {
-                crate::investigate_persistence_windows::investigate(
-                    &request,
-                    config_for_task.as_ref(),
-                )
+            TOPIC_LOGINS => {
+                #[cfg(windows)]
+                {
+                    crate::investigate_logins_windows::investigate(
+                        &request,
+                        config_for_task.as_ref(),
+                    )
+                    .map(|findings| (findings, None))
+                }
+                #[cfg(not(windows))]
+                {
+                    crate::investigate_logins::investigate(&request, config_for_task.as_ref())
+                        .map(|findings| (findings, None))
+                }
             }
-            #[cfg(not(windows))]
-            {
-                crate::investigate_persistence::investigate(&request, config_for_task.as_ref())
+            TOPIC_PROCESS => {
+                crate::investigate_process::investigate(&request, config_for_task.as_ref())
+                    .map(|(findings, draft)| (findings, Some(draft)))
             }
-        }
-        TOPIC_EXPOSURE => {
-            #[cfg(windows)]
-            {
-                crate::investigate_exposure_windows::investigate(&request, config_for_task.as_ref())
-            }
-            #[cfg(not(windows))]
-            {
-                crate::investigate_exposure::investigate(&request, config_for_task.as_ref())
-            }
-        }
-        TOPIC_TELEMETRY => {
-            crate::investigate_telemetry::investigate(&request, config_for_task.as_ref())
-        }
-        TOPIC_LOGINS => {
-            #[cfg(windows)]
-            {
-                crate::investigate_logins_windows::investigate(&request, config_for_task.as_ref())
-            }
-            #[cfg(not(windows))]
-            {
-                crate::investigate_logins::investigate(&request, config_for_task.as_ref())
-            }
-        }
-        other => Err(format!("unknown investigation topic `{other}`")),
-    })
-    .await
-    .map_err(|err| format!("调查任务执行失败：{err}"))??;
-    Ok(Report {
-        topic,
-        observed_at: now_rfc3339(),
-        findings,
+            other => Err(format!("unknown investigation topic `{other}`")),
+        })
+        .await
+        .map_err(|err| format!("调查任务执行失败：{err}"))??;
+    Ok(InvestigationExecution {
+        report: Report {
+            topic,
+            observed_at: now_rfc3339(),
+            findings,
+        },
+        extended_fact,
     })
 }
 
@@ -919,16 +990,22 @@ pub(crate) async fn run_for_command(
     request: &InvestigateRequest,
     // 配置目录（不是数据目录）：`diagnose` 题需要它才能检查服务定义与信任锚。
     config_dir: Option<&Path>,
-) -> Result<(Report, PathBuf), String> {
-    let report = execute(request, Some(config), config_dir).await?;
-    let path = report_path(Path::new(&config.paths.state_dir), &report.topic);
-    if let Err(err) = crate::fs_async::write_json_atomic_async(&path, &report.to_json()).await {
+) -> Result<InvestigationOutcome, String> {
+    let execution = execute_with_extended_fact(request, Some(config), config_dir).await?;
+    let path = report_path(Path::new(&config.paths.state_dir), &execution.report.topic);
+    if let Err(err) =
+        crate::fs_async::write_json_atomic_async(&path, &execution.report.to_json()).await
+    {
         log::warn!(
             "event=InvestigationReportStoreFailed path={} detail=\"{err}\"",
             path.display()
         );
     }
-    Ok((report, path))
+    Ok(InvestigationOutcome {
+        report: execution.report,
+        path,
+        extended_fact: execution.extended_fact,
+    })
 }
 
 /// 完整报告的落点：`state/investigations/<topic>.json`（每个题目只留最新一份，不会长）。
@@ -1789,18 +1866,108 @@ mod tests {
             ..InvestigateRequest::default()
         };
 
-        let (report, path) = run_for_command(&config, &request, None)
+        let outcome = run_for_command(&config, &request, None)
             .await
             .expect("investigation ran");
+        let report = &outcome.report;
         assert_eq!(report.topic, TOPIC_DISK);
+        assert!(
+            outcome.extended_fact.is_none(),
+            "非 process 题不应产出扩展事实"
+        );
         // 报告落盘：盘满时中心可能收不到帧，运维 SSH 上来还能读到它。
-        assert_eq!(path, report_path(&state_dir, TOPIC_DISK));
-        let text = std::fs::read_to_string(&path).expect("report file");
+        assert_eq!(outcome.path, report_path(&state_dir, TOPIC_DISK));
+        let text = std::fs::read_to_string(&outcome.path).expect("report file");
         let value: serde_json::Value = serde_json::from_str(&text).expect("valid json");
         assert_eq!(value["command"], "investigate");
         assert_eq!(value["topic"], TOPIC_DISK);
         assert_eq!(value["report_schema"], "wist.investigation.disk/v1");
         assert!(value["findings"].as_array().is_some_and(|f| !f.is_empty()));
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    /// 网关发起的 `process` 题：证据型（不做安全判定）+ 产出通过契约校验的扩展事实草稿。
+    #[tokio::test]
+    async fn the_process_topic_is_evidence_only_and_returns_a_valid_extended_fact() {
+        let request =
+            InvestigateRequest::for_topic(TOPIC_PROCESS).expect("process topic registered");
+        let InvestigationExecution {
+            report,
+            extended_fact,
+        } = execute_with_extended_fact(&request, None, None)
+            .await
+            .expect("process investigation ran");
+        assert_eq!(report.topic, TOPIC_PROCESS);
+        assert!(!report.judged(), "process 只出证据，不做安全判定");
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.id.starts_with("process.")),
+            "finding id 必须落在 process. 前缀内"
+        );
+        let draft = extended_fact.expect("process 题必须产出扩展事实草稿");
+        let fact = draft.into_fact("cmd-process-1");
+        fact.validate().expect("扩展事实必须通过契约校验");
+        let violations = crate::investigate_safety::scan(&report.to_json());
+        assert!(violations.is_empty(), "报告违反脱敏策略：{violations:?}");
+        assert!(
+            capabilities()
+                .surfaces
+                .iter()
+                .any(|topic| topic == TOPIC_PROCESS),
+            "process 在所有平台都可上报"
+        );
+    }
+
+    /// `run_for_command` 必须保留 `process` 题的扩展事实草稿，并把策略干净的完整报告落盘。
+    #[tokio::test]
+    async fn run_for_command_keeps_the_process_extended_fact_and_stores_a_policy_clean_report() {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let state_dir = std::env::temp_dir().join(format!("wist-agentd-process-{suffix}"));
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+
+        let config = AgentConfig::new(
+            crate::config::agent_config::AgentSection::default(),
+            crate::config::agent_config::ControlPlaneSection::default(),
+            crate::config::agent_config::PathsSection {
+                state_dir: state_dir.display().to_string(),
+                ..crate::config::agent_config::PathsSection::default()
+            },
+            crate::config::agent_config::ExecutionSection::default(),
+        );
+        let request =
+            InvestigateRequest::for_topic(TOPIC_PROCESS).expect("process topic registered");
+
+        let outcome = run_for_command(&config, &request, None)
+            .await
+            .expect("process investigation ran");
+        assert_eq!(outcome.report.topic, TOPIC_PROCESS);
+        assert_eq!(outcome.path, report_path(&state_dir, TOPIC_PROCESS));
+        assert!(
+            outcome.extended_fact.is_some(),
+            "run_for_command 必须把扩展事实草稿交回 daemon"
+        );
+
+        let text = std::fs::read_to_string(&outcome.path).expect("report file");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+        assert_eq!(value["topic"], TOPIC_PROCESS);
+        assert_eq!(value["report_schema"], "wist.investigation.process/v1");
+        assert_eq!(value["judged"], serde_json::json!(false));
+        let violations = crate::investigate_safety::scan(&value);
+        assert!(
+            violations.is_empty(),
+            "落盘报告违反脱敏策略：{violations:?}"
+        );
+        let fact = outcome
+            .extended_fact
+            .expect("extended fact")
+            .into_fact("cmd-process-1");
+        fact.validate().expect("扩展事实必须通过契约校验");
 
         let _ = std::fs::remove_dir_all(&state_dir);
     }

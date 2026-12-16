@@ -1,0 +1,41 @@
+{
+  "command": "investigate",
+  "topic": "process",
+  "report_schema": "wist.investigation.process/v1",
+  "version": "0.65.0",
+  "observed_at": "2026-12-16T15:40:00Z",
+  "judged": false,
+  "limits": [
+    "扩展事实只包含同时拿得到 identity 与 executable 的进程；跳过数量写进概览",
+    "扩展事实由调查任务产出，只补全已存在的 discovery 进程，不新建主机或进程"
+  ],
+  "findings": [
+    {
+      "id": "process.summary",
+      "status": "ok",
+      "title": "进程概览",
+      "detail": "采样 210 个进程，产出 198 条扩展事实（跳过：无 identity 0，无 executable 12）",
+      "rows": []
+    },
+    {
+      "id": "process.list",
+      "status": "ok",
+      "title": "进程清单",
+      "detail": "按 pid 列出前 2 条（共 198 条）",
+      "rows": [
+        {
+          "label": "/usr/bin/nginx",
+          "value": "pid 1234 / ppid 1 / 用户 root（0） / 启动 1765790000",
+          "note": "identity linux_proc_start:4242"
+        },
+        {
+          "label": "/usr/local/bin/wist-agentd",
+          "value": "pid 4321 / ppid 1 / 用户 wist（1000） / 启动 1765790100",
+          "note": "identity linux_proc_start:5555"
+        }
+      ]
+    }
+  ],
+  "summary": { "ok": 2, "warn": 0, "fail": 0, "unknown": 0, "overall": "ok" },
+  "verdict": "2 项证据（本调查不做安全判定）"
+}
