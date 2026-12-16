@@ -146,6 +146,62 @@ fn file_find_returns_real_matches_inside_the_allow_list() {
 
 #[cfg(unix)]
 #[test]
+fn file_find_filters_by_time_window_end_to_end() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let root = temp_dir("find-window-sandbox");
+    let fresh = root.join("fresh.log");
+    let old = root.join("old.log");
+    std::fs::write(&fresh, b"new").expect("write fresh");
+    std::fs::write(&old, b"old").expect("write old");
+    let two_days_ago = SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&old)
+        .expect("open old")
+        .set_times(std::fs::FileTimes::new().set_modified(two_days_ago))
+        .expect("set old mtime");
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        - 60 * 60;
+
+    let mut plan = plan_with(
+        "find-window",
+        RiskLevel::R0,
+        vec![invoke(
+            "s1",
+            "file.find",
+            serde_json::json!({
+                "root": root.display().to_string(),
+                "modified_after": since,
+            }),
+        )],
+    );
+    plan.constraints.allow = Some(ActionPlanAllow {
+        paths: vec![root.display().to_string()],
+    });
+
+    let outcome = run_plan("find-window", plan);
+    assert_eq!(outcome.report.result.final_status, FinalStatus::Succeeded);
+    let value = &outcome.report.result.outputs.items[0].value;
+    assert_eq!(value["pattern"], "*");
+    assert_eq!(value["window"]["modified_after"], since);
+    assert_eq!(value["matched"], 1);
+    assert_eq!(value["skipped"]["out_of_window"], 1);
+    let items = value["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1);
+    assert!(
+        items[0]["path"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("fresh.log")
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn file_find_without_an_allow_list_is_rejected_before_scanning() {
     let root = temp_dir("find-deny");
     std::fs::write(root.join("a.log"), b"abc").expect("write");

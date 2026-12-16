@@ -3,6 +3,15 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.65.0-alpha] - 2026-12-16
+
+**`file.find` 支持按时间窗找新增或改动的文件（issue #67）。**
+
+### 新增
+
+- `file.find` 支持按修改时间（`modified_after` / `modified_before`）与变更时间（`changed_after` / `changed_before`）过滤（unix 秒，含边界），可按窗口查找新出现或被改过的文件；窗口外条目**不占 `limit`**、不计入 `matched`，单独计入 `skipped.out_of_window`。
+- `file.find` 的 `pattern` 可省略（默认 `*`）；结果行补充 `ctime_unix`、`uid`、`mode`，输出回显实际生效的时间窗参数。
+
 ## [0.64.0-alpha] - 2026-12-15
 
 **持久化调查补齐用户级落点（issue #65）；进程表支持可选脱敏命令行与容器归属（issue #66）。**

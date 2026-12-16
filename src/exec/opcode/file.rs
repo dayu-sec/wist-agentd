@@ -55,6 +55,7 @@ pub const READ_RANGE_SPEC: OpSpec = OpSpec {
 };
 
 /// 只读的名字搜索：匹配**文件名**，不跟符号链接，必须在 `allow.paths` 之内。
+/// `pattern` 可省略（等价于 `*`）；可按 mtime / ctime 时间窗过滤。
 pub const FIND_SPEC: OpSpec = OpSpec {
     id: "file.find",
     risk: RiskLevel::R0,
@@ -88,10 +89,15 @@ struct ReadRangeArgs {
     length: Option<u64>,
 }
 
+fn default_find_pattern() -> String {
+    "*".to_string()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FindArgs {
     root: String,
+    #[serde(default = "default_find_pattern")]
     pattern: String,
     #[serde(default)]
     max_depth: Option<usize>,
@@ -99,6 +105,76 @@ struct FindArgs {
     limit: Option<usize>,
     #[serde(default)]
     kind: Option<String>,
+    /// unix 秒；只保留 mtime >= 该值的条目（含边界）。
+    #[serde(default)]
+    modified_after: Option<u64>,
+    /// unix 秒；只保留 mtime <= 该值的条目（含边界）。
+    #[serde(default)]
+    modified_before: Option<u64>,
+    /// unix 秒；只保留 ctime >= 该值的条目（含边界）。
+    #[serde(default)]
+    changed_after: Option<u64>,
+    /// unix 秒；只保留 ctime <= 该值的条目（含边界）。
+    #[serde(default)]
+    changed_before: Option<u64>,
+}
+
+/// 时间窗过滤器：在遍历时过滤，被滤掉的条目既不计入 `matched` 也不占 `limit`。
+#[derive(Debug, Clone, Copy, Default)]
+struct TimeWindow {
+    modified_after: Option<u64>,
+    modified_before: Option<u64>,
+    changed_after: Option<u64>,
+    changed_before: Option<u64>,
+}
+
+impl TimeWindow {
+    fn parse(args: &FindArgs) -> Result<Self, OpError> {
+        check_order("modified", args.modified_after, args.modified_before)?;
+        check_order("changed", args.changed_after, args.changed_before)?;
+        Ok(Self {
+            modified_after: args.modified_after,
+            modified_before: args.modified_before,
+            changed_after: args.changed_after,
+            changed_before: args.changed_before,
+        })
+    }
+
+    fn accepts(&self, meta: &fs::Metadata) -> bool {
+        if self.modified_after.is_some() || self.modified_before.is_some() {
+            let Some(mtime) = mtime_unix(meta) else {
+                return false;
+            };
+            if self.modified_after.is_some_and(|after| mtime < after)
+                || self.modified_before.is_some_and(|before| mtime > before)
+            {
+                return false;
+            }
+        }
+        if self.changed_after.is_some() || self.changed_before.is_some() {
+            let Some(ctime) = ctime_unix(meta) else {
+                return false;
+            };
+            if self.changed_after.is_some_and(|after| ctime < after)
+                || self.changed_before.is_some_and(|before| ctime > before)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn check_order(label: &str, after: Option<u64>, before: Option<u64>) -> Result<(), OpError> {
+    if let (Some(after), Some(before)) = (after, before)
+        && after > before
+    {
+        return Err(OpError::new(
+            codes::INVALID_ARGS,
+            format!("{label}_after（{after}）不能晚于 {label}_before（{before}）"),
+        ));
+    }
+    Ok(())
 }
 
 /// 结果类型的闭集：`file` / `dir` / `any`。链接永远只是 `symlink`，不会被当成目标本身。
@@ -170,6 +246,10 @@ fn mtime_unix(meta: &fs::Metadata) -> Option<u64> {
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_secs())
+}
+
+fn ctime_unix(meta: &fs::Metadata) -> Option<u64> {
+    u64::try_from(meta.ctime()).ok()
 }
 
 /// 把请求路径落到「允许前缀之内」的 canonical 路径上。
@@ -375,6 +455,8 @@ struct FindRun {
     by_kind: u64,
     symlink: u64,
     unreadable: u64,
+    /// 名字与 `kind` 都命中，但落在时间窗之外。
+    out_of_window: u64,
     /// 到了 `max_depth` 就不再往下走（不是错误，但要让人知道看到的是浅层）。
     depth_capped: u64,
 }
@@ -390,6 +472,7 @@ impl FindRun {
             by_kind: 0,
             symlink: 0,
             unreadable: 0,
+            out_of_window: 0,
             depth_capped: 0,
         }
     }
@@ -403,6 +486,7 @@ fn walk_find(
     max_depth: usize,
     matcher: &GlobSet,
     kind: KindFilter,
+    window: &TimeWindow,
     deadline: Instant,
     run: &mut FindRun,
 ) {
@@ -439,15 +523,23 @@ fn walk_find(
             let name = entry.file_name().to_string_lossy().into_owned();
             if matcher.is_match(&name) {
                 if kind.accepts(kind_str) {
-                    // 计数不受 `limit` 影响，否则 `truncated` 会报成 false。
-                    run.matched += 1;
-                    if run.items.len() < run.limit {
-                        run.items.push(json!({
-                            "path": path.display().to_string(),
-                            "kind": kind_str,
-                            "size_bytes": if meta.is_file() { Some(meta.len()) } else { None },
-                            "mtime_unix": mtime_unix(&meta),
-                        }));
+                    // 时间窗在计数之前判：窗外的不占 `limit`、不计入 `matched`。
+                    if window.accepts(&meta) {
+                        // 计数不受 `limit` 影响，否则 `truncated` 会报成 false。
+                        run.matched += 1;
+                        if run.items.len() < run.limit {
+                            run.items.push(json!({
+                                "path": path.display().to_string(),
+                                "kind": kind_str,
+                                "size_bytes": if meta.is_file() { Some(meta.len()) } else { None },
+                                "mtime_unix": mtime_unix(&meta),
+                                "ctime_unix": ctime_unix(&meta),
+                                "uid": meta.uid(),
+                                "mode": format!("{:o}", meta.mode() & 0o7777),
+                            }));
+                        }
+                    } else {
+                        run.out_of_window += 1;
                     }
                 } else {
                     run.by_kind += 1;
@@ -470,6 +562,7 @@ fn find(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
     let args: FindArgs = parse_args(input.args)?;
     let matcher = compile_pattern(&args.pattern)?;
     let kind = KindFilter::parse(args.kind.as_deref())?;
+    let window = TimeWindow::parse(&args)?;
     let max_depth = args
         .max_depth
         .unwrap_or(DEFAULT_FIND_DEPTH)
@@ -488,6 +581,7 @@ fn find(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
         max_depth,
         &matcher,
         kind,
+        &window,
         started + input.budget.duration(),
         &mut run,
     );
@@ -502,6 +596,12 @@ fn find(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
             "kind": kind.id(),
             "max_depth": max_depth,
             "limit": limit,
+            "window": {
+                "modified_after": window.modified_after,
+                "modified_before": window.modified_before,
+                "changed_after": window.changed_after,
+                "changed_before": window.changed_before,
+            },
             "scan": {
                 "entries": run.entries,
                 "complete": run.complete,
@@ -515,6 +615,7 @@ fn find(input: &OpInput<'_>) -> Result<OpOutput, OpError> {
                 "symlink": run.symlink,
                 "by_kind": run.by_kind,
                 "unreadable": run.unreadable,
+                "out_of_window": run.out_of_window,
                 "depth_capped": run.depth_capped,
             },
         }),
@@ -904,6 +1005,11 @@ mod tests {
             assert_eq!(err.code, codes::INVALID_ARGS, "pattern {bad:?}");
         }
 
+        // 省略 pattern 等价于 `*`，但显式 `null` 仍按非法参数拒绝。
+        let args = json!({ "root": root.display().to_string(), "pattern": null });
+        let err = find(&find_input(&args, &allow)).expect_err("null pattern");
+        assert_eq!(err.code, codes::INVALID_ARGS);
+
         let args = json!({ "root": root.display().to_string(), "pattern": "*", "kind": "socket" });
         let err = find(&find_input(&args, &allow)).expect_err("bad kind");
         assert_eq!(err.code, codes::INVALID_ARGS);
@@ -949,6 +1055,262 @@ mod tests {
         });
         let err = find(&find_input(&args, &allow)).expect_err("missing root");
         assert_eq!(err.code, codes::TARGET_NOT_FOUND);
+    }
+
+    fn now_unix() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+    }
+
+    /// 只改 mtime/atime；ctime 会随之变成当前时间（与 `touch -d` 一致）。
+    /// 走 `utimensat` 而不是 `File::set_times`：目录也能直接用。
+    fn set_mtime(path: &Path, secs: u64) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = CString::new(path.as_os_str().as_bytes()).expect("c path");
+        let time = libc::timespec {
+            tv_sec: secs as libc::time_t,
+            tv_nsec: 0,
+        };
+        let times = [time, time];
+        // SAFETY: `c_path` 与 `times` 在调用期间有效，且 `path` 来自测试自建临时目录。
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+        assert_eq!(
+            rc,
+            0,
+            "utimensat({}) failed: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    #[test]
+    fn find_filters_by_mtime_window_and_reports_it_as_skipped() {
+        let root = temp_dir("find-mtime");
+        let fresh = root.join("fresh.log");
+        let old = root.join("old.log");
+        fs::write(&fresh, b"new").expect("write fresh");
+        fs::write(&old, b"old").expect("write old");
+        set_mtime(&old, now_unix() - 2 * 24 * 60 * 60);
+
+        let allow = vec![root.display().to_string()];
+        let args = json!({
+            "root": root.display().to_string(),
+            "pattern": "*.log",
+            "modified_after": now_unix() - 60 * 60,
+        });
+        let out = find(&find_input(&args, &allow)).expect("find");
+        let paths = found_paths(&out.value);
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert!(paths[0].ends_with("fresh.log"));
+        assert_eq!(out.value["matched"], 1);
+        assert_eq!(out.value["skipped"]["out_of_window"], 1);
+
+        let item = &out.value["items"][0];
+        assert!(item["ctime_unix"].as_u64().is_some());
+        assert!(item["uid"].as_u64().is_some());
+        assert!(item["mode"].as_str().is_some());
+    }
+
+    #[test]
+    fn find_changed_after_still_matches_a_file_whose_mtime_was_set_back() {
+        let root = temp_dir("find-ctime");
+        let touched = root.join("touched.log");
+        fs::write(&touched, b"x").expect("write");
+        let old = now_unix() - 2 * 24 * 60 * 60;
+        set_mtime(&touched, old);
+
+        let allow = vec![root.display().to_string()];
+        let since = now_unix() - 60;
+
+        // 改回 mtime 后按 mtime 过滤应当看不到它。
+        let args = json!({
+            "root": root.display().to_string(),
+            "modified_after": since,
+        });
+        let out = find(&find_input(&args, &allow)).expect("find by mtime");
+        assert_eq!(out.value["matched"], 0);
+        assert_eq!(out.value["skipped"]["out_of_window"], 1);
+
+        // ctime 是 set_times 的时刻，按 ctime 找仍然能找到。
+        let args = json!({
+            "root": root.display().to_string(),
+            "changed_after": since,
+        });
+        let out = find(&find_input(&args, &allow)).expect("find by ctime");
+        assert_eq!(out.value["matched"], 1);
+        assert_eq!(found_paths(&out.value).len(), 1);
+        assert_eq!(out.value["skipped"]["out_of_window"], 0);
+
+        // changed_before 落在 ctime 之前时同样把它滤掉。
+        let args = json!({
+            "root": root.display().to_string(),
+            "changed_before": since - 10,
+        });
+        let out = find(&find_input(&args, &allow)).expect("find by ctime upper bound");
+        assert_eq!(out.value["matched"], 0);
+        assert_eq!(out.value["skipped"]["out_of_window"], 1);
+    }
+
+    #[test]
+    fn find_window_skips_do_not_consume_the_limit() {
+        let root = temp_dir("find-window-limit");
+        let old_time = now_unix() - 2 * 24 * 60 * 60;
+        for index in 0..100 {
+            let path = root.join(format!("old_{index:03}.log"));
+            fs::write(&path, b"o").expect("write old");
+            set_mtime(&path, old_time);
+        }
+        fs::write(root.join("fresh.log"), b"n").expect("write fresh");
+
+        let allow = vec![root.display().to_string()];
+        let args = json!({
+            "root": root.display().to_string(),
+            "modified_after": now_unix() - 60 * 60,
+            "limit": 10,
+        });
+        let out = find(&find_input(&args, &allow)).expect("find");
+        let paths = found_paths(&out.value);
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert!(paths[0].ends_with("fresh.log"));
+        assert_eq!(out.value["matched"], 1);
+        assert_eq!(out.value["truncated"], false);
+        assert_eq!(out.value["skipped"]["out_of_window"], 100);
+    }
+
+    #[test]
+    fn find_modified_before_and_inclusive_boundaries() {
+        let root = temp_dir("find-before");
+        let pinned = root.join("pinned.log");
+        let newer = root.join("newer.log");
+        fs::write(&pinned, b"p").expect("write pinned");
+        fs::write(&newer, b"n").expect("write newer");
+        let pinned_time = 1_700_000_000u64;
+        set_mtime(&pinned, pinned_time);
+        let allow = vec![root.display().to_string()];
+
+        // 上界过滤：只留下早于窗口入口的 pinned.log。
+        let args = json!({
+            "root": root.display().to_string(),
+            "pattern": "*.log",
+            "modified_before": now_unix() - 60 * 60,
+        });
+        let out = find(&find_input(&args, &allow)).expect("find before");
+        let paths = found_paths(&out.value);
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert!(paths[0].ends_with("pinned.log"));
+        assert_eq!(out.value["matched"], 1);
+        assert_eq!(out.value["skipped"]["out_of_window"], 1);
+
+        // 闭区间：after == before == mtime 时仍然命中。
+        let args = json!({
+            "root": root.display().to_string(),
+            "pattern": "*.log",
+            "modified_after": pinned_time,
+            "modified_before": pinned_time,
+        });
+        let out = find(&find_input(&args, &allow)).expect("find exact boundary");
+        let paths = found_paths(&out.value);
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert!(paths[0].ends_with("pinned.log"));
+        assert_eq!(out.value["matched"], 1);
+        assert_eq!(out.value["skipped"]["out_of_window"], 1);
+    }
+
+    #[test]
+    fn find_out_of_window_ignores_name_and_kind_mismatches() {
+        let root = temp_dir("find-skip-order");
+        let old_match = root.join("old_match.log");
+        let old_other = root.join("old_other.txt");
+        let old_dir = root.join("old_dir.log");
+        fs::write(&old_match, b"m").expect("write match");
+        fs::write(&old_other, b"o").expect("write other");
+        fs::create_dir(&old_dir).expect("create dir");
+        let old_time = now_unix() - 2 * 24 * 60 * 60;
+        for path in [&old_match, &old_other, &old_dir] {
+            set_mtime(path, old_time);
+        }
+
+        let allow = vec![root.display().to_string()];
+        let args = json!({
+            "root": root.display().to_string(),
+            "pattern": "*.log",
+            "modified_after": now_unix() - 60 * 60,
+        });
+        let out = find(&find_input(&args, &allow)).expect("find");
+        assert_eq!(out.value["matched"], 0);
+        // 只有“名字与 kind 都命中”的 old_match.log 算 out_of_window：
+        // old_other.txt 名字不匹配（不计数），old_dir.log 被 kind=file 过滤（by_kind）。
+        assert_eq!(out.value["skipped"]["out_of_window"], 1);
+        assert_eq!(out.value["skipped"]["by_kind"], 1);
+    }
+
+    #[test]
+    fn find_omitted_pattern_defaults_to_star() {
+        let root = temp_dir("find-default-pattern");
+        fs::write(root.join("a.log"), b"a").expect("write a");
+        fs::write(root.join("b.txt"), b"b").expect("write b");
+        let sub = root.join("sub");
+        fs::create_dir(&sub).expect("sub");
+        fs::write(sub.join("c.bin"), b"c").expect("write c");
+
+        let allow = vec![root.display().to_string()];
+        let args = json!({ "root": root.display().to_string() });
+        let out = find(&find_input(&args, &allow)).expect("find");
+        assert_eq!(out.value["pattern"], "*");
+        assert_eq!(out.value["matched"], 3);
+        assert_eq!(found_paths(&out.value).len(), 3);
+        assert!(out.value["window"]["modified_after"].is_null());
+        assert!(out.value["window"]["changed_before"].is_null());
+    }
+
+    #[test]
+    fn find_truncation_counts_only_matches_inside_the_window() {
+        let root = temp_dir("find-window-truncated");
+        let old_time = now_unix() - 2 * 24 * 60 * 60;
+        for index in 0..5 {
+            let old = root.join(format!("old_{index}.log"));
+            fs::write(&old, b"o").expect("write old");
+            set_mtime(&old, old_time);
+            fs::write(root.join(format!("fresh_{index}.log")), b"n").expect("write fresh");
+        }
+
+        let allow = vec![root.display().to_string()];
+        let args = json!({
+            "root": root.display().to_string(),
+            "modified_after": now_unix() - 60 * 60,
+            "limit": 2,
+        });
+        let out = find(&find_input(&args, &allow)).expect("find");
+        assert_eq!(out.value["matched"], 5);
+        assert_eq!(out.value["returned"], 2);
+        assert_eq!(out.value["truncated"], true);
+        assert_eq!(out.value["skipped"]["out_of_window"], 5);
+        assert_eq!(out.value["scan"]["complete"], true);
+    }
+
+    #[test]
+    fn find_rejects_an_inverted_time_window() {
+        let root = temp_dir("find-bad-window");
+        fs::write(root.join("a.log"), b"a").expect("write");
+        let allow = vec![root.display().to_string()];
+        for (after_field, before_field) in [
+            ("modified_after", "modified_before"),
+            ("changed_after", "changed_before"),
+        ] {
+            let mut args = json!({ "root": root.display().to_string() });
+            args[after_field] = json!(200);
+            args[before_field] = json!(100);
+            let err = find(&find_input(&args, &allow)).expect_err("inverted window");
+            assert_eq!(
+                err.code,
+                codes::INVALID_ARGS,
+                "{after_field}/{before_field}"
+            );
+        }
     }
 
     fn hash_input<'a>(
