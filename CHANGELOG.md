@@ -3,6 +3,31 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.67.0-alpha] - 2026-12-17
+
+**流记录 v2：连接发起方语义；新增内网关注采集面（#68 / #61）。**
+
+### 新增
+
+- **`InternalFlow` 内网关注采集面**（`wist.internal_flow/v1`）：按工作授权的
+  `rule:<id>|cidr:<cidr>[|port:<n>][|iface:<name>]` 规则采集内网↔内网流量；BPF 侧 LPM CIDR +
+  端口/网卡过滤、会话表（会话级首末时间/字节/包数、规则 id、丢弃计数），会话空闲收敛后
+  以 `FLOW:` 帧上送；产出 `wist.internal_flow/v1` 会话记录（不发公网/全流量平面，不重复计量）。
+  只有 `InternalFlow` 授权的工作也会被识别为可执行采集面，不会报 `NO_CONTENT`。
+- **流记录 v2 连接来源**：`wist.host_flow/v2` / `wist.nic_flow/v2` 新增
+  `traffic_role`（`endpoint` / `forwarded` / `unknown`）、`instigated_by`
+  （`local` / `remote` / `unknown`）、`initiated_direction`（`in` / `out` / `unknown`）
+  与可选 `tcp_flags`（`syn` / `syn+ack`）；BPF `conn_state` 表按规范化五元组记录握手证据，
+  转发流量（两端均非本机）`instigated_by` 恒为 `unknown`，缺失/冲突如实记 `unknown`。
+- 新增配置 `[telemetry.flows] record_version = "v1"|"v2"`（默认 `v1`，待下游双读就绪后
+  逐机灰度）；`record_version = "v2"` 时输出 `wist.host_flow/v2` / `wist.nic_flow/v2`。
+- 设计文档：`docs/design/host-flow-initiator.md`；同步更新 `host-ebpf-flow-collection.md`
+  / `host-flow-data-spec.md`。
+
+### 依赖
+
+- `wist-contracts 0.18.2`。
+
 ## [0.66.0-alpha] - 2026-12-17
 
 **新增 `process` 调查题：产出进程扩展事实并合并进 Atlas 进程视图（issue #6）。**
