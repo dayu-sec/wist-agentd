@@ -3,6 +3,24 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.69.0-alpha] - 2026-12-17
+
+**调查新增 `flow-watch`：限时内网流量观测（#68）。**
+
+### 新增
+
+- 新调查题目 `flow-watch`（Linux）：按规则在指定时长内（默认 600s，上限 1800s）
+  启动 WatchFlow 采集（`cidrs` / `ports` / `ifname`，缺省 RFC1918+ULA 与常见横向移动端口），
+  到期自动停止采集并 flush 在途会话，产出 `IVSREP` 报告（观测规则 / 窗口 / 采集状态）。
+- 限时观测规则进入采集计划但独立于常驻授权：结束时自动移除，不影响常驻 `HostFlow` /
+  `WatchFlow`；记录 `rule_id` 使用调查 `command_id`，便于关联调查与证据。
+- 调查进行中网关重发同一条命令时幂等回 `accepted`，不重起第二个观测会话。
+- 脱敏策略登记新题目 `flow-watch`（id 前缀 `flow-watch.`）。
+
+### 限制
+
+- 限时观测会话只在进程内存中：agentd 中途重启不会恢复会话（网关重发会按安全中止处理）。
+
 ## [0.68.0-alpha] - 2026-12-17
 
 **内网关注采集面统一改名 `WatchFlow`（#68）。**

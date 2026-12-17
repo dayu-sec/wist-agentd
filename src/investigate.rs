@@ -58,6 +58,8 @@ pub const TOPIC_DIAGNOSE: &str = "diagnose";
 /// 进程面：产出扩展事实（`wist.extfact.process/v1`），合并进 Atlas 进程视图。
 /// 值取自契约常量，避免两处字面量漂移。
 pub const TOPIC_PROCESS: &str = wist_contracts::extended_fact::TOPIC_PROCESS;
+/// 限时流量观测（WatchFlow）：按规则在一段时间内采内网会话，到期自动停止。
+pub const TOPIC_FLOW_WATCH: &str = "flow-watch";
 
 pub const TOPICS: &[&str] = &[
     TOPIC_DISK,
@@ -71,13 +73,14 @@ pub const TOPICS: &[&str] = &[
     TOPIC_LOGINS,
     TOPIC_DIAGNOSE,
     TOPIC_PROCESS,
+    TOPIC_FLOW_WATCH,
 ];
 
 /// 只出证据、不做安全判定的题：`verdict` 必须说“N 项证据”，不能说“全部正常”。
 ///
 /// 名单显式维护：漏登记一道这类题，报告就会把“我只是列了几行事实”说成“全正常”——
 /// 而那正好是安全类报告最不能给的那句话。
-pub const EVIDENCE_ONLY_TOPICS: &[&str] = &[TOPIC_EXPOSURE, TOPIC_PROCESS];
+pub const EVIDENCE_ONLY_TOPICS: &[&str] = &[TOPIC_EXPOSURE, TOPIC_PROCESS, TOPIC_FLOW_WATCH];
 
 /// 网关下发的一次性命令 `kind`（词表的家在 `wist_api::status::command_kind`）。
 ///
@@ -116,6 +119,14 @@ pub const MAX_SCAN_SECONDS: u64 = 300;
 /// 而不是靠把条目数钉死。
 pub const SCAN_ENTRY_LIMIT: u64 = 3_000_000;
 
+/// `flow-watch` 的默认观测时长（秒）与上限。
+pub const DEFAULT_FLOW_WATCH_SECONDS: u64 = 600;
+pub const MAX_FLOW_WATCH_SECONDS: u64 = 1800;
+/// `flow-watch` 未指定关注网段/端口时的策展默认（与知识库 `linux-watch-flow` 同口径）。
+pub const DEFAULT_FLOW_WATCH_CIDRS: &[&str] =
+    &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"];
+pub const DEFAULT_FLOW_WATCH_PORTS: &[u16] = &[22, 135, 445, 3306, 3389, 5432, 5985, 5986, 6379];
+
 /// 报告契约前缀：完整报告与数据面 `IVSREP` 帧共用一个带版本的 id
 /// （`wist.investigation.<topic>/v1`）。网关按它选渲染/落库规则，未知版本降级为原文展示。
 pub const REPORT_SCHEMA_PREFIX: &str = "wist.investigation";
@@ -147,6 +158,14 @@ pub struct InvestigateRequest {
     pub limit: usize,
     /// 只看来源命中的记录：IP 或 CIDR（`logins` 用）。
     pub source: Option<String>,
+    /// `flow-watch`：观测时长（秒，1..=1800，缺省 600）。
+    pub duration_seconds: u64,
+    /// `flow-watch`：关注网段（空 = 默认 RFC1918 + IPv6 ULA）。
+    pub cidrs: Vec<String>,
+    /// `flow-watch`：关注端口（空 = 默认常见横向移动端口）。
+    pub ports: Vec<u16>,
+    /// `flow-watch`：限定网卡名（`None` = 全部物理网卡）。
+    pub ifname: Option<String>,
 }
 
 impl Default for InvestigateRequest {
@@ -162,6 +181,10 @@ impl Default for InvestigateRequest {
             since: None,
             limit: DEFAULT_LIMIT,
             source: None,
+            duration_seconds: DEFAULT_FLOW_WATCH_SECONDS,
+            cidrs: Vec::new(),
+            ports: Vec::new(),
+            ifname: None,
         }
     }
 }
@@ -191,6 +214,38 @@ impl InvestigateRequest {
         self.depth = self.depth.clamp(1, MAX_DEPTH);
         self.max_seconds = self.max_seconds.clamp(1, MAX_SCAN_SECONDS);
         self.limit = self.limit.clamp(1, MAX_LIMIT);
+        self.duration_seconds = self.duration_seconds.clamp(1, MAX_FLOW_WATCH_SECONDS);
+    }
+
+    /// 按 `flow-watch` 参数构造 WatchFlow 规则（rule_id 由调用方给定）。
+    ///
+    /// 缺省网段/端口取策展默认；非法字段会返回契约解析器的稳定错误说明。
+    pub fn watch_flow_target(
+        &self,
+        rule_id: &str,
+    ) -> Result<wist_contracts::work::WatchFlowTarget, String> {
+        let mut parts = vec![format!("rule:{rule_id}")];
+        let cidrs: Vec<&str> = if self.cidrs.is_empty() {
+            DEFAULT_FLOW_WATCH_CIDRS.to_vec()
+        } else {
+            self.cidrs.iter().map(String::as_str).collect()
+        };
+        for cidr in cidrs {
+            parts.push(format!("cidr:{cidr}"));
+        }
+        let ports: Vec<u16> = if self.ports.is_empty() {
+            DEFAULT_FLOW_WATCH_PORTS.to_vec()
+        } else {
+            self.ports.clone()
+        };
+        for port in ports {
+            parts.push(format!("port:{port}"));
+        }
+        if let Some(ifname) = self.ifname.as_deref() {
+            parts.push(format!("iface:{ifname}"));
+        }
+        wist_contracts::work::parse_watch_flow_target(&parts.join("|"))
+            .map_err(|err| err.as_message().to_string())
     }
 
     /// 解析网关下发的 `params`（JSON 文本）。
@@ -246,7 +301,48 @@ impl InvestigateRequest {
             crate::investigate_logins::SourceFilter::parse(source)?;
             request.source = Some(source.to_string());
         }
+        if let Some(duration) = object
+            .get("duration_seconds")
+            .and_then(serde_json::Value::as_u64)
+        {
+            request.duration_seconds = duration;
+        }
+        if let Some(cidrs) = object.get("cidrs").and_then(serde_json::Value::as_array) {
+            let mut parsed = Vec::new();
+            for value in cidrs {
+                let Some(cidr) = value.as_str() else {
+                    return Err("cidrs 必须是字符串数组".to_string());
+                };
+                let cidr = cidr.trim();
+                if cidr.is_empty() {
+                    return Err("cidrs 不能包含空项".to_string());
+                }
+                parsed.push(cidr.to_string());
+            }
+            request.cidrs = parsed;
+        }
+        if let Some(ports) = object.get("ports").and_then(serde_json::Value::as_array) {
+            let mut parsed = Vec::new();
+            for value in ports {
+                let Some(port) = value.as_u64() else {
+                    return Err("ports 必须是整数数组".to_string());
+                };
+                let port =
+                    u16::try_from(port).map_err(|_| format!("port {port} 超出 1..=65535"))?;
+                parsed.push(port);
+            }
+            request.ports = parsed;
+        }
+        if let Some(ifname) = object.get("ifname").and_then(serde_json::Value::as_str) {
+            let ifname = ifname.trim();
+            if !ifname.is_empty() {
+                request.ifname = Some(ifname.to_string());
+            }
+        }
         request.normalize();
+        if request.topic == TOPIC_FLOW_WATCH {
+            request.watch_flow_target("flow-watch")?;
+        }
         Ok(request)
     }
 }
@@ -813,6 +909,13 @@ pub(crate) async fn execute_with_extended_fact(
     let mut request = request.clone();
     request.normalize();
     let topic = request.topic.clone();
+    if topic == TOPIC_FLOW_WATCH {
+        // 限时观测的启停要驱动守护进程的 WatchFlow 采集器（tc/eBPF + 主循环 tick），
+        // 不是一次性只读扫描；`execute` 这条 CLI / 通用路径不承载它。
+        return Err(
+            "flow-watch 需要守护进程的 WatchFlow 采集会话，只能通过网关调查命令下发".to_string(),
+        );
+    }
     if topic == TOPIC_DIAGNOSE {
         // 诊断是**异步**的（网络探测 / TLS 握手）：不能扔进 `spawn_blocking`，
         // 否则会在阻塞池里拿一个没有 reactor 的线程去 await。
@@ -1008,6 +1111,89 @@ pub(crate) async fn run_for_command(
     })
 }
 
+/// `flow-watch` 的结束报告：只有观测事实，不做安全判定（在 `EVIDENCE_ONLY_TOPICS`）。
+pub(crate) fn flow_watch_report(
+    request: &InvestigateRequest,
+    rule_id: &str,
+    capture_started: bool,
+    records: u64,
+    ended_reason: &str,
+) -> Report {
+    let mut scope_rows = vec![
+        Row::new("rule_id", rule_id, "命中的 WatchFlow 规则标识"),
+        Row::new(
+            "duration_seconds",
+            request.duration_seconds.to_string(),
+            "请求的观测时长",
+        ),
+        Row::new("ended_reason", ended_reason, "本次观测的结束原因"),
+    ];
+    let cidrs = if request.cidrs.is_empty() {
+        DEFAULT_FLOW_WATCH_CIDRS.to_vec()
+    } else {
+        request.cidrs.iter().map(String::as_str).collect()
+    };
+    scope_rows.push(Row::new("cidrs", cidrs.join(","), "关注网段"));
+    let ports = if request.ports.is_empty() {
+        DEFAULT_FLOW_WATCH_PORTS.to_vec()
+    } else {
+        request.ports.clone()
+    };
+    scope_rows.push(Row::new(
+        "ports",
+        ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        "关注端口",
+    ));
+    scope_rows.push(Row::new(
+        "ifname",
+        request.ifname.as_deref().unwrap_or("*"),
+        "限定网卡（* = 全部物理网卡）",
+    ));
+    let capture = if capture_started {
+        Finding::ok(
+            "flow-watch.capture",
+            "WatchFlow 采集",
+            format!("观测期间采集器已运行，上送会话记录 {records} 条"),
+        )
+    } else {
+        Finding::new(
+            "flow-watch.capture",
+            Status::Unknown,
+            "WatchFlow 采集",
+            "观测窗口内采集器未启动（检查流上送出口 / 权限 / 所选网卡是否就绪）",
+        )
+    };
+    Report {
+        topic: TOPIC_FLOW_WATCH.to_string(),
+        observed_at: now_rfc3339(),
+        findings: vec![
+            Finding::ok(
+                "flow-watch.rule",
+                "观测规则",
+                format!(
+                    "rule_id={rule_id}，{} 个网段，{} 个端口",
+                    cidrs.len(),
+                    ports.len()
+                ),
+            )
+            .rows(scope_rows),
+            Finding::ok(
+                "flow-watch.window",
+                "观测窗口",
+                format!(
+                    "时长 {} 秒，结束原因：{ended_reason}",
+                    request.duration_seconds
+                ),
+            ),
+            capture,
+        ],
+    }
+}
+
 /// 完整报告的落点：`state/investigations/<topic>.json`（每个题目只留最新一份，不会长）。
 pub fn report_path(state_dir: &Path, topic: &str) -> PathBuf {
     state_dir
@@ -1062,6 +1248,10 @@ pub(crate) fn topic_supported_here(topic: &str) -> bool {
     // 软件清单目前只有 Windows 实现（Win32 注册表 + Appx + Get-HotFix）。
     if topic == TOPIC_PACKAGES {
         return cfg!(target_os = "windows");
+    }
+    // 限时流量观测依赖 Linux eBPF 流采集器（WatchFlow）。
+    if topic == TOPIC_FLOW_WATCH {
+        return cfg!(target_os = "linux");
     }
     true
 }
@@ -1298,6 +1488,72 @@ mod tests {
         .expect("ipv6 source");
         assert_eq!(clamped.limit, 1);
         assert_eq!(clamped.source.as_deref(), Some("2001:db8::/32"));
+    }
+
+    #[test]
+    fn flow_watch_params_default_and_validate_the_rule() {
+        let defaults =
+            InvestigateRequest::from_params(r#"{"topic":"flow-watch"}"#).expect("defaults");
+        assert_eq!(defaults.topic, TOPIC_FLOW_WATCH);
+        assert_eq!(defaults.duration_seconds, DEFAULT_FLOW_WATCH_SECONDS);
+        let target = defaults
+            .watch_flow_target("flow-watch")
+            .expect("default rule");
+        assert_eq!(target.cidrs.len(), DEFAULT_FLOW_WATCH_CIDRS.len());
+        assert_eq!(target.ports.len(), DEFAULT_FLOW_WATCH_PORTS.len());
+        assert!(target.ifname.is_none());
+
+        let explicit = InvestigateRequest::from_params(
+            r#"{"topic":"flow-watch","duration_seconds":9999,"cidrs":["10.0.0.0/8"],"ports":[22,3389],"ifname":"eth0"}"#,
+        )
+        .expect("explicit flow-watch");
+        assert_eq!(explicit.duration_seconds, MAX_FLOW_WATCH_SECONDS);
+        assert_eq!(explicit.cidrs, vec!["10.0.0.0/8"]);
+        assert_eq!(explicit.ports, vec![22, 3389]);
+        assert_eq!(explicit.ifname.as_deref(), Some("eth0"));
+        let target = explicit.watch_flow_target("cmd-1").expect("explicit rule");
+        assert_eq!(target.rule_id, "cmd-1");
+        assert_eq!(target.cidrs.len(), 1);
+        assert_eq!(target.ports, vec![22, 3389]);
+        assert_eq!(target.ifname.as_deref(), Some("eth0"));
+
+        for bad in [
+            r#"{"topic":"flow-watch","cidrs":["10.0.0.1/8"]}"#,
+            r#"{"topic":"flow-watch","ports":[0]}"#,
+            r#"{"topic":"flow-watch","ifname":"auto"}"#,
+        ] {
+            assert!(
+                InvestigateRequest::from_params(bad).is_err(),
+                "非法 flow-watch 参数必须被拒: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn flow_watch_is_not_executed_as_a_one_shot_scan() {
+        let request = InvestigateRequest::for_topic(TOPIC_FLOW_WATCH).expect("topic");
+        let err = execute(&request, None, None)
+            .await
+            .expect_err("flow-watch 只能经网关调查命令走守护进程");
+        assert!(err.contains("flow-watch"), "{err}");
+    }
+
+    #[test]
+    fn flow_watch_report_is_evidence_only_and_uses_its_id_prefix() {
+        let request = InvestigateRequest::for_topic(TOPIC_FLOW_WATCH).expect("topic");
+        let report = flow_watch_report(&request, "cmd-1", true, 8, "duration_elapsed");
+        assert_eq!(report.topic, TOPIC_FLOW_WATCH);
+        assert!(!report.judged());
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.id.starts_with("flow-watch."))
+        );
+        // 走一遍脱敏/结构校验：新增题目必须在 policy 里登记且报告形状合规。
+        let value = report.to_json();
+        assert_eq!(value["topic"], TOPIC_FLOW_WATCH);
+        assert_eq!(value["report_schema"], "wist.investigation.flow-watch/v1");
     }
 
     #[test]

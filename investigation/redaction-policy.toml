@@ -70,6 +70,10 @@ id_prefixes = ["logins."]
 [topics.process]
 id_prefixes = ["process."]
 
+# 限时流量观测（WatchFlow）：观测规则 / 窗口 / 采集状态，只有事实不做安全判定。
+[topics.flow-watch]
+id_prefixes = ["flow-watch."]
+
 # ---------------------------------------------------------------------------
 # 字段名黑名单
 #

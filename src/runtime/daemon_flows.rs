@@ -19,6 +19,7 @@ use wist_contracts::host_flow::HostFlowV2Record;
 use wist_contracts::internal_flow::InternalFlowRecord;
 use wist_contracts::local_work::collection_reason_kind;
 use wist_contracts::telemetry_record::DataFrame;
+use wist_contracts::work::WatchFlowTarget;
 use wist_shared::time::{now_rfc3339, now_ts_ms};
 
 use crate::config::agent_config::FlowsSection;
@@ -247,6 +248,26 @@ pub(super) struct FlowHostContext<'a> {
     pub host_name: Option<&'a str>,
 }
 
+/// 一次限时流量观测（调查题目 `flow-watch`）的采集会话。
+///
+/// 与常驻工作授权分开：`temp_watch` 只活在内存里，到期即移除（重启不恢复成无限采集）；
+/// 规则并入 WatchFlow 采集计划，但记录仍带自己的 `rule_id`（与调查命令 id 对应）。
+struct TempWatchFlow {
+    command_id: String,
+    rule_id: String,
+    rule: WatchFlowTarget,
+    /// 是否真的启动过采集（用于报告里区分「授权了」与「采到了」）。
+    capture_started: bool,
+    expires_at: Instant,
+}
+
+/// 到期被移除的观测会话摘要（主循环据此生成结束报告）。
+pub(super) struct ExpiredTempWatch {
+    pub(super) command_id: String,
+    pub(super) rule_id: String,
+    pub(super) capture_started: bool,
+}
+
 /// 跨 tick 的流采集运行态。
 pub(super) struct FlowRuntime {
     /// `auto` 选出的网卡进哪个面（生产恒为 [`FlowScope::Internet`]）。
@@ -308,6 +329,10 @@ pub(super) struct FlowRuntime {
     internal_rules: Vec<InternalRule>,
     /// file 输出只提醒一次（每 3s 一行会把日志刷满）。
     warned_file_output: bool,
+    /// 限时观测会话（调查 `flow-watch`）：与常驻授权并列但只活到 `expires_at`。
+    temp_watch: Vec<TempWatchFlow>,
+    /// 每条临时规则已上送的内网会话记录数（按 rule_id 累计；结束时取走写进报告）。
+    watch_record_counts: BTreeMap<String, u64>,
 }
 
 /// 本机身份快照（与 `OBSFACT` 同源）。
@@ -347,7 +372,71 @@ impl FlowRuntime {
             host: None,
             internal_rules: Vec::new(),
             warned_file_output: false,
+            temp_watch: Vec::new(),
+            watch_record_counts: BTreeMap::new(),
         }
+    }
+
+    /// 登记一次限时观测会话（同 `command_id` 幂等）。
+    pub(super) fn start_temp_watch(
+        &mut self,
+        command_id: String,
+        rule_id: String,
+        rule: WatchFlowTarget,
+        duration: Duration,
+    ) -> Result<(), String> {
+        if self
+            .temp_watch
+            .iter()
+            .any(|item| item.command_id == command_id)
+        {
+            return Ok(());
+        }
+        if self.temp_watch.len() >= MAX_INTERNAL_RULES as usize {
+            return Err(format!(
+                "WatchFlow 规则已达上限 {MAX_INTERNAL_RULES}，无法再启动限时观测"
+            ));
+        }
+        let now = Instant::now();
+        self.temp_watch.push(TempWatchFlow {
+            command_id,
+            rule_id,
+            rule,
+            capture_started: false,
+            expires_at: now + duration,
+        });
+        Ok(())
+    }
+
+    /// 某个限时观测是否还在跑（网关每 3s 重发命令时据此回 `accepted`）。
+    pub(super) fn temp_watch_remaining(&self, command_id: &str) -> Option<Duration> {
+        self.temp_watch
+            .iter()
+            .find(|item| item.command_id == command_id)
+            .map(|item| item.expires_at.saturating_duration_since(Instant::now()))
+    }
+
+    /// 移除已到期的观测会话，返回摘要；下一拍采集计划不再包含它们（自动停采并 flush）。
+    pub(super) fn expire_temp_watches(&mut self, now: Instant) -> Vec<ExpiredTempWatch> {
+        let mut expired = Vec::new();
+        self.temp_watch.retain(|item| {
+            if item.expires_at <= now {
+                expired.push(ExpiredTempWatch {
+                    command_id: item.command_id.clone(),
+                    rule_id: item.rule_id.clone(),
+                    capture_started: item.capture_started,
+                });
+                false
+            } else {
+                true
+            }
+        });
+        expired
+    }
+
+    /// 取走某条临时规则的会话记录计数（结束时写进报告）。
+    pub(super) fn take_temp_watch_records(&mut self, rule_id: &str) -> u64 {
+        self.watch_record_counts.remove(rule_id).unwrap_or(0)
     }
 
     /// 跑一拍：启停采集器、flush 窗口、上送记录。
@@ -417,6 +506,7 @@ impl FlowRuntime {
         if work.flow_grants().is_empty()
             && work.interface_flow_grants().is_empty()
             && work.watch_flow_grants().is_empty()
+            && self.temp_watch.is_empty()
         {
             // 撤授权 / 工作暂停：授权期内采到的在途窗口照发（标 `partial=paused`），再卸 filter。
             self.stop(
@@ -488,7 +578,7 @@ impl FlowRuntime {
         report.failures.extend(internal_missing_iface_failures(
             &self.internal_missing_ifaces,
         ));
-        let internal_grant_count = work.watch_flow_grants().len();
+        let internal_grant_count = work.watch_flow_grants().len() + self.temp_watch.len();
         if internal_grant_count > MAX_INTERNAL_RULES as usize {
             report.failures.push(FlowFailure::shared(
                 collection_reason_kind::UNSUPPORTED,
@@ -939,12 +1029,13 @@ impl FlowRuntime {
         }
 
         // 三步都可能失败（能力 → 选卡 → 挂载），走同一个出口上报。
-        let internal_rules = internal_rules_from(work);
+        let extra_rules = temp_watch_rules(&self.temp_watch);
+        let internal_rules = combined_internal_rules(work, &self.temp_watch);
         let attempt = match flows::probe() {
             FlowSupport::Unavailable(reason) => Err(reason),
             FlowSupport::Available => {
                 let snapshot = flows::interfaces();
-                let plan = plan_captures(self.scope, work, &snapshot);
+                let plan = plan_captures_with(self.scope, work, &snapshot, &extra_rules);
                 // 先记下“指定了但不存在”的网卡：后面每拍都要报（见 `missing_ifaces` 字段）。
                 self.missing_ifaces = plan.missing.clone();
                 self.internal_missing_ifaces = plan.internal_missing.clone();
@@ -970,6 +1061,15 @@ impl FlowRuntime {
                 });
                 self.kernel = flows::kernel_release();
                 self.internal_rules = internal_rules;
+                for item in &mut self.temp_watch {
+                    if self
+                        .internal_rules
+                        .iter()
+                        .any(|rule| rule.rule_id == item.rule_id)
+                    {
+                        item.capture_started = true;
+                    }
+                }
                 self.watched = collector
                     .watched()
                     .iter()
@@ -1024,7 +1124,8 @@ impl FlowRuntime {
         }
         self.last_iface_check = Some(Instant::now());
         let snapshot = flows::interfaces();
-        let plan = plan_captures(self.scope, work, &snapshot);
+        let extra_rules = temp_watch_rules(&self.temp_watch);
+        let plan = plan_captures_with(self.scope, work, &snapshot, &extra_rules);
         let current: Vec<(u32, String, u32)> = plan
             .captures
             .iter()
@@ -1036,7 +1137,8 @@ impl FlowRuntime {
                 )
             })
             .collect();
-        current != self.watched || internal_rules_from(work) != self.internal_rules
+        current != self.watched
+            || combined_internal_rules(work, &self.temp_watch) != self.internal_rules
     }
 
     fn teardown(&mut self) {
@@ -1319,6 +1421,19 @@ impl FlowRuntime {
                 "event=WatchFlowRecordsLost count={internal_lost} detail=\"会话记录找不到网卡/规则上下文，已丢弃\""
             );
         }
+        for record in &internal_records {
+            *self
+                .watch_record_counts
+                .entry(record.rule_id.clone())
+                .or_default() += 1;
+            if let Some(item) = self
+                .temp_watch
+                .iter_mut()
+                .find(|item| item.rule_id == record.rule_id)
+            {
+                item.capture_started = true;
+            }
+        }
         if !internal_records.is_empty() {
             report.flushed += internal_records.len();
             match encode_flow_frames(host.agent_id, &internal_records, next_seq, global_seq_path)
@@ -1523,6 +1638,38 @@ fn internal_rules_from(work: &AppliedWorkGrant) -> Vec<InternalRule> {
         .collect()
 }
 
+/// 临时观测会话折成内部规则（不含索引；由 [`combined_internal_rules`] 统一编号）。
+fn temp_watch_rules(temp: &[TempWatchFlow]) -> Vec<InternalRule> {
+    temp.iter()
+        .map(|item| InternalRule {
+            index: 0,
+            rule_id: item.rule_id.clone(),
+            cidrs: item.rule.cidrs.clone(),
+            ports: item.rule.ports.clone(),
+            ifname: item.rule.ifname.clone(),
+        })
+        .collect()
+}
+
+/// 常驻工作里的 WatchFlow 规则 + 限时观测规则（总上限 `MAX_INTERNAL_RULES`）。
+fn combined_internal_rules(work: &AppliedWorkGrant, temp: &[TempWatchFlow]) -> Vec<InternalRule> {
+    let mut rules = internal_rules_from(work);
+    for item in temp {
+        if rules.len() >= MAX_INTERNAL_RULES as usize {
+            break;
+        }
+        let index = rules.len() as u32;
+        rules.push(InternalRule {
+            index,
+            rule_id: item.rule_id.clone(),
+            cidrs: item.rule.cidrs.clone(),
+            ports: item.rule.ports.clone(),
+            ifname: item.rule.ifname.clone(),
+        });
+    }
+    rules
+}
+
 /// 把三路授权折成「按网卡」的采集计划。
 ///
 /// - `HostFlow:auto` → 本机选出的对外网卡，出 [`FlowScope::plane`]（生产 = internet 面）；
@@ -1535,6 +1682,15 @@ fn plan_captures(
     scope: FlowScope,
     work: &AppliedWorkGrant,
     snapshot: &[IfaceSnapshot],
+) -> CapturePlan {
+    plan_captures_with(scope, work, snapshot, &[])
+}
+
+fn plan_captures_with(
+    scope: FlowScope,
+    work: &AppliedWorkGrant,
+    snapshot: &[IfaceSnapshot],
+    extra_rules: &[InternalRule],
 ) -> CapturePlan {
     let mut by_index: BTreeMap<u32, CaptureIface> = BTreeMap::new();
     if !work.flow_grants().is_empty() {
@@ -1565,8 +1721,15 @@ fn plan_captures(
                 planes: FlowPlane::Full.bit(),
             });
     }
-    for grant in work.watch_flow_grants() {
-        let targets: Vec<&IfaceSnapshot> = match grant.rule.ifname.as_deref() {
+    let work_rules: Vec<Option<String>> = work
+        .watch_flow_grants()
+        .into_iter()
+        .map(|grant| grant.rule.ifname)
+        .collect();
+    let extra_ifnames: Vec<Option<String>> =
+        extra_rules.iter().map(|rule| rule.ifname.clone()).collect();
+    for ifname in work_rules.into_iter().chain(extra_ifnames) {
+        let targets: Vec<&IfaceSnapshot> = match ifname.as_deref() {
             Some(name) => match select_target(snapshot, name) {
                 Some(iface) => vec![iface],
                 None => {
@@ -2020,6 +2183,52 @@ mod tests {
         // 超限是可见失败，不静默丢弃。
         let grants = work.watch_flow_grants();
         assert!(grants.len() > MAX_INTERNAL_RULES as usize);
+    }
+
+    #[test]
+    fn temp_watch_session_joins_the_internal_plan_and_expires() {
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
+        let rule = wist_contracts::work::parse_watch_flow_target(
+            "rule:cmd-flow-watch|cidr:10.0.0.0/8|port:22",
+        )
+        .expect("rule");
+        runtime
+            .start_temp_watch(
+                "cmd-flow-watch".to_string(),
+                "cmd-flow-watch".to_string(),
+                rule,
+                Duration::from_secs(10),
+            )
+            .expect("start temp watch");
+        assert!(runtime.temp_watch_remaining("cmd-flow-watch").is_some());
+        let snapshot = [iface_snapshot("eth0", 2, "10.0.0.5", false)];
+        let extra = temp_watch_rules(&runtime.temp_watch);
+        let plan = plan_captures_with(
+            FlowScope::Internet,
+            &AppliedWorkGrant::default(),
+            &snapshot,
+            &extra,
+        );
+        assert_eq!(plan.captures.len(), 1);
+        assert_eq!(plan.captures[0].planes, INTERNAL_PLANE_BIT);
+        assert_eq!(
+            combined_internal_rules(&AppliedWorkGrant::default(), &runtime.temp_watch).len(),
+            1
+        );
+
+        let expired = runtime.expire_temp_watches(Instant::now() + Duration::from_secs(11));
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].command_id, "cmd-flow-watch");
+        assert_eq!(expired[0].rule_id, "cmd-flow-watch");
+        // 到期移除后计划里不再有 WatchFlow（常驻授权为空 → 不采集）。
+        let extra = temp_watch_rules(&runtime.temp_watch);
+        let plan = plan_captures_with(
+            FlowScope::Internet,
+            &AppliedWorkGrant::default(),
+            &snapshot,
+            &extra,
+        );
+        assert!(plan.captures.is_empty());
     }
 
     #[test]

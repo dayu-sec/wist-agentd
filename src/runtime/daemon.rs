@@ -1155,6 +1155,29 @@ struct InflightInvestigation {
     task: tokio::task::JoinHandle<Result<crate::investigate::InvestigationOutcome, String>>,
 }
 
+/// 一次正在进行中的限时流量观测（调查 `flow-watch`）。
+///
+/// 它不是独立扫描任务：采集由主循环的 `FlowRuntime` 驱动，到期由主循环收尾
+/// （flush → 生成报告 → IVSREP → 终态 ack）。这里只记住命令与截止时刻。
+struct ActiveFlowWatch {
+    command: AgentCommand,
+    source: CommandSource,
+    request: crate::investigate::InvestigateRequest,
+    rule_id: String,
+    deadline: Instant,
+}
+
+/// `flow-watch` 的规则标识：优先用调查 `command_id`（证据里的 `rule_id` 可关联到调查）。
+///
+/// `rule_id` 契约上限 64 字节；超长时取尾部（时间戳在尾部，避免同一主机多条命令撞号）。
+fn flow_watch_rule_id(command_id: &str) -> String {
+    if command_id.len() <= 64 {
+        command_id.to_string()
+    } else {
+        command_id[command_id.len() - 64..].to_string()
+    }
+}
+
 /// 这条调查是否**已经在跑**。
 ///
 /// 网关在收到 ack 之前每 3s 都会重发同一条（回执里 `acked_at` 还是 null）：正在跑就不再起第二个，
@@ -1587,6 +1610,8 @@ async fn handle_command_queue(
         None,
         None,
         inflight,
+        &mut Vec::new(),
+        None,
         history,
         last_refresh_facts,
         refresh_facts_interval,
@@ -1605,6 +1630,8 @@ async fn handle_command_queue_with_keys(
     // （那两项会如实报「跳过」，而不是静默消失）。
     config_dir: Option<&Path>,
     inflight: &mut Vec<InflightInvestigation>,
+    active_flow_watches: &mut Vec<ActiveFlowWatch>,
+    mut flow_runtime: Option<&mut FlowRuntime>,
     history: &mut commands::CommandHistory,
     last_refresh_facts: &mut Option<Instant>,
     refresh_facts_interval: Duration,
@@ -1626,6 +1653,29 @@ async fn handle_command_queue_with_keys(
             );
             if source == CommandSource::Remote {
                 turn.acks.push(ack_from_record(record));
+            }
+            continue;
+        }
+        // 限时观测在飞时网关每 3s 会重发同一条（终态 ack 没到）：不重起第二个会话，
+        // 也不让它被 10 分钟 `COMMAND_STALE_MS` 判成 stale（观测本身可长达 30 分钟）。
+        if command.kind == crate::investigate::COMMAND_KIND
+            && let Some(active) = active_flow_watches
+                .iter()
+                .find(|item| item.command.command_id == command.command_id)
+        {
+            if source == CommandSource::Remote {
+                let remaining = active
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs();
+                turn.acks.push(AgentCommandAck {
+                    command_id: command.command_id.clone(),
+                    outcome: command_outcome::ACCEPTED.to_string(),
+                    detail: format!(
+                        "已取走，内网流量观测中（剩余 {remaining}s，duration={}s）",
+                        active.request.duration_seconds
+                    ),
+                });
             }
             continue;
         }
@@ -1799,6 +1849,67 @@ async fn handle_command_queue_with_keys(
                 continue;
             }
             CommandVerdict::AcceptInvestigate(request) => {
+                if request.topic == crate::investigate::TOPIC_FLOW_WATCH {
+                    // 限时流量观测：不起扫描任务，直接登记到主循环的 WatchFlow 采集器；
+                    // 到期由主循环 flush 并生成报告/终态 ack。
+                    let started = (|| -> Result<(String, Duration), String> {
+                        let Some(runtime) = flow_runtime.as_deref_mut() else {
+                            return Err("flow-watch 需要守护进程的流采集器".to_string());
+                        };
+                        let rule_id = flow_watch_rule_id(&command.command_id);
+                        let target = request.watch_flow_target(&rule_id)?;
+                        let duration = Duration::from_secs(request.duration_seconds);
+                        runtime.start_temp_watch(
+                            command.command_id.clone(),
+                            rule_id.clone(),
+                            target,
+                            duration,
+                        )?;
+                        Ok((rule_id, duration))
+                    })();
+                    match started {
+                        Ok((rule_id, duration)) => {
+                            log::info!(
+                                "event=CommandAccepted command_id={} kind={} source={} topic=flow-watch duration={}s",
+                                command.command_id,
+                                command.kind,
+                                source.as_str(),
+                                request.duration_seconds
+                            );
+                            if source == CommandSource::Remote {
+                                turn.acks.push(AgentCommandAck {
+                                    command_id: command.command_id.clone(),
+                                    outcome: command_outcome::ACCEPTED.to_string(),
+                                    detail: format!(
+                                        "已取走，内网流量观测中（{}s）",
+                                        request.duration_seconds
+                                    ),
+                                });
+                            }
+                            active_flow_watches.push(ActiveFlowWatch {
+                                command,
+                                source,
+                                deadline: Instant::now() + duration,
+                                request,
+                                rule_id,
+                            });
+                        }
+                        Err(detail) => {
+                            let ack = record_command(
+                                history,
+                                &command,
+                                command_outcome::FAILED,
+                                detail,
+                                now_ms,
+                            );
+                            turn.history_dirty = true;
+                            if source == CommandSource::Remote {
+                                turn.acks.push(ack);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 // 调查**独立跑**：扫描（目录遍历）交给一个自己的任务，这里不 `await` 它。
                 // 为什么：disk 题默认 120s、封顶 300s —— 钉在主循环里会让心跳（3s）与
                 // 命令认领一起停两分钟，页面上就是「一直等认领」，别人排队的命令也全跟着抵迟。
@@ -2409,6 +2520,7 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
     // 正在跑的调查（扫描在自己的任务里）。主循环每轮收一次结果，
     // 所以扫描跑 120s 也不会把心跳 / 命令认领 / 采集钉住。
     let mut inflight_investigations: Vec<InflightInvestigation> = Vec::new();
+    let mut active_flow_watches: Vec<ActiveFlowWatch> = Vec::new();
     // 出口健康的跨 tick 记忆（只在「失败 → 恢复」时补一行）。
     let mut uplink_health = UplinkHealth::default();
     // 每个采集面最近一轮的采集结果：随状态上报给网关，页面据此回答「这个面到底采成没采成」。
@@ -2595,6 +2707,8 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
             Some(&attestation_keys_dir),
             Some(config_dir),
             &mut inflight_investigations,
+            &mut active_flow_watches,
+            Some(&mut flow_runtime),
             &mut command_history,
             &mut last_refresh_facts,
             refresh_facts_interval,
@@ -2957,6 +3071,8 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
         } else {
             None
         };
+        // 到期的限时观测先摘掉规则：下面这一拍 FlowRuntime 会停采并 flush 在途会话。
+        let expired_flow_watches = flow_runtime.expire_temp_watches(Instant::now());
         let tick = run_once_with_failure_cache(
             &loop_ctx,
             Some(&mut previous_telemetry_failures),
@@ -3002,6 +3118,67 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
                 return Err(err);
             }
         };
+        // 限时观测到期：flush 已在上面这一拍完成，这里生成报告 + IVSREP + 终态 ack。
+        for expired in expired_flow_watches {
+            let Some(index) = active_flow_watches
+                .iter()
+                .position(|item| item.command.command_id == expired.command_id)
+            else {
+                continue;
+            };
+            let active = active_flow_watches.remove(index);
+            let records = flow_runtime.take_temp_watch_records(&expired.rule_id);
+            let report = crate::investigate::flow_watch_report(
+                &active.request,
+                &active.rule_id,
+                expired.capture_started,
+                records,
+                "duration_elapsed",
+            );
+            let path = crate::investigate::report_path(
+                Path::new(&runtime_config.paths.state_dir),
+                crate::investigate::TOPIC_FLOW_WATCH,
+            );
+            if let Err(err) =
+                crate::fs_async::write_json_atomic_async(&path, &report.to_json()).await
+            {
+                log::warn!(
+                    "event=InvestigationReportStoreFailed path={} detail=\"{err}\"",
+                    path.display()
+                );
+            }
+            let outcome = crate::investigate::InvestigationOutcome {
+                report,
+                path,
+                extended_fact: None,
+            };
+            let (outcome_status, detail) = deliver_investigation(
+                &runtime_config,
+                &active.command,
+                &outcome,
+                &uplink_runtime,
+                &command_state_dir,
+            )
+            .await;
+            let ack = record_command(
+                &mut command_history,
+                &active.command,
+                outcome_status,
+                detail,
+                now_ts_ms(),
+            );
+            history_dirty = true;
+            if active.source == CommandSource::Remote {
+                pending_command_acks.push(ack);
+            }
+            log::info!(
+                "event=FlowWatchFinished command_id={} rule_id={} records={} capture_started={}",
+                active.command.command_id,
+                active.rule_id,
+                records,
+                expired.capture_started
+            );
+        }
         if let Some((command, source)) = accepted_refresh.take() {
             let (outcome, detail) = refresh_facts_outcome(&snapshot, &fact_attempt);
             let ack = record_command(&mut command_history, &command, outcome, detail, now_ts_ms());
@@ -8877,6 +9054,72 @@ mod tests {
         runner.abort();
         server.abort();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn flow_watch_command_registers_a_temp_session_and_duplicates_are_idempotent() {
+        let config = test_config();
+        let mut flow_runtime = FlowRuntime::new(
+            FlowScope::All,
+            FlowUplinkLimits::from(&config.telemetry.flows),
+        );
+        let mut active = Vec::new();
+        let mut inflight = Vec::new();
+        let mut history = commands::CommandHistory::default();
+        let mut last_refresh = None;
+        let mut command = sample_command(
+            "cmd-flow-watch",
+            crate::investigate::COMMAND_KIND,
+            now_ts_ms(),
+        );
+        command.params =
+            r#"{"topic":"flow-watch","duration_seconds":10,"cidrs":["10.0.0.0/8"],"ports":[22]}"#
+                .to_string();
+
+        let turn = handle_command_queue_with_keys(
+            vec![(command.clone(), CommandSource::Remote)],
+            &config,
+            None,
+            None,
+            &mut inflight,
+            &mut active,
+            Some(&mut flow_runtime),
+            &mut history,
+            &mut last_refresh,
+            Duration::from_secs(30),
+            now_ts_ms(),
+        )
+        .await;
+        assert_eq!(turn.acks.len(), 1);
+        assert_eq!(turn.acks[0].outcome, command_outcome::ACCEPTED);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].rule_id, "cmd-flow-watch");
+        assert!(inflight.is_empty(), "flow-watch 不起扫描任务，由主循环驱动");
+        assert!(
+            flow_runtime
+                .temp_watch_remaining("cmd-flow-watch")
+                .is_some()
+        );
+
+        // 网关重发同一条（终态 ack 未到）：只补 accepted，不重起会话。
+        let duplicate = handle_command_queue_with_keys(
+            vec![(command, CommandSource::Remote)],
+            &config,
+            None,
+            None,
+            &mut inflight,
+            &mut active,
+            Some(&mut flow_runtime),
+            &mut history,
+            &mut last_refresh,
+            Duration::from_secs(30),
+            now_ts_ms(),
+        )
+        .await;
+        assert_eq!(duplicate.acks.len(), 1);
+        assert_eq!(duplicate.acks[0].outcome, command_outcome::ACCEPTED);
+        assert!(duplicate.acks[0].detail.contains("内网流量观测中"));
+        assert_eq!(active.len(), 1, "重复命令不能多起一个观测会话");
     }
 
     #[test]
