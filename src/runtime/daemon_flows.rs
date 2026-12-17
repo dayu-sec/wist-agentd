@@ -416,7 +416,7 @@ impl FlowRuntime {
         });
         if work.flow_grants().is_empty()
             && work.interface_flow_grants().is_empty()
-            && work.internal_flow_grants().is_empty()
+            && work.watch_flow_grants().is_empty()
         {
             // 撤授权 / 工作暂停：授权期内采到的在途窗口照发（标 `partial=paused`），再卸 filter。
             self.stop(
@@ -488,7 +488,7 @@ impl FlowRuntime {
         report.failures.extend(internal_missing_iface_failures(
             &self.internal_missing_ifaces,
         ));
-        let internal_grant_count = work.internal_flow_grants().len();
+        let internal_grant_count = work.watch_flow_grants().len();
         if internal_grant_count > MAX_INTERNAL_RULES as usize {
             report.failures.push(FlowFailure::shared(
                 collection_reason_kind::UNSUPPORTED,
@@ -1275,7 +1275,7 @@ impl FlowRuntime {
                 .kernel_dropped_packets
                 .saturating_add(internal_batch.dropped);
             log::warn!(
-                "event=InternalFlowDropped count={} detail=\"内网关注会话表满/更新失败，部分包未计入会话\"",
+                "event=WatchFlowDropped count={} detail=\"内网关注会话表满/更新失败，部分包未计入会话\"",
                 internal_batch.dropped
             );
         }
@@ -1316,7 +1316,7 @@ impl FlowRuntime {
         if internal_lost > 0 {
             report.lost_records += internal_lost;
             log::warn!(
-                "event=InternalFlowRecordsLost count={internal_lost} detail=\"会话记录找不到网卡/规则上下文，已丢弃\""
+                "event=WatchFlowRecordsLost count={internal_lost} detail=\"会话记录找不到网卡/规则上下文，已丢弃\""
             );
         }
         if !internal_records.is_empty() {
@@ -1342,7 +1342,7 @@ impl FlowRuntime {
             }
             self.flush_pending(sink, report).await;
             log::info!(
-                "event=InternalFlowUplink records={} delivered={} pending={}",
+                "event=WatchFlowUplink records={} delivered={} pending={}",
                 internal_records.len(),
                 report.delivered,
                 self.pending.len()
@@ -1500,7 +1500,7 @@ struct CapturePlan {
     /// 下发方指定了、但本机现在不存在的网卡（去重、保持下发顺序）——
     /// 它们只影响自己那一面，不拖整个采集下水。
     missing: Vec<String>,
-    /// 内网关注规则里指定了但不存在的网卡（单独一份：那个面是 InternalFlow，不是全流量面）。
+    /// 内网关注规则里指定了但不存在的网卡（单独一份：那个面是 WatchFlow，不是全流量面）。
     internal_missing: Vec<String>,
 }
 
@@ -1509,7 +1509,7 @@ struct CapturePlan {
 /// 超过 [`MAX_INTERNAL_RULES`] 的条目暂不接入（采集层面容量上限）；这属于可见的授权
 /// 被忽略，日志里由计划比对/上报体现（后续在 `FlowFailure` 里补一条更明确的）。
 fn internal_rules_from(work: &AppliedWorkGrant) -> Vec<InternalRule> {
-    work.internal_flow_grants()
+    work.watch_flow_grants()
         .into_iter()
         .take(MAX_INTERNAL_RULES as usize)
         .enumerate()
@@ -1527,7 +1527,7 @@ fn internal_rules_from(work: &AppliedWorkGrant) -> Vec<InternalRule> {
 ///
 /// - `HostFlow:auto` → 本机选出的对外网卡，出 [`FlowScope::plane`]（生产 = internet 面）；
 /// - `InterfaceFlow:iface:<name>` → 指名的那张卡出 Full 面；
-/// - `InternalFlow:rule:...` → 规则指定网卡或全部物理网卡出 `INTERNAL_PLANE_BIT`；
+/// - `WatchFlow:rule:...` → 规则指定网卡或全部物理网卡出 `INTERNAL_PLANE_BIT`；
 /// - 同一张卡两边都要 → **一个采集单元、多个面**：每个包只解析一次，记录逐字同源。
 ///
 /// 按 `ifindex` 归并（不是名字）：`ifindex` 才是内核侧的身份。
@@ -1565,7 +1565,7 @@ fn plan_captures(
                 planes: FlowPlane::Full.bit(),
             });
     }
-    for grant in work.internal_flow_grants() {
+    for grant in work.watch_flow_grants() {
         let targets: Vec<&IfaceSnapshot> = match grant.rule.ifname.as_deref() {
             Some(name) => match select_target(snapshot, name) {
                 Some(iface) => vec![iface],
@@ -1614,7 +1614,7 @@ fn missing_iface_failures(missing: &[String]) -> Vec<FlowFailure> {
 
 /// 内网关注规则指定的网卡不存在：面无关（`plane=None`）上报，不污染全流量面。
 ///
-/// 为什么不是 `FlowPlane::Full`：内网关注是独立采集面；而在只有 `InternalFlow` 授权的
+/// 为什么不是 `FlowPlane::Full`：内网关注是独立采集面；而在只有 `WatchFlow` 授权的
 /// 工作里，把失败挂在 Full 面上会被采集健康的“按授权面过滤”直接滤掉 → 现场看不见。
 fn internal_missing_iface_failures(missing: &[String]) -> Vec<FlowFailure> {
     missing
@@ -1956,17 +1956,14 @@ mod tests {
 
     /// 内网关注规则：限定网卡的只采那张卡，不加公网/全流量位；不限网卡的覆盖所有物理网卡。
     #[test]
-    fn internal_flow_grants_add_the_internal_plane_and_keep_rule_order() {
+    fn watch_flow_grants_add_the_internal_plane_and_keep_rule_order() {
         let snapshot = [
             iface_snapshot("eth0", 2, "10.0.0.5", true),
             iface_snapshot("eth1", 3, "192.168.1.5", false),
             iface_snapshot("wt0", 7, "100.92.7.4", false),
         ];
 
-        let scoped = grant_with(&[(
-            "InternalFlow",
-            "rule:watch|cidr:10.0.0.0/8|port:22|iface:eth1",
-        )]);
+        let scoped = grant_with(&[("WatchFlow", "rule:watch|cidr:10.0.0.0/8|port:22|iface:eth1")]);
         let plan = plan_captures(FlowScope::Internet, &scoped, &snapshot);
         assert_eq!(plan.captures.len(), 1);
         assert_eq!(plan.captures[0].iface.name, "eth1");
@@ -1978,7 +1975,7 @@ mod tests {
         assert_eq!(rules[0].ifname.as_deref(), Some("eth1"));
 
         // 不限网卡：所有带可路由地址的物理接口都挂上内部面。
-        let unscoped = grant_with(&[("InternalFlow", "rule:all|cidr:10.0.0.0/8")]);
+        let unscoped = grant_with(&[("WatchFlow", "rule:all|cidr:10.0.0.0/8")]);
         let plan = plan_captures(FlowScope::Internet, &unscoped, &snapshot);
         let names: Vec<&str> = plan
             .captures
@@ -1993,7 +1990,7 @@ mod tests {
         );
 
         // 指定了不存在的网卡：进 missing，不默默退化成「不限网卡」。
-        let missing = grant_with(&[("InternalFlow", "rule:gone|cidr:10.0.0.0/8|iface:eth9")]);
+        let missing = grant_with(&[("WatchFlow", "rule:gone|cidr:10.0.0.0/8|iface:eth9")]);
         let plan = plan_captures(FlowScope::Internet, &missing, &snapshot);
         assert!(plan.captures.is_empty());
         assert!(
@@ -2011,7 +2008,7 @@ mod tests {
             .collect();
         let refs: Vec<(&str, &str)> = targets
             .iter()
-            .map(|target| ("InternalFlow", target.as_str()))
+            .map(|target| ("WatchFlow", target.as_str()))
             .collect();
         let work = grant_with(&refs);
         let rules = internal_rules_from(&work);
@@ -2021,7 +2018,7 @@ mod tests {
             assert_eq!(rule.rule_id, format!("r{index}"));
         }
         // 超限是可见失败，不静默丢弃。
-        let grants = work.internal_flow_grants();
+        let grants = work.watch_flow_grants();
         assert!(grants.len() > MAX_INTERNAL_RULES as usize);
     }
 
@@ -2108,7 +2105,7 @@ mod tests {
         assert!(missing_iface_failures(&[]).is_empty());
     }
 
-    /// 内网关注缺失网卡必须是面无关失败：挂 Full 面会在 InternalFlow-only 授权下被滤掉。
+    /// 内网关注缺失网卡必须是面无关失败：挂 Full 面会在 WatchFlow-only 授权下被滤掉。
     #[test]
     fn internal_missing_interfaces_are_reported_plane_agnostic() {
         let failures = internal_missing_iface_failures(&["eth9".to_string()]);

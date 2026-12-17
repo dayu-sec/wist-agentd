@@ -97,16 +97,16 @@ fn interface_flow_ifname(target: &str) -> Option<&str> {
 /// - 必须带**规则**（`rule:<id>|cidr:<cidr>...`）：没有规则的「全量内网」等于把整台主机的
 ///   东西向流量放大上来，而且没有稳定 `rule_id` 可审计；
 /// - 记录是**会话级**（`first_seen`/`last_seen`）且携带来源判定，不复用窗口记录。
-pub(crate) const INTERNAL_FLOW_SOURCE_KIND: &str = CollectionSourceKind::InternalFlow.as_str();
+pub(crate) const WATCH_FLOW_SOURCE_KIND: &str = CollectionSourceKind::WatchFlow.as_str();
 
 /// 这条来源是不是「内网关注流量」（只看 kind）。
-pub(crate) fn is_internal_flow_source(kind: &str) -> bool {
-    kind == INTERNAL_FLOW_SOURCE_KIND
+pub(crate) fn is_watch_flow_source(kind: &str) -> bool {
+    kind == WATCH_FLOW_SOURCE_KIND
 }
 
-/// 解析 `InternalFlow` 的 target（非法返回 `None`，由 [`unsupported_reason`] 报出来）。
-fn internal_flow_rule(target: &str) -> Option<wist_contracts::work::InternalFlowTarget> {
-    wist_contracts::work::parse_internal_flow_target(target).ok()
+/// 解析 `WatchFlow` 的 target（非法返回 `None`，由 [`unsupported_reason`] 报出来）。
+fn watch_flow_rule(target: &str) -> Option<wist_contracts::work::WatchFlowTarget> {
+    wist_contracts::work::parse_watch_flow_target(target).ok()
 }
 
 /// 关键进程指标的授权：按哪些签名认。
@@ -226,17 +226,17 @@ pub(crate) struct WorkInterfaceFlowGrant {
     pub(crate) ifname: String,
 }
 
-/// 从工作折算出来的一条**内网关注规则**授权（`InternalFlow` 来源）。
+/// 从工作折算出来的一条**内网关注规则**授权（`WatchFlow` 来源）。
 ///
 /// 一条来源 = 一条规则：`rule_id` 是记录里用于区分命中规则的稳定标识。
 /// 同一台主机可以有多条规则（多条来源 / 多个工作单元），规则如何选由采集侧按
 /// 「关注网段具体度」确定性地决定（见 `telemetry::flows::internal`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WorkInternalFlowGrant {
+pub(crate) struct WorkWatchFlowGrant {
     pub(crate) work_id: String,
     pub(crate) family: String,
     pub(crate) unit_id: String,
-    pub(crate) rule: wist_contracts::work::InternalFlowTarget,
+    pub(crate) rule: wist_contracts::work::WatchFlowTarget,
 }
 
 /// 从工作折算出来的一条日志采集任务。
@@ -911,7 +911,7 @@ impl AppliedWorkGrant {
     /// 与 `flow_grants` / `interface_flow_grants` 并列：内网关注是一个独立采集面，
     /// 没授权就不采（与 #68 的「默认关闭」一致）。target 解析失败的条目会进
     /// [`Self::unsupported_units`] 被如实报出来。
-    pub(crate) fn internal_flow_grants(&self) -> Vec<WorkInternalFlowGrant> {
+    pub(crate) fn watch_flow_grants(&self) -> Vec<WorkWatchFlowGrant> {
         let mut grants = Vec::new();
         for (work_id, work) in &self.works {
             if !work.is_working() {
@@ -925,13 +925,13 @@ impl AppliedWorkGrant {
                     continue;
                 }
                 for source in &unit.sources {
-                    if !is_internal_flow_source(&source.kind) {
+                    if !is_watch_flow_source(&source.kind) {
                         continue;
                     }
-                    let Some(rule) = internal_flow_rule(&source.target) else {
+                    let Some(rule) = watch_flow_rule(&source.target) else {
                         continue;
                     };
-                    grants.push(WorkInternalFlowGrant {
+                    grants.push(WorkWatchFlowGrant {
                         work_id: work_id.clone(),
                         family: work.family.clone(),
                         unit_id: unit.unit_id.clone(),
@@ -1350,8 +1350,8 @@ fn unsupported_reason(source: &WorkSpecSource) -> String {
              (expected `iface:<name>`, e.g. `iface:wt0`; `auto` is not a name)",
             source.target
         ),
-        INTERNAL_FLOW_SOURCE_KIND => format!(
-            "InternalFlow target {:?} is not supported \
+        WATCH_FLOW_SOURCE_KIND => format!(
+            "WatchFlow target {:?} is not supported \
              (expected `rule:<id>|cidr:<cidr>[|port:<n>][|iface:<name>]`)",
             source.target
         ),
@@ -2059,7 +2059,7 @@ mod tests {
     }
 
     #[test]
-    fn internal_flow_grants_parse_rules_and_report_bad_targets() {
+    fn watch_flow_grants_parse_rules_and_report_bad_targets() {
         let mut applied = AppliedWorkGrant::default();
         applied.apply(&grant(
             1,
@@ -2072,7 +2072,7 @@ mod tests {
                     &spec(&[(
                         "watch",
                         "collect_logs",
-                        "InternalFlow:rule:internal-watch|cidr:10.0.0.0/8|port:22|iface:eth0",
+                        "WatchFlow:rule:internal-watch|cidr:10.0.0.0/8|port:22|iface:eth0",
                     )]),
                 ),
                 // 坏 target：不产授权，必须进 unsupported。
@@ -2081,7 +2081,7 @@ mod tests {
                     "InternalWatch",
                     1,
                     "active",
-                    &spec(&[("watch", "collect_logs", "InternalFlow:rule:only-rule")]),
+                    &spec(&[("watch", "collect_logs", "WatchFlow:rule:only-rule")]),
                 ),
                 // 暂停的不算。
                 standing(
@@ -2092,13 +2092,13 @@ mod tests {
                     &spec(&[(
                         "watch",
                         "collect_logs",
-                        "InternalFlow:rule:r2|cidr:192.168.0.0/16",
+                        "WatchFlow:rule:r2|cidr:192.168.0.0/16",
                     )]),
                 ),
             ],
         ));
 
-        let grants = applied.internal_flow_grants();
+        let grants = applied.watch_flow_grants();
         assert_eq!(grants.len(), 1, "{grants:?}");
         assert_eq!(grants[0].work_id, "w-int");
         assert_eq!(grants[0].rule.rule_id, "internal-watch");
@@ -2114,7 +2114,7 @@ mod tests {
         let unsupported = applied.unsupported_units();
         assert_eq!(unsupported.len(), 1, "{unsupported:?}");
         assert!(
-            unsupported[0].detail.contains("InternalFlow target"),
+            unsupported[0].detail.contains("WatchFlow target"),
             "{}",
             unsupported[0].detail
         );

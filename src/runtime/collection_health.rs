@@ -615,11 +615,11 @@ fn assess_inner(
                 .any(|grant| grant.work_id == standing.work_id && grant.plane == *plane)
         })
         .collect();
-    // 内网关注（InternalFlow）是一个独立采集面，不在 `FlowPlane` 的两值枚举里；
+    // 内网关注（WatchFlow）是一个独立采集面，不在 `FlowPlane` 的两值枚举里；
     // 直接按该工作的来源判定（只认可执行 target，坏 target 已进 unsupported）。
     let internal_granted = standing.units.iter().any(|unit| {
         unit.sources.iter().any(|source| {
-            source.kind == CollectionSourceKind::InternalFlow.as_str()
+            source.kind == CollectionSourceKind::WatchFlow.as_str()
                 && wist_contracts::work::is_executable_source(&source.kind, &source.target)
         })
     });
@@ -2905,14 +2905,14 @@ mod tests {
         observe_flow_with(&AppliedWorkGrant::restore(&flow_grant_record()), flow)
     }
 
-    /// 内网关注只有 InternalFlow 授权时也是可执行采集面：不能报 NO_CONTENT，
+    /// 内网关注只有 WatchFlow 授权时也是可执行采集面：不能报 NO_CONTENT，
     /// 且面无关失败（缺失网卡）必须可见。
     #[test]
     fn internal_flow_only_work_is_collecting_and_sees_shared_failures() {
         let work = AppliedWorkGrant::restore(&flow_grant_record_with(&[(
             "watch",
             "collect_logs",
-            "InternalFlow:rule:r|cidr:10.0.0.0/8",
+            "WatchFlow:rule:r|cidr:10.0.0.0/8",
         )]));
 
         let mut report = FlowReport {
@@ -2932,7 +2932,7 @@ mod tests {
                 .reasons
                 .iter()
                 .all(|reason| reason.kind != collection_reason_kind::NO_CONTENT),
-            "InternalFlow-only 工作不能报 NO_CONTENT：{:?}",
+            "WatchFlow-only 工作不能报 NO_CONTENT：{:?}",
             entry.reasons
         );
 

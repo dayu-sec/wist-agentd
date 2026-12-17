@@ -1,6 +1,6 @@
 [package]
 name = "wist-agentd"
-version = "0.67.1" #@gxl:set(version)
+version = "0.68.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 
@@ -50,15 +50,15 @@ tokio = { version = "1.48", features = ["full"] }
 # 下限必须是 0.10.4：本仓用 `AgentLocalStandingWork.collection`（采集面采集结果），
 # 0.10.3 没这个字段。写成 `0.10.3` 时一个 `cargo update -Z minimal-versions`
 # 或 CI 的最小版本任务就能解析到编译不过的版本。
-wist-contracts = { version = "0.18.2" }
+wist-contracts = { version = "0.19.0" }
 # 本地联调：切 path（整条链一起切）
 #wist-contracts = { version = "0.12", path = "../wist-contracts" }
 # 跨进程 seam 报文（enrollment / agent_status / gateway / work / agent_uplink）。
-wist-api = { version = "0.17" }
+wist-api = { version = "0.19" }
 # 本地联调：切 path（整条链一起切）
 #wist-api = { version = "0.13", path = "../wist-api" }
 # 规范指标名 / label 键 / 单位换算（与网关写入侧共用）。
-wist-metrics = { version = "0.25" }
+wist-metrics = { version = "0.26" }
 # 本地联调：切 path（整条链一起切）
 #wist-metrics = { version = "0.24", path = "../wist-metrics" }
 wist-shared = { version = "0.2" }
@@ -91,7 +91,7 @@ sqlx = { version = "0.9", default-features = false, features = [
 ] }
 wist-log = { version = "0.1" }
 #wist-log = { version = "0.1", path = "../wist-log" }
-wist-validate = { version = "0.16" }
+wist-validate = { version = "0.17" }
 # 本地联调：切 path（整条链一起切）
 #wist-validate = { version = "0.10", path = "../wist-validate" }
 

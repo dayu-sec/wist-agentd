@@ -44,7 +44,7 @@
 /* 采集面（位掩码，与 Rust `FlowPlane::bit` / `INTERNAL_PLANE_BIT` 同一套值）：
  * - internet：只留「一端是公网」（`HostFlow` 的口径）；
  * - full：不过滤（`InterfaceFlow` 的口径）；
- * - internal：内网关注规则命中的会话级记录（`InternalFlow` 的口径）。
+ * - internal：内网关注规则命中的会话级记录（`WatchFlow` 的口径）。
  * 同一个程序可以同时给一张卡出多个面，所以这里是**位掩码**而不是枚举。 */
 #define PLANE_INTERNET 1u
 #define PLANE_FULL 2u

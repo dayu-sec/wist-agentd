@@ -3,6 +3,25 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.68.0-alpha] - 2026-12-17
+
+**内网关注采集面统一改名 `WatchFlow`（#68）。**
+
+### 变更
+
+- 采集来源 `InternalFlow` → **`WatchFlow`**（契约 `wist-contracts` 0.19.0）：
+  授权 `kind` 现在写 `WatchFlow`，`target` 规则语法不变
+  （`rule:<id>|cidr:<cidr>[|port:<n>][|iface:<name>]`）。
+  `event=WatchFlowDropped` / `WatchFlowRecordsLost` / `WatchFlowUplink` 日志事件同步改名。
+- 记录 schema `wist.internal_flow/v1` 与表/查询面名称不变。
+- 依赖抬版：`wist-contracts` 0.19 / `wist-api` 0.19 / `wist-metrics` 0.26 /
+  `wist-validate` 0.17（0.x 次版本破坏性，需整套一起升级）。
+
+### 兼容性
+
+- 旧授权若 `kind` 仍是 `InternalFlow`，将不会被识别为可执行采集面；
+  平台侧需重新下发 `WatchFlow` 授权。
+
 ## [0.67.1-alpha] - 2026-12-17
 
 **流记录全面转为 v2：废弃 `record_version` 配置，无需逐台改配置。**

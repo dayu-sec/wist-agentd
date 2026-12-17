@@ -100,7 +100,7 @@ impl HandshakeEvidence {
 pub(crate) struct InternalRule {
     pub index: u32,
     pub rule_id: String,
-    pub cidrs: Vec<wist_contracts::internal_flow_rule::InternalFlowCidr>,
+    pub cidrs: Vec<wist_contracts::watch_flow_rule::WatchFlowCidr>,
     pub ports: Vec<u16>,
     /// 规则限定的网卡（`Some(name)`）；`None` = 不限定。
     pub ifname: Option<String>,
@@ -429,7 +429,7 @@ mod tests {
     }
 
     fn rule(index: u32, rule_id: &str, target: &str) -> InternalRule {
-        let parsed = wist_contracts::work::parse_internal_flow_target(target).expect("target");
+        let parsed = wist_contracts::work::parse_watch_flow_target(target).expect("target");
         InternalRule {
             index,
             rule_id: rule_id.to_string(),
