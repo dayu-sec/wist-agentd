@@ -655,6 +655,31 @@ file_inputs_file = "tasks/missing.toml"
 }
 
 #[test]
+fn load_from_path_strips_obsolete_flow_record_version_and_cleans_up() {
+    // 旧配置里写过 `record_version`（升级前为了开 v2 而加）—— 0.67.1 已废除该键，
+    // 不能因为 `deny_unknown_fields` 让机器起不来。加载时摘行并落盘清理。
+    let root = temp_dir("obsolete-flow-record-version");
+    let path = root.join("agentd.toml");
+    fs::write(
+        &path,
+        r#"schema_version = "v1"
+
+[telemetry.flows]
+record_version = "v1"
+uplink_max_bytes = 1048576
+"#,
+    )
+    .expect("write config");
+
+    let config = load_from_path(&path).expect("obsolete record_version must not block startup");
+    assert_eq!(config.telemetry.flows.uplink_max_bytes, 1_048_576);
+
+    let cleaned = fs::read_to_string(&path).expect("read config");
+    assert!(!cleaned.contains("record_version"), "{cleaned}");
+    assert!(cleaned.contains("uplink_max_bytes = 1048576"), "{cleaned}");
+}
+
+#[test]
 fn stripping_a_config_without_obsolete_keys_is_a_no_op() {
     assert!(
         rewritten_text_without_obsolete_keys("schema_version = \"v1\"\n").is_none(),

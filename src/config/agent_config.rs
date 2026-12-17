@@ -431,13 +431,6 @@ pub struct FlowsSection {
     /// 否则重发出去也不会被聚合进 `flow_peer_stat`，白占内存还骗自己「救回来了」。
     #[serde(default = "default_flows_uplink_max_age_secs")]
     pub uplink_max_age_secs: u64,
-    /// 窗口流记录版本：`v1`（默认，兼容旧平台）或 `v2`（带 `traffic_role` /
-    /// `instigated_by` / `initiated_direction` / 可选 `tcp_flags`）。
-    ///
-    /// 下发侧尚未双读 v2 时不要打开；它只控制本机发出哪种 `record_schema`，
-    /// 不影响采集面授权。
-    #[serde(default = "default_flows_record_version")]
-    pub record_version: String,
 }
 
 impl Default for FlowsSection {
@@ -446,7 +439,6 @@ impl Default for FlowsSection {
             uplink_max_bytes: default_flows_uplink_max_bytes(),
             uplink_max_records: default_flows_uplink_max_records(),
             uplink_max_age_secs: default_flows_uplink_max_age_secs(),
-            record_version: default_flows_record_version(),
         }
     }
 }
@@ -461,10 +453,6 @@ fn default_flows_uplink_max_records() -> u64 {
 
 fn default_flows_uplink_max_age_secs() -> u64 {
     1800
-}
-
-fn default_flows_record_version() -> String {
-    "v1".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]

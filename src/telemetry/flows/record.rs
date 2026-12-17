@@ -539,8 +539,8 @@ mod tests {
             None,
             FlowPlane::Full,
         );
-        assert_eq!(internet.record_schema, "wist.host_flow/v1");
-        assert_eq!(full.record_schema, "wist.nic_flow/v1");
+        assert_eq!(internet.record_schema, "wist.host_flow/v2");
+        assert_eq!(full.record_schema, "wist.nic_flow/v2");
         // 除了闸门，其它字段必须逐字相同（同一份观测不应因为面不同而变）。
         let mut same = full.clone();
         same.record_schema = internet.record_schema.clone();

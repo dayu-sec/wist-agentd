@@ -119,6 +119,13 @@ const OBSOLETE_BEHAVIOR_KEYS: &[&str] = &[
     "enforced",
 ];
 
+/// 已废弃的**流记录版本开关**：agentd 自 0.67.1 起恒输出 v2（`wist.host_flow/v2` /
+/// `wist.nic_flow/v2`），`[telemetry.flows] record_version` 不再可配。
+///
+/// 存量配置里可能写过 `record_version = "v2"`（或 `"v1"`）；不摘掉会让 `deny_unknown_fields`
+/// 直接拒收旧配置，升级后机器起不来。只摘合法旧值，写错的仍留给解析报错。
+const OBSOLETE_FLOW_KEYS: &[&str] = &["record_version"];
+
 fn strip_obsolete_switches(config_path: &Path, text: &str) -> String {
     let Some((stripped, removed_keys, wrote_false)) = rewritten_text_without_obsolete_keys(text)
     else {
@@ -157,12 +164,12 @@ fn log_obsolete_switches(config_path: &Path, removed_keys: &[&str], wrote_false:
     let keys = removed_keys.join(",");
     if wrote_false {
         log::warn!(
-            "event=ObsoleteSwitchRemoved config={} keys={keys} detail=\"旧的 false 不再生效：发现探针恒开、签发验证恒强制\"",
+            "event=ObsoleteSwitchRemoved config={} keys={keys} detail=\"旧的 false 不再生效：发现探针恒开、签发验证恒强制、流记录恒为 v2\"",
             config_path.display()
         );
     } else {
         log::info!(
-            "event=ObsoleteSwitchRemoved config={} keys={keys} detail=\"发现探针恒开、签发验证恒强制\"",
+            "event=ObsoleteSwitchRemoved config={} keys={keys} detail=\"发现探针恒开、签发验证恒强制、流记录恒为 v2\"",
             config_path.display()
         );
     }
@@ -191,6 +198,7 @@ fn rewritten_text_without_obsolete_keys(text: &str) -> Option<(String, Vec<&'sta
                 OBSOLETE_BEHAVIOR_KEYS
                     .iter()
                     .copied()
+                    .chain(OBSOLETE_FLOW_KEYS.iter().copied())
                     .find(|known| *known == key)
                     .map(|known| (known, value))
             });
@@ -199,20 +207,31 @@ fn rewritten_text_without_obsolete_keys(text: &str) -> Option<(String, Vec<&'sta
             out.push_str(newline);
             continue;
         };
-        // 值不是布尔就留着：让它像以前一样在解析阶段报错，而不是被静默吞掉。
         let value = value.split('#').next().unwrap_or("").trim();
-        match value {
-            "true" | "false" => {
-                if !removed_keys.contains(&key) {
-                    removed_keys.push(key);
-                }
-                wrote_false |= value == "false";
+        let obsolete = if OBSOLETE_BEHAVIOR_KEYS.contains(&key) {
+            // 值不是布尔就留着：让它像以前一样在解析阶段报错，而不是被静默吞掉。
+            match value {
+                "true" => Some(false),
+                "false" => Some(true),
+                _ => None,
             }
-            _ => {
-                out.push_str(body);
-                out.push_str(newline);
-            }
+        } else {
+            // 旧流记录版本只接受字面值 v1/v2（可带引号）；非法值留给解析报错。
+            let bare = value
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            matches!(bare.as_str(), "v1" | "v2" | "1" | "2").then_some(false)
+        };
+        let Some(is_false) = obsolete else {
+            out.push_str(body);
+            out.push_str(newline);
+            continue;
+        };
+        if !removed_keys.contains(&key) {
+            removed_keys.push(key);
         }
+        wrote_false |= is_false;
     }
     (!removed_keys.is_empty()).then_some((out, removed_keys, wrote_false))
 }

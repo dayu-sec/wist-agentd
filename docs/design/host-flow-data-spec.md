@@ -367,7 +367,7 @@ bash dev/tests/agent-uplink-flow.test.sh
 
 ## 11. 下一步（未定）
 
-- **v2：连接发起方（已实现，默认 v1，配置 `[telemetry.flows] record_version = "v2"` 开启）** —— 在 `wist.host_flow/v2` / `wist.nic_flow/v2` 增加 `traffic_role`、`instigated_by`、`initiated_direction`（恒出现）与可选 `tcp_flags`（证据串 `syn` / `syn+ack`），采集侧用 `conn_state` + TCP 握手包方向判定，`unknown` 不折叠。详见 [`host-flow-initiator.md`](./host-flow-initiator.md)；v1 记录无此字段，下游一律按 `unknown` 处理。
+- **v2：连接发起方（已实现，agentd 恒输出 v2；`record_version` 配置已废除）** —— 在 `wist.host_flow/v2` / `wist.nic_flow/v2` 增加 `traffic_role`、`instigated_by`、`initiated_direction`（恒出现）与可选 `tcp_flags`（证据串 `syn` / `syn+ack`），采集侧用 `conn_state` + TCP 握手包方向判定，`unknown` 不折叠。详见 [`host-flow-initiator.md`](./host-flow-initiator.md)；v1 记录无此字段，下游一律按 `unknown` 处理。
 - `coverage` 目前表达不了"东西向按口径不采"（§8.2 第 2 类）。**已用第二个采集面绕过去**：
   要看东西向就直接授权 `InterfaceFlow:iface:<name>`（§8.4），不改现有字段的语义。
   `coverage` 本身仍保留 `host_partial`（两个面都看不到到卡之前被丢的流量），

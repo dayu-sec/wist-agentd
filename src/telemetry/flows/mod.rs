@@ -69,45 +69,14 @@ impl FlowPlane {
         }
     }
 
-    /// 这个面产出的记录版本闸门（正文 `record_schema`）。
+    /// 这个面产出的记录 gate（正文 `record_schema`，agentd 恒输出 v2）。
     ///
     /// 两个面的字段集相同（共用 `HostFlowRecord`），**分流只看这个值**：
     /// 下游不得靠 `ifname`（主机本地事实）或信封来区分。
     pub(crate) const fn schema(self) -> &'static str {
         match self {
-            Self::Internet => wist_contracts::host_flow::RECORD_SCHEMA_V1,
-            Self::Full => wist_contracts::nic_flow::RECORD_SCHEMA_NIC_V1,
-        }
-    }
-}
-
-/// 窗口流记录版本（`record_schema` 闸门）。
-///
-/// v2 在 v1 字段集上恒增 `traffic_role` / `instigated_by` / `initiated_direction`
-/// 与可选 `tcp_flags`；切换通过本地配置 `[telemetry.flows] record_version`（默认 v1），
-/// 便于下游双读就绪后逐机灰度。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum FlowRecordVersion {
-    #[default]
-    V1,
-    V2,
-}
-
-impl FlowRecordVersion {
-    pub(crate) fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "v1" | "1" => Some(Self::V1),
-            "v2" | "2" => Some(Self::V2),
-            _ => None,
-        }
-    }
-
-    pub(crate) const fn schema(self, plane: FlowPlane) -> &'static str {
-        match (self, plane) {
-            (Self::V1, FlowPlane::Internet) => wist_contracts::host_flow::RECORD_SCHEMA_V1,
-            (Self::V1, FlowPlane::Full) => wist_contracts::nic_flow::RECORD_SCHEMA_NIC_V1,
-            (Self::V2, FlowPlane::Internet) => wist_contracts::host_flow::RECORD_SCHEMA_V2,
-            (Self::V2, FlowPlane::Full) => wist_contracts::nic_flow::RECORD_SCHEMA_NIC_V2,
+            Self::Internet => wist_contracts::host_flow::RECORD_SCHEMA_V2,
+            Self::Full => wist_contracts::nic_flow::RECORD_SCHEMA_NIC_V2,
         }
     }
 }
@@ -315,7 +284,6 @@ impl Collector {
     pub(crate) fn start(
         captures: &[CaptureIface],
         internal_rules: &[internal::InternalRule],
-        v2_origin: bool,
     ) -> Result<Self, Unavailable> {
         let local_addrs: Vec<IpAddr> = interfaces()
             .into_iter()
@@ -323,12 +291,12 @@ impl Collector {
             .collect();
         #[cfg(all(target_os = "linux", have_flow_bpf))]
         {
-            linux::Collector::start(captures, internal_rules, v2_origin)
+            linux::Collector::start(captures, internal_rules)
                 .map(|inner| Self { inner, local_addrs })
         }
         #[cfg(not(all(target_os = "linux", have_flow_bpf)))]
         {
-            let _ = (captures, internal_rules, local_addrs, v2_origin);
+            let _ = (captures, internal_rules, local_addrs);
             Err(not_built())
         }
     }
@@ -446,26 +414,13 @@ mod clock_offset_tests {
     use crate::telemetry::flows::record::{WINDOW_SECONDS, bucket_at};
 
     #[test]
-    fn record_versions_map_to_their_schema_and_reject_unknown_values() {
-        assert_eq!(FlowRecordVersion::parse("v1"), Some(FlowRecordVersion::V1));
-        assert_eq!(FlowRecordVersion::parse("V2"), Some(FlowRecordVersion::V2));
-        assert_eq!(FlowRecordVersion::parse("2"), Some(FlowRecordVersion::V2));
-        assert_eq!(FlowRecordVersion::parse("v3"), None);
-        assert_eq!(FlowRecordVersion::default(), FlowRecordVersion::V1);
+    fn each_plane_maps_to_its_v2_record_schema() {
         assert_eq!(
-            FlowRecordVersion::V1.schema(FlowPlane::Internet),
-            wist_contracts::host_flow::RECORD_SCHEMA_V1
-        );
-        assert_eq!(
-            FlowRecordVersion::V1.schema(FlowPlane::Full),
-            wist_contracts::nic_flow::RECORD_SCHEMA_NIC_V1
-        );
-        assert_eq!(
-            FlowRecordVersion::V2.schema(FlowPlane::Internet),
+            FlowPlane::Internet.schema(),
             wist_contracts::host_flow::RECORD_SCHEMA_V2
         );
         assert_eq!(
-            FlowRecordVersion::V2.schema(FlowPlane::Full),
+            FlowPlane::Full.schema(),
             wist_contracts::nic_flow::RECORD_SCHEMA_NIC_V2
         );
     }

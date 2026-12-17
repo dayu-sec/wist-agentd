@@ -1,8 +1,8 @@
 # 主机流连接发起方判定（TCP `instigated_by` / `tcp_flags`，v2 设计稿）
 
 > 状态：**已实现**（2026-12-17）。契约：`wist.host_flow/v2` / `wist.nic_flow/v2`（`wist_contracts::host_flow::HostFlowV2Record`）；
-> 采集侧：`conn_state` BPF 表 + `origin::resolve_v2_origin`；输出由 `[telemetry.flows] record_version = "v1"|"v2"`
-> 控制（默认 v1，待下游双读就绪后逐机灰度）。`wist.internal_flow/v1` 已按同一套词表落地。
+> 采集侧：`conn_state` BPF 表 + `origin::resolve_v2_origin`；agentd 恒输出 v2（`wist.host_flow/v2` /
+> `wist.nic_flow/v2`；`[telemetry.flows] record_version` 配置已废除）。`wist.internal_flow/v1` 已按同一套词表落地。
 >
 > 上游：[`host-ebpf-flow-collection.md`](./host-ebpf-flow-collection.md)（采集语义、v1 字段、`§10.2` 范围过滤）、
 > [`host-flow-data-spec.md`](./host-flow-data-spec.md)（线上字节格式）。

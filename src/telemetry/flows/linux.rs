@@ -291,8 +291,6 @@ pub(crate) struct Collector {
     last_internal_drops: u64,
     /// 上次读到的 conn_state 丢弃累计值（只算增量）。
     last_conn_drops: u64,
-    /// 当前是否产出 v2（不产出时跳过 conn_state 查找与回收，BPF 也不写表）。
-    v2_origin: bool,
     /// 最近被窗口记录命中的连接（规范键 → 单调秒）：`conn_state` 回收时的活跃保护。
     conn_active: StdHashMap<CanonicalConnectionKey, u64>,
     /// `conn_state` 上次回收时刻（节流）。
@@ -493,8 +491,8 @@ fn write_iface_cfg(
         })
 }
 
-/// 写 `conn_enabled`（v2 开关）：不产 v2 时 BPF 连握手表都不写，零额外开支。
-fn write_conn_enabled(bpf: &mut Ebpf, enabled: bool) -> Result<(), Unavailable> {
+/// 写 `conn_enabled`：agentd 恒产出 v2，BPF 必须记录握手证据（`conn_state`）。
+fn write_conn_enabled(bpf: &mut Ebpf) -> Result<(), Unavailable> {
     let map = bpf
         .map_mut(MAP_CONN_ENABLED)
         .ok_or_else(|| Unavailable::LoadFailed {
@@ -504,7 +502,7 @@ fn write_conn_enabled(bpf: &mut Ebpf, enabled: bool) -> Result<(), Unavailable> 
         detail: err.to_string(),
     })?;
     array
-        .set(0, &u64::from(enabled), 0)
+        .set(0, &1u64, 0)
         .map_err(|err| Unavailable::LoadFailed {
             detail: err.to_string(),
         })
@@ -630,7 +628,6 @@ impl Collector {
     pub(crate) fn start(
         captures: &[CaptureIface],
         internal_rules: &[InternalRule],
-        v2_origin: bool,
     ) -> Result<Self, Unavailable> {
         let mut bpf = Ebpf::load(FLOW_BPF).map_err(|err: EbpfError| Unavailable::LoadFailed {
             detail: err.to_string(),
@@ -658,7 +655,7 @@ impl Collector {
             planes |= capture.planes;
         }
         write_internal_rules(&mut bpf, captures, internal_rules)?;
-        write_conn_enabled(&mut bpf, v2_origin)?;
+        write_conn_enabled(&mut bpf)?;
 
         // 墙钟对齐：不写这个偏移，桶号就是纯单调计数，记录里的窗口时间会全错 ——
         // 与 scope 不同，这里**写不进去就不采**：宁可不采，也不要发出一批时间错位的记录。
@@ -718,7 +715,6 @@ impl Collector {
             last_filtered: 0,
             last_internal_drops: 0,
             last_conn_drops: 0,
-            v2_origin,
             conn_active: StdHashMap::new(),
             last_conn_cleanup: None,
             flushed_through: [0; 2],
@@ -925,9 +921,6 @@ impl Collector {
     /// （如只有 SYN 没有后续数据 / 纯重传）按握手时间回收。只做容量回收，
     /// 不对“连接还活着”作承诺（5.4 基线无 `bpf_timer`）。
     fn cleanup_conn_state(&mut self) {
-        if !self.v2_origin {
-            return;
-        }
         let now_instant = Instant::now();
         if let Some(last) = self.last_conn_cleanup
             && now_instant.duration_since(last).as_secs() < CONN_STATE_CLEANUP_INTERVAL_SECS
@@ -1142,11 +1135,7 @@ impl Collector {
                 let Some(decoded) = decode_key(&key) else {
                     continue;
                 };
-                let initiator = if self.v2_origin {
-                    self.lookup_conn_initiator(&decoded)
-                } else {
-                    None
-                };
+                let initiator = self.lookup_conn_initiator(&decoded);
                 flushed.push(FlushedFlow {
                     ifindex: key.ifindex,
                     key: decoded,
@@ -1718,7 +1707,7 @@ mod tests {
                 planes: plane.bit(),
             })
             .collect();
-        Collector::start(&captures, &[], false)
+        Collector::start(&captures, &[])
     }
 
     /// C 与 Rust 两边的结构必须逐字节一致：改了任一边而没改另一边，map 会解析出垃圾。
@@ -2607,7 +2596,7 @@ mod tests {
             iface: iface.clone(),
             planes: FlowPlane::Internet.bit() | FlowPlane::Full.bit(),
         }];
-        let mut collector = Collector::start(&captures, &[], false).expect("attach tc on veth");
+        let mut collector = Collector::start(&captures, &[]).expect("attach tc on veth");
 
         let src_mac = veth_src_mac();
         let local: Ipv4Addr = Ipv4Addr::new(192, 168, 99, 1);
@@ -2721,7 +2710,7 @@ mod tests {
             planes: FlowPlane::Full.bit(),
         }];
         let mut collector =
-            Collector::start(&captures, &[], true).expect("attach tc on veth with v2 origin");
+            Collector::start(&captures, &[]).expect("attach tc on veth with v2 origin");
         let src_mac = veth_src_mac();
         let local: Ipv4Addr = Ipv4Addr::new(192, 168, 99, 1);
         let peer: Ipv4Addr = "198.51.100.7".parse().expect("peer ip");
@@ -2851,7 +2840,7 @@ mod tests {
             iface: iface.clone(),
             planes: FlowPlane::Internet.bit() | FlowPlane::Full.bit(),
         }];
-        let mut collector = Collector::start(&captures, &[], false).expect("attach tc on veth");
+        let mut collector = Collector::start(&captures, &[]).expect("attach tc on veth");
 
         // 目的地址用 TEST-NET-3（公网）：这样公网面也会留下来，两个面才能对账。
         let public: Ipv4Addr = "203.0.113.9".parse().expect("test-net");

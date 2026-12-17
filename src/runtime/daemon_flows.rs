@@ -40,9 +40,7 @@ use crate::telemetry::flows::record::{
 };
 use crate::telemetry::flows::scope::FlowScope;
 use crate::telemetry::flows::support::{FlowSupport, Unavailable};
-use crate::telemetry::flows::{
-    self, CaptureIface, Collector, FlowPlane, FlowRecordVersion, WatchedIface,
-};
+use crate::telemetry::flows::{self, CaptureIface, Collector, FlowPlane, WatchedIface};
 use crate::telemetry::metrics::self_obs;
 use crate::telemetry::warp_parse::{FlowFrameWrite, TelemetryRecordSink};
 
@@ -82,7 +80,6 @@ pub(super) struct FlowUplinkLimits {
     pub(super) max_bytes: usize,
     pub(super) max_records: usize,
     pub(super) max_age: Duration,
-    pub(super) record_version: FlowRecordVersion,
 }
 
 impl From<&FlowsSection> for FlowUplinkLimits {
@@ -92,8 +89,6 @@ impl From<&FlowsSection> for FlowUplinkLimits {
             max_bytes: usize::try_from(section.uplink_max_bytes).unwrap_or(usize::MAX),
             max_records: usize::try_from(section.uplink_max_records).unwrap_or(usize::MAX),
             max_age: Duration::from_secs(section.uplink_max_age_secs),
-            record_version: FlowRecordVersion::parse(&section.record_version)
-                .unwrap_or(FlowRecordVersion::V1),
         }
     }
 }
@@ -958,11 +953,7 @@ impl FlowRuntime {
                         detail: format!("{} interfaces present", snapshot.len()),
                     })
                 } else {
-                    Collector::start(
-                        &plan.captures,
-                        &internal_rules,
-                        self.uplink.record_version == FlowRecordVersion::V2,
-                    )
+                    Collector::start(&plan.captures, &internal_rules)
                 }
             }
         };
@@ -1365,8 +1356,6 @@ impl FlowRuntime {
         // 「没下发全流量面」与「下发了但一条没采到」。
         let planes = planes_label(&flushed);
 
-        let version = self.uplink.record_version;
-        let mut v1_records = Vec::with_capacity(flushed.len());
         let mut v2_records = Vec::with_capacity(flushed.len());
         let mut lost = [0usize; 2];
         let mut truncated = [0usize; 2];
@@ -1389,23 +1378,17 @@ impl FlowRuntime {
             }
             kept[idx] += 1;
             let ctx = window_ctx(host, iface, &self.kernel);
-            if version == FlowRecordVersion::V2 {
-                v2_records.push(v2_record_from_window(
-                    &ctx,
-                    &flow.key,
-                    start,
-                    seconds,
-                    &flow.agg,
-                    partial,
-                    flow.plane,
-                    flow.initiator,
-                    &local_addrs,
-                ));
-            } else {
-                v1_records.push(record_from_window(
-                    &ctx, &flow.key, start, seconds, &flow.agg, partial, flow.plane,
-                ));
-            }
+            v2_records.push(v2_record_from_window(
+                &ctx,
+                &flow.key,
+                start,
+                seconds,
+                &flow.agg,
+                partial,
+                flow.plane,
+                flow.initiator,
+                &local_addrs,
+            ));
         }
         for plane in FlowPlane::ALL {
             let idx = plane.index() as usize;
@@ -1434,18 +1417,15 @@ impl FlowRuntime {
                 ));
             }
         }
-        let record_count = v1_records.len() + v2_records.len();
+        let record_count = v2_records.len();
         if record_count == 0 {
             return;
         }
         report.flushed += record_count;
         // 取号 + 序列化 + 入队，然后**立刻尝试送出**：多数情况下这一拍就能直发完，
         // 队列只在出口出问题时才真正攒起来。
-        let encoded = if version == FlowRecordVersion::V2 {
-            encode_flow_frames(host.agent_id, &v2_records, next_seq, global_seq_path).await
-        } else {
-            encode_flow_frames(host.agent_id, &v1_records, next_seq, global_seq_path).await
-        };
+        let encoded =
+            encode_flow_frames(host.agent_id, &v2_records, next_seq, global_seq_path).await;
         match encoded {
             Ok(frames) => self.push_pending(frames, report),
             Err(err) => {
@@ -1697,7 +1677,7 @@ fn v2_record_from_window(
         origin.initiated_direction.as_str(),
         origin.tcp_flags,
     );
-    record.record_schema = FlowRecordVersion::V2.schema(plane).to_string();
+    record.record_schema = plane.schema().to_string();
     record
 }
 
@@ -1805,9 +1785,7 @@ fn internal_partial_reason(reason: PartialReason) -> Option<InternalPartialReaso
 mod tests {
     use super::*;
     use crate::state_store::work::{SCHEMA_VERSION_V1, StandingWorkRecord, WorkRecord};
-    use crate::telemetry::flows::record::{
-        Direction, FlowKey, HostFlowRecord, PROTO_TCP, WindowAgg,
-    };
+    use crate::telemetry::flows::record::{Direction, FlowKey, PROTO_TCP, WindowAgg};
     use crate::telemetry::flows::{FlowPlane, FlushedFlow};
     use crate::telemetry::warp_parse::{FileRecordSink, TcpFraming, TcpRecordSink};
     use std::net::{IpAddr, Ipv4Addr};
@@ -2168,7 +2146,7 @@ mod tests {
         }
     }
 
-    fn record(start: u64) -> HostFlowRecord {
+    fn record(start: u64) -> HostFlowV2Record {
         let ctx = WindowCtx {
             collector_instance_id: "agent-1".to_string(),
             host_id: "host-1".to_string(),
@@ -2199,7 +2177,8 @@ mod tests {
             dropped: 0,
             truncated: false,
         };
-        record_from_window(
+        let local = vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))];
+        v2_record_from_window(
             &ctx,
             &key,
             start,
@@ -2207,6 +2186,8 @@ mod tests {
             &agg,
             None,
             FlowPlane::Internet,
+            None,
+            &local,
         )
     }
 
@@ -2410,7 +2391,7 @@ mod tests {
             assert!(!body.contains(marker), "不能蹭 {marker}：{body}");
         }
         assert!(
-            body.contains("\"record_schema\":\"wist.host_flow/v1\""),
+            body.contains("\"record_schema\":\"wist.host_flow/v2\""),
             "{body}"
         );
         assert!(body.contains("\"direction\":\"out\""), "{body}");

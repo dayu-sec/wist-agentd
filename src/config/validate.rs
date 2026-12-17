@@ -78,9 +78,6 @@ fn validate_flows_section(flows: &FlowsSection) -> Result<(), ValidationError> {
             return Err(ValidationError::new(code));
         }
     }
-    if crate::telemetry::flows::FlowRecordVersion::parse(&flows.record_version).is_none() {
-        return Err(ValidationError::new("invalid_flows_record_version"));
-    }
     Ok(())
 }
 
@@ -324,18 +321,6 @@ mod tests {
         config.telemetry.flows.uplink_max_records = 1_000;
         config.telemetry.flows.uplink_max_age_secs = 600;
         validate_config(&config).expect("non-zero flow queue limits are valid");
-    }
-
-    #[test]
-    fn flow_record_version_must_be_v1_or_v2() {
-        for valid in ["v1", "v2"] {
-            let mut config = base_config();
-            config.telemetry.flows.record_version = valid.to_string();
-            validate_config(&config).expect("valid record_version");
-        }
-        let mut config = base_config();
-        config.telemetry.flows.record_version = "v3".to_string();
-        assert_code(validate_config(&config), "invalid_flows_record_version");
     }
 
     #[cfg(unix)]
