@@ -1171,10 +1171,22 @@ struct ActiveFlowWatch {
 ///
 /// `rule_id` 契约上限 64 字节；超长时取尾部（时间戳在尾部，避免同一主机多条命令撞号）。
 fn flow_watch_rule_id(command_id: &str) -> String {
-    if command_id.len() <= 64 {
-        command_id.to_string()
+    // WatchFlow 规则的 `rule_id` 只接受 ASCII 字母数字与 `_`/`-`/`.`；命令 id 可能带
+    // `:`（网关 command_id 字符集更宽），这里统一替换掉。超长取尾部（时间戳在尾部）。
+    let sanitized: String = command_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.len() <= 64 {
+        sanitized
     } else {
-        command_id[command_id.len() - 64..].to_string()
+        sanitized[sanitized.len() - 64..].to_string()
     }
 }
 
@@ -1858,7 +1870,20 @@ async fn handle_command_queue_with_keys(
                         };
                         let rule_id = flow_watch_rule_id(&command.command_id);
                         let target = request.watch_flow_target(&rule_id)?;
-                        let duration = Duration::from_secs(request.duration_seconds);
+                        // 网关重发（或 agentd 中途重启后重发）时按命令原始时间扣掉已消耗时长，
+                        // 不重新给满时长；已过期则拒绝，不恢复成新会话。
+                        let elapsed_secs =
+                            u64::try_from(now_ms.saturating_sub(command.requested_at_ms).max(0))
+                                .unwrap_or(0)
+                                / 1000;
+                        let remaining_secs = request.duration_seconds.saturating_sub(elapsed_secs);
+                        if remaining_secs == 0 {
+                            return Err(format!(
+                                "flow-watch 命令已超过观测时长（{}s）",
+                                request.duration_seconds
+                            ));
+                        }
+                        let duration = Duration::from_secs(remaining_secs);
                         runtime.start_temp_watch(
                             command.command_id.clone(),
                             rule_id.clone(),
@@ -1870,11 +1895,12 @@ async fn handle_command_queue_with_keys(
                     match started {
                         Ok((rule_id, duration)) => {
                             log::info!(
-                                "event=CommandAccepted command_id={} kind={} source={} topic=flow-watch duration={}s",
+                                "event=CommandAccepted command_id={} kind={} source={} topic=flow-watch duration={}s remaining={}s",
                                 command.command_id,
                                 command.kind,
                                 source.as_str(),
-                                request.duration_seconds
+                                request.duration_seconds,
+                                duration.as_secs()
                             );
                             if source == CommandSource::Remote {
                                 turn.acks.push(AgentCommandAck {
@@ -1882,7 +1908,7 @@ async fn handle_command_queue_with_keys(
                                     outcome: command_outcome::ACCEPTED.to_string(),
                                     detail: format!(
                                         "已取走，内网流量观测中（{}s）",
-                                        request.duration_seconds
+                                        duration.as_secs()
                                     ),
                                 });
                             }
@@ -9054,6 +9080,87 @@ mod tests {
         runner.abort();
         server.abort();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn flow_watch_rule_id_sanitizes_and_fits_the_contract_limit() {
+        assert_eq!(flow_watch_rule_id("cmd:host:1"), "cmd_host_1");
+        let long = format!("cmd_{}_investigate_1799999999999999", "a".repeat(80));
+        let id = flow_watch_rule_id(&long);
+        assert_eq!(id.len(), 64);
+        assert!(id.ends_with("1799999999999999"));
+        assert!(
+            id.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+        );
+    }
+
+    #[tokio::test]
+    async fn flow_watch_remaining_time_comes_from_the_command_age() {
+        let config = test_config();
+        let mut flow_runtime = FlowRuntime::new(
+            FlowScope::All,
+            FlowUplinkLimits::from(&config.telemetry.flows),
+        );
+        let mut active = Vec::new();
+        let mut inflight = Vec::new();
+        let mut history = commands::CommandHistory::default();
+        let mut last_refresh = None;
+        let now = now_ts_ms();
+        let mut command = sample_command(
+            "cmd-remaining",
+            crate::investigate::COMMAND_KIND,
+            now - 4_000,
+        );
+        command.params = r#"{"topic":"flow-watch","duration_seconds":10}"#.to_string();
+        let turn = handle_command_queue_with_keys(
+            vec![(command, CommandSource::Remote)],
+            &config,
+            None,
+            None,
+            &mut inflight,
+            &mut active,
+            Some(&mut flow_runtime),
+            &mut history,
+            &mut last_refresh,
+            Duration::from_secs(30),
+            now,
+        )
+        .await;
+        assert_eq!(turn.acks[0].outcome, command_outcome::ACCEPTED);
+        assert!(
+            turn.acks[0].detail.contains("（6s）"),
+            "{}",
+            turn.acks[0].detail
+        );
+        assert!(
+            active[0].deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(6)
+        );
+
+        // 已超过请求时长的重发命令：明确失败，不新起观测会话。
+        let mut stale = sample_command(
+            "cmd-expired",
+            crate::investigate::COMMAND_KIND,
+            now - 11_000,
+        );
+        stale.params = r#"{"topic":"flow-watch","duration_seconds":10}"#.to_string();
+        let expired = handle_command_queue_with_keys(
+            vec![(stale, CommandSource::Remote)],
+            &config,
+            None,
+            None,
+            &mut inflight,
+            &mut active,
+            Some(&mut flow_runtime),
+            &mut history,
+            &mut last_refresh,
+            Duration::from_secs(30),
+            now,
+        )
+        .await;
+        assert_eq!(expired.acks[0].outcome, command_outcome::FAILED);
+        assert!(expired.acks[0].detail.contains("超过观测时长"));
+        assert_eq!(active.len(), 1);
     }
 
     #[tokio::test]

@@ -3,6 +3,15 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.69.1-alpha] - 2026-12-17
+
+### 修复
+
+- `flow-watch` 规则 `rule_id` 清洗为契约允许字符（`:` 等替换为 `_`），避免 `command_id`
+  含 `:` 时解析失败；超长仍取尾部 64 字节。
+- 重启/重发时按命令原始时间扣除已消耗时长，只观测剩余时长；已过期明确失败，
+  不再重新给满时长。
+
 ## [0.69.0-alpha] - 2026-12-17
 
 **调查新增 `flow-watch`：限时内网流量观测（#68）。**

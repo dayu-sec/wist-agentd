@@ -1157,7 +1157,7 @@ pub(crate) fn flow_watch_report(
         Finding::ok(
             "flow-watch.capture",
             "WatchFlow 采集",
-            format!("观测期间采集器已运行，上送会话记录 {records} 条"),
+            format!("观测期间采集器已运行，生成会话记录 {records} 条"),
         )
     } else {
         Finding::new(
