@@ -3,6 +3,18 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.67.1-alpha] - 2026-12-17
+
+**流记录全面转为 v2：废弃 `record_version` 配置，无需逐台改配置。**
+
+### 变更
+
+- **废弃 `[telemetry.flows] record_version`**：agentd 恒输出 `wist.host_flow/v2` / `wist.nic_flow/v2`
+  （`traffic_role` / `instigated_by` / `initiated_direction` / 可选 `tcp_flags`）；
+  下游 `wist-evidence ≥ 0.9.0` 已双读 v1/v2。
+- 存量配置里写过的 `record_version` 在加载时自动摘除并清理（与已废弃发现开关同机制），
+  不会因 `deny_unknown_fields` 拒绝启动。
+
 ## [0.67.0-alpha] - 2026-12-17
 
 **流记录 v2：连接发起方语义；新增内网关注采集面（#68 / #61）。**
