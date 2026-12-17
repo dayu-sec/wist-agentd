@@ -3,6 +3,15 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.69.2-alpha] - 2026-12-18
+
+### 修复
+
+- `flow-watch` 到期会话的 `partial_reason` 现在标为 `expired`（不再落成 `paused` /
+  `interface_changed`）。
+- 限时观测启动/到期后强制下一拍重算采集计划，不再被 30s 的网卡/计划检查节流拖住：
+  新规则立即挂载，到期立即停采并 flush 在途会话。
+
 ## [0.69.1-alpha] - 2026-12-17
 
 ### 修复

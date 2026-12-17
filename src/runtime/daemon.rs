@@ -3141,6 +3141,7 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
                 {
                     log::warn!("event=CommandHistoryStoreFailed detail=\"{err}\"");
                 }
+                flow_runtime.clear_expired_watch_marks();
                 return Err(err);
             }
         };
@@ -3205,6 +3206,7 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
                 expired.capture_started
             );
         }
+        flow_runtime.clear_expired_watch_marks();
         if let Some((command, source)) = accepted_refresh.take() {
             let (outcome, detail) = refresh_facts_outcome(&snapshot, &fact_attempt);
             let ack = record_command(&mut command_history, &command, outcome, detail, now_ts_ms());

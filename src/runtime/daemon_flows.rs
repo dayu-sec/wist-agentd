@@ -10,7 +10,7 @@
 //! 3. 记录的构造只有一处（`record::record_from_window`），这里只填上下文：
 //!    `host_id`/`host_name` 与 `OBSFACT` 同源（事实摘要），云侧身份一律不碰。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -333,6 +333,9 @@ pub(super) struct FlowRuntime {
     temp_watch: Vec<TempWatchFlow>,
     /// 每条临时规则已上送的内网会话记录数（按 rule_id 累计；结束时取走写进报告）。
     watch_record_counts: BTreeMap<String, u64>,
+    /// 已到期临时规则的 `rule_id`：下一次 flush 给这些规则的会话标 `partial_reason=expired`，
+    /// 与宿主常驻 WatchFlow 的 `paused` / `interface_changed` 区分开。
+    expired_watch_rules: BTreeSet<String>,
 }
 
 /// 本机身份快照（与 `OBSFACT` 同源）。
@@ -374,6 +377,7 @@ impl FlowRuntime {
             warned_file_output: false,
             temp_watch: Vec::new(),
             watch_record_counts: BTreeMap::new(),
+            expired_watch_rules: BTreeSet::new(),
         }
     }
 
@@ -405,6 +409,8 @@ impl FlowRuntime {
             capture_started: false,
             expires_at: now + duration,
         });
+        // 新规则立即进入下一拍采集计划（别被 `capture_plan_changed` 的 30s 节流拖住）。
+        self.last_iface_check = None;
         Ok(())
     }
 
@@ -421,6 +427,7 @@ impl FlowRuntime {
         let mut expired = Vec::new();
         self.temp_watch.retain(|item| {
             if item.expires_at <= now {
+                self.expired_watch_rules.insert(item.rule_id.clone());
                 expired.push(ExpiredTempWatch {
                     command_id: item.command_id.clone(),
                     rule_id: item.rule_id.clone(),
@@ -431,7 +438,17 @@ impl FlowRuntime {
                 true
             }
         });
+        if !expired.is_empty() {
+            // 下一拍必须立刻重算采集计划：`capture_plan_changed` 有 30s 检查节流，
+            // 不强制这一拍重算就可能到期后仍继续采（且 flush 拖到后面，`expired` 标记已被清掉）。
+            self.last_iface_check = None;
+        }
         expired
+    }
+
+    /// 结束一次到期收尾：清掉“标 expired”的规则标记。
+    pub(super) fn clear_expired_watch_marks(&mut self) {
+        self.expired_watch_rules.clear();
     }
 
     /// 取走某条临时规则的会话记录计数（结束时写进报告）。
@@ -1402,6 +1419,11 @@ impl FlowRuntime {
                 continue;
             };
             let ctx = window_ctx(host, iface, &self.kernel);
+            let session_partial = if self.expired_watch_rules.contains(rule_id) {
+                Some(InternalPartialReason::Expired)
+            } else {
+                internal_partial
+            };
             for direction in [Direction::Out, Direction::In] {
                 if let Some(record) = internal::record_from_session(
                     &ctx,
@@ -1409,7 +1431,7 @@ impl FlowRuntime {
                     session,
                     direction,
                     &local_addrs,
-                    internal_partial,
+                    session_partial,
                 ) {
                     internal_records.push(record);
                 }
@@ -2216,10 +2238,18 @@ mod tests {
             1
         );
 
+        runtime.last_iface_check = Some(Instant::now());
         let expired = runtime.expire_temp_watches(Instant::now() + Duration::from_secs(11));
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].command_id, "cmd-flow-watch");
         assert_eq!(expired[0].rule_id, "cmd-flow-watch");
+        assert!(runtime.expired_watch_rules.contains("cmd-flow-watch"));
+        assert!(
+            runtime.last_iface_check.is_none(),
+            "到期必须强制下一拍重算采集计划，不能受 30s 节流拖住"
+        );
+        runtime.clear_expired_watch_marks();
+        assert!(runtime.expired_watch_rules.is_empty());
         // 到期移除后计划里不再有 WatchFlow（常驻授权为空 → 不采集）。
         let extra = temp_watch_rules(&runtime.temp_watch);
         let plan = plan_captures_with(
