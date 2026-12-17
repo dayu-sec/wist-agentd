@@ -180,6 +180,24 @@ pub(crate) fn select_observed(snapshot: &[IfaceSnapshot]) -> Vec<&IfaceSnapshot>
     chosen
 }
 
+/// 内网关注规则**未限定网卡**时要观测哪些接口。
+///
+/// 与 [`select_observed`] 不同：不要求是默认路由出口，但同样跳过 loopback / 容器虚拟口 /
+/// vlan 子接口，并要求至少有一个可路由地址（否则挂上去只会采到噪声）。
+/// 显式指定了 `iface:<name>` 的规则不用这个函数（走 [`select_target`]）。
+pub(crate) fn select_internal_ifaces(snapshot: &[IfaceSnapshot]) -> Vec<&IfaceSnapshot> {
+    let mut chosen: Vec<&IfaceSnapshot> = snapshot
+        .iter()
+        .filter(|iface| {
+            !looks_virtual(&iface.name)
+                && !looks_vlan(&iface.name)
+                && iface.addrs.iter().copied().any(is_flow_addr)
+        })
+        .collect();
+    chosen.sort_by_key(|iface| iface.ifindex);
+    chosen
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,6 +283,24 @@ mod tests {
         ] {
             assert!(!is_flow_addr(bad.parse().expect("addr")), "{bad}");
         }
+    }
+
+    #[test]
+    fn internal_scope_picks_every_physical_interface_with_a_routable_address() {
+        let snapshot = vec![
+            iface("lo", 1, &["127.0.0.1"], false),
+            iface("eth0", 2, &["10.118.0.14"], true),
+            iface("eth1", 3, &["192.168.9.9"], false),
+            iface("wt0", 7, &["100.64.0.2"], false),
+            iface("docker0", 8, &["172.17.0.1"], false),
+            iface("eth0.100", 9, &["10.1.1.1"], false),
+            iface("idle0", 10, &["169.254.1.1"], false),
+        ];
+        let names: Vec<&str> = select_internal_ifaces(&snapshot)
+            .iter()
+            .map(|iface| iface.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["eth0", "eth1", "wt0"]);
     }
 
     #[test]

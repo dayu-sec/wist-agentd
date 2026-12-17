@@ -8,14 +8,22 @@
 use crate::telemetry::flows::iface::{
     self, IfaceSnapshot, parse_default_routes_v4, parse_default_routes_v6,
 };
+use crate::telemetry::flows::internal::{
+    DirectionAgg, HandshakeEvidence, INTERNAL_SESSION_IDLE_SECS, InternalFlushBatch,
+    InternalPartialReason, InternalRule, InternalSession, MAX_INTERNAL_RULES,
+};
+use crate::telemetry::flows::origin::{
+    CanonicalConnectionKey, HandshakePacket, InitiatorEvidence, canonical_connection_key,
+};
 use crate::telemetry::flows::record::{
-    Direction, FLUSH_LAG_WINDOWS, FlowKey, PROTO_ICMP, PROTO_ICMPV6, WindowAgg, is_late, plan_take,
-    proto_is_collected,
+    Direction, FLUSH_LAG_WINDOWS, FlowKey, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, WindowAgg, is_late,
+    plan_take, proto_is_collected,
 };
 use crate::telemetry::flows::support::{FlowSupport, Unavailable};
 use crate::telemetry::flows::{
     CaptureIface, FlowPlane, FlushBatch, FlushedFlow, FlushedTraffic, WatchedIface,
 };
+use aya::maps::lpm_trie::{Key as LpmKey, LpmTrie};
 use aya::maps::{Array, HashMap, MapData, PerCpuArray, PerCpuHashMap};
 use aya::programs::ProgramError;
 use aya::programs::tc::{
@@ -23,7 +31,9 @@ use aya::programs::tc::{
     qdisc_detach_program,
 };
 use aya::{Ebpf, EbpfError};
+use std::collections::HashMap as StdHashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Instant;
 
 /// 构建期由 build.rs 编好并嵌入。对齐要求来自 aya（map/程序结构需要 8 字节对齐）。
 static FLOW_BPF: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/flow.bpf.o"));
@@ -42,6 +52,19 @@ const MAP_DROPS: &str = "drops";
 const MAP_IFACE_CFG: &str = "iface_cfg";
 const MAP_FILTERED: &str = "filtered";
 const MAP_CLOCK: &str = "clock_offset";
+const MAP_INTERNAL_CIDR_V4: &str = "internal_cidr_v4";
+const MAP_INTERNAL_CIDR_V6: &str = "internal_cidr_v6";
+const MAP_INTERNAL_RULE_META: &str = "internal_rule_meta";
+const MAP_INTERNAL_PORTS: &str = "internal_ports";
+const MAP_INTERNAL_SESSIONS: &str = "internal_sessions";
+const MAP_INTERNAL_DROPS: &str = "internal_drops";
+const MAP_CONN_STATE: &str = "conn_state";
+const MAP_CONN_DROPS: &str = "conn_drops";
+const MAP_CONN_ENABLED: &str = "conn_enabled";
+
+/// `conn_state` 表条目最短回收间隔（秒）与空闲存活时间（秒）。
+const CONN_STATE_CLEANUP_INTERVAL_SECS: u64 = 60;
+const CONN_STATE_TTL_SECS: u64 = 1800;
 
 /// 每张卡的观测计划（与 `flow.bpf.c` 的 `struct iface_cfg` 逐字节一致）。
 #[repr(C)]
@@ -102,6 +125,116 @@ pub(crate) struct RawTrafficKey {
 // SAFETY: `repr(C, packed)`、字段全是整数，没有指针也没有未初始化字节。
 unsafe impl aya::Pod for RawTrafficKey {}
 
+/// 内网关注规则元数据（与 `flow.bpf.c` 的 `struct internal_rule_meta` 一致）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RawInternalRuleMeta {
+    ifindex: u32,
+    has_ports: u32,
+}
+// SAFETY: `repr(C)`、两个 u32，没有指针也没有未初始化字节。
+unsafe impl aya::Pod for RawInternalRuleMeta {}
+
+/// LPM 值（与 `flow.bpf.c` 的 `struct internal_lpm_val` 一致）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RawInternalLpmVal {
+    rule_idx: u32,
+    prefix_len: u32,
+}
+// SAFETY: 同上。
+unsafe impl aya::Pod for RawInternalLpmVal {}
+
+/// 端口白名单键（与 `flow.bpf.c` 的 `struct internal_port_key` 一致）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RawInternalPortKey {
+    rule_idx: u32,
+    port: u16,
+    pad: u16,
+}
+// SAFETY: 同上。
+unsafe impl aya::Pod for RawInternalPortKey {}
+
+/// 会话键（与 `flow.bpf.c` 的 `struct internal_session_key` 逐字节一致）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct RawInternalSessionKey {
+    ifindex: u32,
+    family: u8,
+    protocol: u8,
+    icmp_type: u8,
+    icmp_code: u8,
+    low: [u8; 16],
+    high: [u8; 16],
+    low_port: u16,
+    high_port: u16,
+}
+// SAFETY: `repr(C)`、字段全是整数数组，没有指针也没有未初始化字节。
+unsafe impl aya::Pod for RawInternalSessionKey {}
+
+/// 会话值（与 `flow.bpf.c` 的 `struct internal_session_val` 逐字节一致）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RawInternalSessionVal {
+    out_first: u64,
+    out_last: u64,
+    out_packets: u64,
+    out_bytes: u64,
+    out_skb: u64,
+    out_gso: u64,
+    in_first: u64,
+    in_last: u64,
+    in_packets: u64,
+    in_bytes: u64,
+    in_skb: u64,
+    in_gso: u64,
+    rule_idx: u32,
+    dropped: u32,
+    flags: u32,
+    evidence_kind: u8,
+    evidence_dir: u8,
+    initiated_dir: u8,
+    out_src_is_low: u8,
+    created_mid: u8,
+    pad: [u8; 7],
+}
+// SAFETY: 同上。
+unsafe impl aya::Pod for RawInternalSessionVal {}
+
+const INTERNAL_FLAG_PORT_UNAVAILABLE: u32 = 1;
+const INTERNAL_FLAG_CLOSED: u32 = 2;
+
+/// `conn_state` 键（与 `flow.bpf.c` 的 `struct conn_state_key` 一致）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct RawConnStateKey {
+    family: u8,
+    protocol: u8,
+    pad: [u8; 2],
+    low: [u8; 16],
+    high: [u8; 16],
+    low_port: u16,
+    high_port: u16,
+}
+// SAFETY: `repr(C)`、字段全是整数数组，没有指针也没有未初始化字节。
+unsafe impl aya::Pod for RawConnStateKey {}
+
+/// `conn_state` 值（与 `flow.bpf.c` 的 `struct conn_state_val` 一致）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RawConnStateVal {
+    handshake_ns: u64,
+    evidence_kind: u8,
+    initiator_is_low: u8,
+    pad: [u8; 6],
+}
+// SAFETY: 同上。
+unsafe impl aya::Pod for RawConnStateVal {}
+
+const CONN_EVIDENCE_SYN: u8 = 1;
+const CONN_EVIDENCE_SYN_ACK: u8 = 2;
+
 const FLAG_PORT_UNAVAILABLE: u8 = 1;
 const FLAG_WIRE_BYTES_MISSING: u32 = 2;
 
@@ -154,6 +287,16 @@ pub(crate) struct Collector {
     last_drops: [u64; 2],
     /// 上次读到的「被范围过滤」累计值（同上，只算增量）。
     last_filtered: u64,
+    /// 上次读到的内网会话丢弃累计值（只算增量）。
+    last_internal_drops: u64,
+    /// 上次读到的 conn_state 丢弃累计值（只算增量）。
+    last_conn_drops: u64,
+    /// 当前是否产出 v2（不产出时跳过 conn_state 查找与回收，BPF 也不写表）。
+    v2_origin: bool,
+    /// 最近被窗口记录命中的连接（规范键 → 单调秒）：`conn_state` 回收时的活跃保护。
+    conn_active: StdHashMap<CanonicalConnectionKey, u64>,
+    /// `conn_state` 上次回收时刻（节流）。
+    last_conn_cleanup: Option<Instant>,
     /// 已经 flush 到哪个桶（含），**每个面一份**。再落进这个桶的包是**迟到**，
     /// 只能计丢，不能再发一条。
     ///
@@ -350,11 +493,145 @@ fn write_iface_cfg(
         })
 }
 
+/// 写 `conn_enabled`（v2 开关）：不产 v2 时 BPF 连握手表都不写，零额外开支。
+fn write_conn_enabled(bpf: &mut Ebpf, enabled: bool) -> Result<(), Unavailable> {
+    let map = bpf
+        .map_mut(MAP_CONN_ENABLED)
+        .ok_or_else(|| Unavailable::LoadFailed {
+            detail: "conn_enabled map missing from flow.bpf.o".to_string(),
+        })?;
+    let mut array = Array::<_, u64>::try_from(map).map_err(|err| Unavailable::LoadFailed {
+        detail: err.to_string(),
+    })?;
+    array
+        .set(0, &u64::from(enabled), 0)
+        .map_err(|err| Unavailable::LoadFailed {
+            detail: err.to_string(),
+        })
+}
+
+/// 把内网关注规则写进 BPF 的 LPM / 端口 / 元数据表。
+///
+/// 必须在 **attach / load 之前** 写：程序加载后就会逐包查这些表。
+fn write_internal_rules(
+    bpf: &mut Ebpf,
+    captures: &[CaptureIface],
+    rules: &[InternalRule],
+) -> Result<(), Unavailable> {
+    if rules.len() > MAX_INTERNAL_RULES as usize {
+        return Err(Unavailable::LoadFailed {
+            detail: format!(
+                "too many internal flow rules: {} (max {MAX_INTERNAL_RULES})",
+                rules.len()
+            ),
+        });
+    }
+    let load_failed = |err: String| Unavailable::LoadFailed { detail: err };
+    if let Some(rule) = rules.iter().find(|rule| rule.index >= MAX_INTERNAL_RULES) {
+        return Err(load_failed(format!(
+            "internal rule index {} out of range (max {MAX_INTERNAL_RULES})",
+            rule.index
+        )));
+    }
+
+    {
+        let map = bpf
+            .map_mut(MAP_INTERNAL_RULE_META)
+            .ok_or_else(|| load_failed("internal_rule_meta map missing".to_string()))?;
+        let mut array = Array::<_, RawInternalRuleMeta>::try_from(map)
+            .map_err(|err| load_failed(err.to_string()))?;
+        for rule in rules {
+            let ifindex = match rule.ifname.as_deref() {
+                None => 0,
+                // 指定网卡不在本次采集单元里（plan 中缺失）：禁用该规则（u32::MAX 不匹配任何 ifindex），
+                // 而不是退化成「不限网卡」把范围放大。
+                Some(name) => captures
+                    .iter()
+                    .find(|capture| capture.iface.name == name)
+                    .map_or(u32::MAX, |capture| capture.iface.ifindex),
+            };
+            let meta = RawInternalRuleMeta {
+                ifindex,
+                has_ports: u32::from(!rule.ports.is_empty()),
+            };
+            array
+                .set(rule.index, &meta, 0)
+                .map_err(|err| load_failed(err.to_string()))?;
+        }
+    }
+
+    {
+        let map = bpf
+            .map_mut(MAP_INTERNAL_CIDR_V4)
+            .ok_or_else(|| load_failed("internal_cidr_v4 map missing".to_string()))?;
+        let mut trie = LpmTrie::<_, u32, RawInternalLpmVal>::try_from(map)
+            .map_err(|err| load_failed(err.to_string()))?;
+        for rule in rules {
+            for cidr in &rule.cidrs {
+                let IpAddr::V4(v4) = cidr.addr else { continue };
+                let key = LpmKey::new(u32::from(cidr.prefix_len), u32::from(v4).to_be());
+                let value = RawInternalLpmVal {
+                    rule_idx: rule.index,
+                    prefix_len: u32::from(cidr.prefix_len),
+                };
+                trie.insert(&key, &value, 0)
+                    .map_err(|err| load_failed(err.to_string()))?;
+            }
+        }
+    }
+
+    {
+        let map = bpf
+            .map_mut(MAP_INTERNAL_CIDR_V6)
+            .ok_or_else(|| load_failed("internal_cidr_v6 map missing".to_string()))?;
+        let mut trie = LpmTrie::<_, [u8; 16], RawInternalLpmVal>::try_from(map)
+            .map_err(|err| load_failed(err.to_string()))?;
+        for rule in rules {
+            for cidr in &rule.cidrs {
+                let IpAddr::V6(v6) = cidr.addr else { continue };
+                let key = LpmKey::new(u32::from(cidr.prefix_len), v6.octets());
+                let value = RawInternalLpmVal {
+                    rule_idx: rule.index,
+                    prefix_len: u32::from(cidr.prefix_len),
+                };
+                trie.insert(&key, &value, 0)
+                    .map_err(|err| load_failed(err.to_string()))?;
+            }
+        }
+    }
+
+    {
+        let map = bpf
+            .map_mut(MAP_INTERNAL_PORTS)
+            .ok_or_else(|| load_failed("internal_ports map missing".to_string()))?;
+        let mut hash = HashMap::<_, RawInternalPortKey, u32>::try_from(map)
+            .map_err(|err| load_failed(err.to_string()))?;
+        for rule in rules {
+            for port in &rule.ports {
+                let key = RawInternalPortKey {
+                    rule_idx: rule.index,
+                    // 网络序：与 BPF 里从包体直接拷进 `flow_key` 的端口字节日序一致。
+                    port: port.to_be(),
+                    pad: 0,
+                };
+                hash.insert(&key, &0u32, 0)
+                    .map_err(|err| load_failed(err.to_string()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Collector {
     /// `captures` 是**按网卡**组织的观测计划；每张卡带自己那几位面。
     ///
     /// 必须在**挂之前**写进 `iface_cfg`：BPF 侧读不到配置就不采。
-    pub(crate) fn start(captures: &[CaptureIface]) -> Result<Self, Unavailable> {
+    /// `internal_rules` 是本机授权的内网关注规则（空 = 不开内网关注面）。
+    pub(crate) fn start(
+        captures: &[CaptureIface],
+        internal_rules: &[InternalRule],
+        v2_origin: bool,
+    ) -> Result<Self, Unavailable> {
         let mut bpf = Ebpf::load(FLOW_BPF).map_err(|err: EbpfError| Unavailable::LoadFailed {
             detail: err.to_string(),
         })?;
@@ -380,6 +657,8 @@ impl Collector {
             write_iface_cfg(&mut bpf, iface.ifindex, l2_len, capture.planes)?;
             planes |= capture.planes;
         }
+        write_internal_rules(&mut bpf, captures, internal_rules)?;
+        write_conn_enabled(&mut bpf, v2_origin)?;
 
         // 墙钟对齐：不写这个偏移，桶号就是纯单调计数，记录里的窗口时间会全错 ——
         // 与 scope 不同，这里**写不进去就不采**：宁可不采，也不要发出一批时间错位的记录。
@@ -437,6 +716,11 @@ impl Collector {
             planes,
             last_drops: [0; 2],
             last_filtered: 0,
+            last_internal_drops: 0,
+            last_conn_drops: 0,
+            v2_origin,
+            conn_active: StdHashMap::new(),
+            last_conn_cleanup: None,
             flushed_through: [0; 2],
             late_dropped: [0; 2],
             clock_error: None,
@@ -503,6 +787,186 @@ impl Collector {
         std::mem::take(&mut self.late_dropped)
     }
 
+    /// 读内网会话表丢弃累计值（只增计数器）的增量。
+    fn take_internal_drops(&mut self) -> u64 {
+        let Some(map) = self.bpf.map_mut(MAP_INTERNAL_DROPS) else {
+            return 0;
+        };
+        let Ok(counter) = PerCpuArray::<_, u64>::try_from(map) else {
+            return 0;
+        };
+        let total: u64 = match counter.get(&0, 0) {
+            Ok(values) => values.iter().copied().sum(),
+            Err(_) => return 0,
+        };
+        let delta = total.saturating_sub(self.last_internal_drops);
+        self.last_internal_drops = total;
+        delta
+    }
+
+    /// 扫内网关注会话表，吐出可以交付的会话。
+    ///
+    /// 常态下只吐「空闲超过 [`INTERNAL_SESSION_IDLE_SECS`]」或已观察到 RST 的会话；
+    /// `force = Some(...)` 时全部吐出（停采 / 授权变更，采集器马上要被 drop）。
+    ///
+    /// 会话表是普通 HASH（不是 LRU），取走即删除；失败/表满由 `internal_drops` 计入
+    /// 返回值，不静默丢。
+    pub(crate) fn flush_internal(
+        &mut self,
+        now_secs: u64,
+        force: Option<InternalPartialReason>,
+    ) -> InternalFlushBatch {
+        let dropped = self.take_internal_drops();
+        let offset_ns = crate::telemetry::flows::clock_offset_ns().unwrap_or(0);
+        let Some(map) = self.bpf.map_mut(MAP_INTERNAL_SESSIONS) else {
+            return InternalFlushBatch {
+                sessions: Vec::new(),
+                dropped,
+            };
+        };
+        let Ok(mut hash) =
+            HashMap::<&mut MapData, RawInternalSessionKey, RawInternalSessionVal>::try_from(map)
+        else {
+            return InternalFlushBatch {
+                sessions: Vec::new(),
+                dropped,
+            };
+        };
+        let keys: Vec<RawInternalSessionKey> = hash
+            .iter()
+            .filter_map(|entry| entry.ok().map(|(key, _)| key))
+            .collect();
+        let mut sessions = Vec::new();
+        for key in keys {
+            let Ok(value) = hash.get(&key, 0) else {
+                continue;
+            };
+            let Some(session) = decode_internal_session(&key, &value, offset_ns) else {
+                let _ = hash.remove(&key);
+                continue;
+            };
+            let idle = now_secs.saturating_sub(session.last_seen()) >= INTERNAL_SESSION_IDLE_SECS;
+            if force.is_none() && !idle && !session.closed {
+                continue;
+            }
+            let _ = hash.remove(&key);
+            sessions.push(session);
+        }
+        sessions.sort_by_key(|session| {
+            (
+                session.ifindex,
+                session.rule_idx,
+                session.protocol,
+                session.low_addr,
+                session.low_port,
+                session.high_addr,
+                session.high_port,
+            )
+        });
+        InternalFlushBatch { sessions, dropped }
+    }
+
+    /// 读 `conn_state` 丢弃累计值的增量。
+    fn take_conn_drops(&mut self) -> u64 {
+        let Some(map) = self.bpf.map_mut(MAP_CONN_DROPS) else {
+            return 0;
+        };
+        let Ok(counter) = PerCpuArray::<_, u64>::try_from(map) else {
+            return 0;
+        };
+        let total: u64 = match counter.get(&0, 0) {
+            Ok(values) => values.iter().copied().sum(),
+            Err(_) => return 0,
+        };
+        let delta = total.saturating_sub(self.last_conn_drops);
+        self.last_conn_drops = total;
+        delta
+    }
+
+    /// 按规范五元组查 `conn_state`：得到连接级发起方证据（v2 窗口记录用）。
+    ///
+    /// 命中时顺便把该连接记入 `conn_active`（用户态活跃保护，避免回收误删正在跑的连接）。
+    fn lookup_conn_initiator(&mut self, key: &FlowKey) -> Option<InitiatorEvidence> {
+        if key.protocol != PROTO_TCP || key.port_unavailable {
+            return None;
+        }
+        let canonical =
+            canonical_connection_key(key.protocol, key.src, key.src_port, key.dst, key.dst_port);
+        let raw_key = raw_conn_key(&canonical)?;
+        let value = {
+            let map = self.bpf.map_mut(MAP_CONN_STATE)?;
+            let Ok(hash) = HashMap::<&mut MapData, RawConnStateKey, RawConnStateVal>::try_from(map)
+            else {
+                return None;
+            };
+            let Ok(value) = hash.get(&raw_key, 0) else {
+                return None;
+            };
+            value
+        };
+        let packet = match value.evidence_kind {
+            CONN_EVIDENCE_SYN => HandshakePacket::Syn,
+            CONN_EVIDENCE_SYN_ACK => HandshakePacket::SynAck,
+            _ => return None,
+        };
+        let initiator = if value.initiator_is_low != 0 {
+            canonical.low
+        } else {
+            canonical.high
+        };
+        self.conn_active
+            .insert(canonical, crate::telemetry::flows::monotonic_secs());
+        Some(InitiatorEvidence { initiator, packet })
+    }
+
+    /// 回收 `conn_state` 表里过期的连接（节流到 60s 一次）。
+    ///
+    /// 活跃集合（最近有窗口流量命中的连接）受 TTL 保护；从未被窗口记录命中的条目
+    /// （如只有 SYN 没有后续数据 / 纯重传）按握手时间回收。只做容量回收，
+    /// 不对“连接还活着”作承诺（5.4 基线无 `bpf_timer`）。
+    fn cleanup_conn_state(&mut self) {
+        if !self.v2_origin {
+            return;
+        }
+        let now_instant = Instant::now();
+        if let Some(last) = self.last_conn_cleanup
+            && now_instant.duration_since(last).as_secs() < CONN_STATE_CLEANUP_INTERVAL_SECS
+        {
+            return;
+        }
+        self.last_conn_cleanup = Some(now_instant);
+        let now = crate::telemetry::flows::monotonic_secs();
+        if now == 0 {
+            return;
+        }
+        let cutoff = now.saturating_sub(CONN_STATE_TTL_SECS);
+        self.conn_active.retain(|_, seen| *seen >= cutoff);
+        let active: std::collections::HashSet<CanonicalConnectionKey> =
+            self.conn_active.keys().copied().collect();
+        let Some(map) = self.bpf.map_mut(MAP_CONN_STATE) else {
+            return;
+        };
+        let Ok(mut hash) = HashMap::<&mut MapData, RawConnStateKey, RawConnStateVal>::try_from(map)
+        else {
+            return;
+        };
+        let entries: Vec<(RawConnStateKey, RawConnStateVal)> =
+            hash.iter().filter_map(|entry| entry.ok()).collect();
+        for (raw, value) in entries {
+            let Some(canonical) = decode_conn_state_key(&raw) else {
+                let _ = hash.remove(&raw);
+                continue;
+            };
+            if active.contains(&canonical) {
+                continue;
+            }
+            let handshake_secs = value.handshake_ns / 1_000_000_000;
+            if handshake_secs == 0 || handshake_secs < cutoff {
+                let _ = hash.remove(&raw);
+            }
+        }
+    }
+
     /// flush 掉已经结束满 `FLUSH_LAG_WINDOWS` 个窗口的桶，**最多** `max` 条。
     ///
     /// `now_bucket` 是**当前时刻的 UTC 整分序号**（`floor(epoch/60)`）——
@@ -511,9 +975,11 @@ impl Collector {
     /// 超出的桶留在 BPF 表里（`FlushBatch::deferred`），下一拍照着取 —— 见
     /// [`plan_take`] 的两条性质。
     pub(crate) fn flush(&mut self, now_bucket: u64, max: usize) -> FlushBatch {
+        self.cleanup_conn_state();
         let horizon = now_bucket.saturating_sub(FLUSH_LAG_WINDOWS);
         let mut batch = self.take_buckets(&|window| window <= horizon, horizon, max);
         batch.traffic = self.take_traffic(&|window| window <= horizon);
+        batch.conn_dropped = self.take_conn_drops();
         batch
     }
 
@@ -525,6 +991,7 @@ impl Collector {
     pub(crate) fn flush_all(&mut self, now_bucket: u64) -> FlushBatch {
         let mut batch = self.take_buckets(&|_| true, now_bucket, 0);
         batch.traffic = self.take_traffic(&|_| true);
+        batch.conn_dropped = self.take_conn_drops();
         batch
     }
 
@@ -615,34 +1082,41 @@ impl Collector {
                 FlowPlane::Full => MAP_NAME_FULL,
             };
             // 表不见了也要把刚读到的 drops 交出去：否则这段丢包会静默消失。
-            let Some(map) = self.bpf.map_mut(map_name) else {
-                continue;
-            };
-            let Ok(mut hash) = HashMap::<&mut MapData, RawFlowKey, RawFlowVal>::try_from(map)
-            else {
-                continue;
-            };
-
-            // 先收集候选（迭代中删除会破坏遍历），再逐条取走。
-            let mut candidates: Vec<RawFlowKey> = Vec::new();
-            for entry in hash.iter() {
-                let Ok((key, _)) = entry else { continue };
-                if want(key.window_id) {
-                    candidates.push(key);
-                }
-            }
-            // 最老的先走（批量上限下这是公平性要求，见 `plan_take`）。
-            candidates.sort_unstable_by_key(|key| key.window_id);
-            let windows: Vec<u64> = candidates.iter().map(|key| key.window_id).collect();
-            let plan = plan_take(&windows, horizon, max);
-            candidates.truncate(plan.taken);
-
-            let mut flushed = Vec::with_capacity(candidates.len());
-            for key in candidates {
-                let Ok(value) = hash.get(&key, 0) else {
+            let (taken, plan) = {
+                let Some(map) = self.bpf.map_mut(map_name) else {
                     continue;
                 };
-                let _ = hash.remove(&key);
+                let Ok(mut hash) = HashMap::<&mut MapData, RawFlowKey, RawFlowVal>::try_from(map)
+                else {
+                    continue;
+                };
+
+                // 先收集候选（迭代中删除会破坏遍历），再逐条取走。
+                let mut candidates: Vec<RawFlowKey> = Vec::new();
+                for entry in hash.iter() {
+                    let Ok((key, _)) = entry else { continue };
+                    if want(key.window_id) {
+                        candidates.push(key);
+                    }
+                }
+                // 最老的先走（批量上限下这是公平性要求，见 `plan_take`）。
+                candidates.sort_unstable_by_key(|key| key.window_id);
+                let windows: Vec<u64> = candidates.iter().map(|key| key.window_id).collect();
+                let plan = plan_take(&windows, horizon, max);
+                candidates.truncate(plan.taken);
+
+                let mut taken = Vec::with_capacity(candidates.len());
+                for key in candidates {
+                    if let Ok(value) = hash.get(&key, 0) {
+                        let _ = hash.remove(&key);
+                        taken.push((key, value));
+                    }
+                }
+                (taken, plan)
+            };
+
+            let mut flushed = Vec::with_capacity(taken.len());
+            for (key, value) in taken {
                 // 迟到：这个桶在上一轮已经 flush 过，再发一条就是同一幂等键的第二条记录。
                 // 判据用**本面**的水位：另一个面推到哪不影响这一面还没交出去的桶。
                 if is_late(key.window_id, self.flushed_through[plane.index() as usize]) {
@@ -668,12 +1142,18 @@ impl Collector {
                 let Some(decoded) = decode_key(&key) else {
                     continue;
                 };
+                let initiator = if self.v2_origin {
+                    self.lookup_conn_initiator(&decoded)
+                } else {
+                    None
+                };
                 flushed.push(FlushedFlow {
                     ifindex: key.ifindex,
                     key: decoded,
                     window_bucket: key.window_id,
                     agg,
                     plane,
+                    initiator,
                 });
             }
             batch.flows.extend(flushed);
@@ -732,6 +1212,7 @@ impl Collector {
                     key: decoded,
                     window_bucket: key.window_id,
                     plane,
+                    initiator: None,
                     agg: WindowAgg {
                         packets: value.packets,
                         bytes: value.bytes,
@@ -747,6 +1228,97 @@ impl Collector {
         }
         out
     }
+}
+
+fn raw_addr16(addr: IpAddr) -> ([u8; 16], u8) {
+    match addr {
+        IpAddr::V4(v4) => {
+            let mut bytes = [0u8; 16];
+            bytes[..4].copy_from_slice(&v4.octets());
+            (bytes, 4)
+        }
+        IpAddr::V6(v6) => (v6.octets(), 6),
+    }
+}
+
+fn raw_conn_key(key: &CanonicalConnectionKey) -> Option<RawConnStateKey> {
+    let (low, low_family) = raw_addr16(key.low.addr);
+    let (high, high_family) = raw_addr16(key.high.addr);
+    if low_family != high_family {
+        return None;
+    }
+    Some(RawConnStateKey {
+        family: low_family,
+        protocol: key.protocol,
+        pad: [0; 2],
+        low,
+        high,
+        low_port: key.low.port.to_be(),
+        high_port: key.high.port.to_be(),
+    })
+}
+
+fn decode_conn_state_key(raw: &RawConnStateKey) -> Option<CanonicalConnectionKey> {
+    let low = crate::telemetry::flows::internal::ip_from_raw(raw.family, &raw.low)?;
+    let high = crate::telemetry::flows::internal::ip_from_raw(raw.family, &raw.high)?;
+    Some(canonical_connection_key(
+        raw.protocol,
+        low,
+        u16::from_be(raw.low_port),
+        high,
+        u16::from_be(raw.high_port),
+    ))
+}
+
+fn decode_internal_session(
+    key: &RawInternalSessionKey,
+    value: &RawInternalSessionVal,
+    offset_ns: u64,
+) -> Option<InternalSession> {
+    let low = crate::telemetry::flows::internal::ip_from_raw(key.family, &key.low)?;
+    let high = crate::telemetry::flows::internal::ip_from_raw(key.family, &key.high)?;
+    let to_secs = |ns: u64| {
+        if ns == 0 {
+            0
+        } else {
+            ns.wrapping_add(offset_ns) / 1_000_000_000
+        }
+    };
+    let evidence = HandshakeEvidence::decode(key.protocol, value.evidence_kind, value.evidence_dir);
+    Some(InternalSession {
+        ifindex: key.ifindex,
+        family: key.family,
+        protocol: key.protocol,
+        low_addr: low,
+        low_port: u16::from_be(key.low_port),
+        high_addr: high,
+        high_port: u16::from_be(key.high_port),
+        icmp_type: key.icmp_type,
+        icmp_code: key.icmp_code,
+        out_src_is_low: value.out_src_is_low != 0,
+        rule_idx: value.rule_idx,
+        out: DirectionAgg {
+            first_seen: to_secs(value.out_first),
+            last_seen: to_secs(value.out_last),
+            packets: value.out_packets,
+            bytes: value.out_bytes,
+            skb_count: value.out_skb,
+            gso_skb_count: value.out_gso,
+        },
+        in_: DirectionAgg {
+            first_seen: to_secs(value.in_first),
+            last_seen: to_secs(value.in_last),
+            packets: value.in_packets,
+            bytes: value.in_bytes,
+            skb_count: value.in_skb,
+            gso_skb_count: value.in_gso,
+        },
+        evidence,
+        created_mid_connection: value.created_mid != 0,
+        dropped: value.dropped,
+        closed: value.flags & INTERNAL_FLAG_CLOSED != 0,
+        port_unavailable: value.flags & INTERNAL_FLAG_PORT_UNAVAILABLE != 0,
+    })
 }
 
 fn decode_traffic(key: &RawTrafficKey, bytes: u64) -> Option<FlushedTraffic> {
@@ -1022,6 +1594,41 @@ fn build_tagged_udp4(
     frame
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn build_tcp4(
+    src_mac: [u8; 6],
+    src: std::net::Ipv4Addr,
+    dst: std::net::Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    tcp_flags: u8,
+) -> Vec<u8> {
+    let mut frame = tagged_head(src_mac, &[], 0x0800);
+    let total_len = 20u16 + 20;
+    frame.push(0x45);
+    frame.push(0);
+    frame.extend_from_slice(&total_len.to_be_bytes());
+    frame.extend_from_slice(&0u16.to_be_bytes());
+    frame.extend_from_slice(&0x4000u16.to_be_bytes());
+    frame.push(64);
+    frame.push(6); // TCP
+    frame.extend_from_slice(&0u16.to_be_bytes());
+    frame.extend_from_slice(&src.octets());
+    frame.extend_from_slice(&dst.octets());
+    // TCP header: ports, seq, ack, data-offset(5)*4, flags, window, checksum, urgent
+    frame.extend_from_slice(&src_port.to_be_bytes());
+    frame.extend_from_slice(&dst_port.to_be_bytes());
+    frame.extend_from_slice(&1u32.to_be_bytes());
+    frame.extend_from_slice(&0u32.to_be_bytes());
+    frame.push(0x50);
+    frame.push(tcp_flags);
+    frame.extend_from_slice(&65535u16.to_be_bytes());
+    frame.extend_from_slice(&0u16.to_be_bytes());
+    frame.extend_from_slice(&0u16.to_be_bytes());
+    frame
+}
+
 /// 非 TCP/UDP/ICMP 协议的 IPv4 帧（例：ESP=50）：流记录不解析该协议，
 /// 但带宽字节计数应当计入。
 #[cfg(test)]
@@ -1111,7 +1718,7 @@ mod tests {
                 planes: plane.bit(),
             })
             .collect();
-        Collector::start(&captures)
+        Collector::start(&captures, &[], false)
     }
 
     /// C 与 Rust 两边的结构必须逐字节一致：改了任一边而没改另一边，map 会解析出垃圾。
@@ -1119,6 +1726,23 @@ mod tests {
     fn raw_struct_layout_matches_the_bpf_object() {
         assert_eq!(size_of::<RawFlowKey>(), 60, "flow_key 大小");
         assert_eq!(size_of::<RawFlowVal>(), 48, "flow_val 大小");
+        assert_eq!(
+            size_of::<RawInternalSessionKey>(),
+            44,
+            "internal_session_key 大小"
+        );
+        assert_eq!(
+            size_of::<RawInternalSessionVal>(),
+            120,
+            "internal_session_val 大小"
+        );
+        assert_eq!(size_of::<RawInternalPortKey>(), 8, "internal_port_key 大小");
+        assert_eq!(
+            size_of::<RawInternalRuleMeta>(),
+            8,
+            "internal_rule_meta 大小"
+        );
+        assert_eq!(size_of::<RawInternalLpmVal>(), 8, "internal_lpm_val 大小");
         assert_eq!(size_of::<RawTrafficKey>(), 16, "traffic_key 大小");
         assert_eq!(offset_of!(RawTrafficKey, window_id), 0);
         assert_eq!(offset_of!(RawTrafficKey, ifindex), 8);
@@ -1141,6 +1765,149 @@ mod tests {
         assert_eq!(offset_of!(RawFlowVal, wire_bytes), 16);
         assert_eq!(offset_of!(RawFlowVal, dropped), 40);
         assert_eq!(offset_of!(RawFlowVal, flags), 44);
+        // 内网关注结构（与 flow.bpf.c 的 `_Static_assert` / 字段顺序一一对应）。
+        assert_eq!(offset_of!(RawInternalSessionKey, ifindex), 0);
+        assert_eq!(offset_of!(RawInternalSessionKey, family), 4);
+        assert_eq!(offset_of!(RawInternalSessionKey, protocol), 5);
+        assert_eq!(offset_of!(RawInternalSessionKey, icmp_type), 6);
+        assert_eq!(offset_of!(RawInternalSessionKey, icmp_code), 7);
+        assert_eq!(offset_of!(RawInternalSessionKey, low), 8);
+        assert_eq!(offset_of!(RawInternalSessionKey, high), 24);
+        assert_eq!(offset_of!(RawInternalSessionKey, low_port), 40);
+        assert_eq!(offset_of!(RawInternalSessionKey, high_port), 42);
+        assert_eq!(offset_of!(RawInternalSessionVal, rule_idx), 96);
+        assert_eq!(offset_of!(RawInternalSessionVal, dropped), 100);
+        assert_eq!(offset_of!(RawInternalSessionVal, flags), 104);
+        assert_eq!(offset_of!(RawInternalSessionVal, evidence_kind), 108);
+        assert_eq!(offset_of!(RawInternalSessionVal, evidence_dir), 109);
+        assert_eq!(offset_of!(RawInternalSessionVal, initiated_dir), 110);
+        assert_eq!(offset_of!(RawInternalSessionVal, out_src_is_low), 111);
+        assert_eq!(offset_of!(RawInternalSessionVal, created_mid), 112);
+        // conn_state 结构
+        assert_eq!(size_of::<RawConnStateKey>(), 40, "conn_state_key 大小");
+        assert_eq!(size_of::<RawConnStateVal>(), 16, "conn_state_val 大小");
+        assert_eq!(offset_of!(RawConnStateKey, family), 0);
+        assert_eq!(offset_of!(RawConnStateKey, protocol), 1);
+        assert_eq!(offset_of!(RawConnStateKey, low), 4);
+        assert_eq!(offset_of!(RawConnStateKey, high), 20);
+        assert_eq!(offset_of!(RawConnStateKey, low_port), 36);
+        assert_eq!(offset_of!(RawConnStateKey, high_port), 38);
+        assert_eq!(offset_of!(RawConnStateVal, handshake_ns), 0);
+        assert_eq!(offset_of!(RawConnStateVal, evidence_kind), 8);
+        assert_eq!(offset_of!(RawConnStateVal, initiator_is_low), 9);
+    }
+
+    #[test]
+    fn conn_state_keys_roundtrip_ipv4_and_ipv6_with_network_byte_order() {
+        use crate::telemetry::flows::origin::CanonicalEndpoint;
+        for (low, low_port, high, high_port) in [
+            (
+                "10.0.0.1".parse::<IpAddr>().expect("v4"),
+                50123u16,
+                "10.0.0.2".parse::<IpAddr>().expect("v4"),
+                443u16,
+            ),
+            (
+                "fd00::1".parse::<IpAddr>().expect("v6"),
+                22,
+                "fd00::2".parse::<IpAddr>().expect("v6"),
+                50000,
+            ),
+        ] {
+            let canonical = CanonicalConnectionKey {
+                protocol: PROTO_TCP,
+                low: CanonicalEndpoint {
+                    addr: low,
+                    port: low_port,
+                },
+                high: CanonicalEndpoint {
+                    addr: high,
+                    port: high_port,
+                },
+            };
+            let raw = raw_conn_key(&canonical).expect("raw key");
+            // 端口在 map 键里是网络序（与 BPF 从包体拷出的字节序一致）。
+            assert_eq!(raw.low_port, low_port.to_be());
+            assert_eq!(raw.high_port, high_port.to_be());
+            assert_eq!(decode_conn_state_key(&raw), Some(canonical));
+        }
+        // 混合地址族不能组成的连接：返回 None 而不是拼一个错键。
+        let mixed = CanonicalConnectionKey {
+            protocol: PROTO_TCP,
+            low: CanonicalEndpoint {
+                addr: "10.0.0.1".parse().expect("v4"),
+                port: 1,
+            },
+            high: CanonicalEndpoint {
+                addr: "fd00::1".parse().expect("v6"),
+                port: 2,
+            },
+        };
+        assert!(raw_conn_key(&mixed).is_none());
+    }
+
+    #[test]
+    fn decodes_an_internal_session_with_handshake_evidence() {
+        use crate::telemetry::flows::origin::HandshakePacket;
+
+        let mut key = RawInternalSessionKey::default();
+        key.ifindex = 2;
+        key.family = 4;
+        key.protocol = PROTO_TCP;
+        key.low[..4].copy_from_slice(&[10, 0, 0, 20]);
+        key.high[..4].copy_from_slice(&[10, 118, 0, 14]);
+        key.low_port = 22u16.to_be();
+        key.high_port = 50123u16.to_be();
+
+        let first = 1_700_000_000u64 * 1_000_000_000;
+        let last = 1_700_000_020u64 * 1_000_000_000;
+        let mut value = RawInternalSessionVal::default();
+        value.rule_idx = 3;
+        value.out_src_is_low = 0;
+        value.out_first = first;
+        value.out_last = last;
+        value.out_packets = 5;
+        value.out_bytes = 500;
+        value.out_skb = 3;
+        value.out_gso = 1;
+        value.evidence_kind = 1; // SYN
+        value.evidence_dir = 1; // out
+        value.initiated_dir = 2; // out
+
+        let session = decode_internal_session(&key, &value, 0).expect("decode");
+        assert_eq!(session.ifindex, 2);
+        assert_eq!(session.protocol, PROTO_TCP);
+        assert_eq!(session.low_addr.to_string(), "10.0.0.20");
+        assert_eq!(session.low_port, 22);
+        assert_eq!(session.high_addr.to_string(), "10.118.0.14");
+        assert_eq!(session.high_port, 50123);
+        assert!(!session.out_src_is_low);
+        assert_eq!(session.rule_idx, 3);
+        assert_eq!(session.out.packets, 5);
+        assert_eq!(session.out.bytes, 500);
+        assert_eq!(session.out.first_seen, 1_700_000_000);
+        assert_eq!(session.out.last_seen, 1_700_000_020);
+        assert_eq!(
+            session.evidence,
+            Some(HandshakeEvidence {
+                packet: HandshakePacket::Syn,
+                direction: Direction::Out,
+            })
+        );
+        assert!(!session.created_mid_connection);
+        assert!(!session.closed);
+        assert!(!session.port_unavailable);
+        assert_eq!(session.last_seen(), 1_700_000_020);
+
+        // 中途中止的会话：无握手证据、created_mid 置位、带缺失端口标记。
+        let mut mid = RawInternalSessionVal::default();
+        mid.created_mid = 1;
+        mid.flags = INTERNAL_FLAG_PORT_UNAVAILABLE | INTERNAL_FLAG_CLOSED;
+        let session = decode_internal_session(&key, &mid, 0).expect("decode");
+        assert!(session.evidence.is_none());
+        assert!(session.created_mid_connection);
+        assert!(session.closed);
+        assert!(session.port_unavailable);
     }
 
     fn raw_key(family: u8, direction: u8, protocol: u8, flags: u8) -> RawFlowKey {
@@ -1840,7 +2607,7 @@ mod tests {
             iface: iface.clone(),
             planes: FlowPlane::Internet.bit() | FlowPlane::Full.bit(),
         }];
-        let mut collector = Collector::start(&captures).expect("attach tc on veth");
+        let mut collector = Collector::start(&captures, &[], false).expect("attach tc on veth");
 
         let src_mac = veth_src_mac();
         let local: Ipv4Addr = Ipv4Addr::new(192, 168, 99, 1);
@@ -1931,6 +2698,84 @@ mod tests {
         );
     }
 
+    /// v2 真机验：真实 tc 路径下 SYN / SYN+ACK 写入 conn_state，并在 flush 时带回发起方。
+    #[test]
+    #[ignore = "需要 root + ip 命令（在 Linux 真机上跑）"]
+    fn v2_conn_state_identifies_initiator_on_real_frames() {
+        use crate::telemetry::flows::origin::{CanonicalEndpoint, HandshakePacket};
+
+        let _exclusive = crate::telemetry::flows::REAL_NIC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(_guard) = setup_veth() else {
+            eprintln!("skip: 建不了 / 配不上 veth（需要 CAP_NET_ADMIN）");
+            return;
+        };
+        let Some(iface) = veth_host_iface() else {
+            eprintln!("skip: 读不到 {} 的 ifindex", VETH_HOST);
+            return;
+        };
+        let ifindex = iface.ifindex;
+        let captures = vec![CaptureIface {
+            iface: iface.clone(),
+            planes: FlowPlane::Full.bit(),
+        }];
+        let mut collector =
+            Collector::start(&captures, &[], true).expect("attach tc on veth with v2 origin");
+        let src_mac = veth_src_mac();
+        let local: Ipv4Addr = Ipv4Addr::new(192, 168, 99, 1);
+        let peer: Ipv4Addr = "198.51.100.7".parse().expect("peer ip");
+
+        // 1) 本机主动发 SYN：发起方 = src（local:40000）。
+        let syn = build_tcp4(src_mac, local, peer, 40000, 443, 0x02);
+        send_raw(ifindex, &syn).expect("send syn");
+        // 2) 只看到对端的 SYN+ACK：从 synack 反向推出发起方 = 本端（local:40001）。
+        let synack = build_tcp4(src_mac, peer, local, 443, 40001, 0x12);
+        send_raw(ifindex, &synack).expect("send synack");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let batch = collector.flush_all(0);
+        let initiator_of = |src_port: u16, dst_port: u16| {
+            batch
+                .flows
+                .iter()
+                .find(|flow| {
+                    flow.ifindex == ifindex
+                        && flow.key.protocol == PROTO_TCP
+                        && flow.key.src_port == src_port
+                        && flow.key.dst_port == dst_port
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "没找到端口 {src_port}->{dst_port} 的记录；已看到 {:?}",
+                        batch.flows
+                    )
+                })
+                .initiator
+                .expect("应当有 conn_state 证据")
+        };
+
+        let first = initiator_of(40000, 443);
+        assert_eq!(
+            first.initiator,
+            CanonicalEndpoint {
+                addr: IpAddr::V4(local),
+                port: 40000,
+            }
+        );
+        assert_eq!(first.packet, HandshakePacket::Syn);
+
+        let second = initiator_of(443, 40001);
+        assert_eq!(
+            second.initiator,
+            CanonicalEndpoint {
+                addr: IpAddr::V4(local),
+                port: 40001,
+            }
+        );
+        assert_eq!(second.packet, HandshakePacket::SynAck);
+    }
+
     /// veth 的兜底清理：测试提前 return / panic 都不会把设备留在机器上。
     struct VethGuard;
 
@@ -2006,7 +2851,7 @@ mod tests {
             iface: iface.clone(),
             planes: FlowPlane::Internet.bit() | FlowPlane::Full.bit(),
         }];
-        let mut collector = Collector::start(&captures).expect("attach tc on veth");
+        let mut collector = Collector::start(&captures, &[], false).expect("attach tc on veth");
 
         // 目的地址用 TEST-NET-3（公网）：这样公网面也会留下来，两个面才能对账。
         let public: Ipv4Addr = "203.0.113.9".parse().expect("test-net");

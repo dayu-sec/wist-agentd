@@ -615,7 +615,15 @@ fn assess_inner(
                 .any(|grant| grant.work_id == standing.work_id && grant.plane == *plane)
         })
         .collect();
-    let flow_granted = !granted_planes.is_empty();
+    // 内网关注（InternalFlow）是一个独立采集面，不在 `FlowPlane` 的两值枚举里；
+    // 直接按该工作的来源判定（只认可执行 target，坏 target 已进 unsupported）。
+    let internal_granted = standing.units.iter().any(|unit| {
+        unit.sources.iter().any(|source| {
+            source.kind == CollectionSourceKind::InternalFlow.as_str()
+                && wist_contracts::work::is_executable_source(&source.kind, &source.target)
+        })
+    });
+    let flow_granted = !granted_planes.is_empty() || internal_granted;
     let mut flow_healthy = 0usize;
     if flow_granted {
         // 面无关的失败只算一次；面自己的失败只算给那个面（每个 failure 只出现一次，天然去重）。
@@ -692,6 +700,21 @@ fn assess_inner(
                             "{} 面已授权，采集器尚未启动（本拍刚开始或正在等重试冷却）",
                             plane.as_str()
                         ),
+                    ),
+                );
+            }
+        }
+        if internal_granted {
+            if flow.collecting {
+                flow_healthy += 1;
+            } else if flow_failures.is_empty() {
+                blocked_input += 1;
+                push_reason(
+                    &mut reasons,
+                    reason(
+                        collection_reason_kind::TARGET_NOT_READY,
+                        "flow_ebpf",
+                        "内网关注面已授权，采集器尚未启动（本拍刚开始或正在等重试冷却）",
                     ),
                 );
             }
@@ -2880,6 +2903,55 @@ mod tests {
 
     fn observe_flow(flow: &FlowReport) -> CollectionHealth {
         observe_flow_with(&AppliedWorkGrant::restore(&flow_grant_record()), flow)
+    }
+
+    /// 内网关注只有 InternalFlow 授权时也是可执行采集面：不能报 NO_CONTENT，
+    /// 且面无关失败（缺失网卡）必须可见。
+    #[test]
+    fn internal_flow_only_work_is_collecting_and_sees_shared_failures() {
+        let work = AppliedWorkGrant::restore(&flow_grant_record_with(&[(
+            "watch",
+            "collect_logs",
+            "InternalFlow:rule:r|cidr:10.0.0.0/8",
+        )]));
+
+        let mut report = FlowReport {
+            collecting: true,
+            ..FlowReport::default()
+        };
+        let health = observe_flow_with(&work, &report);
+        let entry = health.get("w-flow").expect("flow entry");
+        assert_eq!(
+            entry.result,
+            collection_result::SUCCESS,
+            "{:?}",
+            entry.reasons
+        );
+        assert!(
+            entry
+                .reasons
+                .iter()
+                .all(|reason| reason.kind != collection_reason_kind::NO_CONTENT),
+            "InternalFlow-only 工作不能报 NO_CONTENT：{:?}",
+            entry.reasons
+        );
+
+        report.failures.push(FlowFailure {
+            plane: None,
+            kind: collection_reason_kind::SOURCE_NOT_READY,
+            subject: "iface:eth9".to_string(),
+            detail: "eth9 不存在".to_string(),
+        });
+        let health = observe_flow_with(&work, &report);
+        let entry = health.get("w-flow").expect("flow entry");
+        assert!(
+            entry
+                .reasons
+                .iter()
+                .any(|reason| reason.subject == "iface:eth9"),
+            "面无关失败要出现在内网关注面上：{:?}",
+            entry.reasons
+        );
     }
 
     /// 面级折叠：**full 面自己的失败不能把只授了 `HostFlow` 的工作拉成失败**。

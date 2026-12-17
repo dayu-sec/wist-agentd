@@ -88,6 +88,27 @@ fn interface_flow_ifname(target: &str) -> Option<&str> {
     wist_contracts::work::parse_interface_flow_target(target).ok()
 }
 
+/// 内网关注流量来源的 `kind`（与 `wist-contracts` 同一份定义）。
+///
+/// 第三个采集面：按平台下发的规则（CIDR/端口）采内网到内网的会话级记录，
+/// 记录 schema 为 `wist.internal_flow/v1`。
+///
+/// 与 `InterfaceFlow` 的差别：
+/// - 必须带**规则**（`rule:<id>|cidr:<cidr>...`）：没有规则的「全量内网」等于把整台主机的
+///   东西向流量放大上来，而且没有稳定 `rule_id` 可审计；
+/// - 记录是**会话级**（`first_seen`/`last_seen`）且携带来源判定，不复用窗口记录。
+pub(crate) const INTERNAL_FLOW_SOURCE_KIND: &str = CollectionSourceKind::InternalFlow.as_str();
+
+/// 这条来源是不是「内网关注流量」（只看 kind）。
+pub(crate) fn is_internal_flow_source(kind: &str) -> bool {
+    kind == INTERNAL_FLOW_SOURCE_KIND
+}
+
+/// 解析 `InternalFlow` 的 target（非法返回 `None`，由 [`unsupported_reason`] 报出来）。
+fn internal_flow_rule(target: &str) -> Option<wist_contracts::work::InternalFlowTarget> {
+    wist_contracts::work::parse_internal_flow_target(target).ok()
+}
+
 /// 关键进程指标的授权：按哪些签名认。
 ///
 /// 不携带周期：采多密由 [`AppliedWorkGrant::metrics_interval`] 统一算（这个来源也是一个
@@ -203,6 +224,19 @@ pub(crate) struct WorkInterfaceFlowGrant {
     pub(crate) family: String,
     pub(crate) unit_id: String,
     pub(crate) ifname: String,
+}
+
+/// 从工作折算出来的一条**内网关注规则**授权（`InternalFlow` 来源）。
+///
+/// 一条来源 = 一条规则：`rule_id` 是记录里用于区分命中规则的稳定标识。
+/// 同一台主机可以有多条规则（多条来源 / 多个工作单元），规则如何选由采集侧按
+/// 「关注网段具体度」确定性地决定（见 `telemetry::flows::internal`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkInternalFlowGrant {
+    pub(crate) work_id: String,
+    pub(crate) family: String,
+    pub(crate) unit_id: String,
+    pub(crate) rule: wist_contracts::work::InternalFlowTarget,
 }
 
 /// 从工作折算出来的一条日志采集任务。
@@ -872,6 +906,43 @@ impl AppliedWorkGrant {
         grants
     }
 
+    /// 折算出的内网关注规则授权（只来自**正在干活**的 `collect_logs` 单元）。
+    ///
+    /// 与 `flow_grants` / `interface_flow_grants` 并列：内网关注是一个独立采集面，
+    /// 没授权就不采（与 #68 的「默认关闭」一致）。target 解析失败的条目会进
+    /// [`Self::unsupported_units`] 被如实报出来。
+    pub(crate) fn internal_flow_grants(&self) -> Vec<WorkInternalFlowGrant> {
+        let mut grants = Vec::new();
+        for (work_id, work) in &self.works {
+            if !work.is_working() {
+                continue;
+            }
+            let Some(spec) = work.spec.as_ref() else {
+                continue;
+            };
+            for unit in &spec.units {
+                if unit.capability != "collect_logs" {
+                    continue;
+                }
+                for source in &unit.sources {
+                    if !is_internal_flow_source(&source.kind) {
+                        continue;
+                    }
+                    let Some(rule) = internal_flow_rule(&source.target) else {
+                        continue;
+                    };
+                    grants.push(WorkInternalFlowGrant {
+                        work_id: work_id.clone(),
+                        family: work.family.clone(),
+                        unit_id: unit.unit_id.clone(),
+                        rule,
+                    });
+                }
+            }
+        }
+        grants
+    }
+
     /// 两路流授权**合成一份带面标签**的列表（采集状态按面折叠用）。
     ///
     /// 采集器那边仍分开用（两个面要各建自己的采集计划），这里只给“某个 work 到底要哪个面”
@@ -1277,6 +1348,11 @@ fn unsupported_reason(source: &WorkSpecSource) -> String {
         INTERFACE_FLOW_SOURCE_KIND => format!(
             "InterfaceFlow target {:?} is not supported \
              (expected `iface:<name>`, e.g. `iface:wt0`; `auto` is not a name)",
+            source.target
+        ),
+        INTERNAL_FLOW_SOURCE_KIND => format!(
+            "InternalFlow target {:?} is not supported \
+             (expected `rule:<id>|cidr:<cidr>[|port:<n>][|iface:<name>]`)",
             source.target
         ),
         _ => format!(
@@ -1980,6 +2056,68 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["eth0.100", "wt0"]);
+    }
+
+    #[test]
+    fn internal_flow_grants_parse_rules_and_report_bad_targets() {
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![
+                standing(
+                    "w-int",
+                    "InternalWatch",
+                    1,
+                    "active",
+                    &spec(&[(
+                        "watch",
+                        "collect_logs",
+                        "InternalFlow:rule:internal-watch|cidr:10.0.0.0/8|port:22|iface:eth0",
+                    )]),
+                ),
+                // 坏 target：不产授权，必须进 unsupported。
+                standing(
+                    "w-bad",
+                    "InternalWatch",
+                    1,
+                    "active",
+                    &spec(&[("watch", "collect_logs", "InternalFlow:rule:only-rule")]),
+                ),
+                // 暂停的不算。
+                standing(
+                    "w-paused",
+                    "InternalWatch",
+                    1,
+                    "paused",
+                    &spec(&[(
+                        "watch",
+                        "collect_logs",
+                        "InternalFlow:rule:r2|cidr:192.168.0.0/16",
+                    )]),
+                ),
+            ],
+        ));
+
+        let grants = applied.internal_flow_grants();
+        assert_eq!(grants.len(), 1, "{grants:?}");
+        assert_eq!(grants[0].work_id, "w-int");
+        assert_eq!(grants[0].rule.rule_id, "internal-watch");
+        assert_eq!(grants[0].rule.ports, vec![22]);
+        assert_eq!(grants[0].rule.ifname.as_deref(), Some("eth0"));
+        assert!(
+            applied
+                .flow_grants()
+                .iter()
+                .all(|grant| grant.work_id != "w-int"),
+            "内网关注不能出现在公网面授权里"
+        );
+        let unsupported = applied.unsupported_units();
+        assert_eq!(unsupported.len(), 1, "{unsupported:?}");
+        assert!(
+            unsupported[0].detail.contains("InternalFlow target"),
+            "{}",
+            unsupported[0].detail
+        );
     }
 
     /// `iface:auto` 不是网卡名 —— 不能变成授权，且要报出可操作的原因。

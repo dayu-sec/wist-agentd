@@ -15,6 +15,8 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use wist_contracts::host_flow::HostFlowV2Record;
+use wist_contracts::internal_flow::InternalFlowRecord;
 use wist_contracts::local_work::collection_reason_kind;
 use wist_contracts::telemetry_record::DataFrame;
 use wist_shared::time::{now_rfc3339, now_ts_ms};
@@ -23,14 +25,24 @@ use crate::config::agent_config::FlowsSection;
 use crate::control::work::AppliedWorkGrant;
 use crate::state_store::flows as flows_state;
 use crate::state_store::log_seq_state;
-use crate::telemetry::flows::iface::{IfaceSnapshot, is_flow_addr, select_observed, select_target};
+use crate::telemetry::flows::iface::{
+    IfaceSnapshot, is_flow_addr, select_internal_ifaces, select_observed, select_target,
+};
+use crate::telemetry::flows::internal::{
+    self, INTERNAL_PLANE_BIT, InternalPartialReason, InternalRule, MAX_INTERNAL_RULES,
+};
+use crate::telemetry::flows::origin::{
+    InitiatorEvidence, classify_traffic_role, resolve_v2_origin,
+};
 use crate::telemetry::flows::record::{
-    HostFlowRecord, MAX_FLOWS_PER_FLUSH, PartialReason, WINDOW_SECONDS, WindowCtx, bucket_at,
+    Direction, FlowKey, MAX_FLOWS_PER_FLUSH, PartialReason, WINDOW_SECONDS, WindowCtx, bucket_at,
     is_flushable, record_from_window, window_of_bucket,
 };
 use crate::telemetry::flows::scope::FlowScope;
 use crate::telemetry::flows::support::{FlowSupport, Unavailable};
-use crate::telemetry::flows::{self, CaptureIface, Collector, FlowPlane, WatchedIface};
+use crate::telemetry::flows::{
+    self, CaptureIface, Collector, FlowPlane, FlowRecordVersion, WatchedIface,
+};
 use crate::telemetry::metrics::self_obs;
 use crate::telemetry::warp_parse::{FlowFrameWrite, TelemetryRecordSink};
 
@@ -70,6 +82,7 @@ pub(super) struct FlowUplinkLimits {
     pub(super) max_bytes: usize,
     pub(super) max_records: usize,
     pub(super) max_age: Duration,
+    pub(super) record_version: FlowRecordVersion,
 }
 
 impl From<&FlowsSection> for FlowUplinkLimits {
@@ -79,6 +92,8 @@ impl From<&FlowsSection> for FlowUplinkLimits {
             max_bytes: usize::try_from(section.uplink_max_bytes).unwrap_or(usize::MAX),
             max_records: usize::try_from(section.uplink_max_records).unwrap_or(usize::MAX),
             max_age: Duration::from_secs(section.uplink_max_age_secs),
+            record_version: FlowRecordVersion::parse(&section.record_version)
+                .unwrap_or(FlowRecordVersion::V1),
         }
     }
 }
@@ -254,6 +269,8 @@ pub(super) struct FlowRuntime {
     /// 存在运行时里而不是“启动那一拍报一次”：采集器一旦跑起来，后续每拍
     /// `start_if_needed` 都直接返回 —— 只报一次就再也看不见了，而那个面其实一直没采。
     missing_ifaces: Vec<String>,
+    /// 内网关注规则指定了但当前不存在的网卡（同样每拍上报，不影响其它网卡）。
+    internal_missing_ifaces: Vec<String>,
     /// 有一窗被**人为截断**（采集器启动 / 墙钟跳变）：那个窗口的 `window_seconds` 不足 60。
     /// `None` = 没有待处理的截断。
     cut: Option<WindowCut>,
@@ -292,6 +309,8 @@ pub(super) struct FlowRuntime {
     /// 上一拍的本机身份（`host_id`/`host_name` 来自事实摘要）。
     /// 停机时没有外部上下文可用，靠这份快照把在途窗口发出去。
     host: Option<HostFacts>,
+    /// 当前内网关注规则（与采集器 BPF 表里的 `rule_idx` 一一对应）。
+    internal_rules: Vec<InternalRule>,
     /// file 输出只提醒一次（每 3s 一行会把日志刷满）。
     warned_file_output: bool,
 }
@@ -314,6 +333,7 @@ impl FlowRuntime {
             last_iface_check: None,
             watched: Vec::new(),
             missing_ifaces: Vec::new(),
+            internal_missing_ifaces: Vec::new(),
             cut: None,
             anchor: None,
             counters: flows_state::FlowCounters::default(),
@@ -330,6 +350,7 @@ impl FlowRuntime {
             last_status_sig: None,
             kernel: "unknown".to_string(),
             host: None,
+            internal_rules: Vec::new(),
             warned_file_output: false,
         }
     }
@@ -398,7 +419,10 @@ impl FlowRuntime {
             },
             host_name: host.host_name.map(str::to_string),
         });
-        if work.flow_grants().is_empty() && work.interface_flow_grants().is_empty() {
+        if work.flow_grants().is_empty()
+            && work.interface_flow_grants().is_empty()
+            && work.internal_flow_grants().is_empty()
+        {
             // 撤授权 / 工作暂停：授权期内采到的在途窗口照发（标 `partial=paused`），再卸 filter。
             self.stop(
                 PartialReason::Paused,
@@ -466,6 +490,19 @@ impl FlowRuntime {
         report
             .failures
             .extend(missing_iface_failures(&self.missing_ifaces));
+        report.failures.extend(internal_missing_iface_failures(
+            &self.internal_missing_ifaces,
+        ));
+        let internal_grant_count = work.internal_flow_grants().len();
+        if internal_grant_count > MAX_INTERNAL_RULES as usize {
+            report.failures.push(FlowFailure::shared(
+                collection_reason_kind::UNSUPPORTED,
+                "internal_flow",
+                format!(
+                    "授权了 {internal_grant_count} 条内网关注规则，超过采集器上限 {MAX_INTERNAL_RULES}：仅前 {MAX_INTERNAL_RULES} 条生效"
+                ),
+            ));
+        }
 
         let now_secs = now_secs();
         let now_mono = flows::monotonic_secs();
@@ -907,6 +944,7 @@ impl FlowRuntime {
         }
 
         // 三步都可能失败（能力 → 选卡 → 挂载），走同一个出口上报。
+        let internal_rules = internal_rules_from(work);
         let attempt = match flows::probe() {
             FlowSupport::Unavailable(reason) => Err(reason),
             FlowSupport::Available => {
@@ -914,12 +952,17 @@ impl FlowRuntime {
                 let plan = plan_captures(self.scope, work, &snapshot);
                 // 先记下“指定了但不存在”的网卡：后面每拍都要报（见 `missing_ifaces` 字段）。
                 self.missing_ifaces = plan.missing.clone();
+                self.internal_missing_ifaces = plan.internal_missing.clone();
                 if plan.captures.is_empty() {
                     Err(Unavailable::NoObservedInterface {
                         detail: format!("{} interfaces present", snapshot.len()),
                     })
                 } else {
-                    Collector::start(&plan.captures)
+                    Collector::start(
+                        &plan.captures,
+                        &internal_rules,
+                        self.uplink.record_version == FlowRecordVersion::V2,
+                    )
                 }
             }
         };
@@ -935,6 +978,7 @@ impl FlowRuntime {
                     reason: PartialReason::AgentStart,
                 });
                 self.kernel = flows::kernel_release();
+                self.internal_rules = internal_rules;
                 self.watched = collector
                     .watched()
                     .iter()
@@ -1001,14 +1045,16 @@ impl FlowRuntime {
                 )
             })
             .collect();
-        current != self.watched
+        current != self.watched || internal_rules_from(work) != self.internal_rules
     }
 
     fn teardown(&mut self) {
         // aya 的 `Ebpf::drop` 负责摘掉自己挂上去的 tc filter（不动宿主已有的 qdisc）。
         self.collector = None;
         self.watched.clear();
+        self.internal_rules.clear();
         self.missing_ifaces.clear();
+        self.internal_missing_ifaces.clear();
         self.cut = None;
         // 停采后不再导出流量指标：冻结的计数器被 `rate()` 读成 0 带宽会误导现场。
         flows::traffic::set_collecting(false);
@@ -1151,6 +1197,9 @@ impl FlowRuntime {
             watched,
             late,
             filtered,
+            conn_dropped,
+            internal_batch,
+            local_addrs,
         ) = {
             let Some(collector) = self.collector.as_mut() else {
                 return;
@@ -1162,6 +1211,9 @@ impl FlowRuntime {
             };
             let filtered = collector.take_filtered();
             let late = collector.take_late_dropped();
+            let local_addrs = collector.local_addrs().to_vec();
+            let internal_batch =
+                collector.flush_internal(now_secs, force.and_then(internal_partial_reason));
             (
                 batch.flows,
                 batch.traffic,
@@ -1172,6 +1224,9 @@ impl FlowRuntime {
                 collector.watched().to_vec(),
                 late,
                 filtered,
+                batch.conn_dropped,
+                internal_batch,
+                local_addrs,
             )
         };
         // 面级证据先落盘：即使这一拍没有任何记录，`capped` / `kernel_dropped` 也要能看见。
@@ -1193,6 +1248,13 @@ impl FlowRuntime {
         // 与窗口级 `truncated` 同源（`dropped > 0` 即该批标 truncated）。
         report.kernel_dropped_packets =
             report.kernel_dropped_packets.saturating_add(kernel_dropped);
+        if conn_dropped > 0 {
+            report.kernel_dropped_packets =
+                report.kernel_dropped_packets.saturating_add(conn_dropped);
+            log::warn!(
+                "event=HostFlowConnStateDropped count={conn_dropped} detail=\"conn_state 表满/更新失败，部分连接的发起方退化为 unknown\""
+            );
+        }
         if deferred {
             // 不是丢数据：桶留在 BPF 表里，下一拍照着取（最老的先走）。但现场应当能看见“跟不上”。
             report.flush_capped = true;
@@ -1217,6 +1279,85 @@ impl FlowRuntime {
             }
         }
 
+        if internal_batch.dropped > 0 {
+            report.kernel_dropped_packets = report
+                .kernel_dropped_packets
+                .saturating_add(internal_batch.dropped);
+            log::warn!(
+                "event=InternalFlowDropped count={} detail=\"内网关注会话表满/更新失败，部分包未计入会话\"",
+                internal_batch.dropped
+            );
+        }
+        let mut internal_records: Vec<InternalFlowRecord> = Vec::new();
+        let mut internal_lost = 0usize;
+        let internal_partial = force.and_then(internal_partial_reason);
+        for session in &internal_batch.sessions {
+            let Some(iface) = watched
+                .iter()
+                .find(|iface| iface.ifindex == session.ifindex)
+            else {
+                internal_lost += 1;
+                continue;
+            };
+            let Some(rule_id) = self
+                .internal_rules
+                .iter()
+                .find(|rule| rule.index == session.rule_idx)
+                .map(|rule| rule.rule_id.as_str())
+            else {
+                internal_lost += 1;
+                continue;
+            };
+            let ctx = window_ctx(host, iface, &self.kernel);
+            for direction in [Direction::Out, Direction::In] {
+                if let Some(record) = internal::record_from_session(
+                    &ctx,
+                    rule_id,
+                    session,
+                    direction,
+                    &local_addrs,
+                    internal_partial,
+                ) {
+                    internal_records.push(record);
+                }
+            }
+        }
+        if internal_lost > 0 {
+            report.lost_records += internal_lost;
+            log::warn!(
+                "event=InternalFlowRecordsLost count={internal_lost} detail=\"会话记录找不到网卡/规则上下文，已丢弃\""
+            );
+        }
+        if !internal_records.is_empty() {
+            report.flushed += internal_records.len();
+            match encode_flow_frames(host.agent_id, &internal_records, next_seq, global_seq_path)
+                .await
+            {
+                Ok(frames) => self.push_pending(frames, report),
+                Err(err) => {
+                    report.unretryable_dropped = report
+                        .unretryable_dropped
+                        .saturating_add(internal_records.len());
+                    report.failures.push(FlowFailure {
+                        kind: collection_reason_kind::RUN_FAILED,
+                        subject: "uplink".to_string(),
+                        detail: format!(
+                            "内网关注 FLOW 帧生成/取号失败：{err}（本批 {} 条无法重发）",
+                            internal_records.len()
+                        ),
+                        plane: None,
+                    });
+                }
+            }
+            self.flush_pending(sink, report).await;
+            log::info!(
+                "event=InternalFlowUplink records={} delivered={} pending={}",
+                internal_records.len(),
+                report.delivered,
+                self.pending.len()
+            );
+        }
+
         if flushed.is_empty() {
             return;
         }
@@ -1224,7 +1365,9 @@ impl FlowRuntime {
         // 「没下发全流量面」与「下发了但一条没采到」。
         let planes = planes_label(&flushed);
 
-        let mut records = Vec::with_capacity(flushed.len());
+        let version = self.uplink.record_version;
+        let mut v1_records = Vec::with_capacity(flushed.len());
+        let mut v2_records = Vec::with_capacity(flushed.len());
         let mut lost = [0usize; 2];
         let mut truncated = [0usize; 2];
         let mut kept = [0usize; 2];
@@ -1245,15 +1388,24 @@ impl FlowRuntime {
                 truncated[idx] += 1;
             }
             kept[idx] += 1;
-            records.push(record_from_window(
-                &window_ctx(host, iface, &self.kernel),
-                &flow.key,
-                start,
-                seconds,
-                &flow.agg,
-                partial,
-                flow.plane,
-            ));
+            let ctx = window_ctx(host, iface, &self.kernel);
+            if version == FlowRecordVersion::V2 {
+                v2_records.push(v2_record_from_window(
+                    &ctx,
+                    &flow.key,
+                    start,
+                    seconds,
+                    &flow.agg,
+                    partial,
+                    flow.plane,
+                    flow.initiator,
+                    &local_addrs,
+                ));
+            } else {
+                v1_records.push(record_from_window(
+                    &ctx, &flow.key, start, seconds, &flow.agg, partial, flow.plane,
+                ));
+            }
         }
         for plane in FlowPlane::ALL {
             let idx = plane.index() as usize;
@@ -1282,30 +1434,34 @@ impl FlowRuntime {
                 ));
             }
         }
-        if records.is_empty() {
+        let record_count = v1_records.len() + v2_records.len();
+        if record_count == 0 {
             return;
         }
-        report.flushed += records.len();
+        report.flushed += record_count;
         // 取号 + 序列化 + 入队，然后**立刻尝试送出**：多数情况下这一拍就能直发完，
         // 队列只在出口出问题时才真正攒起来。
-        match encode_flow_frames(host.agent_id, &records, next_seq, global_seq_path).await {
+        let encoded = if version == FlowRecordVersion::V2 {
+            encode_flow_frames(host.agent_id, &v2_records, next_seq, global_seq_path).await
+        } else {
+            encode_flow_frames(host.agent_id, &v1_records, next_seq, global_seq_path).await
+        };
+        match encoded {
             Ok(frames) => self.push_pending(frames, report),
             Err(err) => {
                 // 编不出帧 / 取号高水位落不了盘：这一批既不能发也不能退号重发（会砸号），
                 // 只能整批丢，并如实记账。
                 report.unretryable_dropped =
-                    report.unretryable_dropped.saturating_add(records.len());
+                    report.unretryable_dropped.saturating_add(record_count);
                 self.counters.uplink_failures = self.counters.uplink_failures.saturating_add(1);
                 log::warn!(
-                    "wist-agentd flow frame encode failed: {err} (records={} dropped)",
-                    records.len()
+                    "wist-agentd flow frame encode failed: {err} (records={record_count} dropped)"
                 );
                 report.failures.push(FlowFailure {
                     kind: collection_reason_kind::RUN_FAILED,
                     subject: "uplink".to_string(),
                     detail: format!(
-                        "FLOW 帧生成/取号失败：{err}（本批 {} 条无法重发）",
-                        records.len()
+                        "FLOW 帧生成/取号失败：{err}（本批 {record_count} 条无法重发）"
                     ),
                     plane: None,
                 });
@@ -1317,7 +1473,7 @@ impl FlowRuntime {
         let (delivered, pending) = (report.delivered, self.pending.len());
         log::info!(
             "event=HostFlowUplink records={} delivered={} pending={} ifaces={} planes={} late_dropped={}",
-            records.len(),
+            record_count,
             delivered,
             pending,
             watched.len(),
@@ -1364,13 +1520,35 @@ struct CapturePlan {
     /// 下发方指定了、但本机现在不存在的网卡（去重、保持下发顺序）——
     /// 它们只影响自己那一面，不拖整个采集下水。
     missing: Vec<String>,
+    /// 内网关注规则里指定了但不存在的网卡（单独一份：那个面是 InternalFlow，不是全流量面）。
+    internal_missing: Vec<String>,
 }
 
-/// 把两路授权折成「按网卡」的采集计划。
+/// 把工作授权里的内网关注规则展开成 BPF 规则列表（`rule_idx` = 列表下标）。
+///
+/// 超过 [`MAX_INTERNAL_RULES`] 的条目暂不接入（采集层面容量上限）；这属于可见的授权
+/// 被忽略，日志里由计划比对/上报体现（后续在 `FlowFailure` 里补一条更明确的）。
+fn internal_rules_from(work: &AppliedWorkGrant) -> Vec<InternalRule> {
+    work.internal_flow_grants()
+        .into_iter()
+        .take(MAX_INTERNAL_RULES as usize)
+        .enumerate()
+        .map(|(index, grant)| InternalRule {
+            index: index as u32,
+            rule_id: grant.rule.rule_id,
+            cidrs: grant.rule.cidrs,
+            ports: grant.rule.ports,
+            ifname: grant.rule.ifname,
+        })
+        .collect()
+}
+
+/// 把三路授权折成「按网卡」的采集计划。
 ///
 /// - `HostFlow:auto` → 本机选出的对外网卡，出 [`FlowScope::plane`]（生产 = internet 面）；
 /// - `InterfaceFlow:iface:<name>` → 指名的那张卡出 Full 面；
-/// - 同一张卡两边都要 → **一个采集单元、两个面**：每个包只解析一次，两份记录逐字同源。
+/// - `InternalFlow:rule:...` → 规则指定网卡或全部物理网卡出 `INTERNAL_PLANE_BIT`；
+/// - 同一张卡两边都要 → **一个采集单元、多个面**：每个包只解析一次，记录逐字同源。
 ///
 /// 按 `ifindex` 归并（不是名字）：`ifindex` 才是内核侧的身份。
 fn plan_captures(
@@ -1391,6 +1569,7 @@ fn plan_captures(
         }
     }
     let mut missing: Vec<String> = Vec::new();
+    let mut internal_missing: Vec<String> = Vec::new();
     for grant in work.interface_flow_grants() {
         let Some(iface) = select_target(snapshot, &grant.ifname) else {
             if !missing.contains(&grant.ifname) {
@@ -1406,9 +1585,33 @@ fn plan_captures(
                 planes: FlowPlane::Full.bit(),
             });
     }
+    for grant in work.internal_flow_grants() {
+        let targets: Vec<&IfaceSnapshot> = match grant.rule.ifname.as_deref() {
+            Some(name) => match select_target(snapshot, name) {
+                Some(iface) => vec![iface],
+                None => {
+                    if !internal_missing.contains(&name.to_string()) {
+                        internal_missing.push(name.to_string());
+                    }
+                    continue;
+                }
+            },
+            None => select_internal_ifaces(snapshot),
+        };
+        for iface in targets {
+            by_index
+                .entry(iface.ifindex)
+                .and_modify(|capture| capture.planes |= INTERNAL_PLANE_BIT)
+                .or_insert(CaptureIface {
+                    iface: iface.clone(),
+                    planes: INTERNAL_PLANE_BIT,
+                });
+        }
+    }
     CapturePlan {
         captures: by_index.into_values().collect(),
         missing,
+        internal_missing,
     }
 }
 
@@ -1429,6 +1632,21 @@ fn missing_iface_failures(missing: &[String]) -> Vec<FlowFailure> {
         .collect()
 }
 
+/// 内网关注规则指定的网卡不存在：面无关（`plane=None`）上报，不污染全流量面。
+///
+/// 为什么不是 `FlowPlane::Full`：内网关注是独立采集面；而在只有 `InternalFlow` 授权的
+/// 工作里，把失败挂在 Full 面上会被采集健康的“按授权面过滤”直接滤掉 → 现场看不见。
+fn internal_missing_iface_failures(missing: &[String]) -> Vec<FlowFailure> {
+    missing
+        .iter()
+        .map(|ifname| {
+            FlowFailure::from_unavailable(&Unavailable::RequestedInterfaceMissing {
+                ifname: ifname.clone(),
+            })
+        })
+        .collect()
+}
+
 /// 本批记录覆盖了哪些面（稳定顺序、去重）：`internet` / `full` / `internet,full`。
 ///
 /// 只给日志用：**分流口径是记录正文的 `record_schema`**，不是这里拼的字符串。
@@ -1441,6 +1659,46 @@ fn planes_label(flows: &[flows::FlushedFlow]) -> String {
         .map(flows::FlowPlane::as_str)
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// 构造一条 v2 窗口记录：v1 字段 + 来源/发起方判定。
+///
+/// 与 `record_from_window` 同为构造点；来源判定全部来自纯逻辑（`origin.rs`），
+/// 便于在非 Linux 平台单测覆盖。
+#[allow(clippy::too_many_arguments)]
+fn v2_record_from_window(
+    ctx: &WindowCtx,
+    key: &FlowKey,
+    start: u64,
+    seconds: u32,
+    agg: &flows::record::WindowAgg,
+    partial: Option<PartialReason>,
+    plane: FlowPlane,
+    initiator: Option<InitiatorEvidence>,
+    local_addrs: &[std::net::IpAddr],
+) -> HostFlowV2Record {
+    let record = record_from_window(ctx, key, start, seconds, agg, partial, plane);
+    let traffic_role = classify_traffic_role(key.src, key.dst, local_addrs);
+    let origin = resolve_v2_origin(
+        traffic_role,
+        key.protocol,
+        key.direction,
+        key.src,
+        key.src_port,
+        key.dst,
+        key.dst_port,
+        initiator,
+        local_addrs,
+    );
+    let mut record = HostFlowV2Record::from_v1(
+        record,
+        origin.traffic_role.as_str(),
+        origin.instigated_by.as_str(),
+        origin.initiated_direction.as_str(),
+        origin.tcp_flags,
+    );
+    record.record_schema = FlowRecordVersion::V2.schema(plane).to_string();
+    record
 }
 
 fn window_ctx(host: &FlowHostContext<'_>, iface: &WatchedIface, kernel: &str) -> WindowCtx {
@@ -1473,9 +1731,9 @@ fn window_ctx(host: &FlowHostContext<'_>, iface: &WatchedIface, kernel: &str) ->
 ///
 /// 一旦返回 `Err`，这批记录既没入队也没送出；因为高水位可能已经落盘，不能退号重取，
 /// 调用方只能整批计丢（`unretryable_dropped`）。
-async fn encode_flow_frames(
+async fn encode_flow_frames<T: serde::Serialize>(
     agent_id: &str,
-    records: &[HostFlowRecord],
+    records: &[T],
     next_seq: &mut u64,
     global_seq_path: &Path,
 ) -> io::Result<Vec<PendingFrame>> {
@@ -1531,11 +1789,25 @@ fn now_secs() -> u64 {
     u64::try_from(now_ts_ms()).unwrap_or(0) / 1000
 }
 
+/// 停采原因 → 内网会话的 `partial_reason`（新 schema 的闭集）。
+///
+/// `AgentStart` / `ClockChanged` 是窗口时间线语义，不对应“会话不完整”，这里不硬塞。
+fn internal_partial_reason(reason: PartialReason) -> Option<InternalPartialReason> {
+    match reason {
+        PartialReason::Paused => Some(InternalPartialReason::Paused),
+        PartialReason::InterfaceChanged => Some(InternalPartialReason::InterfaceChanged),
+        PartialReason::Shutdown => Some(InternalPartialReason::Shutdown),
+        PartialReason::AgentStart | PartialReason::ClockChanged => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state_store::work::{SCHEMA_VERSION_V1, StandingWorkRecord, WorkRecord};
-    use crate::telemetry::flows::record::{Direction, FlowKey, PROTO_TCP, WindowAgg};
+    use crate::telemetry::flows::record::{
+        Direction, FlowKey, HostFlowRecord, PROTO_TCP, WindowAgg,
+    };
     use crate::telemetry::flows::{FlowPlane, FlushedFlow};
     use crate::telemetry::warp_parse::{FileRecordSink, TcpFraming, TcpRecordSink};
     use std::net::{IpAddr, Ipv4Addr};
@@ -1570,6 +1842,7 @@ mod tests {
             window_bucket: 29_824_496,
             agg: WindowAgg::default(),
             plane,
+            initiator: None,
         };
 
         assert_eq!(planes_label(&[]), "");
@@ -1703,6 +1976,96 @@ mod tests {
         assert_eq!(plan.captures[1].planes, full);
     }
 
+    /// 内网关注规则：限定网卡的只采那张卡，不加公网/全流量位；不限网卡的覆盖所有物理网卡。
+    #[test]
+    fn internal_flow_grants_add_the_internal_plane_and_keep_rule_order() {
+        let snapshot = [
+            iface_snapshot("eth0", 2, "10.0.0.5", true),
+            iface_snapshot("eth1", 3, "192.168.1.5", false),
+            iface_snapshot("wt0", 7, "100.92.7.4", false),
+        ];
+
+        let scoped = grant_with(&[(
+            "InternalFlow",
+            "rule:watch|cidr:10.0.0.0/8|port:22|iface:eth1",
+        )]);
+        let plan = plan_captures(FlowScope::Internet, &scoped, &snapshot);
+        assert_eq!(plan.captures.len(), 1);
+        assert_eq!(plan.captures[0].iface.name, "eth1");
+        assert_eq!(plan.captures[0].planes, INTERNAL_PLANE_BIT);
+        let rules = internal_rules_from(&scoped);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].index, 0);
+        assert_eq!(rules[0].rule_id, "watch");
+        assert_eq!(rules[0].ifname.as_deref(), Some("eth1"));
+
+        // 不限网卡：所有带可路由地址的物理接口都挂上内部面。
+        let unscoped = grant_with(&[("InternalFlow", "rule:all|cidr:10.0.0.0/8")]);
+        let plan = plan_captures(FlowScope::Internet, &unscoped, &snapshot);
+        let names: Vec<&str> = plan
+            .captures
+            .iter()
+            .map(|capture| capture.iface.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["eth0", "eth1", "wt0"]);
+        assert!(
+            plan.captures
+                .iter()
+                .all(|capture| capture.planes == INTERNAL_PLANE_BIT)
+        );
+
+        // 指定了不存在的网卡：进 missing，不默默退化成「不限网卡」。
+        let missing = grant_with(&[("InternalFlow", "rule:gone|cidr:10.0.0.0/8|iface:eth9")]);
+        let plan = plan_captures(FlowScope::Internet, &missing, &snapshot);
+        assert!(plan.captures.is_empty());
+        assert!(
+            plan.missing.is_empty(),
+            "内网关注网卡不能混进 InterfaceFlow 的 missing"
+        );
+        assert_eq!(plan.internal_missing, vec!["eth9".to_string()]);
+    }
+
+    /// 多条内网规则保持授权顺序（`rule_idx` 与采集器 BPF 表下标一致），超上限截断。
+    #[test]
+    fn internal_rules_preserve_order_and_cap_at_the_bpf_limit() {
+        let targets: Vec<String> = (0..(MAX_INTERNAL_RULES as usize + 3))
+            .map(|index| format!("rule:r{index}|cidr:10.0.0.0/8"))
+            .collect();
+        let refs: Vec<(&str, &str)> = targets
+            .iter()
+            .map(|target| ("InternalFlow", target.as_str()))
+            .collect();
+        let work = grant_with(&refs);
+        let rules = internal_rules_from(&work);
+        assert_eq!(rules.len(), MAX_INTERNAL_RULES as usize);
+        for (index, rule) in rules.iter().enumerate() {
+            assert_eq!(rule.index, index as u32);
+            assert_eq!(rule.rule_id, format!("r{index}"));
+        }
+        // 超限是可见失败，不静默丢弃。
+        let grants = work.internal_flow_grants();
+        assert!(grants.len() > MAX_INTERNAL_RULES as usize);
+    }
+
+    #[test]
+    fn stop_reasons_map_to_the_internal_session_partial_set() {
+        assert_eq!(
+            internal_partial_reason(PartialReason::Paused),
+            Some(InternalPartialReason::Paused)
+        );
+        assert_eq!(
+            internal_partial_reason(PartialReason::InterfaceChanged),
+            Some(InternalPartialReason::InterfaceChanged)
+        );
+        assert_eq!(
+            internal_partial_reason(PartialReason::Shutdown),
+            Some(InternalPartialReason::Shutdown)
+        );
+        // 窗口时间线语义不硬塞进会话原因闭集。
+        assert_eq!(internal_partial_reason(PartialReason::AgentStart), None);
+        assert_eq!(internal_partial_reason(PartialReason::ClockChanged), None);
+    }
+
     /// 指定的网卡不在本机：只报那一面，不拖累其它网卡（覆盖网网卡比 agentd 起得晚是常态）。
     #[test]
     fn a_missing_explicit_interface_is_reported_without_blocking_the_rest() {
@@ -1765,6 +2128,17 @@ mod tests {
         assert_eq!(failures[0].plane, Some(FlowPlane::Full));
         assert_eq!(failures[1].subject, "iface:wt1");
         assert!(missing_iface_failures(&[]).is_empty());
+    }
+
+    /// 内网关注缺失网卡必须是面无关失败：挂 Full 面会在 InternalFlow-only 授权下被滤掉。
+    #[test]
+    fn internal_missing_interfaces_are_reported_plane_agnostic() {
+        let failures = internal_missing_iface_failures(&["eth9".to_string()]);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].subject, "iface:eth9");
+        assert_eq!(failures[0].kind, collection_reason_kind::SOURCE_NOT_READY);
+        assert_eq!(failures[0].plane, None);
+        assert!(internal_missing_iface_failures(&[]).is_empty());
     }
 
     /// 快照签名要看面：只换了“哪个面在采”也要立刻重写状态文件。
@@ -1834,6 +2208,102 @@ mod tests {
             None,
             FlowPlane::Internet,
         )
+    }
+
+    /// v2 构造点：schema 闸门 + 来源判定（endpoint/forwarded/无证据）。
+    #[test]
+    fn v2_record_from_window_adds_origin_and_picks_the_v2_schema_per_plane() {
+        use crate::telemetry::flows::origin::{
+            CanonicalEndpoint, HandshakePacket, InitiatorEvidence,
+        };
+
+        let ctx = WindowCtx {
+            collector_instance_id: "agent-1".to_string(),
+            host_id: "host-1".to_string(),
+            host_name: Some("vm-1".to_string()),
+            kernel: "5.15.0".to_string(),
+            ifname: "eth0".to_string(),
+            ifindex: 2,
+            if_mac: Some("52:54:00:00:00:02".to_string()),
+            local_addrs: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))],
+        };
+        let key = FlowKey {
+            direction: Direction::Out,
+            protocol: PROTO_TCP,
+            src: "10.0.0.1".parse().expect("src"),
+            dst: "10.0.0.2".parse().expect("dst"),
+            src_port: 50123,
+            dst_port: 443,
+            icmp_type: None,
+            icmp_code: None,
+            port_unavailable: false,
+        };
+        let agg = WindowAgg {
+            packets: 13,
+            bytes: 1460,
+            wire_bytes: None,
+            skb_count: 4,
+            gso_skb_count: 1,
+            dropped: 0,
+            truncated: false,
+        };
+        let local = vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))];
+        let evidence = Some(InitiatorEvidence {
+            initiator: CanonicalEndpoint {
+                addr: "10.0.0.1".parse().expect("initiator"),
+                port: 50123,
+            },
+            packet: HandshakePacket::Syn,
+        });
+
+        let internet = v2_record_from_window(
+            &ctx,
+            &key,
+            1_789_469_760,
+            WINDOW_SECONDS as u32,
+            &agg,
+            None,
+            FlowPlane::Internet,
+            evidence,
+            &local,
+        );
+        assert_eq!(internet.record_schema, "wist.host_flow/v2");
+        assert_eq!(internet.validate(), Ok(()));
+        assert_eq!(internet.traffic_role, "endpoint");
+        assert_eq!(internet.instigated_by, "local");
+        assert_eq!(internet.initiated_direction, "out");
+        assert_eq!(internet.tcp_flags.as_deref(), Some("syn"));
+
+        let full = v2_record_from_window(
+            &ctx,
+            &key,
+            1_789_469_760,
+            WINDOW_SECONDS as u32,
+            &agg,
+            None,
+            FlowPlane::Full,
+            evidence,
+            &local,
+        );
+        assert_eq!(full.record_schema, "wist.nic_flow/v2");
+        assert_eq!(full.validate(), Ok(()));
+
+        // 两端都不是本机（转发）+ 无证据：instigated 恒 unknown。
+        let other_local = vec![IpAddr::V4(Ipv4Addr::new(192, 168, 99, 1))];
+        let forwarded = v2_record_from_window(
+            &ctx,
+            &key,
+            1_789_469_760,
+            WINDOW_SECONDS as u32,
+            &agg,
+            None,
+            FlowPlane::Internet,
+            evidence,
+            &other_local,
+        );
+        assert_eq!(forwarded.traffic_role, "forwarded");
+        assert_eq!(forwarded.instigated_by, "unknown");
+        assert_eq!(forwarded.initiated_direction, "out");
     }
 
     async fn tcp_listener() -> Option<(TcpListener, u16)> {

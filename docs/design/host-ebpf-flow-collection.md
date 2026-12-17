@@ -523,6 +523,7 @@ tc -d filter show dev <if> egress      # netlink 形态的过滤器（看 pref�
 - 写不进去时**按全采跑并 warn 一次**（宁可多采，不少采），不静默改成另一种口径；
 - 过滤后的流**区分不了「主动连出」与「回包」**（没有 TCP flags）；`instigated_by` / `tcp_flags` 留给 `wist.host_flow/v2`。
   `internet` 范围下保留「任一端是公网」，所以回包方向仍在，语义上仍然是「对端」口径而不是「我发起的连接」。
+  v2 的判定规则（TCP 握手方向 + 连接来源表 + `unknown` 语义）见 [`host-flow-initiator.md`](./host-flow-initiator.md)。
 - **全流量面不走 `keep_in_scope`**：`InterfaceFlow` 的包根本不进这个判定（§6.7）。
   所以 `filtered` 只归公网面，`scope_mode` 也只影响公网面；两面共卡时，同一个包
   在 `account()` 里先记全量表、再对公网表做范围判定 —— 一次解析，两次入账。
@@ -717,6 +718,7 @@ FLOW 帧曾经是「至多一次」：写失败就整批丢。现网代价是真
 ## 18. 相关文档
 
 - [`host-flow-data-spec.md`](./host-flow-data-spec.md)：**上行格式规格**（分帧/信封/编码规则/出现规则/幂等键/校验清单）——数据面与平台按它实现
+- [`host-flow-initiator.md`](./host-flow-initiator.md)：**v2 连接发起方判定设计稿**（TCP 握手方向、`instigated_by` / `tcp_flags`、`unknown` 边界）
 - [`log-source-exporters.md`](./log-source-exporters.md)：source kind 词表与四侧同源、降级规则
 - [`collection-status.md`](./collection-status.md)：采集状态（`AgentLocalCollection`）——本能力的失败分类映射到这里
 - [`linux-security-audit-log-sources.md`](./linux-security-audit-log-sources.md)：Linux 采集面清单（`NetworkFirewall` 的边界）

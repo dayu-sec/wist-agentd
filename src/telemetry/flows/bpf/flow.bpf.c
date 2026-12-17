@@ -41,15 +41,46 @@
 
 #define FLOW_WINDOW_NS 60000000000ULL
 
-/* 采集面（位掩码，与 Rust `FlowPlane::bit` 同一套值）：
+/* 采集面（位掩码，与 Rust `FlowPlane::bit` / `INTERNAL_PLANE_BIT` 同一套值）：
  * - internet：只留「一端是公网」（`HostFlow` 的口径）；
- * - full：不过滤（`InterfaceFlow` 的口径）。
- * 同一个程序可以同时给一张卡出两个面（平台显式指定 + `auto` 选中同一张卡），
- * 所以这里是**位掩码**而不是枚举。 */
+ * - full：不过滤（`InterfaceFlow` 的口径）；
+ * - internal：内网关注规则命中的会话级记录（`InternalFlow` 的口径）。
+ * 同一个程序可以同时给一张卡出多个面，所以这里是**位掩码**而不是枚举。 */
 #define PLANE_INTERNET 1u
 #define PLANE_FULL 2u
+#define PLANE_INTERNAL 4u
 #define PLANE_INTERNET_IDX 0u
 #define PLANE_FULL_IDX 1u
+
+/* 内网关注规则上限（与 Rust `MAX_INTERNAL_RULES` 同一个数）。 */
+#define MAX_INTERNAL_RULES 16
+
+/* 内网关注会话表：固定容量普通 HASH（不是 LRU）。
+ * 为什么不用 LRU：LRU 淘汰是静默的，表满时旧会话被挤掉后后续包会重新建一条
+ * 中途中止的会话（`created_mid=1`），现场无法区分「新连接」与「被淘汰了」。
+ * 这里用 BPF_NOEXIST 建表，建不进去就显式计 `internal_drops`，由用户态看完整。 */
+#define INTERNAL_SESSION_MAX 32768
+#define INTERNAL_GROUP_MAX 1024
+#define INTERNAL_RULE_MEM_MAX 1024
+
+/* 连接来源表（v2 窗口记录的 `traffic_role` / `instigated_by` / `initiated_direction`）。
+ * 方向无关的规范化五元组 → 「哪个端点发起了连接」+ 握手证据。
+ * 与 `internal_sessions` 分表（生命周期/失败语义不同，见 host-flow-initiator.md §3.1）。 */
+#define CONN_STATE_MAX 65536
+
+/* 内网关注会话值的标志位。 */
+#define INTERNAL_FLAG_PORT_UNAVAILABLE 1u
+#define INTERNAL_FLAG_CLOSED 2u
+
+/* 握手证据（存在 value 里，由用户态转成 `traffic_role` / `instigated_by`）。 */
+#define EVIDENCE_NONE 0u
+#define EVIDENCE_SYN 1u
+#define EVIDENCE_SYN_ACK 2u
+
+#define TCP_FLAG_FIN 0x01
+#define TCP_FLAG_SYN 0x02
+#define TCP_FLAG_RST 0x04
+#define TCP_FLAG_ACK 0x10
 
 /* 802.1ad 的上限就是两层（S-tag + C-tag）。三层以上是非标准形态：不解析，
  * 但要让它们**可见**（进 drops），而不是无声消失。 */
@@ -69,7 +100,10 @@ struct flow_key {
     __u16 dst_port;
     __u8 icmp_type;
     __u8 icmp_code;
-    __u8 pad[6];
+    /* 临时字段：内网关注会话判定用的 TCP flags；写窗口聚合表前必须清零，
+     * 否则会把同一个流按 flags 拆成多个键。Rust 侧对应 pad 的第一个字节。 */
+    __u8 tcp_flags;
+    __u8 pad[5];
 } __attribute__((packed));
 
 /* 与 Rust 侧 RawFlowVal 逐字节一致。 */
@@ -140,6 +174,176 @@ struct {
     __type(key, __u32);
     __type(value, struct iface_cfg);
 } iface_cfg SEC(".maps");
+
+/* ── 内网关注（#68）：规则表 + 会话表 ──
+ *
+ * 规则：`internal_cidr_v4/v6` 是 LPM trie（key = prefixlen + 地址，value = 规则下标 +
+ * 前缀长度）；`internal_rule_meta` 按规则下标存 ifindex（0=不限）与是否启用端口白名单；
+ * `internal_ports` 是 (rule_idx, port) 集合。
+ *
+ * 会话：`internal_sessions` 用**方向无关的规范化五元组**（两端排序）作 key，
+ * 每方向独立累计；握手证据只记录「握手包的方向 + 类型」，来源判定留给用户态
+ * （本机地址集合会变，放用户态可刷新）。 */
+struct internal_lpm_v4_key {
+    __u32 prefixlen;
+    __u8 addr[4];
+};
+
+struct internal_lpm_v6_key {
+    __u32 prefixlen;
+    __u8 addr[16];
+};
+
+struct internal_lpm_val {
+    __u32 rule_idx;
+    __u32 prefix_len;
+};
+
+struct internal_rule_meta {
+    __u32 ifindex; /* 0 = 不限网卡 */
+    __u32 has_ports;
+};
+
+struct internal_port_key {
+    __u32 rule_idx;
+    __u16 port; /* 网络序，与 flow_key 端口一致 */
+    __u16 pad;
+};
+
+struct internal_session_key {
+    __u32 ifindex;
+    __u8 family;
+    __u8 protocol;
+    __u8 icmp_type;
+    __u8 icmp_code;
+    __u8 low[16];
+    __u8 high[16];
+    __u16 low_port;
+    __u16 high_port;
+};
+
+struct internal_session_val {
+    __u64 out_first;
+    __u64 out_last;
+    __u64 out_packets;
+    __u64 out_bytes;
+    __u64 out_skb;
+    __u64 out_gso;
+    __u64 in_first;
+    __u64 in_last;
+    __u64 in_packets;
+    __u64 in_bytes;
+    __u64 in_skb;
+    __u64 in_gso;
+    __u32 rule_idx;
+    __u32 dropped;
+    __u32 flags;
+    __u8 evidence_kind;
+    __u8 evidence_dir; /* 0 = in, 1 = out（握手包自身方向） */
+    __u8 initiated_dir; /* 0 unknown, 1 in, 2 out, 3 conflict */
+    __u8 out_src_is_low;
+    __u8 created_mid;
+    __u8 pad[7];
+};
+
+/* 与 Rust 侧 `Raw*` 结构逐字节一致（`linux.rs` 的布局测试同时钉着对应 offset）。 */
+_Static_assert(sizeof(struct flow_key) == 60, "flow_key size");
+_Static_assert(sizeof(struct internal_lpm_v4_key) == 8, "internal_lpm_v4_key size");
+_Static_assert(sizeof(struct internal_lpm_v6_key) == 20, "internal_lpm_v6_key size");
+_Static_assert(sizeof(struct internal_lpm_val) == 8, "internal_lpm_val size");
+_Static_assert(sizeof(struct internal_rule_meta) == 8, "internal_rule_meta size");
+_Static_assert(sizeof(struct internal_port_key) == 8, "internal_port_key size");
+_Static_assert(sizeof(struct internal_session_key) == 44, "internal_session_key size");
+_Static_assert(sizeof(struct internal_session_val) == 120, "internal_session_val size");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(max_entries, INTERNAL_RULE_MEM_MAX);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct internal_lpm_v4_key);
+    __type(value, struct internal_lpm_val);
+} internal_cidr_v4 SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(max_entries, INTERNAL_RULE_MEM_MAX);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct internal_lpm_v6_key);
+    __type(value, struct internal_lpm_val);
+} internal_cidr_v6 SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, MAX_INTERNAL_RULES);
+    __type(key, __u32);
+    __type(value, struct internal_rule_meta);
+} internal_rule_meta SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, INTERNAL_GROUP_MAX);
+    __type(key, struct internal_port_key);
+    __type(value, __u32);
+} internal_ports SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, INTERNAL_SESSION_MAX);
+    __type(key, struct internal_session_key);
+    __type(value, struct internal_session_val);
+} internal_sessions SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} internal_drops SEC(".maps");
+
+/* 连接来源表：key 是方向无关规范化五元组（不含 ifindex/icmp；同一连接跨网卡共享），
+ * value 是发起方端点侧 + 握手证据。只在 SYN / SYN+ACK 上写（频率低）。 */
+struct conn_state_key {
+    __u8 family;
+    __u8 protocol;
+    __u8 pad[2];
+    __u8 low[16];
+    __u8 high[16];
+    __u16 low_port;
+    __u16 high_port;
+};
+
+struct conn_state_val {
+    __u64 handshake_ns;
+    __u8 evidence_kind; /* 0 = 冲突/未知，1 = syn，2 = syn+ack */
+    __u8 initiator_is_low;
+    __u8 pad[6];
+};
+
+_Static_assert(sizeof(struct conn_state_key) == 40, "conn_state_key size");
+_Static_assert(sizeof(struct conn_state_val) == 16, "conn_state_val size");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, CONN_STATE_MAX);
+    __type(key, struct conn_state_key);
+    __type(value, struct conn_state_val);
+} conn_state SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} conn_drops SEC(".maps");
+
+/* v2 开关（用户态在 start 时写入）：0 = 不维护 conn_state，1 = 写握手证据。
+ * 只在握手包 / RST 上查它，不给普通数据包增加 map lookup。 */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} conn_enabled SEC(".maps");
 
 /* 「墙钟 − 单调时钟」的偏移（纳秒，u64 补码），用户态在 start 时写入、之后每拍刷新。
  *
@@ -212,6 +416,20 @@ static __always_inline void note_drop(__u32 planes)
         if (counter)
             *counter += 1;
     }
+    if (planes & PLANE_INTERNAL) {
+        __u32 zero = 0;
+        __u64 *counter = bpf_map_lookup_elem(&internal_drops, &zero);
+        if (counter)
+            *counter += 1;
+    }
+}
+
+static __always_inline void note_internal_drop(void)
+{
+    __u32 zero = 0;
+    __u64 *counter = bpf_map_lookup_elem(&internal_drops, &zero);
+    if (counter)
+        *counter += 1;
 }
 
 static __always_inline void note_filtered(void)
@@ -375,6 +593,349 @@ static __always_inline int add_traffic(struct traffic_key *tkey, __u64 bytes)
     return 1;
 }
 
+/* ── 内网关注（#68）：规则匹配与会话聚合 ── */
+
+struct internal_match {
+    __u32 rule_idx;
+    __u32 prefix_len;
+    int found;
+};
+
+static __always_inline void lookup_side_v4(const __u8 *addr, struct internal_match *out)
+{
+    struct internal_lpm_v4_key key = {};
+    key.prefixlen = 32;
+    __builtin_memcpy(key.addr, addr, 4);
+    struct internal_lpm_val *val = bpf_map_lookup_elem(&internal_cidr_v4, &key);
+    if (val) {
+        out->found = 1;
+        out->rule_idx = val->rule_idx;
+        out->prefix_len = val->prefix_len;
+    }
+}
+
+static __always_inline void lookup_side_v6(const __u8 *addr, struct internal_match *out)
+{
+    struct internal_lpm_v6_key key = {};
+    key.prefixlen = 128;
+    __builtin_memcpy(key.addr, addr, 16);
+    struct internal_lpm_val *val = bpf_map_lookup_elem(&internal_cidr_v6, &key);
+    if (val) {
+        out->found = 1;
+        out->rule_idx = val->rule_idx;
+        out->prefix_len = val->prefix_len;
+    }
+}
+
+static __always_inline int match_internal_rule(struct flow_key *key, __u32 ifindex,
+                                                __u32 *rule_out)
+{
+    struct internal_match dst = {};
+    struct internal_match src = {};
+    if (key->family == 4) {
+        lookup_side_v4(key->dst, &dst);
+        lookup_side_v4(key->src, &src);
+    } else if (key->family == 6) {
+        lookup_side_v6(key->dst, &dst);
+        lookup_side_v6(key->src, &src);
+    } else {
+        return 0;
+    }
+
+    __u32 idx;
+    if (dst.found && src.found) {
+        /* 更长前缀胜；等长时 dst 优先（与 Rust `select_rule` 同口径）。 */
+        idx = (src.prefix_len > dst.prefix_len) ? src.rule_idx : dst.rule_idx;
+    } else if (dst.found) {
+        idx = dst.rule_idx;
+    } else if (src.found) {
+        idx = src.rule_idx;
+    } else {
+        return 0;
+    }
+    if (idx >= MAX_INTERNAL_RULES)
+        return 0;
+
+    struct internal_rule_meta *meta = bpf_map_lookup_elem(&internal_rule_meta, &idx);
+    if (!meta)
+        return 0;
+    if (meta->ifindex != 0 && meta->ifindex != ifindex)
+        return 0;
+    if (meta->has_ports) {
+        /* 端口白名单：源/目的端口任一命中（连接两个方向都能命中）。
+         * key 里的端口是网络序，与用户态写入 port map 的键同一字节序。 */
+        __u32 found = 0;
+        if (key->src_port != 0) {
+            struct internal_port_key pkey = {};
+            pkey.rule_idx = idx;
+            pkey.port = key->src_port;
+            if (bpf_map_lookup_elem(&internal_ports, &pkey))
+                found = 1;
+        }
+        if (!found && key->dst_port != 0) {
+            struct internal_port_key pkey = {};
+            pkey.rule_idx = idx;
+            pkey.port = key->dst_port;
+            if (bpf_map_lookup_elem(&internal_ports, &pkey))
+                found = 1;
+        }
+        if (!found)
+            return 0;
+    }
+    *rule_out = idx;
+    return 1;
+}
+
+static __always_inline int endpoint_cmp(const __u8 *a, __u16 a_port, const __u8 *b,
+                                        __u16 b_port)
+{
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+        if (a[i] < b[i])
+            return -1;
+        if (a[i] > b[i])
+            return 1;
+    }
+    __u16 ah = __builtin_bswap16(a_port);
+    __u16 bh = __builtin_bswap16(b_port);
+    if (ah < bh)
+        return -1;
+    if (ah > bh)
+        return 1;
+    return 0;
+}
+
+static __always_inline void build_internal_key(struct flow_key *key,
+                                               struct internal_session_key *sk,
+                                               __u32 *src_is_low)
+{
+    sk->ifindex = key->ifindex;
+    sk->family = key->family;
+    sk->protocol = key->protocol;
+    sk->icmp_type = key->icmp_type;
+    sk->icmp_code = key->icmp_code;
+    if (endpoint_cmp(key->src, key->src_port, key->dst, key->dst_port) <= 0) {
+        __builtin_memcpy(sk->low, key->src, 16);
+        __builtin_memcpy(sk->high, key->dst, 16);
+        sk->low_port = key->src_port;
+        sk->high_port = key->dst_port;
+        *src_is_low = 1;
+    } else {
+        __builtin_memcpy(sk->low, key->dst, 16);
+        __builtin_memcpy(sk->high, key->src, 16);
+        sk->low_port = key->dst_port;
+        sk->high_port = key->src_port;
+        *src_is_low = 0;
+    }
+}
+
+static __always_inline __u8 handshake_kind(__u8 protocol, __u8 flags)
+{
+    if (protocol != PROTO_TCP)
+        return EVIDENCE_NONE;
+    if ((flags & TCP_FLAG_SYN) == 0)
+        return EVIDENCE_NONE;
+    if (flags & (TCP_FLAG_RST | TCP_FLAG_FIN))
+        return EVIDENCE_NONE;
+    return (flags & TCP_FLAG_ACK) ? EVIDENCE_SYN_ACK : EVIDENCE_SYN;
+}
+
+/* 握手包推出的发起方向：纯 SYN 与本包同向，SYN+ACK 反向。
+ * 编码：1 = in，2 = out（与 `initiated_dir` 字段一致；0 保留为未知）。 */
+static __always_inline __u8 initiated_direction(__u8 ev_kind, __u8 direction)
+{
+    __u8 received = (direction == DIR_OUT) ? 2 : 1;
+    __u8 opposite = (direction == DIR_OUT) ? 1 : 2;
+    return (ev_kind == EVIDENCE_SYN) ? received : opposite;
+}
+
+static __always_inline void add_direction_counters(struct internal_session_val *val,
+                                                   __u8 direction, __u64 now,
+                                                   __u32 segments, __u32 l3_len)
+{
+    if (direction == DIR_OUT) {
+        if (val->out_first == 0)
+            val->out_first = now;
+        val->out_last = now;
+        val->out_packets += segments;
+        val->out_bytes += l3_len;
+        val->out_skb += 1;
+        if (segments > 1)
+            val->out_gso += 1;
+    } else {
+        if (val->in_first == 0)
+            val->in_first = now;
+        val->in_last = now;
+        val->in_packets += segments;
+        val->in_bytes += l3_len;
+        val->in_skb += 1;
+        if (segments > 1)
+            val->in_gso += 1;
+    }
+}
+
+static __always_inline void observe_handshake(struct internal_session_val *val,
+                                              struct flow_key *key)
+{
+    if (key->protocol != PROTO_TCP)
+        return;
+    __u8 ev_kind = handshake_kind(key->protocol, key->tcp_flags);
+    if (ev_kind != EVIDENCE_NONE) {
+        __u8 new_init = initiated_direction(ev_kind, key->direction);
+        if (val->initiated_dir == 0) {
+            val->initiated_dir = new_init;
+            val->evidence_kind = ev_kind;
+            val->evidence_dir = key->direction;
+        } else if (val->initiated_dir != 3 && val->initiated_dir != new_init) {
+            /* 冲突（同时打开 / 五元组复用）：发起方一律 unknown。 */
+            val->initiated_dir = 3;
+            val->evidence_kind = EVIDENCE_NONE;
+        }
+    }
+    if (key->tcp_flags & TCP_FLAG_RST)
+        val->flags |= INTERNAL_FLAG_CLOSED;
+}
+
+static __always_inline void account_internal(struct __sk_buff *skb, struct flow_key *key,
+                                             __u32 l3_len, __u32 segments)
+{
+    __u32 rule_idx = 0;
+    if (!match_internal_rule(key, skb->ifindex, &rule_idx))
+        return;
+
+    struct internal_session_key sk = {};
+    __u32 src_is_low = 0;
+    build_internal_key(key, &sk, &src_is_low);
+    __u64 now = bpf_ktime_get_ns();
+    /* 以「out 方向的首包源地址是不是 low」为方向锚点：首包是 in 时取反。 */
+    __u8 out_src_is_low = (key->direction == DIR_OUT)
+                              ? (src_is_low ? 1 : 0)
+                              : (src_is_low ? 0 : 1);
+
+    struct internal_session_val *val = bpf_map_lookup_elem(&internal_sessions, &sk);
+    if (!val) {
+        struct internal_session_val fresh = {};
+        fresh.rule_idx = rule_idx;
+        fresh.out_src_is_low = out_src_is_low;
+        fresh.created_mid = 1;
+        if (key->protocol == PROTO_TCP) {
+            __u8 ev_kind = handshake_kind(key->protocol, key->tcp_flags);
+            if (ev_kind != EVIDENCE_NONE) {
+                fresh.evidence_kind = ev_kind;
+                fresh.evidence_dir = key->direction;
+                fresh.initiated_dir = initiated_direction(ev_kind, key->direction);
+                fresh.created_mid = 0;
+            }
+        }
+        if (key->flags & FLAG_PORT_UNAVAILABLE)
+            fresh.flags |= INTERNAL_FLAG_PORT_UNAVAILABLE;
+        add_direction_counters(&fresh, key->direction, now, segments, l3_len);
+        if (key->protocol == PROTO_TCP && (key->tcp_flags & TCP_FLAG_RST))
+            fresh.flags |= INTERNAL_FLAG_CLOSED;
+        if (bpf_map_update_elem(&internal_sessions, &sk, &fresh, BPF_NOEXIST) == 0)
+            return;
+        /* 并发建表撞键：再查一次；仍查不到说明表满，显式计丢。 */
+        val = bpf_map_lookup_elem(&internal_sessions, &sk);
+        if (!val) {
+            note_internal_drop();
+            return;
+        }
+    }
+    add_direction_counters(val, key->direction, now, segments, l3_len);
+    if (key->flags & FLAG_PORT_UNAVAILABLE)
+        val->flags |= INTERNAL_FLAG_PORT_UNAVAILABLE;
+    observe_handshake(val, key);
+}
+
+/* ── 连接来源（v2 窗口记录）：conn_state 表 ── */
+
+static __always_inline void note_conn_drop(void)
+{
+    __u32 zero = 0;
+    __u64 *counter = bpf_map_lookup_elem(&conn_drops, &zero);
+    if (counter)
+        *counter += 1;
+}
+
+static __always_inline void build_conn_key(struct flow_key *key, struct conn_state_key *ck,
+                                           __u32 *src_is_low)
+{
+    ck->family = key->family;
+    ck->protocol = key->protocol;
+    if (endpoint_cmp(key->src, key->src_port, key->dst, key->dst_port) <= 0) {
+        __builtin_memcpy(ck->low, key->src, 16);
+        __builtin_memcpy(ck->high, key->dst, 16);
+        ck->low_port = key->src_port;
+        ck->high_port = key->dst_port;
+        *src_is_low = 1;
+    } else {
+        __builtin_memcpy(ck->low, key->dst, 16);
+        __builtin_memcpy(ck->high, key->src, 16);
+        ck->low_port = key->dst_port;
+        ck->high_port = key->src_port;
+        *src_is_low = 0;
+    }
+}
+
+static __always_inline void account_conn_state(struct flow_key *key)
+{
+    if (key->protocol != PROTO_TCP)
+        return;
+
+    int is_rst = (key->tcp_flags & TCP_FLAG_RST) != 0;
+    __u8 ev_kind = is_rst ? EVIDENCE_NONE : handshake_kind(PROTO_TCP, key->tcp_flags);
+    if (!is_rst && ev_kind == EVIDENCE_NONE)
+        return;
+
+    __u32 zero = 0;
+    __u64 *enabled = bpf_map_lookup_elem(&conn_enabled, &zero);
+    if (!enabled || *enabled == 0)
+        return;
+
+    /* RST 清掉旧记录：同一五元组下次复用不会带上上一次的发起方。 */
+    if (is_rst) {
+        struct conn_state_key ck = {};
+        __u32 src_is_low = 0;
+        build_conn_key(key, &ck, &src_is_low);
+        bpf_map_delete_elem(&conn_state, &ck);
+        return;
+    }
+
+    struct conn_state_key ck = {};
+    __u32 src_is_low = 0;
+    build_conn_key(key, &ck, &src_is_low);
+    /* 纯 SYN 的发送方是发起方；SYN+ACK 的发送方是应答方，发起方是另一端。 */
+    __u8 initiator_is_low =
+        (ev_kind == EVIDENCE_SYN) ? (src_is_low ? 1 : 0) : (src_is_low ? 0 : 1);
+    __u64 now = bpf_ktime_get_ns();
+
+    struct conn_state_val *val = bpf_map_lookup_elem(&conn_state, &ck);
+    if (!val) {
+        struct conn_state_val fresh = {};
+        fresh.handshake_ns = now;
+        fresh.evidence_kind = ev_kind;
+        fresh.initiator_is_low = initiator_is_low;
+        if (bpf_map_update_elem(&conn_state, &ck, &fresh, BPF_NOEXIST) == 0)
+            return;
+        /* 并发建表撞键：再查一次；仍查不到说明表满，显式计丢。 */
+        val = bpf_map_lookup_elem(&conn_state, &ck);
+        if (!val) {
+            note_conn_drop();
+            return;
+        }
+    }
+    if (val->evidence_kind == EVIDENCE_NONE)
+        return; /* 已经冲突：保持 unknown，直到 RST 或用户态容量回收。 */
+    if (val->initiator_is_low != initiator_is_low) {
+        val->evidence_kind = EVIDENCE_NONE;
+        return;
+    }
+    /* 同一发起方：优先保留纯 SYN 作为证据，并刷新握手时间。 */
+    if (ev_kind == EVIDENCE_SYN)
+        val->evidence_kind = EVIDENCE_SYN;
+    val->handshake_ns = now;
+}
+
 /* 一次解析、按面入账。两个面共享同一份 skb 计数 —— 同一条公网流在两个面的记录里
  * `packets` / `bytes` 必须逐字段相同（下游不得相加，但可以互相校验）。
  *
@@ -394,6 +955,15 @@ static __always_inline int account(struct __sk_buff *skb, struct flow_key *key,
 
     __u32 segments = skb->gso_segs ? skb->gso_segs : 1;
     __u32 l3_len = skb->len > l2_hdr_len ? skb->len - l2_hdr_len : skb->len;
+
+    /* 连接来源表（v2）只在有窗口采集面时记；唯一面（internal）不白花这笔开支。 */
+    if (record_flow && (planes & (PLANE_INTERNET | PLANE_FULL)))
+        account_conn_state(key);
+    /* 内网关注是独立采集面：只在规则命中时进会话表，不进任何公网/指标计数。 */
+    if (record_flow && (planes & PLANE_INTERNAL))
+        account_internal(skb, key, l3_len, segments);
+    /* `tcp_flags` 只是给会话判定用的临时字段；不零回去会让窗口键按 flags 分裂。 */
+    key->tcp_flags = 0;
 
     struct traffic_key tkey = {};
     tkey.window_id = key->window_id;
@@ -539,6 +1109,8 @@ static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
             if (proto_has_ports(protocol)) {
                 __builtin_memcpy(&key.src_port, &buf[port_at], 2);
                 __builtin_memcpy(&key.dst_port, &buf[port_at + 2], 2);
+                if (protocol == PROTO_TCP && port_at + 14 <= have)
+                    key.tcp_flags = buf[port_at + 13];
             } else {
                 key.icmp_type = buf[port_at];
                 key.icmp_code = buf[port_at + 1];
@@ -581,6 +1153,8 @@ static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
         if (proto_has_ports(protocol)) {
             __builtin_memcpy(&key.src_port, &buf[port_at], 2);
             __builtin_memcpy(&key.dst_port, &buf[port_at + 2], 2);
+            if (protocol == PROTO_TCP && port_at + 14 <= have)
+                key.tcp_flags = buf[port_at + 13];
         } else {
             key.icmp_type = buf[port_at];
             key.icmp_code = buf[port_at + 1];

@@ -15,6 +15,8 @@
 #![cfg_attr(not(all(target_os = "linux", have_flow_bpf)), allow(dead_code))]
 
 pub mod iface;
+pub mod internal;
+pub mod origin;
 pub mod record;
 pub mod scope;
 pub mod support;
@@ -79,6 +81,37 @@ impl FlowPlane {
     }
 }
 
+/// 窗口流记录版本（`record_schema` 闸门）。
+///
+/// v2 在 v1 字段集上恒增 `traffic_role` / `instigated_by` / `initiated_direction`
+/// 与可选 `tcp_flags`；切换通过本地配置 `[telemetry.flows] record_version`（默认 v1），
+/// 便于下游双读就绪后逐机灰度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum FlowRecordVersion {
+    #[default]
+    V1,
+    V2,
+}
+
+impl FlowRecordVersion {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "v1" | "1" => Some(Self::V1),
+            "v2" | "2" => Some(Self::V2),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn schema(self, plane: FlowPlane) -> &'static str {
+        match (self, plane) {
+            (Self::V1, FlowPlane::Internet) => wist_contracts::host_flow::RECORD_SCHEMA_V1,
+            (Self::V1, FlowPlane::Full) => wist_contracts::nic_flow::RECORD_SCHEMA_NIC_V1,
+            (Self::V2, FlowPlane::Internet) => wist_contracts::host_flow::RECORD_SCHEMA_V2,
+            (Self::V2, FlowPlane::Full) => wist_contracts::nic_flow::RECORD_SCHEMA_NIC_V2,
+        }
+    }
+}
+
 /// 一次 flush 交出去的一条聚合（窗口墙钟由调用方换算）。
 #[derive(Debug, Clone)]
 pub(crate) struct FlushedFlow {
@@ -88,6 +121,8 @@ pub(crate) struct FlushedFlow {
     pub agg: WindowAgg,
     /// 这一条属于哪个面（同一张卡同一窗口可能在两个面各有一条）。
     pub plane: FlowPlane,
+    /// `conn_state` 里的连接级握手证据（v2 用）；无证据/非 TCP 为 `None`。
+    pub initiator: Option<origin::InitiatorEvidence>,
 }
 
 /// 一个窗口里某张网卡、某个方向、某个面的 L3 字节总流量（主机指标专用）。
@@ -123,6 +158,8 @@ pub(crate) struct FlushBatch {
     /// 一个面表满不能把另一个面的状态也拉成 `truncated`。
     pub dropped_by_plane: [u64; 2],
     pub deferred_by_plane: [bool; 2],
+    /// `conn_state` 表满/建表失败导致的丢弃事件增量（不按面，v2 来源判定退化为 unknown）。
+    pub conn_dropped: u64,
 }
 
 /// 正在被观测的网卡（采集层快照，用于填记录上下文）。
@@ -267,22 +304,38 @@ pub(crate) fn attach_path() -> &'static str {
 pub(crate) struct Collector {
     #[cfg(all(target_os = "linux", have_flow_bpf))]
     inner: linux::Collector,
+    /// 本机所有接口的地址集合（来源判定用：`endpoint` vs `forwarded`）。
+    local_addrs: Vec<IpAddr>,
 }
 
 impl Collector {
     /// 在给定的采集单元上开始观测。
     ///
     /// 返回 `Err` 表示**采不了**（内核/权限/qdisc/加载失败），调用方必须如实上报。
-    pub(crate) fn start(captures: &[CaptureIface]) -> Result<Self, Unavailable> {
+    pub(crate) fn start(
+        captures: &[CaptureIface],
+        internal_rules: &[internal::InternalRule],
+        v2_origin: bool,
+    ) -> Result<Self, Unavailable> {
+        let local_addrs: Vec<IpAddr> = interfaces()
+            .into_iter()
+            .flat_map(|iface| iface.addrs)
+            .collect();
         #[cfg(all(target_os = "linux", have_flow_bpf))]
         {
-            linux::Collector::start(captures).map(|inner| Self { inner })
+            linux::Collector::start(captures, internal_rules, v2_origin)
+                .map(|inner| Self { inner, local_addrs })
         }
         #[cfg(not(all(target_os = "linux", have_flow_bpf)))]
         {
-            let _ = captures;
+            let _ = (captures, internal_rules, local_addrs, v2_origin);
             Err(not_built())
         }
+    }
+
+    /// 本机所有接口的地址集合（分类 `endpoint` / `forwarded` 用）。
+    pub(crate) fn local_addrs(&self) -> &[IpAddr] {
+        &self.local_addrs
     }
 
     pub(crate) fn watched(&self) -> &[WatchedIface] {
@@ -368,12 +421,54 @@ impl Collector {
             [0; 2]
         }
     }
+
+    /// 扫内网关注会话表：常态只吐空闲/已关闭会话；`force = Some(...)` 时全部吐出。
+    pub(crate) fn flush_internal(
+        &mut self,
+        now_secs: u64,
+        force: Option<internal::InternalPartialReason>,
+    ) -> internal::InternalFlushBatch {
+        #[cfg(all(target_os = "linux", have_flow_bpf))]
+        {
+            self.inner.flush_internal(now_secs, force)
+        }
+        #[cfg(not(all(target_os = "linux", have_flow_bpf)))]
+        {
+            let _ = (now_secs, force);
+            internal::InternalFlushBatch::default()
+        }
+    }
 }
 
 #[cfg(test)]
 mod clock_offset_tests {
     use super::*;
     use crate::telemetry::flows::record::{WINDOW_SECONDS, bucket_at};
+
+    #[test]
+    fn record_versions_map_to_their_schema_and_reject_unknown_values() {
+        assert_eq!(FlowRecordVersion::parse("v1"), Some(FlowRecordVersion::V1));
+        assert_eq!(FlowRecordVersion::parse("V2"), Some(FlowRecordVersion::V2));
+        assert_eq!(FlowRecordVersion::parse("2"), Some(FlowRecordVersion::V2));
+        assert_eq!(FlowRecordVersion::parse("v3"), None);
+        assert_eq!(FlowRecordVersion::default(), FlowRecordVersion::V1);
+        assert_eq!(
+            FlowRecordVersion::V1.schema(FlowPlane::Internet),
+            wist_contracts::host_flow::RECORD_SCHEMA_V1
+        );
+        assert_eq!(
+            FlowRecordVersion::V1.schema(FlowPlane::Full),
+            wist_contracts::nic_flow::RECORD_SCHEMA_NIC_V1
+        );
+        assert_eq!(
+            FlowRecordVersion::V2.schema(FlowPlane::Internet),
+            wist_contracts::host_flow::RECORD_SCHEMA_V2
+        );
+        assert_eq!(
+            FlowRecordVersion::V2.schema(FlowPlane::Full),
+            wist_contracts::nic_flow::RECORD_SCHEMA_NIC_V2
+        );
+    }
 
     /// 墙钟偏移必须真的把单调时钟搬到 UTC 整分上 —— BPF 只会做
     /// `(ktime_ns + offset) / 60e9`，所以等式必须在这里就成立。
