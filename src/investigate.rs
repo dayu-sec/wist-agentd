@@ -40,9 +40,9 @@ pub const TOPIC_LOAD: &str = "load";
 pub const TOPIC_ACCOUNTS: &str = "accounts";
 /// 持久化：重启后还有什么会自己跑起来。
 pub const TOPIC_PERSISTENCE: &str = "persistence";
-/// 会话面：**此刻有谁在这台机器上、从哪进来的**（Windows）。
+/// 历史题面 id：会话面（已迁出调查并并入 discovery 的 `session` 方向，不再可执行）。
 pub const TOPIC_SESSIONS: &str = "sessions";
-/// 软件清单：装了什么，**可分页翻**（发现面有 200 条上限，这里按需取全量）。
+/// 历史题面 id：软件清单（已迁出调查并并入 discovery 的 `package` 方向，不再可执行）。
 pub const TOPIC_PACKAGES: &str = "packages";
 /// 暴露面：谁在听、绑在哪（**只出证据，不做安全判定**）。
 pub const TOPIC_EXPOSURE: &str = "exposure";
@@ -50,37 +50,36 @@ pub const TOPIC_EXPOSURE: &str = "exposure";
 pub const TOPIC_TELEMETRY: &str = "telemetry-health";
 /// 登录历史：成功登录、失败登录、每个账号的最后登录与当前会话（Linux）。
 pub const TOPIC_LOGINS: &str = "logins";
-/// 全量本机诊断：`wist-agentd diagnose` 的那一套检查，搬成网关可下发的调查。
-///
-/// 为什么要它：`diagnose` 只能在目标机上跑，而排障的人常常只有网关 Web；
-/// v1 状态报文是 `deny_unknown_fields` 的，加字段会让旧读取方整份拒收，所以走调查通道。
+/// 历史题面 id：自检（已迁出自检通道 `command_kind=diagnose`，不再可执行）。
 pub const TOPIC_DIAGNOSE: &str = "diagnose";
-/// 进程面：产出扩展事实（`wist.extfact.process/v1`），合并进 Atlas 进程视图。
-/// 值取自契约常量，避免两处字面量漂移。
+/// 历史题面 id：进程事实（已迁出事实抽取通道 `command_kind=extract_fact`，不再可执行）。
 pub const TOPIC_PROCESS: &str = wist_contracts::extended_fact::TOPIC_PROCESS;
-/// 限时流量观测（WatchFlow）：按规则在一段时间内采内网会话，到期自动停止。
+/// 历史题面 id：限时流量观测（已迁出限时观测通道 `command_kind=watch_flow`，不再可执行）。
 pub const TOPIC_FLOW_WATCH: &str = "flow-watch";
 
-pub const TOPICS: &[&str] = &[
-    TOPIC_DISK,
-    TOPIC_LOAD,
-    TOPIC_ACCOUNTS,
-    TOPIC_PERSISTENCE,
-    TOPIC_SESSIONS,
-    TOPIC_PACKAGES,
-    TOPIC_EXPOSURE,
-    TOPIC_TELEMETRY,
-    TOPIC_LOGINS,
-    TOPIC_DIAGNOSE,
-    TOPIC_PROCESS,
-    TOPIC_FLOW_WATCH,
-];
+/// 调查题面词表：直接引用 `wist-contracts` 注册表（不再手写第二份）。
+/// 迁出题面（`diagnose` / `process` / `flow-watch`）与并入 discovery 的
+/// `sessions` / `packages` 均不在词表里，也不可执行。
+pub const TOPICS: &[&str] = wist_contracts::investigation::INVESTIGATION_TOPIC_IDS;
+
+/// 已退场的旧题面对应的新入口提示（参数拒绝时指路）。
+pub fn retired_topic_hint(topic: &str) -> Option<&'static str> {
+    match topic {
+        TOPIC_SESSIONS | TOPIC_PACKAGES => {
+            Some("已并入发现/主机清单（discovery 的 session / package 方向），不再经调查通道")
+        }
+        TOPIC_DIAGNOSE => Some("请改用自检通道 command_kind=diagnose"),
+        TOPIC_PROCESS => Some("请改用事实抽取通道 command_kind=extract_fact"),
+        TOPIC_FLOW_WATCH => Some("请改用限时观测通道 command_kind=watch_flow"),
+        _ => None,
+    }
+}
 
 /// 只出证据、不做安全判定的题：`verdict` 必须说“N 项证据”，不能说“全部正常”。
 ///
 /// 名单显式维护：漏登记一道这类题，报告就会把“我只是列了几行事实”说成“全正常”——
 /// 而那正好是安全类报告最不能给的那句话。
-pub const EVIDENCE_ONLY_TOPICS: &[&str] = &[TOPIC_EXPOSURE, TOPIC_PROCESS, TOPIC_FLOW_WATCH];
+pub const EVIDENCE_ONLY_TOPICS: &[&str] = &[TOPIC_EXPOSURE];
 
 /// 网关下发的一次性命令 `kind`（词表的家在 `wist_api::status::command_kind`）。
 ///
@@ -90,26 +89,23 @@ pub const EVIDENCE_ONLY_TOPICS: &[&str] = &[TOPIC_EXPOSURE, TOPIC_PROCESS, TOPIC
 pub const COMMAND_KIND: &str = wist_api::status::command_kind::INVESTIGATE;
 
 /// 列前多少条（文件 / 目录）。默认 10，上限 50：再多就不是「一眼看出谁大」而是让人自己 `du`。
-pub const DEFAULT_TOP: usize = 10;
-pub const MAX_TOP: usize = 50;
+pub const DEFAULT_TOP: usize = wist_contracts::investigation::INVESTIGATION_DEFAULT_TOP as usize;
+pub const MAX_TOP: usize = wist_contracts::investigation::INVESTIGATION_MAX_TOP as usize;
 
 /// 扫描深度上限（相对扫描根）。默认 16 层：`/var/lib/docker/overlay2/<id>/diff/...` 能数到。
-pub const DEFAULT_DEPTH: usize = 16;
-pub const MAX_DEPTH: usize = 64;
+pub const DEFAULT_DEPTH: usize =
+    wist_contracts::investigation::INVESTIGATION_DEFAULT_DEPTH as usize;
+pub const MAX_DEPTH: usize = wist_contracts::investigation::INVESTIGATION_MAX_DEPTH as usize;
 
 /// `logins` 等清单类题目的每节条数：默认 50，上限 200。
-pub const DEFAULT_LIMIT: usize = 50;
-pub const MAX_LIMIT: usize = 200;
+pub const DEFAULT_LIMIT: usize =
+    wist_contracts::investigation::INVESTIGATION_DEFAULT_LIMIT as usize;
+pub const MAX_LIMIT: usize = wist_contracts::investigation::INVESTIGATION_MAX_LIMIT as usize;
 
-/// 单次扫描的时长上限（秒）。
-///
-/// 默认 **120s**：调查是**一次性、只读、人工触发**的，而“盘满了到底是哪个目录”
-/// 在真实机器上就需要这么久 —— 实测：macOS 上 `~/devspace` 单是它自己就有 1.6M 条，
-/// 本机约 24k 条/秒，扫完它要一分多钟。用小默认值换来的“快”只是“没扫到”的假象
-/// （现场反馈：最大的目录根本进不了表）。扫完就提前结束，小盘上依旧毫秒级。
-pub const DEFAULT_MAX_SCAN_SECONDS: u64 = 120;
-/// 上限 300s：留给“整盘几十万个目录”的极端现场。
-pub const MAX_SCAN_SECONDS: u64 = 300;
+/// 单次扫描的时长上限（秒）。默认 120s、上限 300s（边界真源在 contracts）。
+pub const DEFAULT_MAX_SCAN_SECONDS: u64 =
+    wist_contracts::investigation::INVESTIGATION_DEFAULT_MAX_SECONDS;
+pub const MAX_SCAN_SECONDS: u64 = wist_contracts::investigation::INVESTIGATION_MAX_SECONDS;
 
 /// 扫描条目上限（个）：挡住「几百万小文件」把时间吃掉的情况。
 ///
@@ -118,14 +114,6 @@ pub const MAX_SCAN_SECONDS: u64 = 300;
 /// 内存靠 [`crate::investigate_disk`] 的目录 arena + 目录数封顶来控制（每目录 ~100B），
 /// 而不是靠把条目数钉死。
 pub const SCAN_ENTRY_LIMIT: u64 = 3_000_000;
-
-/// `flow-watch` 的默认观测时长（秒）与上限。
-pub const DEFAULT_FLOW_WATCH_SECONDS: u64 = 600;
-pub const MAX_FLOW_WATCH_SECONDS: u64 = 1800;
-/// `flow-watch` 未指定关注网段/端口时的策展默认（与知识库 `linux-watch-flow` 同口径）。
-pub const DEFAULT_FLOW_WATCH_CIDRS: &[&str] =
-    &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"];
-pub const DEFAULT_FLOW_WATCH_PORTS: &[u16] = &[22, 135, 445, 3306, 3389, 5432, 5985, 5986, 6379];
 
 /// 报告契约前缀：完整报告与数据面 `IVSREP` 帧共用一个带版本的 id
 /// （`wist.investigation.<topic>/v1`）。网关按它选渲染/落库规则，未知版本降级为原文展示。
@@ -146,8 +134,6 @@ pub struct InvestigateRequest {
     /// 扫描根；`None` = 由题目自己挑（磁盘题：最紧张的文件系统挂载点）。
     pub path: Option<PathBuf>,
     pub top: usize,
-    /// 分页起点（用于"清单类"题目：一轮只给一页，翻页靠它）。
-    pub offset: usize,
     /// 只列不小于这个字节数的文件（目录合计不受影响）。
     pub min_size: u64,
     pub depth: usize,
@@ -158,14 +144,6 @@ pub struct InvestigateRequest {
     pub limit: usize,
     /// 只看来源命中的记录：IP 或 CIDR（`logins` 用）。
     pub source: Option<String>,
-    /// `flow-watch`：观测时长（秒，1..=1800，缺省 600）。
-    pub duration_seconds: u64,
-    /// `flow-watch`：关注网段（空 = 默认 RFC1918 + IPv6 ULA）。
-    pub cidrs: Vec<String>,
-    /// `flow-watch`：关注端口（空 = 默认常见横向移动端口）。
-    pub ports: Vec<u16>,
-    /// `flow-watch`：限定网卡名（`None` = 全部物理网卡）。
-    pub ifname: Option<String>,
 }
 
 impl Default for InvestigateRequest {
@@ -174,17 +152,12 @@ impl Default for InvestigateRequest {
             topic: TOPIC_DISK.to_string(),
             path: None,
             top: DEFAULT_TOP,
-            offset: 0,
             min_size: 0,
             depth: DEFAULT_DEPTH,
             max_seconds: DEFAULT_MAX_SCAN_SECONDS,
             since: None,
             limit: DEFAULT_LIMIT,
             source: None,
-            duration_seconds: DEFAULT_FLOW_WATCH_SECONDS,
-            cidrs: Vec::new(),
-            ports: Vec::new(),
-            ifname: None,
         }
     }
 }
@@ -197,8 +170,11 @@ impl InvestigateRequest {
             return Ok(Self::default());
         }
         if !TOPICS.contains(&topic) {
+            let hint = retired_topic_hint(topic)
+                .map(|hint| format!("；{hint}"))
+                .unwrap_or_default();
             return Err(format!(
-                "unknown investigation topic `{topic}` (supported: {})",
+                "unknown investigation topic `{topic}` (supported: {}){hint}",
                 TOPICS.join(" | ")
             ));
         }
@@ -214,38 +190,6 @@ impl InvestigateRequest {
         self.depth = self.depth.clamp(1, MAX_DEPTH);
         self.max_seconds = self.max_seconds.clamp(1, MAX_SCAN_SECONDS);
         self.limit = self.limit.clamp(1, MAX_LIMIT);
-        self.duration_seconds = self.duration_seconds.clamp(1, MAX_FLOW_WATCH_SECONDS);
-    }
-
-    /// 按 `flow-watch` 参数构造 WatchFlow 规则（rule_id 由调用方给定）。
-    ///
-    /// 缺省网段/端口取策展默认；非法字段会返回契约解析器的稳定错误说明。
-    pub fn watch_flow_target(
-        &self,
-        rule_id: &str,
-    ) -> Result<wist_contracts::work::WatchFlowTarget, String> {
-        let mut parts = vec![format!("rule:{rule_id}")];
-        let cidrs: Vec<&str> = if self.cidrs.is_empty() {
-            DEFAULT_FLOW_WATCH_CIDRS.to_vec()
-        } else {
-            self.cidrs.iter().map(String::as_str).collect()
-        };
-        for cidr in cidrs {
-            parts.push(format!("cidr:{cidr}"));
-        }
-        let ports: Vec<u16> = if self.ports.is_empty() {
-            DEFAULT_FLOW_WATCH_PORTS.to_vec()
-        } else {
-            self.ports.clone()
-        };
-        for port in ports {
-            parts.push(format!("port:{port}"));
-        }
-        if let Some(ifname) = self.ifname.as_deref() {
-            parts.push(format!("iface:{ifname}"));
-        }
-        wist_contracts::work::parse_watch_flow_target(&parts.join("|"))
-            .map_err(|err| err.as_message().to_string())
     }
 
     /// 解析网关下发的 `params`（JSON 文本）。
@@ -297,52 +241,10 @@ impl InvestigateRequest {
             request.limit = limit as usize;
         }
         if let Some(source) = object.get("source").and_then(serde_json::Value::as_str) {
-            let source = source.trim();
-            crate::investigate_logins::SourceFilter::parse(source)?;
-            request.source = Some(source.to_string());
-        }
-        if let Some(duration) = object
-            .get("duration_seconds")
-            .and_then(serde_json::Value::as_u64)
-        {
-            request.duration_seconds = duration;
-        }
-        if let Some(cidrs) = object.get("cidrs").and_then(serde_json::Value::as_array) {
-            let mut parsed = Vec::new();
-            for value in cidrs {
-                let Some(cidr) = value.as_str() else {
-                    return Err("cidrs 必须是字符串数组".to_string());
-                };
-                let cidr = cidr.trim();
-                if cidr.is_empty() {
-                    return Err("cidrs 不能包含空项".to_string());
-                }
-                parsed.push(cidr.to_string());
-            }
-            request.cidrs = parsed;
-        }
-        if let Some(ports) = object.get("ports").and_then(serde_json::Value::as_array) {
-            let mut parsed = Vec::new();
-            for value in ports {
-                let Some(port) = value.as_u64() else {
-                    return Err("ports 必须是整数数组".to_string());
-                };
-                let port =
-                    u16::try_from(port).map_err(|_| format!("port {port} 超出 1..=65535"))?;
-                parsed.push(port);
-            }
-            request.ports = parsed;
-        }
-        if let Some(ifname) = object.get("ifname").and_then(serde_json::Value::as_str) {
-            let ifname = ifname.trim();
-            if !ifname.is_empty() {
-                request.ifname = Some(ifname.to_string());
-            }
+            request.source =
+                Some(wist_contracts::investigation::normalize_investigation_source(source)?);
         }
         request.normalize();
-        if request.topic == TOPIC_FLOW_WATCH {
-            request.watch_flow_target("flow-watch")?;
-        }
         Ok(request)
     }
 }
@@ -495,16 +397,27 @@ impl Finding {
     }
 }
 
-/// 一次调查的完整结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Report {
-    pub topic: String,
-    pub observed_at: String,
-    pub findings: Vec<Finding>,
+/// 报告文档视图：把「章节 + 判定模式 + 头字段」从调查题目里解耦。
+///
+/// 调查（[`Report`]）、自检、限时观测共用 Finding/Verdict/序列化/体积退化逻辑，
+/// 但头字段与 `judged` 规则不同：迁出通道不该借用旧调查 `topic` 来冒充
+/// `judged` 语义。
+#[derive(Debug, Clone)]
+pub(crate) struct ReportDoc<'a> {
+    /// 线上报告的命令名：`investigate` / `diagnose` / `watch_flow`。
+    pub(crate) command: &'a str,
+    /// 只有调查通道才有 `topic`；迁出通道为 `None`（JSON 里也不出现该字段）。
+    pub(crate) topic: Option<&'a str>,
+    pub(crate) report_schema: String,
+    pub(crate) observed_at: &'a str,
+    pub(crate) findings: &'a [Finding],
+    pub(crate) judged: bool,
+    /// 证据型报告 `verdict` 括号里的说明（含括号）。
+    pub(crate) unjudged_note: &'a str,
 }
 
-impl Report {
-    fn counts(&self) -> (usize, usize, usize, usize) {
+impl<'a> ReportDoc<'a> {
+    pub(crate) fn counts(&self) -> (usize, usize, usize, usize) {
         let count = |status: Status| self.findings.iter().filter(|f| f.status == status).count();
         (
             count(Status::Ok),
@@ -514,16 +427,8 @@ impl Report {
         )
     }
 
-    /// 这一题是否给出安全判定。
-    ///
-    /// `false` 的题（如 `exposure`）只列事实：它的 `verdict` 只能说“N 项证据”，
-    /// 绝不能说“全部正常”—— 那会把“我只是把端口列了一遍”读成“这台机器没问题”。
-    pub fn judged(&self) -> bool {
-        !EVIDENCE_ONLY_TOPICS.contains(&self.topic.as_str())
-    }
-
     /// 各节能力边界的并集（去重保序）。
-    pub fn limits(&self) -> Vec<String> {
+    pub(crate) fn limits(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for limit in self
             .findings
@@ -538,7 +443,7 @@ impl Report {
     }
 
     /// 报告总状态。优先级：失败 > 警告 > 无法判定 > 正常。
-    pub fn overall(&self) -> Status {
+    pub(crate) fn overall(&self) -> Status {
         let (_, warn, fail, unknown) = self.counts();
         if fail > 0 {
             Status::Fail
@@ -551,17 +456,10 @@ impl Report {
         }
     }
 
-    /// 有 FAIL → 1；其余 0（与 `diagnose` 同一口径，脚本可直接当门禁）。
-    ///
-    /// `unknown` **不让退出码变非零**：缺权限不该把 CI 变红；它只影响 verdict 与页面展示。
-    pub fn exit_code(&self) -> i32 {
-        i32::from(self.counts().2 > 0)
-    }
-
-    pub fn verdict(&self) -> String {
+    pub(crate) fn verdict(&self) -> String {
         let (ok, warn, fail, unknown) = self.counts();
-        if !self.judged() {
-            // 证据型题目也要把 warn/fail/unknown 说出来：不说，读者就只会看到
+        if !self.judged {
+            // 证据型报告也要把 warn/fail/unknown 说出来：不说，读者就只会看到
             // “N 项证据”，而把其中唯一一条 unknown 当成“也没什么”。
             let total = self.findings.len();
             let mut verdict = format!("{total} 项证据");
@@ -578,7 +476,7 @@ impl Report {
             if !extra.is_empty() {
                 let _ = write!(verdict, "，其中 {}", extra.join(" / "));
             }
-            verdict.push_str("（本调查不做安全判定）");
+            verdict.push_str(self.unjudged_note);
             return verdict;
         }
         if fail == 0 && warn == 0 && unknown == 0 {
@@ -593,6 +491,210 @@ impl Report {
             let _ = write!(verdict, "；首要问题：{}", first.title);
         }
         verdict
+    }
+
+    /// 机器可读形态（落盘报告与 `--json` 同一份）。
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let (ok, warn, fail, unknown) = self.counts();
+        let findings: Vec<serde_json::Value> = self
+            .findings
+            .iter()
+            .map(|finding| {
+                let mut value = serde_json::json!({
+                    "id": finding.id,
+                    "status": finding.status.as_str(),
+                    "title": finding.title,
+                    "detail": finding.detail,
+                    "hint": finding.hint,
+                    "rows": finding
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            let mut cell = serde_json::json!({
+                                "label": row.label,
+                                "value": row.value,
+                                "note": row.note,
+                            });
+                            // 来源与时间只在有时才出现：没有具体来源文件的行（`disk` / `exposure`…）
+                            // 因此保持旧形状，与 `coverage` / `limits` 的加法同一条纪律。
+                            if let Some(object) = cell.as_object_mut() {
+                                for (key, value) in [
+                                    ("source", &row.source),
+                                    ("mtime", &row.mtime),
+                                    ("ctime", &row.ctime),
+                                ] {
+                                    if let Some(value) = value {
+                                        object.insert(
+                                            key.to_string(),
+                                            serde_json::Value::String(value.clone()),
+                                        );
+                                    }
+                                }
+                            }
+                            cell
+                        })
+                        .collect::<Vec<_>>(),
+                });
+                // 覆盖三态只在有内容时出现：`disk` / `load` 没有“读不到”的节，报告形状不变。
+                if !finding.coverage.is_empty()
+                    && let Some(object) = value.as_object_mut()
+                {
+                    object.insert(
+                        "coverage".to_string(),
+                        serde_json::json!({
+                            "checked": finding.coverage.checked,
+                            "denied": finding.coverage.denied,
+                            "skipped": finding.coverage.skipped,
+                        }),
+                    );
+                }
+                value
+            })
+            .collect();
+        let mut value = serde_json::json!({
+            "command": self.command,
+            "report_schema": self.report_schema,
+            "version": env!("CARGO_PKG_VERSION"),
+            "observed_at": self.observed_at,
+            // 与采集流拼时间线用的锚点：见 `boot_id` / `boot_time_rfc3339`。
+            "boot_id": boot_id(),
+            "boot_time": boot_time_rfc3339(),
+            // 有没有做安全判定：`false` 时前端不能说“正常”。
+            "judged": self.judged,
+            "findings": findings,
+            "summary": {
+                "ok": ok,
+                "warn": warn,
+                "fail": fail,
+                "unknown": unknown,
+                "overall": self.overall().as_str(),
+            },
+            "verdict": self.verdict(),
+        });
+        if let Some(object) = value.as_object_mut() {
+            if let Some(topic) = self.topic {
+                object.insert(
+                    "topic".to_string(),
+                    serde_json::Value::String(topic.to_string()),
+                );
+            }
+            // 边界只在有的时候出现（老报告形状不变）：它是“这份东西不能当结论”的依据。
+            let limits = self.limits();
+            if !limits.is_empty() {
+                object.insert("limits".to_string(), serde_json::json!(limits));
+            }
+        }
+        // 兜底：即使某个题漏了在构造处脱敏，出口这一层也不会把凭据带出去
+        // （策略与规则见 `investigate_safety` / `investigation/redaction-policy.toml`）。
+        investigate_safety::sanitize_value(&mut value);
+        value
+    }
+
+    /// 数据面回传用的正文（` IVSREP: ` 帧的 body）。
+    ///
+    /// 与 `to_json` 的差别只有两处，都是为了**关联与体积**：
+    /// * 带 `command_id` —— 报告走数据面、ack 走控制面，两者靠它 join；
+    /// * 超 [`MAX_UPLINK_BODY_BYTES`] 时**逐级退化**（去 `rows` → 去 `hint` + 截 `detail`），
+    ///   宁可只给结论，也不发半条 JSON（`len` 分帧下凑不齐长度的尾巴会被接收端丢弃）。
+    pub(crate) fn to_uplink_body(&self, command_id: &str) -> Vec<u8> {
+        let mut value = self.to_json();
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "command_id".to_string(),
+                serde_json::Value::String(command_id.to_string()),
+            );
+        }
+        let body = serde_json::to_vec(&value).unwrap_or_default();
+        if body.len() <= MAX_UPLINK_BODY_BYTES {
+            return body;
+        }
+
+        // 一级退化：去掉证据表。
+        if let Some(object) = value.as_object_mut() {
+            if let Some(findings) = object.get_mut("findings").and_then(|f| f.as_array_mut()) {
+                for finding in findings {
+                    if let Some(finding) = finding.as_object_mut() {
+                        finding.remove("rows");
+                    }
+                }
+            }
+            object.insert("rows_omitted".to_string(), serde_json::Value::Bool(true));
+        }
+        let body = serde_json::to_vec(&value).unwrap_or_default();
+        if body.len() <= MAX_UPLINK_BODY_BYTES {
+            return body;
+        }
+
+        // 二级退化：再去提示、截短正文（仍保留 title/status/verdict —— 那是结论本身）。
+        if let Some(findings) = value.get_mut("findings").and_then(|f| f.as_array_mut()) {
+            for finding in findings {
+                if let Some(finding) = finding.as_object_mut() {
+                    finding.remove("hint");
+                    if let Some(detail) = finding.get("detail").and_then(|d| d.as_str()) {
+                        finding.insert(
+                            "detail".to_string(),
+                            serde_json::Value::String(truncate_chars(detail.to_string(), 240)),
+                        );
+                    }
+                }
+            }
+        }
+        serde_json::to_vec(&value).unwrap_or_default()
+    }
+}
+
+/// 一次调查的完整结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub topic: String,
+    pub observed_at: String,
+    pub findings: Vec<Finding>,
+}
+
+impl Report {
+    fn doc(&self) -> ReportDoc<'_> {
+        ReportDoc {
+            command: "investigate",
+            topic: Some(&self.topic),
+            report_schema: self.report_schema(),
+            observed_at: &self.observed_at,
+            findings: &self.findings,
+            judged: self.judged(),
+            unjudged_note: "（本调查不做安全判定）",
+        }
+    }
+
+    fn counts(&self) -> (usize, usize, usize, usize) {
+        self.doc().counts()
+    }
+
+    /// 这一题是否给出安全判定。
+    ///
+    /// `false` 的题（如 `exposure`）只列事实：它的 `verdict` 只能说“N 项证据”，
+    /// 绝不能说“全部正常”—— 那会把“我只是把端口列了一遍”读成“这台机器没问题”。
+    pub fn judged(&self) -> bool {
+        !EVIDENCE_ONLY_TOPICS.contains(&self.topic.as_str())
+    }
+
+    /// 各节能力边界的并集（去重保序）。
+    pub fn limits(&self) -> Vec<String> {
+        self.doc().limits()
+    }
+
+    /// 报告总状态。优先级：失败 > 警告 > 无法判定 > 正常。
+    pub fn overall(&self) -> Status {
+        self.doc().overall()
+    }
+
+    /// 有 FAIL → 1；其余 0（与 `diagnose` 同一口径，脚本可直接当门禁）。
+    ///
+    /// `unknown` **不让退出码变非零**：缺权限不该把 CI 变红；它只影响 verdict 与页面展示。
+    pub fn exit_code(&self) -> i32 {
+        i32::from(self.counts().2 > 0)
+    }
+
+    pub fn verdict(&self) -> String {
+        self.doc().verdict()
     }
 
     /// 一段话摘要（回传网关的 `AgentCommandAck.detail` 用它）。
@@ -710,96 +812,9 @@ impl Report {
         out
     }
 
-    /// 机器可读形态（CLI `--json` 与落盘报告同一份）。
+    /// 机器可读形态（落盘报告与 `--json` 同一份）。
     pub fn to_json(&self) -> serde_json::Value {
-        let (ok, warn, fail, unknown) = self.counts();
-        let findings: Vec<serde_json::Value> = self
-            .findings
-            .iter()
-            .map(|finding| {
-                let mut value = serde_json::json!({
-                    "id": finding.id,
-                    "status": finding.status.as_str(),
-                    "title": finding.title,
-                    "detail": finding.detail,
-                    "hint": finding.hint,
-                    "rows": finding
-                        .rows
-                        .iter()
-                        .map(|row| {
-                            let mut cell = serde_json::json!({
-                                "label": row.label,
-                                "value": row.value,
-                                "note": row.note,
-                            });
-                            // 来源与时间只在有时才出现：没有具体来源文件的行（`disk` / `exposure`…）
-                            // 因此保持旧形状，与 `coverage` / `limits` 的加法同一条纪律。
-                            if let Some(object) = cell.as_object_mut() {
-                                for (key, value) in [
-                                    ("source", &row.source),
-                                    ("mtime", &row.mtime),
-                                    ("ctime", &row.ctime),
-                                ] {
-                                    if let Some(value) = value {
-                                        object.insert(
-                                            key.to_string(),
-                                            serde_json::Value::String(value.clone()),
-                                        );
-                                    }
-                                }
-                            }
-                            cell
-                        })
-                        .collect::<Vec<_>>(),
-                });
-                // 覆盖三态只在有内容时出现：`disk` / `load` 没有“读不到”的节，报告形状不变。
-                if !finding.coverage.is_empty()
-                    && let Some(object) = value.as_object_mut()
-                {
-                    object.insert(
-                        "coverage".to_string(),
-                        serde_json::json!({
-                            "checked": finding.coverage.checked,
-                            "denied": finding.coverage.denied,
-                            "skipped": finding.coverage.skipped,
-                        }),
-                    );
-                }
-                value
-            })
-            .collect();
-        let mut value = serde_json::json!({
-            "command": "investigate",
-            "topic": self.topic,
-            "report_schema": self.report_schema(),
-            "version": env!("CARGO_PKG_VERSION"),
-            "observed_at": self.observed_at,
-            // 与采集流拼时间线用的锚点：见 `boot_id` / `boot_time_rfc3339`。
-            "boot_id": boot_id(),
-            "boot_time": boot_time_rfc3339(),
-            // 这一题有没有做安全判定：`false` 时前端不能说“正常”。
-            "judged": self.judged(),
-            "findings": findings,
-            "summary": {
-                "ok": ok,
-                "warn": warn,
-                "fail": fail,
-                "unknown": unknown,
-                "overall": self.overall().as_str(),
-            },
-            "verdict": self.verdict(),
-        });
-        // 边界只在有的时候出现（老报告形状不变）：它是“这份东西不能当结论”的依据。
-        let limits = self.limits();
-        if !limits.is_empty()
-            && let Some(object) = value.as_object_mut()
-        {
-            object.insert("limits".to_string(), serde_json::json!(limits));
-        }
-        // 兜底：即使某个题漏了在构造处脱敏，出口这一层也不会把凭据带出去
-        // （策略与规则见 `investigate_safety` / `investigation/redaction-policy.toml`）。
-        investigate_safety::sanitize_value(&mut value);
-        value
+        self.doc().to_json()
     }
 
     /// 报告契约 id（带版本）：`wist.investigation.<topic>/v1`。
@@ -817,49 +832,7 @@ impl Report {
     ///   退化分两级是刻意的：第一次只丢证据表（典型大报告），第二次才动“结论文本”——
     ///   而结论才是这张报告存在的理由。
     pub fn to_uplink_body(&self, command_id: &str) -> Vec<u8> {
-        let mut value = self.to_json();
-        if let Some(object) = value.as_object_mut() {
-            object.insert(
-                "command_id".to_string(),
-                serde_json::Value::String(command_id.to_string()),
-            );
-        }
-        let body = serde_json::to_vec(&value).unwrap_or_default();
-        if body.len() <= MAX_UPLINK_BODY_BYTES {
-            return body;
-        }
-
-        // 一级退化：去掉证据表。
-        if let Some(object) = value.as_object_mut() {
-            if let Some(findings) = object.get_mut("findings").and_then(|f| f.as_array_mut()) {
-                for finding in findings {
-                    if let Some(finding) = finding.as_object_mut() {
-                        finding.remove("rows");
-                    }
-                }
-            }
-            object.insert("rows_omitted".to_string(), serde_json::Value::Bool(true));
-        }
-        let body = serde_json::to_vec(&value).unwrap_or_default();
-        if body.len() <= MAX_UPLINK_BODY_BYTES {
-            return body;
-        }
-
-        // 二级退化：再去提示、截短正文（仍保留 title/status/verdict —— 那是结论本身）。
-        if let Some(findings) = value.get_mut("findings").and_then(|f| f.as_array_mut()) {
-            for finding in findings {
-                if let Some(finding) = finding.as_object_mut() {
-                    finding.remove("hint");
-                    if let Some(detail) = finding.get("detail").and_then(|d| d.as_str()) {
-                        finding.insert(
-                            "detail".to_string(),
-                            serde_json::Value::String(truncate_chars(detail.to_string(), 240)),
-                        );
-                    }
-                }
-            }
-        }
-        serde_json::to_vec(&value).unwrap_or_default()
+        self.doc().to_uplink_body(command_id)
     }
 
     /// 单行 JSON（`--json` 用；与 `diagnose --json` 同样紧凑可控）。
@@ -872,183 +845,81 @@ const BOLD: &str = "1";
 const CYAN: &str = "36";
 const RESET: &str = "\x1b[0m";
 
-/// 一次调查的执行结果：报告 + 可选的扩展事实草稿（目前只有 `process` 题有）。
-#[derive(Debug, Clone)]
-pub(crate) struct InvestigationExecution {
-    pub report: Report,
-    pub extended_fact: Option<crate::investigate_process::ProcessExtendedFactDraft>,
-}
-
-/// 守护进程收尾回传用的完整产出：报告 + 落盘路径 + 可选扩展事实草稿。
+/// 守护进程收尾回传用的完整产出：报告 + 落盘路径。
 pub(crate) struct InvestigationOutcome {
     pub report: Report,
     pub path: PathBuf,
-    pub extended_fact: Option<crate::investigate_process::ProcessExtendedFactDraft>,
 }
 
 /// 跑一次调查（**不含 IO 输出**）。CLI 与一次性命令都从这里进。
 pub async fn execute(
     request: &InvestigateRequest,
     config: Option<&AgentConfig>,
-    config_dir: Option<&Path>,
 ) -> Result<Report, String> {
-    Ok(execute_with_extended_fact(request, config, config_dir)
-        .await?
-        .report)
-}
-
-/// 跑一次调查并带回扩展事实草稿（只有 `process` 题产出）。
-///
-/// 与 [`execute`] 分开，避免把扩展事实塞进会被 redaction policy 校验的 `Report` 字段：
-/// 报告仍是纯 evidence，扩展事实是随调查任务完成的结构化资产事实。
-pub(crate) async fn execute_with_extended_fact(
-    request: &InvestigateRequest,
-    config: Option<&AgentConfig>,
-    config_dir: Option<&Path>,
-) -> Result<InvestigationExecution, String> {
     let mut request = request.clone();
     request.normalize();
     let topic = request.topic.clone();
-    if topic == TOPIC_FLOW_WATCH {
-        // 限时观测的启停要驱动守护进程的 WatchFlow 采集器（tc/eBPF + 主循环 tick），
-        // 不是一次性只读扫描；`execute` 这条 CLI / 通用路径不承载它。
-        return Err(
-            "flow-watch 需要守护进程的 WatchFlow 采集会话，只能通过网关调查命令下发".to_string(),
-        );
-    }
-    if topic == TOPIC_DIAGNOSE {
-        // 诊断是**异步**的（网络探测 / TLS 握手）：不能扔进 `spawn_blocking`，
-        // 否则会在阻塞池里拿一个没有 reactor 的线程去 await。
-        let Some(config) = config else {
-            return Err("`diagnose` 需要本机配置：配置没读出来就无从诊断".to_string());
-        };
-        let findings = crate::investigate_diagnose::investigate(config, config_dir).await?;
-        return Ok(InvestigationExecution {
-            report: Report {
-                topic,
-                observed_at: now_rfc3339(),
-                findings,
-            },
-            extended_fact: None,
-        });
-    }
-    let topic_for_task = topic.clone();
     let config_for_task = config.cloned();
     // 扫描是**同步阻塞**的（目录遍历 + stat），而守护进程跑在同一套 tokio 运行时上：
     // 留在 async 线程里会把 3s 的心跳/上报一起拖住。丢到 blocking 池，tick 照常走。
-    let (findings, extended_fact) =
-        tokio::task::spawn_blocking(move || match topic_for_task.as_str() {
-            TOPIC_DISK => crate::investigate_disk::investigate(&request, config_for_task.as_ref())
-                .map(|findings| (findings, None)),
-            TOPIC_LOAD => crate::investigate_load::investigate(&request, config_for_task.as_ref())
-                .map(|findings| (findings, None)),
-            TOPIC_ACCOUNTS => {
-                #[cfg(windows)]
-                {
-                    crate::investigate_accounts_windows::investigate(
-                        &request,
-                        config_for_task.as_ref(),
-                    )
-                    .map(|findings| (findings, None))
-                }
-                #[cfg(not(windows))]
-                {
-                    crate::investigate_accounts::investigate(&request, config_for_task.as_ref())
-                        .map(|findings| (findings, None))
-                }
+    let topic_for_task = topic.clone();
+    let findings = tokio::task::spawn_blocking(move || match topic_for_task.as_str() {
+        TOPIC_DISK => crate::investigate_disk::investigate(&request, config_for_task.as_ref()),
+        TOPIC_LOAD => crate::investigate_load::investigate(&request, config_for_task.as_ref()),
+        TOPIC_ACCOUNTS => {
+            #[cfg(windows)]
+            {
+                crate::investigate_accounts_windows::investigate(&request, config_for_task.as_ref())
             }
-            TOPIC_PACKAGES => {
-                #[cfg(windows)]
-                {
-                    crate::investigate_packages_windows::investigate(
-                        &request,
-                        config_for_task.as_ref(),
-                    )
-                    .map(|findings| (findings, None))
-                }
-                #[cfg(not(windows))]
-                {
-                    Err("packages 这一题只在 Windows 上实现".to_string())
-                }
+            #[cfg(not(windows))]
+            {
+                crate::investigate_accounts::investigate(&request, config_for_task.as_ref())
             }
-            TOPIC_SESSIONS => {
-                #[cfg(windows)]
-                {
-                    crate::investigate_sessions_windows::investigate(
-                        &request,
-                        config_for_task.as_ref(),
-                    )
-                    .map(|findings| (findings, None))
-                }
-                #[cfg(not(windows))]
-                {
-                    Err("sessions 这一题只在 Windows 上实现".to_string())
-                }
+        }
+        TOPIC_PERSISTENCE => {
+            #[cfg(windows)]
+            {
+                crate::investigate_persistence_windows::investigate(
+                    &request,
+                    config_for_task.as_ref(),
+                )
             }
-            TOPIC_PERSISTENCE => {
-                #[cfg(windows)]
-                {
-                    crate::investigate_persistence_windows::investigate(
-                        &request,
-                        config_for_task.as_ref(),
-                    )
-                    .map(|findings| (findings, None))
-                }
-                #[cfg(not(windows))]
-                {
-                    crate::investigate_persistence::investigate(&request, config_for_task.as_ref())
-                        .map(|findings| (findings, None))
-                }
+            #[cfg(not(windows))]
+            {
+                crate::investigate_persistence::investigate(&request, config_for_task.as_ref())
             }
-            TOPIC_EXPOSURE => {
-                #[cfg(windows)]
-                {
-                    crate::investigate_exposure_windows::investigate(
-                        &request,
-                        config_for_task.as_ref(),
-                    )
-                    .map(|findings| (findings, None))
-                }
-                #[cfg(not(windows))]
-                {
-                    crate::investigate_exposure::investigate(&request, config_for_task.as_ref())
-                        .map(|findings| (findings, None))
-                }
+        }
+        TOPIC_EXPOSURE => {
+            #[cfg(windows)]
+            {
+                crate::investigate_exposure_windows::investigate(&request, config_for_task.as_ref())
             }
-            TOPIC_TELEMETRY => {
-                crate::investigate_telemetry::investigate(&request, config_for_task.as_ref())
-                    .map(|findings| (findings, None))
+            #[cfg(not(windows))]
+            {
+                crate::investigate_exposure::investigate(&request, config_for_task.as_ref())
             }
-            TOPIC_LOGINS => {
-                #[cfg(windows)]
-                {
-                    crate::investigate_logins_windows::investigate(
-                        &request,
-                        config_for_task.as_ref(),
-                    )
-                    .map(|findings| (findings, None))
-                }
-                #[cfg(not(windows))]
-                {
-                    crate::investigate_logins::investigate(&request, config_for_task.as_ref())
-                        .map(|findings| (findings, None))
-                }
+        }
+        TOPIC_TELEMETRY => {
+            crate::investigate_telemetry::investigate(&request, config_for_task.as_ref())
+        }
+        TOPIC_LOGINS => {
+            #[cfg(windows)]
+            {
+                crate::investigate_logins_windows::investigate(&request, config_for_task.as_ref())
             }
-            TOPIC_PROCESS => {
-                crate::investigate_process::investigate(&request, config_for_task.as_ref())
-                    .map(|(findings, draft)| (findings, Some(draft)))
+            #[cfg(not(windows))]
+            {
+                crate::investigate_logins::investigate(&request, config_for_task.as_ref())
             }
-            other => Err(format!("unknown investigation topic `{other}`")),
-        })
-        .await
-        .map_err(|err| format!("调查任务执行失败：{err}"))??;
-    Ok(InvestigationExecution {
-        report: Report {
-            topic,
-            observed_at: now_rfc3339(),
-            findings,
-        },
-        extended_fact,
+        }
+        other => Err(format!("unknown investigation topic `{other}`")),
+    })
+    .await
+    .map_err(|err| format!("调查任务执行失败：{err}"))??;
+    Ok(Report {
+        topic,
+        observed_at: now_rfc3339(),
+        findings,
     })
 }
 
@@ -1061,7 +932,7 @@ pub async fn run(
     json: bool,
 ) -> AgentdResult<i32> {
     let config = config_root.and_then(load_optional_config);
-    let report = execute(&request, config.as_ref(), config_root)
+    let report = execute(&request, config.as_ref())
         .await
         .map_err(|detail| AgentdReason::system_error().to_err().with_detail(detail))?;
     let text = if json {
@@ -1091,107 +962,16 @@ pub async fn run(
 pub(crate) async fn run_for_command(
     config: &AgentConfig,
     request: &InvestigateRequest,
-    // 配置目录（不是数据目录）：`diagnose` 题需要它才能检查服务定义与信任锚。
-    config_dir: Option<&Path>,
 ) -> Result<InvestigationOutcome, String> {
-    let execution = execute_with_extended_fact(request, Some(config), config_dir).await?;
-    let path = report_path(Path::new(&config.paths.state_dir), &execution.report.topic);
-    if let Err(err) =
-        crate::fs_async::write_json_atomic_async(&path, &execution.report.to_json()).await
-    {
+    let report = execute(request, Some(config)).await?;
+    let path = report_path(Path::new(&config.paths.state_dir), &report.topic);
+    if let Err(err) = crate::fs_async::write_json_atomic_async(&path, &report.to_json()).await {
         log::warn!(
             "event=InvestigationReportStoreFailed path={} detail=\"{err}\"",
             path.display()
         );
     }
-    Ok(InvestigationOutcome {
-        report: execution.report,
-        path,
-        extended_fact: execution.extended_fact,
-    })
-}
-
-/// `flow-watch` 的结束报告：只有观测事实，不做安全判定（在 `EVIDENCE_ONLY_TOPICS`）。
-pub(crate) fn flow_watch_report(
-    request: &InvestigateRequest,
-    rule_id: &str,
-    capture_started: bool,
-    records: u64,
-    ended_reason: &str,
-) -> Report {
-    let mut scope_rows = vec![
-        Row::new("rule_id", rule_id, "命中的 WatchFlow 规则标识"),
-        Row::new(
-            "duration_seconds",
-            request.duration_seconds.to_string(),
-            "请求的观测时长",
-        ),
-        Row::new("ended_reason", ended_reason, "本次观测的结束原因"),
-    ];
-    let cidrs = if request.cidrs.is_empty() {
-        DEFAULT_FLOW_WATCH_CIDRS.to_vec()
-    } else {
-        request.cidrs.iter().map(String::as_str).collect()
-    };
-    scope_rows.push(Row::new("cidrs", cidrs.join(","), "关注网段"));
-    let ports = if request.ports.is_empty() {
-        DEFAULT_FLOW_WATCH_PORTS.to_vec()
-    } else {
-        request.ports.clone()
-    };
-    scope_rows.push(Row::new(
-        "ports",
-        ports
-            .iter()
-            .map(u16::to_string)
-            .collect::<Vec<_>>()
-            .join(","),
-        "关注端口",
-    ));
-    scope_rows.push(Row::new(
-        "ifname",
-        request.ifname.as_deref().unwrap_or("*"),
-        "限定网卡（* = 全部物理网卡）",
-    ));
-    let capture = if capture_started {
-        Finding::ok(
-            "flow-watch.capture",
-            "WatchFlow 采集",
-            format!("观测期间采集器已运行，生成会话记录 {records} 条"),
-        )
-    } else {
-        Finding::new(
-            "flow-watch.capture",
-            Status::Unknown,
-            "WatchFlow 采集",
-            "观测窗口内采集器未启动（检查流上送出口 / 权限 / 所选网卡是否就绪）",
-        )
-    };
-    Report {
-        topic: TOPIC_FLOW_WATCH.to_string(),
-        observed_at: now_rfc3339(),
-        findings: vec![
-            Finding::ok(
-                "flow-watch.rule",
-                "观测规则",
-                format!(
-                    "rule_id={rule_id}，{} 个网段，{} 个端口",
-                    cidrs.len(),
-                    ports.len()
-                ),
-            )
-            .rows(scope_rows),
-            Finding::ok(
-                "flow-watch.window",
-                "观测窗口",
-                format!(
-                    "时长 {} 秒，结束原因：{ended_reason}",
-                    request.duration_seconds
-                ),
-            ),
-            capture,
-        ],
-    }
+    Ok(InvestigationOutcome { report, path })
 }
 
 /// 完整报告的落点：`state/investigations/<topic>.json`（每个题目只留最新一份，不会长）。
@@ -1240,18 +1020,6 @@ pub(crate) fn topic_supported_here(topic: &str) -> bool {
     // persistence 两平台各有实现：Linux 看 systemd/cron，Windows 看注册表/计划任务/服务。
     if topic == TOPIC_PERSISTENCE {
         return cfg!(target_os = "linux") || cfg!(target_os = "windows");
-    }
-    // 会话面目前只有 Windows 实现（WTS）；其它平台明确不支持。
-    if topic == TOPIC_SESSIONS {
-        return cfg!(target_os = "windows");
-    }
-    // 软件清单目前只有 Windows 实现（Win32 注册表 + Appx + Get-HotFix）。
-    if topic == TOPIC_PACKAGES {
-        return cfg!(target_os = "windows");
-    }
-    // 限时流量观测依赖 Linux eBPF 流采集器（WatchFlow）。
-    if topic == TOPIC_FLOW_WATCH {
-        return cfg!(target_os = "linux");
     }
     true
 }
@@ -1488,72 +1256,6 @@ mod tests {
         .expect("ipv6 source");
         assert_eq!(clamped.limit, 1);
         assert_eq!(clamped.source.as_deref(), Some("2001:db8::/32"));
-    }
-
-    #[test]
-    fn flow_watch_params_default_and_validate_the_rule() {
-        let defaults =
-            InvestigateRequest::from_params(r#"{"topic":"flow-watch"}"#).expect("defaults");
-        assert_eq!(defaults.topic, TOPIC_FLOW_WATCH);
-        assert_eq!(defaults.duration_seconds, DEFAULT_FLOW_WATCH_SECONDS);
-        let target = defaults
-            .watch_flow_target("flow-watch")
-            .expect("default rule");
-        assert_eq!(target.cidrs.len(), DEFAULT_FLOW_WATCH_CIDRS.len());
-        assert_eq!(target.ports.len(), DEFAULT_FLOW_WATCH_PORTS.len());
-        assert!(target.ifname.is_none());
-
-        let explicit = InvestigateRequest::from_params(
-            r#"{"topic":"flow-watch","duration_seconds":9999,"cidrs":["10.0.0.0/8"],"ports":[22,3389],"ifname":"eth0"}"#,
-        )
-        .expect("explicit flow-watch");
-        assert_eq!(explicit.duration_seconds, MAX_FLOW_WATCH_SECONDS);
-        assert_eq!(explicit.cidrs, vec!["10.0.0.0/8"]);
-        assert_eq!(explicit.ports, vec![22, 3389]);
-        assert_eq!(explicit.ifname.as_deref(), Some("eth0"));
-        let target = explicit.watch_flow_target("cmd-1").expect("explicit rule");
-        assert_eq!(target.rule_id, "cmd-1");
-        assert_eq!(target.cidrs.len(), 1);
-        assert_eq!(target.ports, vec![22, 3389]);
-        assert_eq!(target.ifname.as_deref(), Some("eth0"));
-
-        for bad in [
-            r#"{"topic":"flow-watch","cidrs":["10.0.0.1/8"]}"#,
-            r#"{"topic":"flow-watch","ports":[0]}"#,
-            r#"{"topic":"flow-watch","ifname":"auto"}"#,
-        ] {
-            assert!(
-                InvestigateRequest::from_params(bad).is_err(),
-                "非法 flow-watch 参数必须被拒: {bad}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn flow_watch_is_not_executed_as_a_one_shot_scan() {
-        let request = InvestigateRequest::for_topic(TOPIC_FLOW_WATCH).expect("topic");
-        let err = execute(&request, None, None)
-            .await
-            .expect_err("flow-watch 只能经网关调查命令走守护进程");
-        assert!(err.contains("flow-watch"), "{err}");
-    }
-
-    #[test]
-    fn flow_watch_report_is_evidence_only_and_uses_its_id_prefix() {
-        let request = InvestigateRequest::for_topic(TOPIC_FLOW_WATCH).expect("topic");
-        let report = flow_watch_report(&request, "cmd-1", true, 8, "duration_elapsed");
-        assert_eq!(report.topic, TOPIC_FLOW_WATCH);
-        assert!(!report.judged());
-        assert!(
-            report
-                .findings
-                .iter()
-                .all(|finding| finding.id.starts_with("flow-watch."))
-        );
-        // 走一遍脱敏/结构校验：新增题目必须在 policy 里登记且报告形状合规。
-        let value = report.to_json();
-        assert_eq!(value["topic"], TOPIC_FLOW_WATCH);
-        assert_eq!(value["report_schema"], "wist.investigation.flow-watch/v1");
     }
 
     #[test]
@@ -1946,6 +1648,42 @@ mod tests {
         assert!(truncated.ends_with('…'));
     }
 
+    /// 迁出的旧题面已退场：不在词表/能力上报里，也不可再经调查通道执行，
+    /// 但参数拒绝时仍要给出新通道提示。
+    #[test]
+    fn retired_topics_are_rejected_with_a_migration_hint() {
+        let surfaces = capabilities().surfaces;
+        for topic in [TOPIC_DIAGNOSE, TOPIC_PROCESS, TOPIC_FLOW_WATCH] {
+            assert!(!TOPICS.contains(&topic), "{topic} 不应在调查词表里");
+            assert!(
+                !surfaces.iter().any(|item| item == topic),
+                "{topic} 不应被上报"
+            );
+            let err = InvestigateRequest::for_topic(topic).expect_err("must be rejected");
+            assert!(err.contains(topic), "{topic}: {err}");
+            assert!(err.contains("command_kind"), "{topic} 应指向新通道: {err}");
+            assert!(
+                retired_topic_hint(topic).is_some(),
+                "{topic} 应有新通道提示"
+            );
+        }
+    }
+
+    /// `sessions` / `packages` 已彻底并入 discovery：不再作为调查 alias 可执行，
+    /// 但参数拒绝时仍要给出迁移提示。
+    #[test]
+    fn sessions_and_packages_are_not_executable_investigate_aliases() {
+        for topic in [TOPIC_SESSIONS, TOPIC_PACKAGES] {
+            assert!(!TOPICS.contains(&topic), "{topic} 不应在调查词表里");
+            let err = InvestigateRequest::for_topic(topic).expect_err("must be rejected");
+            assert!(err.contains("discovery"), "{topic}: {err}");
+            assert!(
+                retired_topic_hint(topic).is_some_and(|hint| hint.contains("discovery")),
+                "{topic} 应有 discovery 提示"
+            );
+        }
+    }
+
     #[test]
     fn capabilities_come_from_the_topic_registry() {
         // 上报与实现**同源**：新增一道题时，这里自动跟上；网关不会把新题当成“不会”。
@@ -2011,7 +1749,7 @@ mod tests {
             TOPIC_LOGINS,
         ] {
             let request = InvestigateRequest::for_topic(topic).expect("known topic");
-            match execute(&request, None, None).await {
+            match execute(&request, None).await {
                 Ok(_report) => assert!(
                     topic_supported_here(topic),
                     "{topic} 在本平台没实现，却返回了一份报告（空报告会被读成「没问题」）"
@@ -2070,9 +1808,7 @@ mod tests {
             topic: "memory".to_string(),
             ..InvestigateRequest::default()
         };
-        let err = execute(&request, None, None)
-            .await
-            .expect_err("unknown topic");
+        let err = execute(&request, None).await.expect_err("unknown topic");
         assert!(err.contains("memory"), "{err}");
     }
 
@@ -2085,7 +1821,7 @@ mod tests {
             max_seconds: 5,
             ..InvestigateRequest::default()
         };
-        let report = execute(&request, None, None).await.expect("report");
+        let report = execute(&request, None).await.expect("report");
         assert_eq!(report.topic, TOPIC_DISK);
         assert!(report.findings.iter().any(|f| f.id == "disk.filesystems"));
         assert!(report.findings.iter().any(|f| f.id == "disk.top_files"));
@@ -2122,15 +1858,11 @@ mod tests {
             ..InvestigateRequest::default()
         };
 
-        let outcome = run_for_command(&config, &request, None)
+        let outcome = run_for_command(&config, &request)
             .await
             .expect("investigation ran");
         let report = &outcome.report;
         assert_eq!(report.topic, TOPIC_DISK);
-        assert!(
-            outcome.extended_fact.is_none(),
-            "非 process 题不应产出扩展事实"
-        );
         // 报告落盘：盘满时中心可能收不到帧，运维 SSH 上来还能读到它。
         assert_eq!(outcome.path, report_path(&state_dir, TOPIC_DISK));
         let text = std::fs::read_to_string(&outcome.path).expect("report file");
@@ -2139,149 +1871,6 @@ mod tests {
         assert_eq!(value["topic"], TOPIC_DISK);
         assert_eq!(value["report_schema"], "wist.investigation.disk/v1");
         assert!(value["findings"].as_array().is_some_and(|f| !f.is_empty()));
-
-        let _ = std::fs::remove_dir_all(&state_dir);
-    }
-
-    /// 网关发起的 `process` 题：证据型（不做安全判定）+ 产出通过契约校验的扩展事实草稿。
-    #[tokio::test]
-    async fn the_process_topic_is_evidence_only_and_returns_a_valid_extended_fact() {
-        let request =
-            InvestigateRequest::for_topic(TOPIC_PROCESS).expect("process topic registered");
-        let InvestigationExecution {
-            report,
-            extended_fact,
-        } = execute_with_extended_fact(&request, None, None)
-            .await
-            .expect("process investigation ran");
-        assert_eq!(report.topic, TOPIC_PROCESS);
-        assert!(!report.judged(), "process 只出证据，不做安全判定");
-        assert!(
-            report
-                .findings
-                .iter()
-                .all(|finding| finding.id.starts_with("process.")),
-            "finding id 必须落在 process. 前缀内"
-        );
-        let draft = extended_fact.expect("process 题必须产出扩展事实草稿");
-        let fact = draft.into_fact("cmd-process-1");
-        fact.validate().expect("扩展事实必须通过契约校验");
-        let violations = crate::investigate_safety::scan(&report.to_json());
-        assert!(violations.is_empty(), "报告违反脱敏策略：{violations:?}");
-        assert!(
-            capabilities()
-                .surfaces
-                .iter()
-                .any(|topic| topic == TOPIC_PROCESS),
-            "process 在所有平台都可上报"
-        );
-    }
-
-    /// `run_for_command` 必须保留 `process` 题的扩展事实草稿，并把策略干净的完整报告落盘。
-    #[tokio::test]
-    async fn run_for_command_keeps_the_process_extended_fact_and_stores_a_policy_clean_report() {
-        let suffix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let state_dir = std::env::temp_dir().join(format!("wist-agentd-process-{suffix}"));
-        std::fs::create_dir_all(&state_dir).expect("state dir");
-
-        let config = AgentConfig::new(
-            crate::config::agent_config::AgentSection::default(),
-            crate::config::agent_config::ControlPlaneSection::default(),
-            crate::config::agent_config::PathsSection {
-                state_dir: state_dir.display().to_string(),
-                ..crate::config::agent_config::PathsSection::default()
-            },
-            crate::config::agent_config::ExecutionSection::default(),
-        );
-        let request =
-            InvestigateRequest::for_topic(TOPIC_PROCESS).expect("process topic registered");
-
-        let outcome = run_for_command(&config, &request, None)
-            .await
-            .expect("process investigation ran");
-        assert_eq!(outcome.report.topic, TOPIC_PROCESS);
-        assert_eq!(outcome.path, report_path(&state_dir, TOPIC_PROCESS));
-        assert!(
-            outcome.extended_fact.is_some(),
-            "run_for_command 必须把扩展事实草稿交回 daemon"
-        );
-
-        let text = std::fs::read_to_string(&outcome.path).expect("report file");
-        let value: serde_json::Value = serde_json::from_str(&text).expect("valid json");
-        assert_eq!(value["topic"], TOPIC_PROCESS);
-        assert_eq!(value["report_schema"], "wist.investigation.process/v1");
-        assert_eq!(value["judged"], serde_json::json!(false));
-        let violations = crate::investigate_safety::scan(&value);
-        assert!(
-            violations.is_empty(),
-            "落盘报告违反脱敏策略：{violations:?}"
-        );
-        let fact = outcome
-            .extended_fact
-            .expect("extended fact")
-            .into_fact("cmd-process-1");
-        fact.validate().expect("扩展事实必须通过契约校验");
-
-        let _ = std::fs::remove_dir_all(&state_dir);
-    }
-
-    /// 网关发起的 `diagnose` 题：
-    /// - 报告必须过脱敏策略（题目已登记、finding id 落在 `diagnose.` 前缀内）；
-    /// - 「拿不到配置目录」必须**如实出现**，而不是静默少两项；
-    /// - 有 FAIL 才能把页面切成故障，所以 `judged` 必须是 true。
-    #[tokio::test]
-    async fn the_diagnose_topic_is_policy_clean_and_admits_what_it_skipped() {
-        let suffix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let state_dir = std::env::temp_dir().join(format!("wist-agentd-diagnose-{suffix}"));
-        std::fs::create_dir_all(&state_dir).expect("state dir");
-
-        let config = AgentConfig::new(
-            crate::config::agent_config::AgentSection::default(),
-            crate::config::agent_config::ControlPlaneSection::default(),
-            crate::config::agent_config::PathsSection {
-                state_dir: state_dir.display().to_string(),
-                ..crate::config::agent_config::PathsSection::default()
-            },
-            crate::config::agent_config::ExecutionSection::default(),
-        );
-        let request = InvestigateRequest {
-            topic: TOPIC_DIAGNOSE.to_string(),
-            max_seconds: 4,
-            ..InvestigateRequest::default()
-        };
-
-        let report = execute(&request, Some(&config), None)
-            .await
-            .expect("diagnose investigation ran");
-        assert_eq!(report.topic, TOPIC_DIAGNOSE);
-        assert_eq!(report.report_schema(), "wist.investigation.diagnose/v1");
-        assert!(!report.findings.is_empty(), "至少要有一节");
-        assert!(
-            report
-                .findings
-                .iter()
-                .all(|finding| finding.id.starts_with("diagnose.")),
-            "finding id 必须落在脱敏策略允许的前缀下"
-        );
-        assert!(
-            report
-                .findings
-                .iter()
-                .any(|finding| finding.id == "diagnose.service"),
-            "拿不到配置目录时也要报「服务定义未检查」，不能静默消失"
-        );
-
-        let value = report.to_json();
-        let violations = crate::investigate_safety::scan(&value);
-        assert!(violations.is_empty(), "报告违反脱敏策略：{violations:?}");
-        assert_eq!(value["judged"], serde_json::json!(true));
-        assert_eq!(value["report_schema"], "wist.investigation.diagnose/v1");
 
         let _ = std::fs::remove_dir_all(&state_dir);
     }

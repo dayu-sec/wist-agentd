@@ -3,6 +3,27 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.70.0-alpha] - 2026-12-18
+
+### 新增
+
+- **调查报告保留 7 个 `EvidenceTable` 题面**：`disk` / `load` / `accounts` /
+  `persistence` / `exposure` / `logins` / `telemetry-health`；旧题面 `diagnose` /
+  `sessions` / `packages` / `flow-watch` / `process` 不再经调查通道执行，并给出新入口提示。
+- **自检通道** `command_kind=diagnose`：复用 doctor 检查集，报告 schema
+  `wist.selfcheck.agent/v1`。
+- **限时观测通道** `command_kind=watch_flow`：按规则启动临时 WatchFlow 会话，
+  到期输出 `wist.watchflow.report/v1`。
+- **事实抽取通道** `command_kind=extract_fact`（`fact_kind=process`）：产出扩展事实走
+  `DSNAP`，不再附带调查报告。
+- 能力上报接入 `self_check_capabilities` / `watch_flow_capabilities` /
+  `fact_extraction_capabilities`。
+
+### 变更
+
+- 调查参数 `source` 统一按共享契约校验与归一化；CLI 移除 `investigate --offset`。
+- 升级依赖 `wist-contracts` / `wist-api` / `wist-metrics` / `wist-validate`。
+
 ## [0.69.2-alpha] - 2026-12-18
 
 ### 修复

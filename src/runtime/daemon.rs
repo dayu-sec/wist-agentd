@@ -590,6 +590,12 @@ async fn report_status_to_control_plane(
         // 调查能力：网关据此在**入队前**判断“这台机器会不会这道题”（`None` = 旧 agentd）。
         // 与采集能力同源：从 `investigate::TOPICS` 取，不另写一份名单。
         investigation_capabilities: Some(crate::investigate::capabilities()),
+        // 迁出通道：事实抽取能力（`extract_fact` → `fact_kind=process`）。
+        fact_extraction_capabilities: Some(crate::extract_fact::capabilities()),
+        // 迁出通道：自检能力（`diagnose` → `command_kind=diagnose`）。
+        self_check_capabilities: Some(crate::self_check::capabilities()),
+        // 迁出通道：限时观测能力（`watch_flow` → 临时 WatchFlow 会话）。
+        watch_flow_capabilities: Some(crate::watch_flow::capabilities()),
         // 执行能力：注册表里真实存在的 opcode（`None` = 旧 agentd）。
         exec_capabilities: Some(crate::exec::opcode::capabilities()),
         command_acks: command_acks.to_vec(),
@@ -1145,49 +1151,63 @@ impl CommandSource {
     }
 }
 
-/// 一次正在跑的调查：扫描在自己的任务里，跑完由主循环收尾（落盘 / 回传 / ack）。
+/// 一次正在后台跑的一次性命令任务（调查 / 事实抽取 / 自检共用）。
 ///
 /// 为什么不在任务里一口气做完：数据面的 `seq` 只由主循环取号（见
-/// [`deliver_investigation`]）；扫描跑多久都不影响取号，但回传必须回到主循环。
-struct InflightInvestigation {
+/// [`deliver_investigation`]）；任务跑多久都不影响取号，但回传必须回到主循环。
+struct InflightTask<T> {
     command: AgentCommand,
     source: CommandSource,
-    task: tokio::task::JoinHandle<Result<crate::investigate::InvestigationOutcome, String>>,
+    task: tokio::task::JoinHandle<Result<T, String>>,
 }
 
-/// 一次正在进行中的限时流量观测（调查 `flow-watch`）。
+type InflightInvestigation = InflightTask<crate::investigate::InvestigationOutcome>;
+type InflightExtractFact = InflightTask<crate::extract_fact::ExtractFactOutcome>;
+type InflightSelfCheck = InflightTask<crate::self_check::SelfCheckReport>;
+
+/// 一次正在进行中的限时流量观测（`command_kind=watch_flow`）。
 ///
 /// 它不是独立扫描任务：采集由主循环的 `FlowRuntime` 驱动，到期由主循环收尾
 /// （flush → 生成报告 → IVSREP → 终态 ack）。这里只记住命令与截止时刻。
 struct ActiveFlowWatch {
     command: AgentCommand,
     source: CommandSource,
-    request: crate::investigate::InvestigateRequest,
+    request: crate::watch_flow::WatchFlowParams,
     rule_id: String,
     deadline: Instant,
 }
 
-/// `flow-watch` 的规则标识：优先用调查 `command_id`（证据里的 `rule_id` 可关联到调查）。
+/// 登记一次限时观测会话：派生 `rule_id`、按命令年龄扣掉已消耗时长、启动临时 WatchFlow。
 ///
-/// `rule_id` 契约上限 64 字节；超长时取尾部（时间戳在尾部，避免同一主机多条命令撞号）。
-fn flow_watch_rule_id(command_id: &str) -> String {
-    // WatchFlow 规则的 `rule_id` 只接受 ASCII 字母数字与 `_`/`-`/`.`；命令 id 可能带
-    // `:`（网关 command_id 字符集更宽），这里统一替换掉。超长取尾部（时间戳在尾部）。
-    let sanitized: String = command_id
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if sanitized.len() <= 64 {
-        sanitized
-    } else {
-        sanitized[sanitized.len() - 64..].to_string()
+/// 网关重发（或 agentd 中途重启后重发）时不重新给满时长；已过期则拒绝，不恢复成新会话。
+fn start_watch_flow_session(
+    command: &AgentCommand,
+    request: &crate::watch_flow::WatchFlowParams,
+    flow_runtime: Option<&mut FlowRuntime>,
+    now_ms: i64,
+) -> Result<(String, Duration), String> {
+    let Some(runtime) = flow_runtime else {
+        return Err("watch_flow 需要守护进程的流采集器".to_string());
+    };
+    let rule_id = crate::watch_flow::rule_id_for_command(&command.command_id);
+    let target = request.target(&rule_id)?;
+    let elapsed_secs =
+        u64::try_from(now_ms.saturating_sub(command.requested_at_ms).max(0)).unwrap_or(0) / 1000;
+    let remaining_secs = request.duration_seconds.saturating_sub(elapsed_secs);
+    if remaining_secs == 0 {
+        return Err(format!(
+            "watch_flow 命令已超过观测时长（{}s）",
+            request.duration_seconds
+        ));
     }
+    let duration = Duration::from_secs(remaining_secs);
+    runtime.start_temp_watch(
+        command.command_id.clone(),
+        rule_id.clone(),
+        target,
+        duration,
+    )?;
+    Ok((rule_id, duration))
 }
 
 /// 这条调查是否**已经在跑**。
@@ -1226,6 +1246,18 @@ enum CommandVerdict {
     AcceptInvestigate(crate::investigate::InvestigateRequest),
     /// 调查参数读不懂：立刻回 `failed`，而不是猜一个题目去扫盘。
     BadInvestigateParams(String),
+    /// 执行一次事实抽取（迁出通道：`process` → `extract_fact`）。
+    AcceptExtractFact(crate::extract_fact::FactExtractParams),
+    /// 事实抽取参数读不懂：立刻回 `failed`。
+    BadExtractFactParams(String),
+    /// 执行一次自检（迁出通道：`diagnose` → `command_kind=diagnose`）。
+    AcceptSelfCheck,
+    /// 自检参数读不懂：立刻回 `failed`。
+    BadSelfCheckParams(String),
+    /// 开始一次限时观测（迁出通道：`flow-watch` → `command_kind=watch_flow`）。
+    AcceptWatchFlow(crate::watch_flow::WatchFlowParams),
+    /// 限时观测参数读不懂：立刻回 `failed`。
+    BadWatchFlowParams(String),
     /// 手工刷新一组来源（`kind = refresh`）。不在这里执行：主循环拿到来源清单后，
     /// 把对应节流计时清掉，让本拍**常规拉取**立即跑一遍 —— 拉取逻辑只有一处。
     AcceptRefreshSources(Vec<String>),
@@ -1283,6 +1315,33 @@ fn evaluate_command(
         return match crate::investigate::InvestigateRequest::from_params(&command.params) {
             Ok(request) => CommandVerdict::AcceptInvestigate(request),
             Err(detail) => CommandVerdict::BadInvestigateParams(detail),
+        };
+    }
+    if command.kind == crate::extract_fact::COMMAND_KIND {
+        if now_ms.saturating_sub(command.requested_at_ms) > COMMAND_STALE_MS {
+            return CommandVerdict::Stale;
+        }
+        return match crate::extract_fact::FactExtractParams::from_json(&command.params) {
+            Ok(request) => CommandVerdict::AcceptExtractFact(request),
+            Err(detail) => CommandVerdict::BadExtractFactParams(detail),
+        };
+    }
+    if command.kind == crate::self_check::COMMAND_KIND {
+        if now_ms.saturating_sub(command.requested_at_ms) > COMMAND_STALE_MS {
+            return CommandVerdict::Stale;
+        }
+        return match crate::self_check::parse_params(&command.params) {
+            Ok(()) => CommandVerdict::AcceptSelfCheck,
+            Err(detail) => CommandVerdict::BadSelfCheckParams(detail),
+        };
+    }
+    if command.kind == crate::watch_flow::COMMAND_KIND {
+        if now_ms.saturating_sub(command.requested_at_ms) > COMMAND_STALE_MS {
+            return CommandVerdict::Stale;
+        }
+        return match crate::watch_flow::WatchFlowParams::from_json(&command.params) {
+            Ok(request) => CommandVerdict::AcceptWatchFlow(request),
+            Err(detail) => CommandVerdict::BadWatchFlowParams(detail),
         };
     }
     if command.kind == command_kind::ACTION_PLAN {
@@ -1420,72 +1479,22 @@ async fn deliver_investigation(
     let report = &outcome.report;
     let path = &outcome.path;
     let mut detail = report.summary();
-    let stored = format!("；完整报告：{}", path.display());
-
-    let output = effective_output(config, uplink.grant());
-    let delivery = match build_telemetry_sink(&output) {
-        Ok(mut sink) if sink.carries_investigation_frames() && sink.carries_discovery_frames() => {
-            let seq_path = log_seq_state::path_for(state_dir);
-            // 与日志/指标/事实共用同一个 seq 空间（`(agent, seq)` 是数据面的去重键）。
-            let mut next_seq = log_seq_state::load_or_default_async(&seq_path)
-                .await
-                .unwrap_or(0);
-            let mut delivery = match send_investigation_frame(
-                &mut sink,
-                config,
-                &command.command_id,
-                report,
-                &mut next_seq,
-                &seq_path,
-            )
-            .await
-            {
-                Ok(()) => format!("；报告已回传（IVSREP，seq={}）", next_seq.saturating_sub(1)),
-                Err(err) => {
-                    log::warn!(
-                        "event=InvestigationReportUplinkFailed command_id={} detail=\"{err}\"",
-                        command.command_id
-                    );
-                    format!("；报告回传失败：{err}")
-                }
-            };
-            // 扩展事实（只有 `process` 调查题产出）：与报告共用同一 sink / seq 空间，
-            // 复用 ` DSNAP: ` 帧标记（见设计文档 §8.3）；失败不改变调查本身的结果。
-            if let Some(draft) = outcome.extended_fact.as_ref() {
-                match send_extended_fact_frame(
-                    &mut sink,
-                    config,
-                    &command.command_id,
-                    draft,
-                    &mut next_seq,
-                    &seq_path,
-                )
-                .await
-                {
-                    Ok(()) => delivery.push_str(&format!(
-                        "；扩展事实已回传（DSNAP，seq={}）",
-                        next_seq.saturating_sub(1)
-                    )),
-                    Err(err) => {
-                        log::warn!(
-                            "event=InvestigationExtendedFactUplinkFailed command_id={} detail=\"{err}\"",
-                            command.command_id
-                        );
-                        delivery.push_str(&format!("；扩展事实回传失败：{err}"));
-                    }
-                }
-            }
-            delivery
-        }
-        Ok(_) => "；无数据面上送通道（output kind ≠ tcp），报告只在本机".to_string(),
-        Err(err) => format!("；出口配置不可用（{err}），报告只在本机"),
-    };
-
+    let body = report.to_uplink_body(&command.command_id);
+    let delivery = deliver_report_uplink(
+        config,
+        &command.command_id,
+        &report.observed_at,
+        &body,
+        uplink,
+        state_dir,
+        "InvestigationReportUplinkFailed",
+    )
+    .await;
     detail.push_str(&delivery);
-    detail.push_str(&stored);
+    detail.push_str(&format!("；完整报告：{}", path.display()));
     // ack 是 3s 一次的状态上报里的一段文本：给它一个硬上限，不靠“各段都自觉”。
     (
-        (command_outcome::SUCCEEDED),
+        command_outcome::SUCCEEDED,
         crate::investigate::truncate_chars(detail, 900),
     )
 }
@@ -1502,25 +1511,76 @@ async fn run_investigation(
     uplink: &AppliedUplink,
     state_dir: &Path,
 ) -> (&'static str, String) {
-    match crate::investigate::run_for_command(config, request, None).await {
+    match crate::investigate::run_for_command(config, request).await {
         Ok(outcome) => deliver_investigation(config, command, &outcome, uplink, state_dir).await,
         Err(detail) => (command_outcome::FAILED, detail),
     }
 }
 
-/// 收走**已经跑完**的调查：收尾（回传 + 记账）并产出要回传的 ack。
+/// 收尾时各通道 deliver 共用的借用上下文。
+struct FinishedDeliveryContext<'a> {
+    config: &'a AgentConfig,
+    uplink: &'a AppliedUplink,
+    state_dir: &'a Path,
+}
+
+/// 后台任务产出 → 收尾（回传 + ack detail）的统一接口。
+trait FinishedOutput {
+    async fn deliver(
+        self,
+        ctx: &FinishedDeliveryContext<'_>,
+        command: &AgentCommand,
+    ) -> (&'static str, String);
+}
+
+impl FinishedOutput for crate::investigate::InvestigationOutcome {
+    async fn deliver(
+        self,
+        ctx: &FinishedDeliveryContext<'_>,
+        command: &AgentCommand,
+    ) -> (&'static str, String) {
+        deliver_investigation(ctx.config, command, &self, ctx.uplink, ctx.state_dir).await
+    }
+}
+
+impl FinishedOutput for crate::extract_fact::ExtractFactOutcome {
+    async fn deliver(
+        self,
+        ctx: &FinishedDeliveryContext<'_>,
+        command: &AgentCommand,
+    ) -> (&'static str, String) {
+        deliver_extract_fact(ctx.config, command, &self, ctx.uplink, ctx.state_dir).await
+    }
+}
+
+impl FinishedOutput for crate::self_check::SelfCheckReport {
+    async fn deliver(
+        self,
+        ctx: &FinishedDeliveryContext<'_>,
+        command: &AgentCommand,
+    ) -> (&'static str, String) {
+        deliver_self_check(ctx.config, command, &self, ctx.uplink, ctx.state_dir).await
+    }
+}
+
+/// 收走已经跑完的后台任务：await 结果 → 按通道收尾 → 记账 → 收集 remote ack。
 ///
 /// 只在这里 `await`，而且只 await `is_finished()` 的句柄 —— 主循环**不能等**扫描，
-/// 否则就又回到「一次调查把心跳停 120s」。
-///
-/// 返回 `(要回传的 ack, 台账有没有变)`；台账变了调用方就要落盘。
-async fn drain_finished_investigations(
-    inflight: &mut Vec<InflightInvestigation>,
+/// 否则就又回到「一次调查把心跳停 120s」。`interrupted` 是任务被 abort / panic 时
+/// 的失败前缀；台账变了调用方就要落盘。
+async fn drain_finished<T: FinishedOutput>(
+    inflight: &mut Vec<InflightTask<T>>,
     config: &AgentConfig,
     uplink: &AppliedUplink,
     state_dir: &Path,
     history: &mut commands::CommandHistory,
+    interrupted: &str,
 ) -> (Vec<AgentCommandAck>, bool) {
+    let ctx = FinishedDeliveryContext {
+        config,
+        uplink,
+        state_dir,
+    };
     let mut acks = Vec::new();
     let mut recorded = false;
     let mut index = 0;
@@ -1531,14 +1591,11 @@ async fn drain_finished_investigations(
         }
         let done = inflight.remove(index);
         let (outcome, detail) = match done.task.await {
-            Ok(Ok(investigation)) => {
-                deliver_investigation(config, &done.command, &investigation, uplink, state_dir)
-                    .await
-            }
+            Ok(Ok(output)) => output.deliver(&ctx, &done.command).await,
             Ok(Err(detail)) => (command_outcome::FAILED, detail),
             // 任务被 abort / panic：如实回一条失败，而不是让网关等到 1h TTL 的
             // `expired`（那个终态对“为什么没结果”毫无解释力）。
-            Err(err) => (command_outcome::FAILED, format!("调查任务中断：{err}")),
+            Err(err) => (command_outcome::FAILED, format!("{interrupted}：{err}")),
         };
         let ack = record_command(history, &done.command, outcome, detail, now_ts_ms());
         recorded = true;
@@ -1547,6 +1604,182 @@ async fn drain_finished_investigations(
         }
     }
     (acks, recorded)
+}
+
+/// 收走**已经跑完**的调查：收尾（回传 + 记账）并产出要回传的 ack。
+async fn drain_finished_investigations(
+    inflight: &mut Vec<InflightInvestigation>,
+    config: &AgentConfig,
+    uplink: &AppliedUplink,
+    state_dir: &Path,
+    history: &mut commands::CommandHistory,
+) -> (Vec<AgentCommandAck>, bool) {
+    drain_finished(inflight, config, uplink, state_dir, history, "调查任务中断").await
+}
+
+/// 事实抽取的收尾：回传扩展事实（` DSNAP: `，`schema=atlas.in.extfact.v1`）并给出 ack。
+///
+/// 与调查报告不同：事实没有本机报告兜底，只走数据面上行；无 tcp 通道时如实回 `no_uplink`。
+async fn deliver_extract_fact(
+    config: &AgentConfig,
+    command: &AgentCommand,
+    outcome: &crate::extract_fact::ExtractFactOutcome,
+    uplink: &AppliedUplink,
+    state_dir: &Path,
+) -> (&'static str, String) {
+    let mut summary = format!(
+        "进程事实 {} 条（采到 {}，{}）",
+        outcome.returned,
+        outcome.total,
+        if outcome.truncated {
+            "已截断"
+        } else {
+            "未截断"
+        }
+    );
+    if let Some(max) = outcome.max_entries {
+        summary.push_str(&format!(" max_entries={max}"));
+    }
+    let (outcome_status, detail) = match open_frame_channel(config, uplink, state_dir, |sink| {
+        sink.carries_discovery_frames()
+    })
+    .await
+    {
+        Ok(Some(mut channel)) => {
+            match send_extended_fact_frame(
+                &mut channel.sink,
+                config,
+                &command.command_id,
+                &outcome.draft,
+                &mut channel.next_seq,
+                &channel.seq_path,
+            )
+            .await
+            {
+                Ok(()) => (
+                    command_outcome::SUCCEEDED,
+                    format!(
+                        "{summary}；扩展事实已回传（DSNAP，seq={}）",
+                        channel.next_seq.saturating_sub(1)
+                    ),
+                ),
+                Err(err) => {
+                    log::warn!(
+                        "event=ExtractFactUplinkFailed command_id={} detail=\"{err}\"",
+                        command.command_id
+                    );
+                    (
+                        command_outcome::FAILED,
+                        format!("{summary}；扩展事实回传失败：{err}"),
+                    )
+                }
+            }
+        }
+        Ok(None) => (
+            command_outcome::NO_UPLINK,
+            format!("{summary}；无数据面上送通道（output kind ≠ tcp），扩展事实未回传"),
+        ),
+        Err(err) => (
+            command_outcome::FAILED,
+            format!("{summary}；出口配置不可用（{err}）"),
+        ),
+    };
+    (
+        outcome_status,
+        crate::investigate::truncate_chars(detail, 900),
+    )
+}
+
+/// 收走已经跑完的事实抽取任务：回传 + 记账 + 产出 ack。
+async fn drain_finished_extract_facts(
+    inflight: &mut Vec<InflightExtractFact>,
+    config: &AgentConfig,
+    uplink: &AppliedUplink,
+    state_dir: &Path,
+    history: &mut commands::CommandHistory,
+) -> (Vec<AgentCommandAck>, bool) {
+    drain_finished(
+        inflight,
+        config,
+        uplink,
+        state_dir,
+        history,
+        "事实抽取任务中断",
+    )
+    .await
+}
+
+/// 自检收尾：落本机报告 + 回传数据面 + 给出 ack。
+async fn deliver_self_check(
+    config: &AgentConfig,
+    command: &AgentCommand,
+    report: &crate::self_check::SelfCheckReport,
+    uplink: &AppliedUplink,
+    state_dir: &Path,
+) -> (&'static str, String) {
+    let path = state_dir.join("selfcheck").join("latest.json");
+    store_report_json(&path, &report.to_json(), "SelfCheckReportStoreFailed").await;
+    let mut detail = report.summary();
+    detail.push_str(&format!("；完整报告：{}", path.display()));
+    let body = report.to_uplink_body(&command.command_id);
+    let delivery = deliver_report_uplink(
+        config,
+        &command.command_id,
+        &report.observed_at,
+        &body,
+        uplink,
+        state_dir,
+        "SelfCheckReportUplinkFailed",
+    )
+    .await;
+    detail.push_str(&delivery);
+    (
+        command_outcome::SUCCEEDED,
+        crate::investigate::truncate_chars(detail, 900),
+    )
+}
+
+/// 收走已经跑完的自检任务：落盘/回传 + 记账 + 产出 ack。
+async fn drain_finished_self_checks(
+    inflight: &mut Vec<InflightSelfCheck>,
+    config: &AgentConfig,
+    uplink: &AppliedUplink,
+    state_dir: &Path,
+    history: &mut commands::CommandHistory,
+) -> (Vec<AgentCommandAck>, bool) {
+    drain_finished(inflight, config, uplink, state_dir, history, "自检任务中断").await
+}
+
+/// 限时观测收尾：落本机报告 + 回传数据面 + 给出 ack。
+async fn deliver_watch_flow(
+    config: &AgentConfig,
+    command: &AgentCommand,
+    report: &crate::watch_flow::WatchFlowReport,
+    uplink: &AppliedUplink,
+    state_dir: &Path,
+) -> (&'static str, String) {
+    let path = state_dir
+        .join("watchflow")
+        .join(crate::watch_flow::report_file_name(&command.command_id));
+    store_report_json(&path, &report.to_json(), "WatchFlowReportStoreFailed").await;
+    let mut detail = report.summary();
+    detail.push_str(&format!("；完整报告：{}", path.display()));
+    let body = report.to_uplink_body(&command.command_id);
+    let delivery = deliver_report_uplink(
+        config,
+        &command.command_id,
+        report.observed_at(),
+        &body,
+        uplink,
+        state_dir,
+        "WatchFlowReportUplinkFailed",
+    )
+    .await;
+    detail.push_str(&delivery);
+    (
+        command_outcome::SUCCEEDED,
+        crate::investigate::truncate_chars(detail, 900),
+    )
 }
 
 /// 一个来源的刷新结果（命令台账逐项记账用）。
@@ -1623,6 +1856,8 @@ async fn handle_command_queue(
         None,
         inflight,
         &mut Vec::new(),
+        &mut Vec::new(),
+        &mut Vec::new(),
         None,
         history,
         last_refresh_facts,
@@ -1642,6 +1877,8 @@ async fn handle_command_queue_with_keys(
     // （那两项会如实报「跳过」，而不是静默消失）。
     config_dir: Option<&Path>,
     inflight: &mut Vec<InflightInvestigation>,
+    inflight_extract_facts: &mut Vec<InflightExtractFact>,
+    inflight_self_checks: &mut Vec<InflightSelfCheck>,
     active_flow_watches: &mut Vec<ActiveFlowWatch>,
     mut flow_runtime: Option<&mut FlowRuntime>,
     history: &mut commands::CommandHistory,
@@ -1670,7 +1907,8 @@ async fn handle_command_queue_with_keys(
         }
         // 限时观测在飞时网关每 3s 会重发同一条（终态 ack 没到）：不重起第二个会话，
         // 也不让它被 10 分钟 `COMMAND_STALE_MS` 判成 stale（观测本身可长达 30 分钟）。
-        if command.kind == crate::investigate::COMMAND_KIND
+        if (command.kind == crate::investigate::COMMAND_KIND
+            || command.kind == crate::watch_flow::COMMAND_KIND)
             && let Some(active) = active_flow_watches
                 .iter()
                 .find(|item| item.command.command_id == command.command_id)
@@ -1860,82 +2098,137 @@ async fn handle_command_queue_with_keys(
                 }
                 continue;
             }
-            CommandVerdict::AcceptInvestigate(request) => {
-                if request.topic == crate::investigate::TOPIC_FLOW_WATCH {
-                    // 限时流量观测：不起扫描任务，直接登记到主循环的 WatchFlow 采集器；
-                    // 到期由主循环 flush 并生成报告/终态 ack。
-                    let started = (|| -> Result<(String, Duration), String> {
-                        let Some(runtime) = flow_runtime.as_deref_mut() else {
-                            return Err("flow-watch 需要守护进程的流采集器".to_string());
-                        };
-                        let rule_id = flow_watch_rule_id(&command.command_id);
-                        let target = request.watch_flow_target(&rule_id)?;
-                        // 网关重发（或 agentd 中途重启后重发）时按命令原始时间扣掉已消耗时长，
-                        // 不重新给满时长；已过期则拒绝，不恢复成新会话。
-                        let elapsed_secs =
-                            u64::try_from(now_ms.saturating_sub(command.requested_at_ms).max(0))
-                                .unwrap_or(0)
-                                / 1000;
-                        let remaining_secs = request.duration_seconds.saturating_sub(elapsed_secs);
-                        if remaining_secs == 0 {
-                            return Err(format!(
-                                "flow-watch 命令已超过观测时长（{}s）",
-                                request.duration_seconds
-                            ));
-                        }
-                        let duration = Duration::from_secs(remaining_secs);
-                        runtime.start_temp_watch(
-                            command.command_id.clone(),
-                            rule_id.clone(),
-                            target,
-                            duration,
-                        )?;
-                        Ok((rule_id, duration))
-                    })();
-                    match started {
-                        Ok((rule_id, duration)) => {
-                            log::info!(
-                                "event=CommandAccepted command_id={} kind={} source={} topic=flow-watch duration={}s remaining={}s",
-                                command.command_id,
-                                command.kind,
-                                source.as_str(),
-                                request.duration_seconds,
-                                duration.as_secs()
-                            );
-                            if source == CommandSource::Remote {
-                                turn.acks.push(AgentCommandAck {
-                                    command_id: command.command_id.clone(),
-                                    outcome: command_outcome::ACCEPTED.to_string(),
-                                    detail: format!(
-                                        "已取走，内网流量观测中（{}s）",
-                                        duration.as_secs()
-                                    ),
-                                });
-                            }
-                            active_flow_watches.push(ActiveFlowWatch {
-                                command,
-                                source,
-                                deadline: Instant::now() + duration,
-                                request,
-                                rule_id,
-                            });
-                        }
-                        Err(detail) => {
-                            let ack = record_command(
-                                history,
-                                &command,
-                                command_outcome::FAILED,
-                                detail,
-                                now_ms,
-                            );
-                            turn.history_dirty = true;
-                            if source == CommandSource::Remote {
-                                turn.acks.push(ack);
-                            }
-                        }
+            CommandVerdict::AcceptExtractFact(request) => {
+                // 与调查一样交给独立任务；快照在 blocking 池里跑，不钉住心跳。
+                if inflight_extract_facts
+                    .iter()
+                    .any(|entry| entry.command.command_id == command.command_id)
+                {
+                    if source == CommandSource::Remote {
+                        turn.acks.push(AgentCommandAck {
+                            command_id: command.command_id.clone(),
+                            outcome: command_outcome::ACCEPTED.to_string(),
+                            detail: "已取走，正在抽取进程事实".to_string(),
+                        });
                     }
                     continue;
                 }
+                log::info!(
+                    "event=CommandAccepted command_id={} kind={} source={} fact_kind={}",
+                    command.command_id,
+                    command.kind,
+                    source.as_str(),
+                    request.fact_kind
+                );
+                if source == CommandSource::Remote {
+                    turn.acks.push(AgentCommandAck {
+                        command_id: command.command_id.clone(),
+                        outcome: command_outcome::ACCEPTED.to_string(),
+                        detail: "已取走，正在抽取进程事实".to_string(),
+                    });
+                }
+                let config_for_task = AgentConfig::clone(config);
+                let task = tokio::task::spawn_blocking(move || {
+                    crate::extract_fact::extract(&request, Some(&config_for_task))
+                });
+                inflight_extract_facts.push(InflightExtractFact {
+                    command,
+                    source,
+                    task,
+                });
+                continue;
+            }
+            CommandVerdict::AcceptSelfCheck => {
+                if inflight_self_checks
+                    .iter()
+                    .any(|entry| entry.command.command_id == command.command_id)
+                {
+                    if source == CommandSource::Remote {
+                        turn.acks.push(AgentCommandAck {
+                            command_id: command.command_id.clone(),
+                            outcome: command_outcome::ACCEPTED.to_string(),
+                            detail: "已取走，正在自检".to_string(),
+                        });
+                    }
+                    continue;
+                }
+                log::info!(
+                    "event=CommandAccepted command_id={} kind={} source={}",
+                    command.command_id,
+                    command.kind,
+                    source.as_str()
+                );
+                if source == CommandSource::Remote {
+                    turn.acks.push(AgentCommandAck {
+                        command_id: command.command_id.clone(),
+                        outcome: command_outcome::ACCEPTED.to_string(),
+                        detail: "已取走，正在自检".to_string(),
+                    });
+                }
+                let config_for_task = AgentConfig::clone(config);
+                let config_dir_for_task = config_dir.map(Path::to_path_buf);
+                let task = tokio::spawn(async move {
+                    crate::self_check::execute(&config_for_task, config_dir_for_task.as_deref())
+                        .await
+                });
+                inflight_self_checks.push(InflightSelfCheck {
+                    command,
+                    source,
+                    task,
+                });
+                continue;
+            }
+            CommandVerdict::AcceptWatchFlow(request) => {
+                match start_watch_flow_session(
+                    &command,
+                    &request,
+                    flow_runtime.as_deref_mut(),
+                    now_ms,
+                ) {
+                    Ok((rule_id, duration)) => {
+                        log::info!(
+                            "event=CommandAccepted command_id={} kind={} source={} duration={}s remaining={}s",
+                            command.command_id,
+                            command.kind,
+                            source.as_str(),
+                            request.duration_seconds,
+                            duration.as_secs()
+                        );
+                        if source == CommandSource::Remote {
+                            turn.acks.push(AgentCommandAck {
+                                command_id: command.command_id.clone(),
+                                outcome: command_outcome::ACCEPTED.to_string(),
+                                detail: format!(
+                                    "已取走，内网流量观测中（{}s）",
+                                    duration.as_secs()
+                                ),
+                            });
+                        }
+                        active_flow_watches.push(ActiveFlowWatch {
+                            command,
+                            source,
+                            deadline: Instant::now() + duration,
+                            request,
+                            rule_id,
+                        });
+                    }
+                    Err(detail) => {
+                        let ack = record_command(
+                            history,
+                            &command,
+                            command_outcome::FAILED,
+                            detail,
+                            now_ms,
+                        );
+                        turn.history_dirty = true;
+                        if source == CommandSource::Remote {
+                            turn.acks.push(ack);
+                        }
+                    }
+                }
+                continue;
+            }
+            CommandVerdict::AcceptInvestigate(request) => {
                 // 调查**独立跑**：扫描（目录遍历）交给一个自己的任务，这里不 `await` 它。
                 // 为什么：disk 题默认 120s、封顶 300s —— 钉在主循环里会让心跳（3s）与
                 // 命令认领一起停两分钟，页面上就是「一直等认领」，别人排队的命令也全跟着抵迟。
@@ -1971,14 +2264,8 @@ async fn handle_command_queue_with_keys(
                     });
                 }
                 let config_for_task = AgentConfig::clone(config);
-                let config_dir_for_task = config_dir.map(Path::to_path_buf);
                 let task = tokio::spawn(async move {
-                    crate::investigate::run_for_command(
-                        &config_for_task,
-                        &request,
-                        config_dir_for_task.as_deref(),
-                    )
-                    .await
+                    crate::investigate::run_for_command(&config_for_task, &request).await
                 });
                 inflight.push(InflightInvestigation {
                     command,
@@ -2012,6 +2299,9 @@ async fn handle_command_queue_with_keys(
             }
             CommandVerdict::BadRefreshParams(detail) => (command_outcome::FAILED, detail),
             CommandVerdict::BadInvestigateParams(detail) => (command_outcome::FAILED, detail),
+            CommandVerdict::BadExtractFactParams(detail) => (command_outcome::FAILED, detail),
+            CommandVerdict::BadSelfCheckParams(detail) => (command_outcome::FAILED, detail),
+            CommandVerdict::BadWatchFlowParams(detail) => (command_outcome::FAILED, detail),
             CommandVerdict::Unsupported => (
                 command_outcome::UNSUPPORTED,
                 format!("agentd 尚未实现命令 kind={}", command.kind),
@@ -2040,35 +2330,129 @@ async fn handle_command_queue_with_keys(
     turn
 }
 
-/// 发一帧调查报告（` IVSREP: `）。
-///
-async fn send_investigation_frame(
-    sink: &mut TelemetryRecordSink,
-    config: &AgentConfig,
-    command_id: &str,
-    report: &crate::investigate::Report,
-    next_seq: &mut u64,
-    seq_path: &Path,
-) -> Result<(), String> {
-    // 信封的 `agent` 是自称：没有注册身份就不发（与事实帧同一条理由）。
-    let Some(agent_id) = config.agent.agent_id.as_deref() else {
-        return Err("not enrolled (agent.agent_id is empty)".to_string());
-    };
-    let body = report.to_uplink_body(command_id);
+/// 信封的 `agent` 是自称：没有注册身份就不发（与事实帧同一条理由）。
+fn enrolled_agent_id(config: &AgentConfig) -> Result<&str, String> {
+    config
+        .agent
+        .agent_id
+        .as_deref()
+        .ok_or_else(|| "not enrolled (agent.agent_id is empty)".to_string())
+}
+
+/// 预留一个数据面 `seq` 并先持久化高水位：跳号可以，撞号不行。
+async fn reserve_frame_seq(seq_path: &Path, next_seq: &mut u64) -> Result<u64, String> {
     let seq = *next_seq;
     *next_seq += 1;
-    // 先持久化高水位再发：跳号可以，撞号不行。
     log_seq_state::store_async(seq_path, *next_seq)
         .await
         .map_err(|err| err.to_string())?;
-    let envelope = DataFrame::new(agent_id, report.observed_at.clone(), seq)
+    Ok(seq)
+}
+
+/// 发一帧报告类正文（` IVSREP: `）：调查 / 自检 / 限时观测共用同一套信封与 seq 语义。
+async fn send_report_frame(
+    sink: &mut TelemetryRecordSink,
+    config: &AgentConfig,
+    command_id: &str,
+    observed_at: &str,
+    body: &[u8],
+    next_seq: &mut u64,
+    seq_path: &Path,
+) -> Result<(), String> {
+    let agent_id = enrolled_agent_id(config)?;
+    let seq = reserve_frame_seq(seq_path, next_seq).await?;
+    let envelope = DataFrame::new(agent_id, observed_at.to_string(), seq)
         // 命令 id 进**帧信封**：ack 走控制面、正文走数据面，两边靠它 join；计算区
-        // 证据服务也拿它当幂等键。不能指望数据面从 `body` 里取 —— 正文是原样字符串，
+        // 证据服务也拿它当恒等键。不能指望数据面从 `body` 里取 —— 正文是原样字符串，
         // WPL/OML 要解 JSON 就得先把 `body` 原文拆掉，而网关读报告用的正是 `body`。
         .with_command_id(command_id);
-    sink.write_investigation(&envelope, &body)
+    sink.write_investigation(&envelope, body)
         .await
         .map_err(|err| err.to_string())
+}
+
+/// 已打开的数据面上送 sink 与已加载的 seq 高水位（报告类与事实帧共用）。
+struct UplinkFrameChannel {
+    sink: TelemetryRecordSink,
+    seq_path: PathBuf,
+    next_seq: u64,
+}
+
+/// 打开数据面 sink 并准备 seq 高水位；`carries_frames` 返回 false 表示该输出
+/// 不能承载要发的帧类型（返回 `Ok(None)`，不算配置错误）。
+async fn open_frame_channel<F>(
+    config: &AgentConfig,
+    uplink: &AppliedUplink,
+    state_dir: &Path,
+    carries_frames: F,
+) -> Result<Option<UplinkFrameChannel>, String>
+where
+    F: FnOnce(&TelemetryRecordSink) -> bool,
+{
+    let output = effective_output(config, uplink.grant());
+    let sink = build_telemetry_sink(&output).map_err(|err| err.to_string())?;
+    if !carries_frames(&sink) {
+        return Ok(None);
+    }
+    let seq_path = log_seq_state::path_for(state_dir);
+    // 与日志/指标/事实共用同一个 seq 空间（`(agent, seq)` 是数据面的去重键）。
+    let next_seq = log_seq_state::load_or_default_async(&seq_path)
+        .await
+        .unwrap_or(0);
+    Ok(Some(UplinkFrameChannel {
+        sink,
+        seq_path,
+        next_seq,
+    }))
+}
+
+/// 报告类通道的回传收尾：送往数据面并返回可拼进 ack `detail` 的说明。
+async fn deliver_report_uplink(
+    config: &AgentConfig,
+    command_id: &str,
+    observed_at: &str,
+    body: &[u8],
+    uplink: &AppliedUplink,
+    state_dir: &Path,
+    uplink_event: &str,
+) -> String {
+    match open_frame_channel(config, uplink, state_dir, |sink| {
+        sink.carries_investigation_frames() && sink.carries_discovery_frames()
+    })
+    .await
+    {
+        Ok(Some(mut channel)) => {
+            match send_report_frame(
+                &mut channel.sink,
+                config,
+                command_id,
+                observed_at,
+                body,
+                &mut channel.next_seq,
+                &channel.seq_path,
+            )
+            .await
+            {
+                Ok(()) => format!(
+                    "；报告已回传（IVSREP，seq={}）",
+                    channel.next_seq.saturating_sub(1)
+                ),
+                Err(err) => {
+                    log::warn!("event={uplink_event} command_id={command_id} detail=\"{err}\"");
+                    format!("；报告回传失败：{err}")
+                }
+            }
+        }
+        Ok(None) => "；无数据面上送通道（output kind ≠ tcp），报告只在本机".to_string(),
+        Err(err) => format!("；出口配置不可用（{err}），报告只在本机"),
+    }
+}
+
+/// 报告落盘：写失败只告警，不把报告本身判失败。
+async fn store_report_json(path: &Path, value: &serde_json::Value, event: &str) {
+    if let Err(err) = crate::fs_async::write_json_atomic_async(path, value).await {
+        log::warn!("event={event} path={} detail=\"{err}\"", path.display());
+    }
 }
 
 /// 扩展事实帧（` DSNAP: `）的信封 schema。
@@ -2089,18 +2473,11 @@ async fn send_extended_fact_frame(
     next_seq: &mut u64,
     seq_path: &Path,
 ) -> Result<(), String> {
-    let Some(agent_id) = config.agent.agent_id.as_deref() else {
-        return Err("not enrolled (agent.agent_id is empty)".to_string());
-    };
+    let agent_id = enrolled_agent_id(config)?;
     let fact = draft.clone().into_fact(command_id);
     fact.validate()?;
     let body = serde_json::to_vec(&fact).map_err(|err| format!("扩展事实序列化失败：{err}"))?;
-    let seq = *next_seq;
-    *next_seq += 1;
-    // 先持久化高水位再发：跳号可以，撞号不行。
-    log_seq_state::store_async(seq_path, *next_seq)
-        .await
-        .map_err(|err| err.to_string())?;
+    let seq = reserve_frame_seq(seq_path, next_seq).await?;
     let mut envelope =
         DataFrame::new(agent_id, fact.observed_at.clone(), seq).with_command_id(command_id);
     envelope.schema_version = EXTENDED_FACT_FRAME_SCHEMA.to_string();
@@ -2546,6 +2923,8 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
     // 正在跑的调查（扫描在自己的任务里）。主循环每轮收一次结果，
     // 所以扫描跑 120s 也不会把心跳 / 命令认领 / 采集钉住。
     let mut inflight_investigations: Vec<InflightInvestigation> = Vec::new();
+    let mut inflight_extract_facts: Vec<InflightExtractFact> = Vec::new();
+    let mut inflight_self_checks: Vec<InflightSelfCheck> = Vec::new();
     let mut active_flow_watches: Vec<ActiveFlowWatch> = Vec::new();
     // 出口健康的跨 tick 记忆（只在「失败 → 恢复」时补一行）。
     let mut uplink_health = UplinkHealth::default();
@@ -2725,7 +3104,25 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
         )
         .await;
         pending_command_acks.extend(investigation_acks);
-        let mut history_dirty = investigation_recorded;
+        let (extract_acks, extract_recorded) = drain_finished_extract_facts(
+            &mut inflight_extract_facts,
+            &runtime_config,
+            &uplink_runtime,
+            &command_state_dir,
+            &mut command_history,
+        )
+        .await;
+        pending_command_acks.extend(extract_acks);
+        let (self_check_acks, self_check_recorded) = drain_finished_self_checks(
+            &mut inflight_self_checks,
+            &runtime_config,
+            &uplink_runtime,
+            &command_state_dir,
+            &mut command_history,
+        )
+        .await;
+        pending_command_acks.extend(self_check_acks);
+        let mut history_dirty = investigation_recorded | extract_recorded | self_check_recorded;
         // 命令队列在 `handle_command_queue` 里单独一层：它不允许 `await` 扫描（见那个函数的注释）。
         let turn = handle_command_queue_with_keys(
             queue,
@@ -2733,6 +3130,8 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
             Some(&attestation_keys_dir),
             Some(config_dir),
             &mut inflight_investigations,
+            &mut inflight_extract_facts,
+            &mut inflight_self_checks,
             &mut active_flow_watches,
             Some(&mut flow_runtime),
             &mut command_history,
@@ -3155,34 +3554,17 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
             };
             let active = active_flow_watches.remove(index);
             let records = flow_runtime.take_temp_watch_records(&expired.rule_id);
-            let report = crate::investigate::flow_watch_report(
+            let report = crate::watch_flow::WatchFlowReport::new(
                 &active.request,
                 &active.rule_id,
                 expired.capture_started,
                 records,
                 "duration_elapsed",
             );
-            let path = crate::investigate::report_path(
-                Path::new(&runtime_config.paths.state_dir),
-                crate::investigate::TOPIC_FLOW_WATCH,
-            );
-            if let Err(err) =
-                crate::fs_async::write_json_atomic_async(&path, &report.to_json()).await
-            {
-                log::warn!(
-                    "event=InvestigationReportStoreFailed path={} detail=\"{err}\"",
-                    path.display()
-                );
-            }
-            let outcome = crate::investigate::InvestigationOutcome {
-                report,
-                path,
-                extended_fact: None,
-            };
-            let (outcome_status, detail) = deliver_investigation(
+            let (outcome_status, detail) = deliver_watch_flow(
                 &runtime_config,
                 &active.command,
-                &outcome,
+                &report,
                 &uplink_runtime,
                 &command_state_dir,
             )
@@ -4614,8 +4996,8 @@ fn discovery_probes() -> Vec<Box<dyn DiscoveryProbe + Send + Sync>> {
         // 服务清单只在 Windows 上注册：unix 的 systemd 单元已经挂在 process.service_unit 上。
         #[cfg(windows)]
         Box::new(crate::discovery::service::ServiceDiscoveryProbe),
-        // 会话面：Windows 已实现（WTS）；macOS/Linux 走探针内的"明确未实现"分支。
-        #[cfg(windows)]
+        // 会话面：Windows 已实现（WTS）；macOS/Linux 也注册，由探针显式报 `unobserved`
+        // （而不是让“这个面不存在”）；这样工作终端的探针清单在各平台一致。
         Box::new(crate::discovery::session::SessionDiscoveryProbe),
         // 软件清单：契约里早就有这个面，agentd 一直没实现；Windows 现在真采
         // （Uninstall 注册表 + 系统 build/UBR），其它平台明确报未实现。
@@ -7950,6 +8332,57 @@ mod tests {
     }
 
     #[test]
+    fn an_extract_fact_command_is_accepted_and_parses_its_params() {
+        let now = now_ts_ms();
+        let interval = Duration::from_secs(60);
+        let mut command = sample_command("c-extract", crate::extract_fact::COMMAND_KIND, now);
+        command.params = r#"{"fact_kind":"process","max_entries":7}"#.to_string();
+
+        match evaluate_command(&command, true, Some(Instant::now()), interval, now) {
+            CommandVerdict::AcceptExtractFact(request) => {
+                assert_eq!(request.fact_kind, crate::extract_fact::FACT_KIND_PROCESS);
+                assert_eq!(request.max_entries, Some(7));
+            }
+            other => panic!("expected AcceptExtractFact, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_diagnose_command_is_accepted_only_with_empty_params() {
+        let now = now_ts_ms();
+        let interval = Duration::from_secs(60);
+        let mut command = sample_command("c-self-check", crate::self_check::COMMAND_KIND, now);
+        command.params = "{}".to_string();
+        match evaluate_command(&command, true, Some(Instant::now()), interval, now) {
+            CommandVerdict::AcceptSelfCheck => {}
+            other => panic!("expected AcceptSelfCheck, got {other:?}"),
+        }
+
+        command.params = r#"{"profile":"x"}"#.to_string();
+        match evaluate_command(&command, false, None, interval, now) {
+            CommandVerdict::BadSelfCheckParams(detail) => {
+                assert!(detail.contains("profile"), "{detail}")
+            }
+            other => panic!("expected BadSelfCheckParams, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_extract_fact_command_with_bad_params_is_rejected() {
+        let now = now_ts_ms();
+        let interval = Duration::from_secs(60);
+        let mut command = sample_command("c-extract-bad", crate::extract_fact::COMMAND_KIND, now);
+        command.params = r#"{"fact_kind":"net"}"#.to_string();
+
+        match evaluate_command(&command, false, None, interval, now) {
+            CommandVerdict::BadExtractFactParams(detail) => {
+                assert!(detail.contains("net"), "{detail}")
+            }
+            other => panic!("expected BadExtractFactParams, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn an_investigate_command_with_bad_params_fails_instead_of_guessing() {
         let now = now_ts_ms();
         let interval = Duration::from_secs(60);
@@ -8044,19 +8477,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// `process` 调查题完成时：报告（IVSREP）与扩展事实（DSNAP）各一帧，共用同一个 `seq` 空间。
+    /// `extract_fact` 通道完成时：扩展事实（DSNAP）经数据面回传一帧。
     ///
     /// 钉住三件事：
-    /// * 扩展事实帧复用 ` DSNAP: ` 标记，但信封 `schema` 必须是 `atlas.in.extfact.v1`（数据面靠它分发）；
+    /// * 信封 `schema` 必须是 `atlas.in.extfact.v1`（数据面靠它分发）；
     /// * 正文是 `wist.extfact.process/v1`，能反序列化并通过契约 `validate()`；
-    /// * 两帧 `seq` 不撞号（`(agent, seq)` 是数据面去重键）。
+    /// * `seq` 高水位随这一帧向前推进。
     #[tokio::test]
-    async fn a_process_investigation_returns_the_extended_fact_over_the_data_plane() {
+    async fn an_extract_fact_command_returns_the_extended_fact_over_the_data_plane() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let server = frame_server(listener);
 
-        let root = local_state_dir("investigate-extfact-uplink");
+        let root = local_state_dir("extract-fact-uplink");
         let mut config = test_config();
         config.paths.root_dir = root.display().to_string();
         config.paths.run_dir = root.join("run").display().to_string();
@@ -8066,58 +8499,34 @@ mod tests {
         config.telemetry.logs.output.tcp.addr = "127.0.0.1".to_string();
         config.telemetry.logs.output.tcp.port = port;
 
-        let command = sample_command("cmd-proc", crate::investigate::COMMAND_KIND, now_ts_ms());
+        let command = sample_command("cmd-proc", crate::extract_fact::COMMAND_KIND, now_ts_ms());
         let request =
-            crate::investigate::InvestigateRequest::for_topic(crate::investigate::TOPIC_PROCESS)
-                .expect("process topic");
-        let (outcome, detail) = run_investigation(
+            crate::extract_fact::FactExtractParams::from_json(r#"{"fact_kind":"process"}"#)
+                .expect("extract params");
+        let extracted =
+            crate::extract_fact::extract(&request, Some(&config)).expect("extract fact");
+        let (outcome, detail) = deliver_extract_fact(
             &config,
             &command,
-            &request,
+            &extracted,
             &AppliedUplink::default(),
             std::path::Path::new(&config.paths.state_dir),
         )
         .await;
 
         assert_eq!(outcome, command_outcome::SUCCEEDED);
-        assert!(detail.contains("报告已回传（IVSREP"), "{detail}");
         assert!(detail.contains("扩展事实已回传（DSNAP"), "{detail}");
 
         let text = server.await.expect("server task");
         let frames = split_len_frames(&text);
-        assert_eq!(frames.len(), 2, "应回传报告 + 扩展事实两帧: {text}");
-
-        let report_frame = frames
-            .iter()
-            .find(|frame| frame.contains(" IVSREP: "))
-            .expect("IVSREP frame");
-        let (report_envelope, report_body) =
-            report_frame.split_once(" IVSREP: ").expect("IVSREP marker");
-        let report_envelope: serde_json::Value =
-            serde_json::from_str(report_envelope).expect("report envelope");
-        assert_eq!(report_envelope["command_id"], "cmd-proc");
-        let report_body: serde_json::Value =
-            serde_json::from_str(report_body).expect("report body");
-        assert_eq!(report_body["topic"], "process");
-        assert_eq!(
-            report_body["report_schema"],
-            "wist.investigation.process/v1"
-        );
-
-        let fact_frame = frames
-            .iter()
-            .find(|frame| frame.contains(" DSNAP: "))
-            .expect("DSNAP frame");
+        assert_eq!(frames.len(), 1, "应只回传扩展事实一帧: {text}");
+        let fact_frame = &frames[0];
         let (fact_envelope, fact_body) = fact_frame.split_once(" DSNAP: ").expect("DSNAP marker");
         let fact_envelope: serde_json::Value =
             serde_json::from_str(fact_envelope).expect("fact envelope");
         assert_eq!(fact_envelope["schema"], "atlas.in.extfact.v1");
         assert_eq!(fact_envelope["agent"], "agent-x");
         assert_eq!(fact_envelope["command_id"], "cmd-proc");
-        assert_ne!(
-            report_envelope["seq"], fact_envelope["seq"],
-            "报告与扩展事实不能共用同一个 seq"
-        );
         let fact: wist_contracts::extended_fact::ProcessExtendedFact =
             serde_json::from_str(fact_body).expect("extfact body");
         fact.validate().expect("扩展事实必须通过契约校验");
@@ -8134,8 +8543,8 @@ mod tests {
             log_seq_state::load_or_default_async(&seq_path)
                 .await
                 .expect("load seq high water"),
-            2,
-            "报告与扩展事实两帧要推进同一个 seq 高水位"
+            1,
+            "扩展事实这一帧要推进 seq 高水位"
         );
 
         let _ = std::fs::remove_dir_all(root);
@@ -8173,10 +8582,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// `process` 题在无 TCP 通道时：报告仍算查成、扩展事实只留在本机且 ack 不说谎。
+    /// `extract_fact` 在无 TCP 通道时：明确回 `no_uplink`，不谎称回传成功。
     #[tokio::test]
-    async fn a_process_investigation_without_a_tcp_uplink_keeps_the_extended_fact_local() {
-        let root = local_state_dir("investigate-extfact-file-output");
+    async fn an_extract_fact_command_without_a_tcp_uplink_reports_no_uplink() {
+        let root = local_state_dir("extract-fact-file-output");
         let mut config = test_config();
         config.paths.root_dir = root.display().to_string();
         config.paths.state_dir = root.join("state").display().to_string();
@@ -8185,34 +8594,26 @@ mod tests {
 
         let command = sample_command(
             "cmd-proc-local",
-            crate::investigate::COMMAND_KIND,
+            crate::extract_fact::COMMAND_KIND,
             now_ts_ms(),
         );
         let request =
-            crate::investigate::InvestigateRequest::for_topic(crate::investigate::TOPIC_PROCESS)
-                .expect("process topic");
-        let (outcome, detail) = run_investigation(
+            crate::extract_fact::FactExtractParams::from_json(r#"{"fact_kind":"process"}"#)
+                .expect("extract params");
+        let extracted =
+            crate::extract_fact::extract(&request, Some(&config)).expect("extract fact");
+        let (outcome, detail) = deliver_extract_fact(
             &config,
             &command,
-            &request,
+            &extracted,
             &AppliedUplink::default(),
             std::path::Path::new(&config.paths.state_dir),
         )
         .await;
 
-        assert_eq!(outcome, command_outcome::SUCCEEDED, "无通道不影响调查本身");
+        assert_eq!(outcome, command_outcome::NO_UPLINK);
         assert!(detail.contains("无数据面上送通道"), "{detail}");
-        assert!(
-            !detail.contains("扩展事实回传"),
-            "无 TCP 时不该声称回传了扩展事实: {detail}"
-        );
-        assert!(
-            std::path::Path::new(&config.paths.state_dir)
-                .join("investigations")
-                .join("process.json")
-                .exists(),
-            "报告仍要落本机"
-        );
+        assert!(!detail.contains("扩展事实已回传"), "{detail}");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -8311,14 +8712,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// 未注册身份时 `process` 题：报告与扩展事实都发不出去，但调查仍算成功且两段失败都可见。
+    /// 未注册身份时 `extract_fact`：明确回传失败，不谎称成功。
     #[tokio::test]
-    async fn a_process_investigation_without_an_identity_reports_both_delivery_failures() {
+    async fn an_extract_fact_command_without_an_identity_reports_the_delivery_failure() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         drop(listener);
 
-        let root = local_state_dir("investigate-extfact-no-agent");
+        let root = local_state_dir("extract-fact-no-agent");
         let mut config = test_config();
         config.agent.agent_id = None;
         config.paths.state_dir = root.join("state").display().to_string();
@@ -8328,23 +8729,24 @@ mod tests {
 
         let command = sample_command(
             "cmd-proc-anon",
-            crate::investigate::COMMAND_KIND,
+            crate::extract_fact::COMMAND_KIND,
             now_ts_ms(),
         );
         let request =
-            crate::investigate::InvestigateRequest::for_topic(crate::investigate::TOPIC_PROCESS)
-                .expect("process topic");
-        let (outcome, detail) = run_investigation(
+            crate::extract_fact::FactExtractParams::from_json(r#"{"fact_kind":"process"}"#)
+                .expect("extract params");
+        let extracted =
+            crate::extract_fact::extract(&request, Some(&config)).expect("extract fact");
+        let (outcome, detail) = deliver_extract_fact(
             &config,
             &command,
-            &request,
+            &extracted,
             &AppliedUplink::default(),
             std::path::Path::new(&config.paths.state_dir),
         )
         .await;
 
-        assert_eq!(outcome, command_outcome::SUCCEEDED, "调查本身做完了");
-        assert!(detail.contains("报告回传失败"), "{detail}");
+        assert_eq!(outcome, command_outcome::FAILED, "事实发不出去就算失败");
         assert!(detail.contains("扩展事实回传失败"), "{detail}");
         assert!(detail.contains("not enrolled"), "{detail}");
         let _ = std::fs::remove_dir_all(root);
@@ -8380,11 +8782,11 @@ mod tests {
         let (disk_done, load_done) = tokio::join!(
             tokio::spawn({
                 let config = config.clone();
-                async move { crate::investigate::run_for_command(&config, &disk, None).await }
+                async move { crate::investigate::run_for_command(&config, &disk).await }
             }),
             tokio::spawn({
                 let config = config.clone();
-                async move { crate::investigate::run_for_command(&config, &load, None).await }
+                async move { crate::investigate::run_for_command(&config, &load).await }
             }),
         );
         let disk = disk_done.expect("disk join").expect("disk scan");
@@ -9086,9 +9488,12 @@ mod tests {
 
     #[test]
     fn flow_watch_rule_id_sanitizes_and_fits_the_contract_limit() {
-        assert_eq!(flow_watch_rule_id("cmd:host:1"), "cmd_host_1");
+        assert_eq!(
+            crate::watch_flow::rule_id_for_command("cmd:host:1"),
+            "cmd_host_1"
+        );
         let long = format!("cmd_{}_investigate_1799999999999999", "a".repeat(80));
-        let id = flow_watch_rule_id(&long);
+        let id = crate::watch_flow::rule_id_for_command(&long);
         assert_eq!(id.len(), 64);
         assert!(id.ends_with("1799999999999999"));
         assert!(
@@ -9111,16 +9516,18 @@ mod tests {
         let now = now_ts_ms();
         let mut command = sample_command(
             "cmd-remaining",
-            crate::investigate::COMMAND_KIND,
+            crate::watch_flow::COMMAND_KIND,
             now - 4_000,
         );
-        command.params = r#"{"topic":"flow-watch","duration_seconds":10}"#.to_string();
+        command.params = r#"{"duration_seconds":10}"#.to_string();
         let turn = handle_command_queue_with_keys(
             vec![(command, CommandSource::Remote)],
             &config,
             None,
             None,
             &mut inflight,
+            &mut Vec::new(),
+            &mut Vec::new(),
             &mut active,
             Some(&mut flow_runtime),
             &mut history,
@@ -9140,18 +9547,17 @@ mod tests {
         );
 
         // 已超过请求时长的重发命令：明确失败，不新起观测会话。
-        let mut stale = sample_command(
-            "cmd-expired",
-            crate::investigate::COMMAND_KIND,
-            now - 11_000,
-        );
-        stale.params = r#"{"topic":"flow-watch","duration_seconds":10}"#.to_string();
+        let mut stale =
+            sample_command("cmd-expired", crate::watch_flow::COMMAND_KIND, now - 11_000);
+        stale.params = r#"{"duration_seconds":10}"#.to_string();
         let expired = handle_command_queue_with_keys(
             vec![(stale, CommandSource::Remote)],
             &config,
             None,
             None,
             &mut inflight,
+            &mut Vec::new(),
+            &mut Vec::new(),
             &mut active,
             Some(&mut flow_runtime),
             &mut history,
@@ -9178,12 +9584,11 @@ mod tests {
         let mut last_refresh = None;
         let mut command = sample_command(
             "cmd-flow-watch",
-            crate::investigate::COMMAND_KIND,
+            crate::watch_flow::COMMAND_KIND,
             now_ts_ms(),
         );
         command.params =
-            r#"{"topic":"flow-watch","duration_seconds":10,"cidrs":["10.0.0.0/8"],"ports":[22]}"#
-                .to_string();
+            r#"{"duration_seconds":10,"cidrs":["10.0.0.0/8"],"ports":[22]}"#.to_string();
 
         let turn = handle_command_queue_with_keys(
             vec![(command.clone(), CommandSource::Remote)],
@@ -9191,6 +9596,8 @@ mod tests {
             None,
             None,
             &mut inflight,
+            &mut Vec::new(),
+            &mut Vec::new(),
             &mut active,
             Some(&mut flow_runtime),
             &mut history,
@@ -9217,6 +9624,8 @@ mod tests {
             None,
             None,
             &mut inflight,
+            &mut Vec::new(),
+            &mut Vec::new(),
             &mut active,
             Some(&mut flow_runtime),
             &mut history,
@@ -9229,6 +9638,19 @@ mod tests {
         assert_eq!(duplicate.acks[0].outcome, command_outcome::ACCEPTED);
         assert!(duplicate.acks[0].detail.contains("内网流量观测中"));
         assert_eq!(active.len(), 1, "重复命令不能多起一个观测会话");
+    }
+
+    #[test]
+    fn a_watch_flow_command_with_bad_params_is_rejected() {
+        let now = now_ts_ms();
+        let mut command = sample_command("c-watch-flow-bad", crate::watch_flow::COMMAND_KIND, now);
+        command.params = r#"{"duration_seconds":9999}"#.to_string();
+        match evaluate_command(&command, false, None, Duration::from_secs(30), now) {
+            CommandVerdict::BadWatchFlowParams(detail) => {
+                assert!(detail.contains("duration_seconds"), "{detail}");
+            }
+            other => panic!("expected BadWatchFlowParams, got {other:?}"),
+        }
     }
 
     #[test]

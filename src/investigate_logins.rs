@@ -72,48 +72,7 @@ pub(crate) enum SourceFilter {
 
 impl SourceFilter {
     pub(crate) fn parse(text: &str) -> Result<Self, String> {
-        let text = text.trim();
-        if text.is_empty() {
-            return Err("source needs an IP address or CIDR (e.g. 10.0.0.5 or 10.0.0.0/24)".into());
-        }
-        let (address_text, prefix_text) = match text.split_once('/') {
-            Some((address, prefix)) => (address, Some(prefix)),
-            None => (text, None),
-        };
-        let addr: IpAddr = address_text.parse().map_err(|_| {
-            format!("invalid source `{text}`: expected an IP address or CIDR (e.g. 10.0.0.0/24)")
-        })?;
-        let max_prefix = match addr {
-            IpAddr::V4(_) => 32u8,
-            IpAddr::V6(_) => 128u8,
-        };
-        let prefix = match prefix_text {
-            None => max_prefix,
-            Some(raw) => {
-                if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return Err(format!(
-                        "invalid source `{text}`: prefix length must be an integer 0..={max_prefix}"
-                    ));
-                }
-                let value: u16 = raw.parse().map_err(|_| {
-                    format!("invalid source `{text}`: prefix length must be 0..={max_prefix}")
-                })?;
-                if value > u16::from(max_prefix) {
-                    return Err(format!(
-                        "invalid source `{text}`: prefix length must be 0..={max_prefix}"
-                    ));
-                }
-                value as u8
-            }
-        };
-        // IPv4-mapped IPv6 的 CIDR（例如 ::ffff:10.0.0.0/120）等价于 IPv4 /24：
-        // 归一化地址时前缀也要一起减去 96，否则 /120 会被当成 IPv4 的前缀上限处理。
-        let (addr, prefix) = match (addr, canonical_ip(addr)) {
-            (IpAddr::V6(_), IpAddr::V4(mapped)) if prefix >= 96 => {
-                (IpAddr::V4(mapped), prefix - 96)
-            }
-            (addr, _) => (addr, prefix),
-        };
+        let (addr, prefix) = wist_contracts::investigation::parse_investigation_source(text)?;
         Ok(Self::Net { addr, prefix })
     }
 

@@ -1,10 +1,10 @@
-//! 进程面调查（`wist-agentd investigate process`）：把本机进程采样成结构化**扩展事实**
+//! 进程事实抽取（`extract_fact` 通道 `fact_kind=process`）：把本机进程采样成结构化**扩展事实**
 //! （`wist.extfact.process/v1`，见 `wist-design/doc/design/center/investigation-surfaces.md` §8）。
 //!
-//! 为什么单开一题而不是复用 `load` / `process.list`：
+//! 为什么单开一条通道而不是复用 `load` / `process.list`：
 //! * `load` 是"谁在吃 CPU/内存"的现场排查，报告带 CPU 窗口，不产出资产事实；
 //! * `process.list` 是 exec 的按需查询通道，每次调用都写 Atlas 会把资产表变成遥测量；
-//! * 扩展事实只在专门的 `process` 调查题完成时产出，由 daemon 随调查报告一起回传，
+//! * 扩展事实只在专门的 `extract_fact` 通道完成时产出，由 daemon 经 `DSNAP` 回传，
 //!   交给 Atlas 合并进进程视图（只 enrich 已存在的 discovery 进程）。
 //!
 //! 边界（与契约一致）：
@@ -28,7 +28,6 @@ use wist_contracts::extended_fact::{
 use wist_shared::time::now_rfc3339;
 
 use crate::config::agent_config::AgentConfig;
-use crate::investigate::{Finding, InvestigateRequest, Row};
 use crate::investigate_load::{ProcessSample, snapshot_processes_once};
 
 /// 调查任务完成时产出的扩展事实草稿。
@@ -56,37 +55,24 @@ impl ProcessExtendedFactDraft {
     }
 }
 
-/// 跑一次 `process` 调查：产出可读报告 findings + 结构化扩展事实草稿。
-pub(crate) fn investigate(
-    request: &InvestigateRequest,
+/// 只产出进程扩展事实草稿（`extract_fact` 通道用；不构造调查报告）。
+pub(crate) fn extract_draft(
     config: Option<&AgentConfig>,
-) -> Result<(Vec<Finding>, ProcessExtendedFactDraft), String> {
+) -> Result<ProcessExtendedFactDraft, String> {
     let samples = snapshot_processes_once(config)?;
     let identities = IdentityLookup::load();
     let uid_names = unix_uid_names();
     let observed_at = now_rfc3339();
-
-    let (entries, skipped) = collect_entries(
+    let entries = collect_entries(
         &samples,
         |sample| identities.identity_of(sample),
         |sample| account_of(sample, &uid_names),
     );
-
-    let findings = build_findings(request, &samples, &entries, skipped);
-    let draft = ProcessExtendedFactDraft {
+    Ok(ProcessExtendedFactDraft {
         observed_at,
         host: local_host(),
         processes: entries,
-    };
-    Ok((findings, draft))
-}
-
-/// 采样过滤的跳过计数（报告里如实说明，不把「跳过」混成「没有」）。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct SkipCounts {
-    threads: usize,
-    no_executable: usize,
-    no_identity: usize,
+    })
 }
 
 /// 把采样表收敛成扩展事实条目：先排掉线程 / 无 exe 的进程，再去查身份与账号。
@@ -97,101 +83,28 @@ fn collect_entries<F, G>(
     samples: &[ProcessSample],
     mut identity_of: F,
     mut account_of: G,
-) -> (Vec<ExtendedFactProcess>, SkipCounts)
+) -> Vec<ExtendedFactProcess>
 where
     F: FnMut(&ProcessSample) -> Option<String>,
     G: FnMut(&ProcessSample) -> Option<ExtendedFactAccount>,
 {
     let mut entries = Vec::new();
-    let mut skipped = SkipCounts::default();
     for sample in samples {
-        if let Err(reason) = candidate_executable(sample) {
-            match reason {
-                SkipReason::Thread => skipped.threads += 1,
-                SkipReason::BadPid => {}
-                SkipReason::NoExecutable => skipped.no_executable += 1,
-                // 候选检查目前不会返回它；留成计数而不是 `unreachable!`，发布路径不 panic。
-                SkipReason::NoIdentity => skipped.no_identity += 1,
-            }
+        if candidate_process(sample).is_err() {
             continue;
         }
         let identity = identity_of(sample);
         let account = account_of(sample);
-        match process_entry(sample, identity, account) {
-            Ok(entry) => entries.push(entry),
-            Err(SkipReason::Thread) => skipped.threads += 1,
-            Err(SkipReason::BadPid) => {}
-            Err(SkipReason::NoExecutable) => skipped.no_executable += 1,
-            Err(SkipReason::NoIdentity) => skipped.no_identity += 1,
+        if let Ok(entry) = process_entry(sample, identity, account) {
+            entries.push(entry);
         }
     }
-    // 按 pid 稳定排序：报告与扩展事实都保持确定性顺序。
+    // 按 pid 稳定排序：扩展事实保持确定性顺序。
     entries.sort_by_key(|entry| entry.pid);
-    (entries, skipped)
+    entries
 }
 
-fn build_findings(
-    request: &InvestigateRequest,
-    samples: &[ProcessSample],
-    entries: &[ExtendedFactProcess],
-    skipped: SkipCounts,
-) -> Vec<Finding> {
-    let sampled = samples.len().saturating_sub(skipped.threads);
-    let mut summary = Finding::ok(
-        "process.summary",
-        "进程概览",
-        format!(
-            "采样 {sampled} 个进程，产出 {} 条扩展事实（跳过：无 identity {}，无 executable {}）",
-            entries.len(),
-            skipped.no_identity,
-            skipped.no_executable
-        ),
-    );
-    if skipped.no_identity > 0 || skipped.no_executable > 0 {
-        summary = summary.limit(format!(
-            "扩展事实只包含同时拿得到 identity 与 executable 的进程；本次跳过 {} 个（内核线程 / 权限不足不编造字段）",
-            skipped.no_identity + skipped.no_executable
-        ));
-    }
-    summary =
-        summary.limit("扩展事实由调查任务产出，只补全已存在的 discovery 进程，不新建主机或进程");
-
-    // 与其它非 logins 题目（load / exposure / accounts …）及页面“列前 N 条”同口径：
-    // 页面下发的是 `top`（`limit` 是 logins 专用），这里不能用 `limit`，否则调条数不生效。
-    let top = request.top.clamp(1, crate::investigate::MAX_TOP);
-    let rows: Vec<Row> = entries.iter().take(top).map(process_row).collect();
-    let list = Finding::ok(
-        "process.list",
-        "进程清单",
-        format!("按 pid 列出前 {} 条（共 {} 条）", rows.len(), entries.len()),
-    )
-    .rows(rows);
-    vec![summary, list]
-}
-
-fn process_row(entry: &ExtendedFactProcess) -> Row {
-    let mut value = format!("pid {}", entry.pid);
-    if let Some(ppid) = entry.ppid {
-        value.push_str(&format!(" / ppid {ppid}"));
-    }
-    if let Some(account) = &entry.account {
-        value.push_str(" / 用户 ");
-        match &account.name {
-            Some(name) => value.push_str(&format!("{name}（{}）", account.id)),
-            None => value.push_str(&account.id),
-        }
-    }
-    if let Some(start_time) = entry.start_time {
-        value.push_str(&format!(" / 启动 {start_time}"));
-    }
-    Row::new(
-        entry.executable.clone(),
-        value,
-        format!("identity {}", entry.identity),
-    )
-}
-
-/// 一条进程样本不产出扩展事实的原因（用于报告里如实说明跳过数量）。
+/// 一条进程样本不产出扩展事实的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SkipReason {
     Thread,
@@ -201,20 +114,26 @@ enum SkipReason {
 }
 
 /// 不需要查身份/账号就能判定的候选资格：线程、无效 pid、无 executable。
-fn candidate_executable(sample: &ProcessSample) -> Result<&str, SkipReason> {
+struct ProcessCandidate<'a> {
+    pid: i32,
+    executable: &'a str,
+}
+
+fn candidate_process(sample: &ProcessSample) -> Result<ProcessCandidate<'_>, SkipReason> {
     if sample.thread {
         return Err(SkipReason::Thread);
     }
-    i32::try_from(sample.pid)
+    let pid = i32::try_from(sample.pid)
         .ok()
         .filter(|pid| *pid > 0)
         .ok_or(SkipReason::BadPid)?;
-    sample
+    let executable = sample
         .exe
         .as_deref()
         .map(str::trim)
         .filter(|path| !path.is_empty())
-        .ok_or(SkipReason::NoExecutable)
+        .ok_or(SkipReason::NoExecutable)?;
+    Ok(ProcessCandidate { pid, executable })
 }
 
 /// 把一条采样映射成扩展事实条目。纯函数：字段缺失就按契约跳过，不编造。
@@ -223,19 +142,15 @@ fn process_entry(
     identity: Option<String>,
     account: Option<ExtendedFactAccount>,
 ) -> Result<ExtendedFactProcess, SkipReason> {
-    let executable = candidate_executable(sample)?;
-    let pid = i32::try_from(sample.pid)
-        .ok()
-        .filter(|pid| *pid > 0)
-        .ok_or(SkipReason::BadPid)?;
+    let candidate = candidate_process(sample)?;
     let identity = identity
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .ok_or(SkipReason::NoIdentity)?;
     Ok(ExtendedFactProcess {
-        pid,
+        pid: candidate.pid,
         identity,
-        executable: executable.to_string(),
+        executable: candidate.executable.to_string(),
         ppid: sample.ppid.and_then(|ppid| i32::try_from(ppid).ok()),
         account,
         start_time: sample.start_time_unix,
@@ -437,47 +352,6 @@ mod tests {
     }
 
     #[test]
-    fn process_row_keeps_optional_fields_honest() {
-        let minimal = ExtendedFactProcess {
-            pid: 7,
-            identity: "linux_proc_start:7".to_string(),
-            executable: "/usr/bin/true".to_string(),
-            ppid: None,
-            account: None,
-            start_time: None,
-        };
-        let row = process_row(&minimal);
-        assert_eq!(row.label, "/usr/bin/true");
-        assert_eq!(row.value, "pid 7");
-        assert_eq!(row.note, "identity linux_proc_start:7");
-        assert!(!row.value.contains("None"), "缺字段不应渲染成 None");
-
-        let full = ExtendedFactProcess {
-            pid: 8,
-            identity: "linux_proc_start:8".to_string(),
-            executable: "/usr/bin/nginx".to_string(),
-            ppid: Some(1),
-            account: Some(ExtendedFactAccount {
-                kind: ACCOUNT_KIND_UNIX_UID.to_string(),
-                id: "1000".to_string(),
-                name: None,
-            }),
-            start_time: Some(1_765_790_000),
-        };
-        let row = process_row(&full);
-        assert_eq!(row.value, "pid 8 / ppid 1 / 用户 1000 / 启动 1765790000");
-
-        let mut named = full.clone();
-        named.account.as_mut().expect("account").name = Some("wist".to_string());
-        let row = process_row(&named);
-        assert!(
-            row.value.contains("用户 wist（1000）"),
-            "应有用户名与 uid: {}",
-            row.value
-        );
-    }
-
-    #[test]
     fn process_entry_skips_threads_missing_exe_and_missing_identity() {
         let mut thread = sample(10);
         thread.thread = true;
@@ -525,7 +399,7 @@ mod tests {
         let samples = vec![no_exe, sample(30), thread, sample(50), bad_pid, sample(10)];
         let mut identity_calls = Vec::new();
         let mut account_calls = Vec::new();
-        let (entries, skipped) = collect_entries(
+        let entries = collect_entries(
             &samples,
             |sample| {
                 identity_calls.push(sample.pid);
@@ -546,14 +420,6 @@ mod tests {
             "应按 pid 稳定排序"
         );
         assert_eq!(
-            skipped,
-            SkipCounts {
-                threads: 1,
-                no_executable: 1,
-                no_identity: 1,
-            }
-        );
-        assert_eq!(
             identity_calls,
             vec![30, 50, 10],
             "线程 / 无 exe / 无效 pid 不应触发身份查询"
@@ -563,61 +429,6 @@ mod tests {
             vec![30, 50, 10],
             "线程 / 无 exe / 无效 pid 不应触发账号查询"
         );
-    }
-
-    #[test]
-    fn process_findings_report_skip_counts_and_cap_rows_by_top() {
-        let entries: Vec<_> = [1u32, 2, 3]
-            .into_iter()
-            .map(|pid| {
-                process_entry(&sample(pid), Some(format!("linux_proc_start:{pid}")), None)
-                    .expect("eligible")
-            })
-            .collect();
-        let samples: Vec<_> = (0..5).map(sample).collect();
-        let request = InvestigateRequest {
-            top: 2,
-            // `limit` 是 logins 专用；写大值也不应影响 process 的行数上限。
-            limit: 50,
-            ..InvestigateRequest::for_topic(crate::investigate::TOPIC_PROCESS)
-                .expect("process topic")
-        };
-        let findings = build_findings(
-            &request,
-            &samples,
-            &entries,
-            SkipCounts {
-                threads: 1,
-                no_executable: 1,
-                no_identity: 0,
-            },
-        );
-        assert_eq!(findings.len(), 2);
-        assert!(
-            findings[0].detail.contains("采样 4 个进程"),
-            "{}",
-            findings[0].detail
-        );
-        assert!(
-            findings[0].detail.contains("无 executable 1"),
-            "{}",
-            findings[0].detail
-        );
-        assert!(
-            findings[0]
-                .limits
-                .iter()
-                .any(|limit| limit.contains("本次跳过 1 个")),
-            "跳过数量要进 limits: {:?}",
-            findings[0].limits
-        );
-        assert!(
-            findings[1].detail.contains("前 2 条（共 3 条）"),
-            "{}",
-            findings[1].detail
-        );
-        assert_eq!(findings[1].rows.len(), 2);
-        assert_eq!(findings[1].rows[0].note, "identity linux_proc_start:1");
     }
 
     #[test]
@@ -667,17 +478,8 @@ mod tests {
     }
 
     #[test]
-    fn process_investigation_produces_clean_findings_and_valid_fact() {
-        let request = InvestigateRequest::for_topic(crate::investigate::TOPIC_PROCESS)
-            .expect("process topic registered");
-        let (findings, draft) = investigate(&request, None).expect("process investigation runs");
-        assert!(!findings.is_empty());
-        assert!(
-            findings
-                .iter()
-                .all(|finding| finding.id.starts_with("process.")),
-            "finding id 必须落在 process. 前缀内"
-        );
+    fn extract_draft_produces_a_valid_fact() {
+        let draft = extract_draft(None).expect("process extraction runs");
         // 当前测试进程应能拿到 identity + exe（否则这台机器的采样一定有权限问题）。
         assert!(
             draft
@@ -692,15 +494,6 @@ mod tests {
         }
         let fact = draft.into_fact("cmd-test");
         fact.validate().expect("扩展事实必须通过契约校验");
-        let violations = crate::investigate_safety::scan(
-            &crate::investigate::Report {
-                topic: crate::investigate::TOPIC_PROCESS.to_string(),
-                observed_at: "2026-12-16T15:40:00Z".to_string(),
-                findings,
-            }
-            .to_json(),
-        );
-        assert!(violations.is_empty(), "报告违反脱敏策略：{violations:?}");
     }
 
     #[cfg(target_os = "linux")]

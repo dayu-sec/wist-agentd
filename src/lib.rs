@@ -7,6 +7,8 @@ pub mod discovery;
 pub(crate) mod doctor;
 pub mod error;
 pub mod exec;
+/// 事实抽取通道（`command_kind=extract_fact`，首期 `fact_kind=process`）。
+pub(crate) mod extract_fact;
 pub(crate) mod fs_async;
 pub(crate) mod investigate;
 /// 账号与授权（谁能在本机登录、谁能提权）。
@@ -24,8 +26,6 @@ pub(crate) mod investigate_load;
 pub(crate) mod investigate_logins;
 #[cfg(windows)]
 pub(crate) mod investigate_logins_windows;
-#[cfg(windows)]
-pub(crate) mod investigate_packages_windows;
 pub(crate) mod investigate_persistence;
 #[cfg(windows)]
 pub(crate) mod investigate_persistence_windows;
@@ -35,14 +35,14 @@ pub(crate) mod investigate_probe;
 pub(crate) mod investigate_process;
 /// 调查报告的出口脱敏与结构校验（策略：`investigation/redaction-policy.toml`）。
 pub mod investigate_safety;
-#[cfg(windows)]
-pub(crate) mod investigate_sessions_windows;
 /// 遥测健康（我们瞎了多久）：源还在产出吗、积压送得出去吗。
 pub(crate) mod investigate_telemetry;
 /// 死亡遗言兜底：致命错误同时写内核环形缓冲（磁盘写满时 journald 也写不了盘）。
 pub mod kmsg;
 pub mod reporting;
 pub mod runtime;
+/// 自检通道（`command_kind=diagnose`：agent 自身检查）。
+pub(crate) mod self_check;
 pub mod service;
 pub(crate) mod single_instance;
 pub mod state_store;
@@ -58,6 +58,8 @@ pub(crate) mod sys_sockets;
 pub(crate) mod telemetry;
 /// 升级执行体（`wist-upgrader` 二进制的全部逻辑；见模块注释里的取向说明）。
 pub mod upgrade;
+/// 限时观测通道（`command_kind=watch_flow`：按规则在时间窗内采内网会话）。
+pub(crate) mod watch_flow;
 /// Windows 私有目录/文件 ACL 加固（私钥不能被本地用户读走）。
 #[cfg(windows)]
 pub(crate) mod win_acl;

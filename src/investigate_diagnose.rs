@@ -1,7 +1,7 @@
-//! 调查题目 `diagnose`：把 `agentd diagnose` 的全部检查搬到网关能看见的地方。
+//! 自检通道（`command_kind=diagnose`）的检查清单：把 `agentd diagnose` 的全部检查搬到网关能看见的地方。
 //!
 //! 为什么需要：`diagnose` 只能在目标机上跑，而排障的人常常只有网关 Web。状态报文（v1）是
-//! `deny_unknown_fields` 的，**不能**往里加字段；所以走**调查通道**（网关下发 → agent 执行
+//! `deny_unknown_fields` 的，**不能**往里加字段；所以走**自检通道**（网关下发 → agent 执行
 //! → `IVSREP` 回传）—— 那条链路本来就有授权、脱敏、落盘与保留期。
 //!
 //! 与 CLI 的关系：检查本体只有一份（[`crate::doctor::checks_after_config`]），本模块只做

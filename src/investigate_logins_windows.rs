@@ -6,7 +6,7 @@
 //! |---|---|
 //! | `logins.recent` | Security 通道 4624（成功登录） |
 //! | `logins.failed` | Security 通道 4625（失败登录） |
-//! | `logins.sessions` | WTS（`discovery::session_windows::list_sessions`，与 `sessions` 题同一份数据） |
+//! | `logins.sessions` | WTS（`discovery::session_windows::list_sessions`，与 discovery 的 `session` 方向同一份数据） |
 //!
 //! ## 请求参数（与 Linux 版语义一致）
 //!
@@ -268,7 +268,7 @@ fn sessions_finding(limit: usize) -> Finding {
             )
             .rows(rows)
             .coverage(Coverage::new(total, 0, 0))
-            .limit("与 `sessions` 题同一份 WTS 数据；只列本机交互/服务会话")
+            .limit("与 discovery 的 `session` 方向同一份 WTS 数据；只列本机交互/服务会话")
             .limit("`since` / `source` 不作用于当前会话：那是此刻的清单，不是历史事件");
             if hidden > 0 {
                 finding = finding.limit(format!("另有 {hidden} 个会话未展示（用 `--limit` 调大）"));

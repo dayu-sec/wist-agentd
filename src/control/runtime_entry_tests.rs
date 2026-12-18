@@ -1255,7 +1255,6 @@ fn parse_command_accepts_investigate_options_in_any_order() {
                 topic: crate::investigate::TOPIC_DISK.to_string(),
                 path: Some(PathBuf::from("/var")),
                 top: 5,
-                offset: 0,
                 min_size: 8 * 1024 * 1024,
                 depth: 4,
                 max_seconds: 2,
