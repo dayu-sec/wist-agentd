@@ -14,6 +14,7 @@
 - 流记录单元能力支持 `collect_flows`（D3），旧 `collect_logs` 兼容保留。
 - `collection/redaction-policy.toml`（D9/D11）：采集侧脱敏分组与永不回传清单，引用
   `investigation/redaction-policy.toml` 的规则 id；新增 `tests/collection_redaction_policy.rs` 校验单源一致。
+  注意：本期只落地策略声明与校验，采集出口尚未加载执行该策略（运行时接线属 P6）。
 - 内网关注规则预算拆分（D7）：总 BPF 槽 16 = 常驻 `InternalFlow` 12 + 限时观测预留 4；
   超预算在采集失败里明确上报。
 
@@ -22,8 +23,8 @@
 - 采集结果/指标记账使用 `wist-metrics 0.29` 的闭集常量（`collection_kind` / `outcome_status` /
   `target_status`），并补外部系统指标域（kafka / pg 等）的采集记账测试。
 - 采集状态文档补充 D10 canonical 原因码与 Windows 事实原因。
-- 依赖升级：`wist-contracts 0.21.0`、`wist-api 0.21`、`wist-metrics 0.29`、
-  `wist-validate 0.20`；`compat.json` 要求网关 `>=0.88.0`。
+- 依赖升级：`wist-contracts 0.22.0`、`wist-api 0.22`、`wist-metrics 0.30`、
+  `wist-validate 0.21`；`compat.json` 要求网关 `>=0.88.0`。
 
 ## [0.70.0-alpha] - 2026-12-18
 
