@@ -4,6 +4,8 @@
 >
 > 线上字段：`local.standing[].collection`，由 agentd 本机观测后随工作视图上报。
 > 状态是**多字段、正变的**：前置条件、执行结果、原因分开表达，不折叠成单一 `status`。
+> **D10 已采纳（2026-12-19）**：本模型是采集运行时唯一结果模型；`status`/`detail` 仅兼容派生；
+> 预检/选中排除/运行时原因收敛到 `wist-contracts` 单一 canonical 闭集（预检 state 由它派生）。
 
 ## 1. 字段
 
@@ -36,7 +38,9 @@
 `missing_tool` / `missing_dependency` / `source_not_ready` / `target_not_ready` /
 `permission` / `missing_input` / `run_failed` / `unsupported` / `truncated` /
 `invalid_spec` / `no_units` / `no_content` / `incomplete_data` / `paused` /
-`standby` / `metric_partial` / `no_targets`
+`standby` / `metric_partial` / `no_targets` /
+`audit_policy_off` / `channel_missing` / `channel_disabled` / `protected_process` /
+`sharing_violation`（后 5 个为 Windows 事件日志/WEC 事实，与 `wist-contracts::local_work::collection_reason_kind::ALL` 同源）
 
 `no_targets`（信息级，不参与判定）与 `target_not_ready` 的分界：
 

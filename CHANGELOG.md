@@ -3,6 +3,28 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.71.0-alpha] - 2026-12-19
+
+**采集正交化 D0–D12 agentd 侧落地：WorkSpec v2 读取、流能力闭集、内网关注规则预算、采集脱敏单源。**
+
+### 新增
+
+- `WorkSpec::parse_any`：同时接受 v1 平铺与 v2 kind-tagged（D5），内部统一为现行执行形状。
+- 能力上报补齐 `content_kinds` 与 `work_spec_schema_versions`（均由契约常量派生，D3/D5）。
+- 流记录单元能力支持 `collect_flows`（D3），旧 `collect_logs` 兼容保留。
+- `collection/redaction-policy.toml`（D9/D11）：采集侧脱敏分组与永不回传清单，引用
+  `investigation/redaction-policy.toml` 的规则 id；新增 `tests/collection_redaction_policy.rs` 校验单源一致。
+- 内网关注规则预算拆分（D7）：总 BPF 槽 16 = 常驻 `InternalFlow` 12 + 限时观测预留 4；
+  超预算在采集失败里明确上报。
+
+### 变更
+
+- 采集结果/指标记账使用 `wist-metrics 0.29` 的闭集常量（`collection_kind` / `outcome_status` /
+  `target_status`），并补外部系统指标域（kafka / pg 等）的采集记账测试。
+- 采集状态文档补充 D10 canonical 原因码与 Windows 事实原因。
+- 依赖升级：`wist-contracts 0.21.0`、`wist-api 0.21`、`wist-metrics 0.29`、
+  `wist-validate 0.20`；`compat.json` 要求网关 `>=0.88.0`。
+
 ## [0.70.0-alpha] - 2026-12-18
 
 ### 新增

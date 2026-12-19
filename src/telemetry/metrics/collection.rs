@@ -8,6 +8,8 @@
 
 use std::collections::BTreeMap;
 
+use wist_metrics::provider::{outcome_status, target_status};
+
 use super::kafka::{GroupCache, KafkaProbeConfig};
 use super::mysql::MysqlProbeConfig;
 use super::runtime::{MetricsCollectionOutcome, MetricsCollectionTargetSample};
@@ -310,7 +312,7 @@ pub(super) fn probe_outcome<'a>(
         };
         return Some(MetricsCollectionOutcome {
             collection_kind: collection_kind.to_string(),
-            status: "pending".to_string(),
+            status: outcome_status::PENDING.to_string(),
             attempted_targets: attempted,
             succeeded_targets: 0,
             failed_targets: 0,
@@ -324,16 +326,16 @@ pub(super) fn probe_outcome<'a>(
 
     let succeeded = targets
         .iter()
-        .filter(|target| target.status != "failed")
+        .filter(|target| target.status != target_status::FAILED)
         .count();
     Some(MetricsCollectionOutcome {
         collection_kind: collection_kind.to_string(),
         status: if failed == 0 && succeeded > 0 {
-            "succeeded".to_string()
+            outcome_status::SUCCEEDED.to_string()
         } else if succeeded == 0 {
-            "failed".to_string()
+            outcome_status::FAILED.to_string()
         } else {
-            "partial".to_string()
+            outcome_status::PARTIAL.to_string()
         },
         attempted_targets: attempted,
         succeeded_targets: succeeded,
@@ -596,7 +598,7 @@ mod tests {
             targets: vec![MetricsCollectionTargetSample {
                 candidate_id: "postgres:container-pg-1".to_string(),
                 target_ref: "postgres:container-pg-1".to_string(),
-                status: "failed".to_string(),
+                status: target_status::FAILED.to_string(),
                 last_error: Some("读不到密码文件".to_string()),
                 resource_ref: "postgres:container-pg-1".to_string(),
                 execution_hints: Vec::new(),

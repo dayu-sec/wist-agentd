@@ -19,7 +19,7 @@ use wist_contracts::local_work::{
     AgentLocalCollection, AgentLocalCollectionTarget, CollectionReason, collection_prerequisites,
     collection_reason_kind, collection_result, collection_status,
 };
-use wist_metrics::provider::MetricsCollectionOutcome;
+use wist_metrics::provider::{MetricsCollectionOutcome, outcome_status};
 
 use super::flows_support::FlowReport;
 use super::metrics_support::MetricsTick;
@@ -522,8 +522,8 @@ fn assess_inner(
                 continue;
             };
             match outcome.status.as_str() {
-                "succeeded" => metric_healthy += 1,
-                "partial" => {
+                outcome_status::SUCCEEDED => metric_healthy += 1,
+                outcome_status::PARTIAL => {
                     // 部分目标成功：算“有内容在采”，但带上软问题。
                     metric_healthy += 1;
                     soft += 1;
@@ -539,7 +539,7 @@ fn assess_inner(
                         ),
                     );
                 }
-                "failed" => {
+                outcome_status::FAILED => {
                     hard += 1;
                     push_reason(
                         &mut reasons,
@@ -560,7 +560,7 @@ fn assess_inner(
                 // 但「没有目标」和「不知道为什么没有目标」是两件事：`last_error` 带着本机算
                 // 出来的原因（关键进程签名一条没命中 / 容器载体读不到）时，那是真问题，
                 // 落到下面那个分支照旧算阻塞项。
-                "idle" if outcome.last_error.is_none() => {
+                outcome_status::IDLE if outcome.last_error.is_none() => {
                     push_reason(
                         &mut reasons,
                         reason(

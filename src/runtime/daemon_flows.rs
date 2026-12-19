@@ -31,6 +31,7 @@ use crate::telemetry::flows::iface::{
 };
 use crate::telemetry::flows::internal::{
     self, INTERNAL_PLANE_BIT, InternalPartialReason, InternalRule, MAX_INTERNAL_RULES,
+    MAX_RESIDENT_INTERNAL_RULES, MAX_TEMP_WATCH_RULES,
 };
 use crate::telemetry::flows::origin::{
     InitiatorEvidence, classify_traffic_role, resolve_v2_origin,
@@ -396,9 +397,9 @@ impl FlowRuntime {
         {
             return Ok(());
         }
-        if self.temp_watch.len() >= MAX_INTERNAL_RULES as usize {
+        if self.temp_watch.len() >= MAX_TEMP_WATCH_RULES as usize {
             return Err(format!(
-                "WatchFlow 规则已达上限 {MAX_INTERNAL_RULES}，无法再启动限时观测"
+                "限时观测规则已达预留上限 {MAX_TEMP_WATCH_RULES}（总上限 {MAX_INTERNAL_RULES}），无法再启动"
             ));
         }
         let now = Instant::now();
@@ -595,13 +596,19 @@ impl FlowRuntime {
         report.failures.extend(internal_missing_iface_failures(
             &self.internal_missing_ifaces,
         ));
-        let internal_grant_count = work.watch_flow_grants().len() + self.temp_watch.len();
-        if internal_grant_count > MAX_INTERNAL_RULES as usize {
+        let resident_count = work.watch_flow_grants().len();
+        let temp_count = self.temp_watch.len();
+        if resident_count > MAX_RESIDENT_INTERNAL_RULES as usize
+            || temp_count > MAX_TEMP_WATCH_RULES as usize
+            || resident_count + temp_count > MAX_INTERNAL_RULES as usize
+        {
             report.failures.push(FlowFailure::shared(
                 collection_reason_kind::UNSUPPORTED,
                 "internal_flow",
                 format!(
-                    "授权了 {internal_grant_count} 条内网关注规则，超过采集器上限 {MAX_INTERNAL_RULES}：仅前 {MAX_INTERNAL_RULES} 条生效"
+                    "内网关注规则超预算：常驻 {resident_count}/{MAX_RESIDENT_INTERNAL_RULES}，\
+                     限时 {temp_count}/{MAX_TEMP_WATCH_RULES}（总上限 {MAX_INTERNAL_RULES}）：\
+                     仅前 {MAX_RESIDENT_INTERNAL_RULES} 条常驻与预留 {MAX_TEMP_WATCH_RULES} 条限时生效"
                 ),
             ));
         }
@@ -1641,14 +1648,14 @@ struct CapturePlan {
     internal_missing: Vec<String>,
 }
 
-/// 把工作授权里的内网关注规则展开成 BPF 规则列表（`rule_idx` = 列表下标）。
+/// 把常驻工作授权里的内网关注规则展开成 BPF 规则列表（`rule_idx` = 列表下标）。
 ///
-/// 超过 [`MAX_INTERNAL_RULES`] 的条目暂不接入（采集层面容量上限）；这属于可见的授权
-/// 被忽略，日志里由计划比对/上报体现（后续在 `FlowFailure` 里补一条更明确的）。
+/// 常驻规则消费 **常驻预算**（[`MAX_RESIDENT_INTERNAL_RULES`]，为限时观测预留槽位）；
+/// 超过预算的条目暂不接入（采集层面容量上限），超限在状态/失败上报里可见。
 fn internal_rules_from(work: &AppliedWorkGrant) -> Vec<InternalRule> {
     work.watch_flow_grants()
         .into_iter()
-        .take(MAX_INTERNAL_RULES as usize)
+        .take(MAX_RESIDENT_INTERNAL_RULES as usize)
         .enumerate()
         .map(|(index, grant)| InternalRule {
             index: index as u32,
@@ -1673,11 +1680,14 @@ fn temp_watch_rules(temp: &[TempWatchFlow]) -> Vec<InternalRule> {
         .collect()
 }
 
-/// 常驻工作里的 WatchFlow 规则 + 限时观测规则（总上限 `MAX_INTERNAL_RULES`）。
+/// 常驻工作里的 WatchFlow 规则（常驻预算） + 限时观测规则（限时预算，\
+/// 总上限 `MAX_INTERNAL_RULES`）。
 fn combined_internal_rules(work: &AppliedWorkGrant, temp: &[TempWatchFlow]) -> Vec<InternalRule> {
     let mut rules = internal_rules_from(work);
+    let mut added_temp = 0usize;
     for item in temp {
-        if rules.len() >= MAX_INTERNAL_RULES as usize {
+        if rules.len() >= MAX_INTERNAL_RULES as usize || added_temp >= MAX_TEMP_WATCH_RULES as usize
+        {
             break;
         }
         let index = rules.len() as u32;
@@ -1688,6 +1698,7 @@ fn combined_internal_rules(work: &AppliedWorkGrant, temp: &[TempWatchFlow]) -> V
             ports: item.rule.ports.clone(),
             ifname: item.rule.ifname.clone(),
         });
+        added_temp += 1;
     }
     rules
 }
@@ -2185,10 +2196,10 @@ mod tests {
         assert_eq!(plan.internal_missing, vec!["eth9".to_string()]);
     }
 
-    /// 多条内网规则保持授权顺序（`rule_idx` 与采集器 BPF 表下标一致），超上限截断。
+    /// 多条内网规则保持授权顺序（`rule_idx` 与采集器 BPF 表下标一致），常驻预算截断并给限时预留槽位。
     #[test]
-    fn internal_rules_preserve_order_and_cap_at_the_bpf_limit() {
-        let targets: Vec<String> = (0..(MAX_INTERNAL_RULES as usize + 3))
+    fn internal_rules_preserve_order_and_cap_at_the_resident_budget() {
+        let targets: Vec<String> = (0..(MAX_RESIDENT_INTERNAL_RULES as usize + 3))
             .map(|index| format!("rule:r{index}|cidr:10.0.0.0/8"))
             .collect();
         let refs: Vec<(&str, &str)> = targets
@@ -2197,14 +2208,15 @@ mod tests {
             .collect();
         let work = grant_with(&refs);
         let rules = internal_rules_from(&work);
-        assert_eq!(rules.len(), MAX_INTERNAL_RULES as usize);
+        assert_eq!(rules.len(), MAX_RESIDENT_INTERNAL_RULES as usize);
+        assert!(MAX_RESIDENT_INTERNAL_RULES + MAX_TEMP_WATCH_RULES == MAX_INTERNAL_RULES);
         for (index, rule) in rules.iter().enumerate() {
             assert_eq!(rule.index, index as u32);
             assert_eq!(rule.rule_id, format!("r{index}"));
         }
         // 超限是可见失败，不静默丢弃。
         let grants = work.watch_flow_grants();
-        assert!(grants.len() > MAX_INTERNAL_RULES as usize);
+        assert!(grants.len() > MAX_RESIDENT_INTERNAL_RULES as usize);
     }
 
     #[test]

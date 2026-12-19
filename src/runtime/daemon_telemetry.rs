@@ -1290,6 +1290,8 @@ mod tests {
             plan_version: 1,
             effective_from: "2026-11-18T00:00:00Z".to_string(),
             status: "active".to_string(),
+            grant_origin: String::new(),
+            spec_origin: String::new(),
             updated_by: "test".to_string(),
             updated_at: "2026-11-18T00:00:00Z".to_string(),
         };

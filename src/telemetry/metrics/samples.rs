@@ -18,6 +18,8 @@ use time::format_description::well_known::Rfc3339;
 use wist_contracts::discovery::StringKeyValue;
 // 规范名 / label 键的唯一来源：写侧与读侧（gateway / center）引用同一份常量。
 use wist_metrics::names::{agent as agent_metric, label};
+use wist_metrics::provider::target_status;
+use wist_metrics::spec::collection_kind;
 use wist_shared::time::now_ts_ms;
 
 use super::runtime::{
@@ -327,11 +329,8 @@ fn agent_instance(runtime: &MetricsRuntimeSnapshot) -> String {
 fn build_collect_target_samples(runtime: &MetricsRuntimeSnapshot) -> Vec<MetricsSampleRecord> {
     let mut samples = Vec::new();
     for outcome in &runtime.outcomes {
-        let kind = match outcome.collection_kind.as_str() {
-            "host_metrics" => "host",
-            "process_metrics" => "process",
-            "container_metrics" => "container",
-            _ => continue,
+        let Some(kind) = collection_kind::target_kind(&outcome.collection_kind) else {
+            continue;
         };
         let mut push = |result: &str, count: usize| {
             samples.push(MetricsSampleRecord {
@@ -488,7 +487,7 @@ fn build_self_observation_samples(obs: &self_obs::SelfObservation) -> Vec<Metric
 fn build_outcome_groups(outcome: &MetricsCollectionOutcome, groups: &mut Vec<MetricsSampleGroup>) {
     for target in &outcome.sample_targets {
         // 失败目标没有可信读数：不上送，也不补 0。
-        if target.status == "failed" {
+        if target.status == target_status::FAILED {
             continue;
         }
         let mut samples = Vec::new();
@@ -652,6 +651,7 @@ mod tests {
     use wist_contracts::discovery::StringKeyValue;
     // 与生产代码引用同一份常量（闭合断言就是在验它们）。
     use wist_metrics::names::{agent as agent_metric, label};
+    use wist_metrics::provider::outcome_status;
 
     use super::{
         MetricsSampleGroup, MetricsSampleRecord, MetricsSamplesSnapshot, build_samples_snapshot,
@@ -1099,6 +1099,59 @@ mod tests {
         assert_eq!(
             json["metric"]["instance"].as_str(),
             Some(line.metric.instance.as_str())
+        );
+    }
+
+    #[test]
+    fn collect_targets_include_external_metric_domains() {
+        let outcome = |kind: &str, status: &str| MetricsCollectionOutcome {
+            collection_kind: kind.to_string(),
+            status: status.to_string(),
+            attempted_targets: 1,
+            succeeded_targets: usize::from(status == outcome_status::SUCCEEDED),
+            failed_targets: usize::from(status == outcome_status::FAILED),
+            dropped_targets: 0,
+            last_error: None,
+            runtime_facts: Vec::new(),
+            labeled_facts: Vec::new(),
+            sample_targets: Vec::new(),
+        };
+        let runtime = MetricsRuntimeSnapshot {
+            generated_at: "2026-12-19T00:00:00Z".to_string(),
+            total_targets: 2,
+            host_targets: 0,
+            process_targets: 0,
+            container_targets: 0,
+            outcomes: vec![
+                outcome("kafka_broker_metrics", outcome_status::SUCCEEDED),
+                outcome("pg_metrics", outcome_status::FAILED),
+            ],
+        };
+        let snapshot = build_samples_snapshot(&runtime);
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for sample in snapshot
+            .groups
+            .iter()
+            .flat_map(|group| group.samples.iter())
+            .filter(|sample| sample.name == "agent_collect_targets")
+        {
+            let label = |key: &str| {
+                sample
+                    .labels
+                    .iter()
+                    .find(|label| label.key == key)
+                    .map(|label| label.value.clone())
+                    .unwrap_or_default()
+            };
+            pairs.push((label("target_kind"), label("outcome")));
+        }
+        assert!(
+            pairs.contains(&("kafka".to_string(), "succeeded".to_string())),
+            "Kafka 域必须进采集记账：{pairs:?}"
+        );
+        assert!(
+            pairs.contains(&("pg".to_string(), "failed".to_string())),
+            "PostgreSQL 域必须进采集记账：{pairs:?}"
         );
     }
 

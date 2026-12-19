@@ -527,6 +527,16 @@ fn declared_logs_capabilities() -> LogsCapabilities {
             .collect(),
         // 文件名后缀筛选：目前只有字面后缀一种求值方式。
         suffixes: SUFFIX_MODES.iter().map(|mode| mode.to_string()).collect(),
+        // 采集协商（D3/D5）：本机支持的形态与 WorkSpec schema 版本，
+        // 从契约常量派生，不在 agentd 手抄一份。
+        content_kinds: wist_contracts::work::content_kind::ALL
+            .iter()
+            .map(|kind| kind.to_string())
+            .collect(),
+        work_spec_schema_versions: wist_contracts::work::WORK_SPEC_SCHEMA_VERSIONS
+            .iter()
+            .map(|version| version.to_string())
+            .collect(),
         ..LogsCapabilities::default()
     }
 }

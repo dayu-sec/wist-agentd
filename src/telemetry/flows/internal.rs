@@ -32,6 +32,17 @@ use super::record::{Direction, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, W
 /// `MAX_INTERNAL_RULES` 同一个数）。
 pub(crate) const MAX_INTERNAL_RULES: u32 = 16;
 
+/// 为限时观测（`command_kind=watch_flow`）预留的规则槽位（D7：常驻与限时预算分开）。
+///
+/// BPF 表总容量仍为 [`MAX_INTERNAL_RULES`]；常驻 `InternalFlow` 最多占前
+/// `MAX_INTERNAL_RULES - TEMP_WATCH_RESERVED_RULES` 个槽，剩下的留给限时观测，
+/// 避免常驻规则把临时观测挤掉。
+pub(crate) const TEMP_WATCH_RESERVED_RULES: u32 = 4;
+/// 常驻内网关注规则上限（`InternalFlow` 授权）。
+pub(crate) const MAX_RESIDENT_INTERNAL_RULES: u32 = MAX_INTERNAL_RULES - TEMP_WATCH_RESERVED_RULES;
+/// 限时观测规则上限（`command_kind=watch_flow`）。
+pub(crate) const MAX_TEMP_WATCH_RULES: u32 = TEMP_WATCH_RESERVED_RULES;
+
 /// `iface_cfg.planes` 里的内网关注面位（与 `flow.bpf.c` 的 `PLANE_INTERNAL` 同一个值）。
 pub(crate) const INTERNAL_PLANE_BIT: u32 = 1 << 2;
 

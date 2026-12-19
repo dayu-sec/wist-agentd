@@ -408,7 +408,8 @@ impl AppliedWorkGrant {
         };
         let mut next: BTreeMap<String, AppliedWork> = BTreeMap::new();
         for work in &grant.standing {
-            let (spec, spec_detail) = match WorkSpec::parse(&work.spec) {
+            // 兼容 v1（平铺）与 v2（kind-tagged）：统一成内部旧形状执行（D5）。
+            let (spec, spec_detail) = match WorkSpec::parse_any(&work.spec) {
                 Ok(spec) => (Some(spec), None),
                 Err(err) => (None, Some(format!("unparsable work spec: {err}"))),
             };
@@ -656,6 +657,8 @@ impl AppliedWorkGrant {
                 plan_version: entry.plan_version,
                 effective_from: entry.effective_from.clone(),
                 status: entry.status.clone(),
+                grant_origin: String::new(),
+                spec_origin: String::new(),
                 updated_by: String::new(),
                 updated_at: String::new(),
             })
@@ -848,7 +851,7 @@ impl AppliedWorkGrant {
                 continue;
             };
             for unit in &spec.units {
-                if unit.capability != "collect_logs" {
+                if !is_flow_capability(&unit.capability) {
                     continue;
                 }
                 let granted = unit.sources.iter().any(|source| {
@@ -884,7 +887,7 @@ impl AppliedWorkGrant {
                 continue;
             };
             for unit in &spec.units {
-                if unit.capability != "collect_logs" {
+                if !is_flow_capability(&unit.capability) {
                     continue;
                 }
                 for source in &unit.sources {
@@ -921,7 +924,7 @@ impl AppliedWorkGrant {
                 continue;
             };
             for unit in &spec.units {
-                if unit.capability != "collect_logs" {
+                if !is_flow_capability(&unit.capability) {
                     continue;
                 }
                 for source in &unit.sources {
@@ -1279,6 +1282,12 @@ impl AppliedWorkGrant {
     }
 }
 
+/// 一条流记录单元的能力名：D3 新能力 `collect_flows`，旧单元用 `collect_logs` 过渡兼容。
+fn is_flow_capability(capability: &str) -> bool {
+    capability == wist_contracts::work::capability::COLLECT_FLOWS
+        || capability == wist_contracts::work::capability::COLLECT_LOGS
+}
+
 /// 一条来源接不了的原因 —— 说清是**类型**没实现，还是**目标形态**没实现。
 ///
 /// 两种情况给运维的下一步完全不同：前者等实现，后者把目标改成显式绝对路径就行。
@@ -1623,6 +1632,8 @@ mod tests {
             plan_version,
             effective_from: "2026-09-23T00:00:00Z".to_string(),
             status: status.to_string(),
+            grant_origin: "admin".to_string(),
+            spec_origin: "curated".to_string(),
             updated_by: "admin".to_string(),
             updated_at: "2026-09-23T00:00:00Z".to_string(),
         }
