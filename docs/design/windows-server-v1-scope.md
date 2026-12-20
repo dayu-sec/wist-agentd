@@ -455,8 +455,8 @@ B 类残下的 log 测试是**测试夹具**问题：它们用"第二个 process
 - 环境：`rustc 1.100.1`，host `x86_64-pc-windows-msvc`，依赖 320 个 crate 全部编译通过。
 - `cargo check`：`wist-agentd` lib **40 个错误**，分布在 11 个文件：`exec/opcode/*` 30、`telemetry/flows/mod.rs` 5、`telemetry/exporters.rs` 4、`investigate_load.rs` 1。
 - 关键结论：**编译器拦住的 40 处全在"显然 unix"的执行面；评估稿点名的 9 个静默面一个都没被拦住**——这正是"编译期能过 ≠ 能用"的最强证据。
-- 复现：依赖经 vendored directory source（`D:\devspace\_tools\{vendor,cargo-home}`），仓库未改动。cargo 自身下载因 SChannel `SEC_E_NO_CREDENTIALS` 不可用，与网络无关。
-- 裁剪后（§8.1）：`cargo check` 零错误、`cargo build --bins` 出 3 个静态 CRT 可执行文件、daemon 实际运行 10 秒未退出。实验副本在 `D:\devspace\_tools\p0`，**未提交到仓库**。
+- 复现：依赖经 vendored directory source（`C:\work\_tools\{vendor,cargo-home}`），仓库未改动。cargo 自身下载因 SChannel `SEC_E_NO_CREDENTIALS` 不可用，与网络无关。
+- 裁剪后（§8.1）：`cargo check` 零错误、`cargo build --bins` 出 3 个静态 CRT 可执行文件、daemon 实际运行 10 秒未退出。实验副本在 `C:\work\_tools\p0`，**未提交到仓库**。
 
 ### 11.2 未决问题（需要另外确认）
 
@@ -583,4 +583,3 @@ tokio runtime 上（dispatcher 会阻塞它的线程），SCM 的 Stop/Shutdown 
 门控从 46 降到 30：剩下的都是真正的 unix-only（符号链接、FIFO、`chmod`、`/proc`）。
 
 验收：`telemetry::logs::files` **259 passed / 0 failed**（Windows）。
-

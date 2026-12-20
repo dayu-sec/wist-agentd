@@ -1,0 +1,101 @@
+name: Bug report
+description: Report a reproducible problem with wist-agentd.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem.
+
+        Before submitting, search the documentation and existing issues. Remove
+        tokens, passwords, customer data, private hostnames, and other sensitive
+        information from logs and configuration.
+
+        For security vulnerabilities, use the
+        [private reporting form](https://github.com/dayu-sec/wist-agentd/security/advisories/new)
+        instead of opening a public issue.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and documentation for this problem.
+          required: true
+        - label: I removed secrets and sensitive host or customer data from this report.
+          required: true
+        - label: This is not a security vulnerability, which should be reported privately.
+          required: true
+  - type: input
+    id: version
+    attributes:
+      label: wist-agentd version
+      description: Output of `wist-agentd version` or the release tag.
+      placeholder: 0.74.1-alpha
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux
+        - macOS
+        - Windows
+        - Other (describe below)
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: OS version and architecture
+      placeholder: Ubuntu 24.04 x86_64
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installation method
+      options:
+        - Release archive
+        - Windows MSI or zip
+        - Built from source
+        - Deployed by a control plane
+        - Other (describe below)
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the actual behavior and the expected behavior.
+      placeholder: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Provide the smallest sequence that reliably reproduces the problem.
+      placeholder: |
+        1. Initialize a config with ...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or output
+      description: Redact tokens, passwords, customer data, and private host information.
+      render: shell
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant configuration
+      description: Include only the sections needed to reproduce the problem, with secrets removed.
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional context
+      description: Anything else that may help, such as related issues or recent changes.

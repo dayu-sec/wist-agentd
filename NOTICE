@@ -1,0 +1,11 @@
+wist-agentd
+Copyright 2026 The wist-agentd Authors
+
+This product is licensed under the Apache License, Version 2.0. See LICENSE for
+the full license text.
+
+This product includes third-party open-source software. Each dependency remains
+under its own license, as declared in its crate manifest; exact dependency
+versions are pinned in Cargo.lock. A machine-readable dependency inventory can
+be produced with `cargo metadata` or a license-audit tool such as `cargo-deny`
+against the locked dependency graph.

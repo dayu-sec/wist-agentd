@@ -311,6 +311,7 @@ fn usage_message_lists_supported_commands() {
     assert!(message.contains("wist-agentd service <print|install|uninstall|status>"));
     assert!(message.contains("wist-agentd diagnose [--json] [--offline]"));
     assert!(message.contains("wist-agentd refresh-facts [--wait <secs> | --no-wait]"));
+    assert!(message.contains("telemetry-health"));
     assert!(message.contains("Show this help message"));
     assert!(message.contains("--config-dir <path>"));
 }

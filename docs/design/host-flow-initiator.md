@@ -7,7 +7,7 @@
 > 上游：[`host-ebpf-flow-collection.md`](./host-ebpf-flow-collection.md)（采集语义、v1 字段、`§10.2` 范围过滤）、
 > [`host-flow-data-spec.md`](./host-flow-data-spec.md)（线上字节格式）。
 >
-> 下游：[`flow-topology-graph.md`](../../../../wist-design/doc/design/center/flow-topology-graph.md)（流量图 v1 不声称“谁发起”，v2 才启用发起方过滤）。
+> 下游：[wist-design 的 center 设计目录](https://github.com/dayu-sec/wist-design/tree/main/doc/design/center)（流量图 v1 不声称“谁发起”，v2 才启用发起方过滤）。
 
 ## 0. 结论
 

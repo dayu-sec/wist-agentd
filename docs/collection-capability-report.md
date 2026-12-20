@@ -198,7 +198,7 @@ probe doris_metrics  mode=explicit  3ms
 probe mysql_metrics  mode=explicit  113ms
   summary  targets=1 succeeded=1 failed=0 facts=13（已注册 13 / 未注册 0）
 
-[1/1] mysql_metrics mysql:10.244.154.250:3306  status=succeeded  113ms
+[1/1] mysql_metrics mysql:192.0.2.250:3306  status=succeeded  113ms
         mysql.up                                 1          -> mysql_up
         mysql.uptime.seconds                     4607278    -> mysql_uptime_seconds
         mysql.connections.current                31         -> mysql_connections_current

@@ -234,8 +234,8 @@ provider（`MetricProvider` + 静态注册表）三层已落地，Batch A 已走
 cargo test -p wist-agentd
 
 # 质量报告（写入 Studio 读取的同一份报告）
-jumo-code code-quality /Users/zuowenjian/devspace/rust/x-topology/warp-insight \
-  --out /Users/zuowenjian/devspace/rust/x-topology/warp-insight/jumo/model/impl/code-quality.json
+jumo-code code-quality "$HOME/devspace/rust/x-topology/warp-insight" \
+  --out "$HOME/devspace/rust/x-topology/warp-insight/jumo/model/impl/code-quality.json"
 
 # 覆盖率（同口径采集后导入）
 cargo llvm-cov --workspace --json --output-path coverage.json

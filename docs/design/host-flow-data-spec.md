@@ -170,7 +170,7 @@ rule agent_uplink_flow {
 `agent-flows.jsonl` 的一行（**真实输出**，非手写）：
 
 ```jsonl
-{"schema":"v1","agent":"agent-host-d97e23da6111","ts":"2026-11-26T04:16:42Z","seq":100231,"event_id":"2421314885982222495","now":1795858848892,"dev_vendor":"Wist Agent","dev_name":"Wist Agent","dev_type":"主机流记录","log_type":"agent_uplink_flow","log_desc":"Agent 主机流记录帧","body":"{\"record_schema\":\"wist.host_flow/v1\",\"source\":\"host_ebpf\",\"coverage\":\"host_partial\",\"capture\":\"tc_egress\",\"direction\":\"out\",\"protocol\":\"6\",\"srcaddr\":\"10.118.0.14\",\"dstaddr\":\"88.214.25.121\",\"srcport\":\"50123\",\"dstport\":\"443\",\"start\":1789469760,\"end\":1789469820,\"window_seconds\":60,\"packets\":13,\"bytes\":1460}","biz":"agent-flows","env":"dev","sink":"json","tenant_id":"unbound","wp_oml_name":"agent_uplink_flow"}
+{"schema":"v1","agent":"agent-host-d97e23da6111","ts":"2026-11-26T04:16:42Z","seq":100231,"event_id":"2421314885982222495","now":1795858848892,"dev_vendor":"Wist Agent","dev_name":"Wist Agent","dev_type":"主机流记录","log_type":"agent_uplink_flow","log_desc":"Agent 主机流记录帧","body":"{\"record_schema\":\"wist.host_flow/v1\",\"source\":\"host_ebpf\",\"coverage\":\"host_partial\",\"capture\":\"tc_egress\",\"direction\":\"out\",\"protocol\":\"6\",\"srcaddr\":\"192.0.2.14\",\"dstaddr\":\"198.51.100.121\",\"srcport\":\"50123\",\"dstport\":\"443\",\"start\":1789469760,\"end\":1789469820,\"window_seconds\":60,\"packets\":13,\"bytes\":1460}","biz":"agent-flows","env":"dev","sink":"json","tenant_id":"unbound","wp_oml_name":"agent_uplink_flow"}
 ```
 
 读这一行时必须知道两件事：
@@ -318,7 +318,7 @@ rule agent_uplink_flow {
 线上字节（`len` 分帧，长度是帧字节数；为可读这里断行，实际是一整段字节）：
 
 ```text
-718 {"schema":"v1","agent":"agent-host-d97e23da6111","ts":"2026-11-28T04:16:42Z","seq":100231} FLOW: {"record_schema":"wist.host_flow/v1","source":"host_ebpf","coverage":"host_partial","capture":"tc_egress","collector_instance_id":"agent-host-d97e23da6111","host_id":"host-d97e23da6111","host_name":"vm-web-01","kernel":"5.15.0-91-generic","ifname":"eth0","ifindex":2,"if_mac":"52:54:00:aa:bb:cc","local_addrs":["10.118.0.14"],"direction":"out","protocol":"6","srcaddr":"10.118.0.14","dstaddr":"88.214.25.121","srcport":"50123","dstport":"443","start":1789470120,"end":1789470180,"window_seconds":60,"packets":13,"bytes":1460,"wire_bytes_source":"unavailable","skb_count":4,"gso_skb_count":1,"truncated":false,"dropped":0}
+718 {"schema":"v1","agent":"agent-host-d97e23da6111","ts":"2026-11-28T04:16:42Z","seq":100231} FLOW: {"record_schema":"wist.host_flow/v1","source":"host_ebpf","coverage":"host_partial","capture":"tc_egress","collector_instance_id":"agent-host-d97e23da6111","host_id":"host-d97e23da6111","host_name":"vm-web-01","kernel":"5.15.0-91-generic","ifname":"eth0","ifindex":2,"if_mac":"52:54:00:aa:bb:cc","local_addrs":["192.0.2.14"],"direction":"out","protocol":"6","srcaddr":"192.0.2.14","dstaddr":"198.51.100.121","srcport":"50123","dstport":"443","start":1789470120,"end":1789470180,"window_seconds":60,"packets":13,"bytes":1460,"wire_bytes_source":"unavailable","skb_count":4,"gso_skb_count":1,"truncated":false,"dropped":0}
 ```
 
 要点：`ts` 是上送时刻（`04:16:42`），窗口是 `1789470120`（整分对齐）；
@@ -327,13 +327,13 @@ rule agent_uplink_flow {
 ### 9.2 ICMP（正文，省略信封）
 
 ```json
-{"record_schema":"wist.host_flow/v1","source":"host_ebpf","coverage":"host_partial","capture":"tc_egress","collector_instance_id":"agent-host-d97e23da6111","host_id":"host-d97e23da6111","kernel":"5.15.0-91-generic","ifname":"eth0","ifindex":2,"local_addrs":["10.118.0.14"],"direction":"out","protocol":"1","srcaddr":"10.118.0.14","dstaddr":"10.118.0.1","srcport":"0","dstport":"0","icmp_type":"8","icmp_code":"0","start":1789470120,"end":1789470180,"window_seconds":60,"packets":3,"bytes":252,"wire_bytes_source":"unavailable","skb_count":3,"gso_skb_count":0,"truncated":false,"dropped":0}
+{"record_schema":"wist.host_flow/v1","source":"host_ebpf","coverage":"host_partial","capture":"tc_egress","collector_instance_id":"agent-host-d97e23da6111","host_id":"host-d97e23da6111","kernel":"5.15.0-91-generic","ifname":"eth0","ifindex":2,"local_addrs":["192.0.2.14"],"direction":"out","protocol":"1","srcaddr":"192.0.2.14","dstaddr":"192.0.2.1","srcport":"0","dstport":"0","icmp_type":"8","icmp_code":"0","start":1789470120,"end":1789470180,"window_seconds":60,"packets":3,"bytes":252,"wire_bytes_source":"unavailable","skb_count":3,"gso_skb_count":0,"truncated":false,"dropped":0}
 ```
 
 ### 9.3 被截断的窗口（暂停后恢复，正文，省略信封）
 
 ```json
-{"record_schema":"wist.host_flow/v1","source":"host_ebpf","coverage":"host_partial","capture":"tc_ingress","collector_instance_id":"agent-host-d97e23da6111","host_id":"host-d97e23da6111","kernel":"5.15.0-91-generic","ifname":"eth0","ifindex":2,"local_addrs":["10.118.0.14"],"direction":"in","protocol":"17","srcaddr":"88.214.25.121","dstaddr":"10.118.0.14","srcport":"443","dstport":"51000","start":1789470120,"end":1789470145,"window_seconds":25,"packets":7,"bytes":980,"wire_bytes_source":"unavailable","truncated":false,"dropped":0,"partial":true,"partial_reason":"paused"}
+{"record_schema":"wist.host_flow/v1","source":"host_ebpf","coverage":"host_partial","capture":"tc_ingress","collector_instance_id":"agent-host-d97e23da6111","host_id":"host-d97e23da6111","kernel":"5.15.0-91-generic","ifname":"eth0","ifindex":2,"local_addrs":["192.0.2.14"],"direction":"in","protocol":"17","srcaddr":"198.51.100.121","dstaddr":"192.0.2.14","srcport":"443","dstport":"51000","start":1789470120,"end":1789470145,"window_seconds":25,"packets":7,"bytes":980,"wire_bytes_source":"unavailable","truncated":false,"dropped":0,"partial":true,"partial_reason":"paused"}
 ```
 
 ## 10. 校验清单（实现方断言）

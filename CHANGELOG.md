@@ -3,6 +3,19 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 文档
+
+- 补齐开源项目治理资料：`CONTRIBUTING.md`、`CODE_OF_CONDUCT.md`、`SECURITY.md`、
+  `SUPPORT.md`、`NOTICE`、issue / pull request 模板，以及文档入口
+  [`docs/README.md`](docs/README.md)。
+- README 增加安装、平台支持、命令行摘要、参与贡献、安全、支持与许可证说明；
+  `Cargo.toml` 补齐 `description` / `repository` / `documentation` /
+  `readme` / `keywords` / `categories` 元数据。
+- `wist-agentd help` 补全 `telemetry-health` 调查题及各题平台支持说明，与 README 对齐。
+- 将示例中的内网/公网 IP 和本机路径替换为通用示例，跨仓文档链接改为 GitHub 绝对链接。
+
 ## [0.75.0-alpha] - 2026-12-21
 
 **Windows 主机指标：逐核 CPU 累计时间（`NtQuerySystemInformation`）+ 显示名 / 安装目录统一为 Wist Agent / WistAgent。**
@@ -656,7 +669,7 @@ CI 的 `Host flow (real eBPF)` 作业在 `counts_real_flows_on_a_live_interface`
 
 ### 修复（容器 / 轮转日志）
 
-- 现场 `10.168.1.145` 的 `ContainerWorkload` 面恒 `failed`，detail 是
+- 现场 `192.0.2.145` 的 `ContainerWorkload` 面恒 `failed`，detail 是
   `/var/log/containers/*.log: No such file or directory (os error 2)`。根因不是「日志读不了」：
   checkpoint 里留着几条指向**已被 k8s 回收的 pod 目录**的轮转日志，它们带着未封口块或积压，
   于是每轮必进工作集 → 扫描父目录时 `ENOENT` 被放大成整个文件族的失败（面级 detail 只剩一句错误原文）。
@@ -2890,7 +2903,7 @@ kernel 2.6.32）实测：安装、开机自启、崩溃拉起、单实例、卸�
 
 ### 修复（“最大的目录根本没找到” —— 三个真原因）
 
-现场反馈：`/Users/zuowenjian/devspace/rust` 是最大的目录，报告里完全没有它。
+现场反馈：`/Users/example/devspace/rust` 是最大的目录，报告里完全没有它。
 重查后确认是三个叠加的缺陷，不是“没扫完”一句话能交代的：
 
 1. **体量用错了口径（最严重）**：用的是 `metadata.len()`（逻辑大小），不是盘上实际占用。
@@ -2908,10 +2921,10 @@ kernel 2.6.32）实测：安装、开机自启、崩溃拉起、单实例、卸�
 修完实测（同一条命令 `investigate disk --path /Users`，默认 120s）：
 
 ```
-/Users/zuowenjian                      377.5 GiB
-/Users/zuowenjian/Library              105.6 GiB
-/Users/zuowenjian/devspace              99.7 GiB   ← 之前根本不出现
-/Users/zuowenjian/devspace/rust         93.1 GiB   ← 用户指的那个
+/Users/example                         377.5 GiB
+/Users/example/Library                 105.6 GiB
+/Users/example/devspace                 99.7 GiB   ← 之前根本不出现
+/Users/example/devspace/rust            93.1 GiB   ← 用户指的那个
 .../devspace/rust/x-topology/wist       73.6 GiB
 ```
 
@@ -3151,7 +3164,7 @@ kernel 2.6.32）实测：安装、开机自启、崩溃拉起、单实例、卸�
   写死 `disk.top_files` 会让新增第二道题时摘要静默只剩结论、没有任何证据（而且不会报错）。
 - 设计取舍见 [`docs/design/agentd-investigation.md`](docs/design/agentd-investigation.md)；
   调查面的词表与网关授权见跨仓
-  [`investigation-surfaces.md`](../wist-design/doc/design/center/investigation-surfaces.md)。
+  [`investigation-surfaces.md`](https://github.com/dayu-sec/wist-design/blob/main/doc/design/center/investigation-surfaces.md)。
 - ⚠ **升级顺序：网关先于 agentd**。`AgentStatusReport` 是 `deny_unknown_fields` 的，0.11.0 起每次
   状态上报都带 `investigation_capabilities` —— 发给 0.26.x 网关会被整条拒掉（agent 看上去会“掉线”）。
   `compat.json` 的 `requires.wist-gateway` 因此从 `>=0.26.0` 提到 **`>=0.27.0`**；

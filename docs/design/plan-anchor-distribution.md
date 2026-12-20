@@ -3,9 +3,9 @@
 > 状态：**已部分实现（自动下发已落地）**。`control::attestation_keys` + 网关
 > `POST /api/v1/agent/attestation-keys:poll` 已实现下方 §3 的「目录化 + 网关下发」；
 > 升级搭车、按目录签名包（§4/§5）仍未实现。
-> 上游设计：[`wist-gateway/docs/design/plan-attestation.md`](../../../wist-gateway/docs/design/plan-attestation.md)
+> 上游设计：[`wist-gateway/docs/design/plan-attestation.md`](https://github.com/dayu-sec/wist-gateway/blob/alpha/docs/design/plan-attestation.md)
 > （类型 / 规范化 / 审批 / 签名 / 验签语义），以及
-> [`plan-external-signing.md`](../../../wist-gateway/docs/design/plan-external-signing.md)
+> [`plan-external-signing.md`](https://github.com/dayu-sec/wist-gateway/blob/alpha/docs/design/plan-external-signing.md)
 > （**谁持私钥**：审批人侧 CLI，网关只收签名）。本文只回答那个文档没回答的问题：
 > **已经装好的机器，公钥怎么下去、怎么换。**
 >

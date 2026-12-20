@@ -768,13 +768,13 @@ wist-agentd probe pg --all --list        # 四个域一起列
 wist-agentd probe pg --all
 
 # Kafka（凭据与协议也可以显式给）
-wist-agentd probe kafka --addr 10.0.0.145:30001 \
+wist-agentd probe kafka --addr 192.0.2.145:30001 \
   --security-protocol SASL_SSL --username wist-probe \
   --password-file /tmp/kafka-pw --ca-file /tmp/ca.pem
 
 # Kafka 消费组：默认只发「总 lag > 1000」的组；白名单里的组全发（即使 lag=0）
-wist-agentd probe kafka --addr 10.0.0.145:30001 --group g1,g2
-wist-agentd probe kafka --addr 10.0.0.145:30001 --lag-threshold 0 --max-groups 500
+wist-agentd probe kafka --addr 192.0.2.145:30001 --group g1,g2
+wist-agentd probe kafka --addr 192.0.2.145:30001 --lag-threshold 0 --max-groups 500
 ```
 
 支持的域：`pg` / `mysql` / `doris` / `kafka`。`--list` 只跑自探并列出候选

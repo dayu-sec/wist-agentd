@@ -5,7 +5,7 @@
 >
 > 关联：[`self-observability.md`](./self-observability.md)（`diagnose` 做什么）、
 > [`../usage/README.md`](../usage/README.md) §2.7（日志吃满磁盘的现场处置）、
-> **跨仓**：[`investigation-surfaces.md`](../../../../wist-design/doc/design/center/investigation-surfaces.md)
+> **跨仓**：[`investigation-surfaces.md`](https://github.com/dayu-sec/wist-design/blob/main/doc/design/center/investigation-surfaces.md)
 > （调查面的词表 / 三道闸 / 网关授权；本仓只实现执行侧）。
 
 ## 1. 要解决的问题
@@ -200,7 +200,7 @@
 
 **脱敏**：`argv` 里经常有数据库密码、令牌、证书路径，所以报告**只给进程名**，
 需要看完整命令行时由人对着 pid 自己 `ps`（hint 里给确切命令）。这条与
-[`investigation-surfaces.md`](../../../../wist-design/doc/design/center/investigation-surfaces.md) §2.2 一致。
+[`investigation-surfaces.md`](https://github.com/dayu-sec/wist-design/blob/main/doc/design/center/investigation-surfaces.md) §2.2 一致。
 
 ## 5. 扫描必须有界（三条「不」+ 三重上限）
 
@@ -378,7 +378,7 @@ ack 的 `detail` 三句：`<结论摘要>` + `报告已回传（IVSREP，seq=n�
 ### 8.1 调查面与授权（跨仓，本仓只负责“能跑”与“跑得安全”）
 
 “哪些题允许在**哪台机器**上跑”不是本仓说了算 —— 它是一道独立的授权轴，设计在
-[`investigation-surfaces.md`](../../../../wist-design/doc/design/center/investigation-surfaces.md)。
+[`investigation-surfaces.md`](https://github.com/dayu-sec/wist-design/blob/main/doc/design/center/investigation-surfaces.md)。
 本仓承担其中两条硬约束：
 
 * **只读**：调查面永远不改机器（要改走 `ActionPlan` / `wist-exec`）；

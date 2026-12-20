@@ -458,7 +458,7 @@ let outcomes = scheduler::collect_all(view);    // 主机三域 + Kafka（最近
 - `cargo test --lib`：1331 passed / 0 failed（2 条历史 flaky 的 upgrade 用例单跑通过）；
 - `cargo test --test local_exec -- --test-threads=1`：57 passed（含 `run_once` 的主机指标与上送链路）；
 - `clippy --all-targets -D warnings`、`fmt --check` 干净；
-- Kafka 真集群 live：**未能复跑**——采集环境（`10.168.1.145`）不可达（22/30001 均超时），
+- Kafka 真集群 live：**未能复跑**——采集环境（`192.0.2.145`）不可达（22/30001 均超时），
   上次基线为 9/9；协议与采集逻辑本轮未改动（`probe_once` 原样）。
 
 ### P0.5：执行器改 async（**已完成**，2026-11-05）
@@ -479,7 +479,7 @@ let outcomes = scheduler::collect_all(view);    // 主机三域 + Kafka（最近
 的 `upgrade::tests::spawn_upgrader_falls_back_to_a_detached_process`，单跑通过；
 `local_exec` 57 passed、`clippy -D warnings` / `fmt --check` 干净。
 
-**未覆盖**：Kafka 真集群 `kafka_live` 仍未能复跑（客户环境 `10.168.1.145` 22 / 30001 均超时）；
+**未覆盖**：Kafka 真集群 `kafka_live` 仍未能复跑（客户环境 `192.0.2.145` 22 / 30001 均超时）；
 本轮未改协议与采集逻辑，等环境可达后补跑并回填 9/9。
 
 ### P1：MySQL / TiDB（第一个 async 域，**已完成**，2026-11-05）

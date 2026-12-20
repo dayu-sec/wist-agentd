@@ -151,7 +151,7 @@ GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'wist-probe'@'%';
 - 自探单测：假 `MysqlProc` + 假 `Handshake`，覆盖 X 协议端口被握手筛掉、argv/config 证据优先级、
   `skip-networking`、客户端进程排除、同端口去重；
 - 调度：`scheduler.rs` 覆盖排轮 / 在飞不重复排轮 / 撤授权即停 / 晚到的扫描结果被丢弃；
-- **真库**：本轮未跑（客户环境 `10.168.1.145` 不可达）。开发库可用时补一条
+- **真库**：本轮未跑（客户环境 `192.0.2.145` 不可达）。开发库可用时补一条
   `#[ignore]` 的 live 用例，环境变量指向本地 MySQL。
 
 ## 7. 已知边界

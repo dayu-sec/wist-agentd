@@ -3,6 +3,7 @@
 wist-agentd（edge daemon）实现时最重要的设计文档。
 
 > **位置约定**：agentd 专属设计文档在本目录维护（crate 就近阅读入口），不在其他位置维护副本。
+> 全部文档入口见 [`docs/README.md`](../README.md)。
 
 ## 阅读顺序建议
 
@@ -56,8 +57,8 @@ wist-agentd（edge daemon）实现时最重要的设计文档。
 
 > 现状（2026-12）：v1 范围里的采集面**已全部实现**（P0–P4），Windows 上 `cargo check
 > --all-targets` 与全量测试都绿，CI 有专门的 Windows 测试腿与冒烟 job，发布产出
-> `x86_64-pc-windows-msvc` 的 zip。跨仓还差两步：网关升到 contracts 0.17.10（分支已备），
-> 知识库的 `service` 策略行（分支已备，等网关先合）。
+> `x86_64-pc-windows-msvc` 的 zip。跨仓兼容要求以 `compat.json` 与发布说明为准；
+> Windows 部署见 [Windows 部署指南](../usage/windows-deployment-guide.md)。
 
 **建议阅读顺序**：先看范围稿知道"做什么、为什么"，再看三份实现/决策记录，最后是跨仓与发布。
 

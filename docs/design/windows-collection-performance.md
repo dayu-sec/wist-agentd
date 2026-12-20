@@ -65,7 +65,7 @@
 - 复跑命令：
 
 ```powershell
-$env:CARGO_HOME='D:\devspace\_tools\cargo-home-net'; $env:CARGO_TARGET_DIR='D:\devspace\_tools\target-repo'
+$env:CARGO_HOME='C:\work\_tools\cargo-home-net'; $env:CARGO_TARGET_DIR='C:\work\_tools\target-repo'
 cargo test --offline --lib -- --ignored bench_package_probe --nocapture
 cargo test --offline --lib -- --ignored bench_eventlog_collect --nocapture
 # Sysmon（需管理员 / SeSecurityPrivilege）：
