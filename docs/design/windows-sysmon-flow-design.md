@@ -174,4 +174,8 @@ metrics 0.32.0 → gateway 0.92.0-alpha → knowledge 0.24.0 → agentd 0.74.0-a
 - 游标是「至少一次」：崩溃/重传可能重复（下游按键去重）；队列溢出的丢弃沿用既有 flow 计数（可见）。
 - 每个 Sysmon 单元一条独立游标、各读一遍通道；同机多个 Sysmon 单元会重复产记录（与多个 Exporter 运行同性质）。
 - 未做：`windows.sysmon.flow` 自检项、`state/flows/status.json` 的 Sysmon 面、聚合、ID 22/1、`watch_flow`（仍仅 Linux）。
-- 真机验证仍需装 Sysmon 并产生真实连接；数据面入库/查询按 schema 另行对齐。
+- 真机验证：本机（2026-12-20）已安装 Sysmon 15.31（`Sysmon64.exe -accepteula -i`，配置 4.90 启用
+  `NetworkConnect` / `ProcessCreate` / `DnsQuery`）；`windows.sysmon` 基线满足（服务 Sysmon64 运行、
+  驱动 SysmonDrv 存在、通道启用）；两条 `#[ignore]` 真机测试在管理员下通过（真实 Event ID 3 映射过
+  `validate()`、游标重启不重发）；注：非管理员读通道报 `Permission`（需要 SeSecurityPrivilege）。
+  数据面入库/查询按 schema 另行对齐。
