@@ -153,13 +153,13 @@ mod tests {
                 acknowledged_version: Some(2),
                 effective_from: "2026-09-23T07:00:00Z".to_string(),
                 units: vec![WorkSpecUnit {
-                    unit_id: "mac-crash-panic".to_string(),
+                    unit_id: "linux-crash-panic".to_string(),
                     capability: "collect_logs".to_string(),
-                    rule_ref: "mac-drafts/crash-panic".to_string(),
-                    requires_privilege: "fda".to_string(),
+                    rule_ref: "linux/crash-panic".to_string(),
+                    requires_privilege: "root".to_string(),
                     sources: vec![WorkSpecSource {
                         kind: "FileGlob".to_string(),
-                        target: "/Library/Logs/DiagnosticReports/*.ips".to_string(),
+                        target: "/var/lib/systemd/coredump/*".to_string(),
                         multiline: "none".to_string(),
                         exclude_globs: Vec::new(),
                         suffixes: Vec::new(),
@@ -169,8 +169,8 @@ mod tests {
                     sensitivity: None,
                 }],
                 tasks: vec![WorkTaskRecord {
-                    input_id: "work-CrashPanic-mac-crash-panic".to_string(),
-                    path: "/Library/Logs/DiagnosticReports/*.ips".to_string(),
+                    input_id: "work-CrashPanic-linux-crash-panic".to_string(),
+                    path: "/var/lib/systemd/coredump/*".to_string(),
                     startup_position: "tail".to_string(),
                 }],
             }],

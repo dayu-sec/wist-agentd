@@ -415,7 +415,6 @@ pub fn argv_for(id: &str, arg: Option<&str>) -> io::Result<Vec<String>> {
         ("smartctl", _) => Ok(argv_with(bin_for(id), &["--scan-open"])),
         ("dmesg", None) => Ok(argv_with(bin_for(id), &[])),
         ("dmesg", Some("panic")) => Ok(argv_with(bin_for(id), &["--level", "emerg,alert,crit"])),
-        ("dmesg", Some("nvidia-xid")) => Ok(argv_with(bin_for(id), &[])),
         ("auditd-execve", _) => Ok(argv_with(
             bin_for(id),
             &["-m", "execve", "--start", "recent"],
@@ -1168,8 +1167,8 @@ mod tests {
     #[test]
     fn dmesg_arguments_are_a_narrow_closed_set() {
         assert!(argv_for("dmesg", Some("panic")).is_ok());
-        assert!(argv_for("dmesg", Some("nvidia-xid")).is_ok());
-        // 不认识的东西不会进 argv。
+        // 不认识的东西不会进 argv（原 `ComputeWorkload` 的 `nvidia-xid` 随面删除）。
+        assert!(argv_for("dmesg", Some("nvidia-xid")).is_err());
         assert!(argv_for("dmesg", Some("--help")).is_err());
         assert!(argv_for("nope", None).is_err());
     }
@@ -1330,20 +1329,20 @@ mod tests {
         let mut seq = 7;
         let records = records_from_output(
             "agent-a",
-            "work-NetworkFirewall-nft-ruleset",
-            "nft-ruleset",
+            "work-KernelSystem-journalctl-kernel",
+            "journalctl-kernel",
             false,
-            "NetworkFirewall",
-            "linux-network-firewall",
+            "KernelSystem",
+            "linux-kernel-system",
             None,
-            "table inet filter {\n\tchain input {\n}\n",
+            "line one\nline two\nline three\n",
             &mut seq,
         );
         assert_eq!(records.len(), 3);
-        assert_eq!(records[0].source_path, "exporter:nft-ruleset");
-        assert_eq!(records[0].family, "NetworkFirewall");
-        assert_eq!(records[0].unit, "linux-network-firewall");
-        assert_eq!(records[0].input_id, "work-NetworkFirewall-nft-ruleset");
+        assert_eq!(records[0].source_path, "exporter:journalctl-kernel");
+        assert_eq!(records[0].family, "KernelSystem");
+        assert_eq!(records[0].unit, "linux-kernel-system");
+        assert_eq!(records[0].input_id, "work-KernelSystem-journalctl-kernel");
         // 序号是全局递增的，不是从 0 从头。
         assert_eq!(records[0].seq, 7);
         assert_eq!(records[2].seq, 9);
@@ -1617,7 +1616,7 @@ mod tests {
     fn dmesg_is_resolved_across_the_common_install_paths() {
         // 同一类问题：非 usrmerge 的发行版 / busybox / 最小容器镜像里只有 `/bin/dmesg`。
         // 写死 `/usr/bin/dmesg` 会把「路径猜错」报成「没装」。
-        for arg in [None, Some("panic"), Some("nvidia-xid")] {
+        for arg in [None, Some("panic")] {
             let argv = argv_for_run("dmesg", arg, None).expect("已知导出器");
             assert!(
                 super::BIN_DIRS

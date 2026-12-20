@@ -2587,14 +2587,14 @@ mod tests {
                 "active",
                 &spec(&[
                     (
-                        "mac-crash-panic",
+                        "linux-crash-panic",
                         "collect_logs",
-                        "FileGlob:/Library/Logs/DiagnosticReports/crash.ips",
+                        "FileGlob:/var/lib/systemd/coredump/core.1",
                     ),
                     (
-                        "mac-crash-other",
+                        "linux-crash-panic-dmesg",
                         "collect_logs",
-                        "FileGlob:/Library/Logs/DiagnosticReports/crash.panic",
+                        "FileGlob:/var/crash/app.crash",
                     ),
                 ]),
             )],
@@ -2606,16 +2606,16 @@ mod tests {
 
         let inputs = applied.log_inputs();
         assert_eq!(inputs.len(), 2);
-        assert_eq!(inputs[0].input.input_id, "work-CrashPanic-mac-crash-panic");
         assert_eq!(
-            inputs[0].input.path,
-            "/Library/Logs/DiagnosticReports/crash.ips"
+            inputs[0].input.input_id,
+            "work-CrashPanic-linux-crash-panic"
         );
-        assert_eq!(inputs[1].input.input_id, "work-CrashPanic-mac-crash-other");
+        assert_eq!(inputs[0].input.path, "/var/lib/systemd/coredump/core.1");
         assert_eq!(
-            inputs[1].input.path,
-            "/Library/Logs/DiagnosticReports/crash.panic"
+            inputs[1].input.input_id,
+            "work-CrashPanic-linux-crash-panic-dmesg"
         );
+        assert_eq!(inputs[1].input.path, "/var/crash/app.crash");
         // 授权采集不重放历史（否则派活瞬间会灌进几百 MB）。
         assert_eq!(inputs[0].input.startup_position, "tail");
         assert_eq!(inputs[0].family, "CrashPanic");
@@ -2630,22 +2630,22 @@ mod tests {
             1,
             vec![standing(
                 "work-1",
-                "NetworkFirewall",
+                "KernelSystem",
                 1,
                 "active",
                 &spec(&[(
-                    "linux-network-firewall",
+                    "linux-kernel-system",
                     "collect_logs",
-                    "Exporter:nft-ruleset",
+                    "Exporter:journalctl-kernel",
                 )]),
             )],
         ));
         let runs = applied.exporter_runs();
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].exporter_id, "nft-ruleset");
+        assert_eq!(runs[0].exporter_id, "journalctl-kernel");
         assert_eq!(runs[0].arg, None);
-        assert_eq!(runs[0].family, "NetworkFirewall");
-        assert_eq!(runs[0].unit_id, "linux-network-firewall");
+        assert_eq!(runs[0].family, "KernelSystem");
+        assert_eq!(runs[0].unit_id, "linux-kernel-system");
         // 导出器不是文件输入：不产生 log_inputs，也不算“接不了”。
         assert!(applied.log_inputs().is_empty());
         assert!(applied.unsupported_units().is_empty());
@@ -2704,7 +2704,7 @@ mod tests {
 
     #[test]
     fn an_unknown_exporter_id_is_reported_not_scheduled() {
-        // 还没实现的 ID（macOS 的 `praudit`）：不排期，但如实报出来。
+        // 还没实现的 ID（如 `praudit`）：不排期，但如实报出来。
         let mut applied = AppliedWorkGrant::default();
         applied.apply(&grant(
             1,
@@ -2714,7 +2714,7 @@ mod tests {
                 1,
                 "active",
                 &spec(&[(
-                    "mac-privilege-exec",
+                    "linux-audit-log",
                     "collect_logs",
                     "Exporter:praudit(/var/audit)",
                 )]),
@@ -2741,7 +2741,7 @@ mod tests {
                 ),
                 standing(
                     "work-x",
-                    "ComputeWorkload",
+                    "ProcessMetrics",
                     1,
                     "active",
                     &spec(&[("c-metrics", "collect_metrics", "MetricInterval:60s")]),
@@ -3142,14 +3142,14 @@ mod tests {
                 "active",
                 &spec(&[
                     (
-                        "mac-privilege-exec",
+                        "linux-audit-log",
                         "collect_logs",
                         "Exporter:praudit(/var/audit)",
                     ),
                     (
-                        "mac-privilege-files",
+                        "linux-sudo-log",
                         "collect_logs",
-                        "FileGlob:/var/log/pra.log",
+                        "FileGlob:/var/log/sudo.log",
                     ),
                 ]),
             )],
@@ -3158,7 +3158,7 @@ mod tests {
         assert_eq!(applied.log_inputs().len(), 1);
         let unsupported = applied.unsupported_units();
         assert_eq!(unsupported.len(), 1);
-        assert_eq!(unsupported[0].unit_id, "mac-privilege-exec");
+        assert_eq!(unsupported[0].unit_id, "linux-audit-log");
         assert!(unsupported[0].detail.contains("Exporter"));
     }
 
@@ -3170,7 +3170,7 @@ mod tests {
             1,
             vec![standing(
                 "work-1",
-                "ContainerStdout",
+                "ContainerWorkload",
                 1,
                 "active",
                 &spec(&[(
@@ -3191,11 +3191,11 @@ mod tests {
             1,
             vec![standing(
                 "work-1",
-                "NetworkFirewall",
+                "TrafficInspection",
                 1,
                 "active",
                 &spec(&[(
-                    "mac-network-wifi",
+                    "linux-suricata-eve",
                     "collect_logs",
                     "FileGlob:/var/log/**/*.log",
                 )]),
@@ -3221,7 +3221,7 @@ mod tests {
             1,
             vec![standing(
                 "work-1",
-                "ContainerStdout",
+                "ContainerWorkload",
                 1,
                 "active",
                 spec_text,
@@ -3263,7 +3263,7 @@ mod tests {
             1,
             vec![standing(
                 "work-1",
-                "ContainerStdout",
+                "ContainerWorkload",
                 1,
                 "active",
                 spec_text,
@@ -3309,14 +3309,14 @@ mod tests {
             1,
             vec![standing(
                 "work-1",
-                "MiscSystem",
+                "SoftwareChange",
                 1,
                 "active",
                 &spec(&[("weird/../id", "collect_logs", "FileGlob:/var/log/app.log")]),
             )],
         ));
         let inputs = applied.log_inputs();
-        assert_eq!(inputs[0].input.input_id, "work-MiscSystem-weird----id");
+        assert_eq!(inputs[0].input.input_id, "work-SoftwareChange-weird----id");
         assert!(!inputs[0].input.input_id.contains('/'));
     }
 
@@ -3343,7 +3343,11 @@ mod tests {
                     "CrashPanic",
                     1,
                     "active",
-                    &spec(&[("mac-crash", "collect_logs", "FileGlob:/a/app.log")]),
+                    &spec(&[(
+                        "linux-crash-panic",
+                        "collect_logs",
+                        "FileGlob:/var/lib/systemd/coredump/core.1",
+                    )]),
                 ),
             ],
         ));
@@ -3358,7 +3362,7 @@ mod tests {
         );
         // 没声明的来源默认一行一条。
         assert_eq!(
-            by_id.get("work-CrashPanic-mac-crash"),
+            by_id.get("work-CrashPanic-linux-crash-panic"),
             Some(&"none".to_string())
         );
     }
@@ -3388,9 +3392,9 @@ mod tests {
                     1,
                     "active",
                     &spec(&[(
-                        "mac-crash",
+                        "linux-crash-panic",
                         "collect_logs",
-                        "FileGlob:/Library/Logs/DiagnosticReports/crash.ips",
+                        "FileGlob:/var/lib/systemd/coredump/core.1",
                     )]),
                 ),
             ],
@@ -3430,11 +3434,8 @@ mod tests {
         assert_eq!(logs.units[0].sources[0].kind, "FileGlob");
         // 本机跑起来的采集任务：任务 id 同时是落盘目录名。
         assert_eq!(logs.tasks.len(), 1);
-        assert_eq!(logs.tasks[0].input_id, "work-CrashPanic-mac-crash");
-        assert_eq!(
-            logs.tasks[0].path,
-            "/Library/Logs/DiagnosticReports/crash.ips"
-        );
+        assert_eq!(logs.tasks[0].input_id, "work-CrashPanic-linux-crash-panic");
+        assert_eq!(logs.tasks[0].path, "/var/lib/systemd/coredump/core.1");
         assert_eq!(logs.tasks[0].startup_position, "tail");
     }
 
@@ -3534,7 +3535,11 @@ mod tests {
                 "CrashPanic",
                 1,
                 "active",
-                &spec(&[("mac-crash", "collect_logs", "FileGlob:/a/app.log")]),
+                &spec(&[(
+                    "linux-crash-panic",
+                    "collect_logs",
+                    "FileGlob:/var/lib/systemd/coredump/core.1",
+                )]),
             )],
         );
         snapshot.one_shot = vec![wist_contracts::work::OneShotWork {
@@ -3595,14 +3600,22 @@ mod tests {
                     "CrashPanic",
                     1,
                     "active",
-                    &spec(&[("mac-crash", "collect_logs", "FileGlob:/a/app.log")]),
+                    &spec(&[(
+                        "linux-crash-panic",
+                        "collect_logs",
+                        "FileGlob:/var/lib/systemd/coredump/core.1",
+                    )]),
                 ),
                 standing(
                     "work-p",
                     "LoginSession",
                     1,
                     "paused",
-                    &spec(&[("mac-login", "collect_logs", "FileGlob:/b/app.log")]),
+                    &spec(&[(
+                        "linux-auth-session",
+                        "collect_logs",
+                        "FileGlob:/var/log/auth.log",
+                    )]),
                 ),
             ],
         ));

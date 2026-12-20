@@ -7293,13 +7293,13 @@ mod tests {
                 acknowledged_version: Some(1),
                 effective_from: "2026-09-23T00:00:00Z".to_string(),
                 units: vec![WorkSpecUnit {
-                    unit_id: "mac-crash".to_string(),
+                    unit_id: "linux-crash-panic".to_string(),
                     capability: "collect_logs".to_string(),
                     rule_ref: "r".to_string(),
-                    requires_privilege: "none".to_string(),
+                    requires_privilege: "root".to_string(),
                     sources: vec![WorkSpecSource {
                         kind: "FileGlob".to_string(),
-                        target: "/Library/Logs/DiagnosticReports/crash.ips".to_string(),
+                        target: "/var/lib/systemd/coredump/core.1".to_string(),
                         multiline: "none".to_string(),
                         exclude_globs: Vec::new(),
                         suffixes: Vec::new(),
@@ -7358,7 +7358,7 @@ mod tests {
             // 授权那半：工作折算出的采集任务（任务 id + 盯的路径）。
             assert!(
                 request.contains(
-                    "\"tasks\":[{\"input_id\":\"work-CrashPanic-mac-crash\",\"path\":\"/Library/Logs/DiagnosticReports/crash.ips\""
+                    "\"tasks\":[{\"input_id\":\"work-CrashPanic-linux-crash-panic\",\"path\":\"/var/lib/systemd/coredump/core.1\""
                 ),
                 "{request}"
             );
