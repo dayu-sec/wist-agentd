@@ -12,21 +12,35 @@
 - ✅ 要么用**云签名服务**（私钥在云 HSM，CI 调 API）；
 - ✅ 要么用**自托管 runner / 内网签名机**（Token 插在那台机器上）。
 
+### 0.1 地域资格（2026-12 官方口径，重要）
+
+Azure Artifact Signing（原 Trusted Signing）的 **Public Trust** 身份验证只接受以下
+国家/地区注册的组织：美国、加拿大、欧盟、英国、澳大利亚、新西兰、日本、韩国、新加坡、
+瑞士、挪威、以色列；Individual 仅限美国/加拿大且需付费订阅。**中国大陆、香港、台湾
+不在名单内**（UAE 也不在）。开源项目身份不会豁免这条地域要求。
+
+因此：
+
+- 主体在 support 区域（或有真实海外主体）：走路线 A；
+- 只有中国大陆主体：走路线 B（OV/EV）或开源专用路线（SignPath Foundation /
+  Certum Open Source），不要押 Azure Public Trust。
+- 地区名单会变，注册前以[官方 quickstart](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart) 为准。
+
 ## 1. 三条路线对比
 
 | 路线 | 能在 GitHub CI 完成？ | 成本 | 周期 | 适用 |
 |---|---|---|---|---|
-| **A. Azure Trusted Signing** | ✅ 托管 runner 即可 | ≈ $9.99/月 | 身份验证 1–3 工作日 | 小团队、CI 优先 |
+| **A. Azure Artifact Signing** | ✅ 托管 runner 即可 | ≈ $9.99/月 | 身份验证 1–30 工作日 | 小团队、CI 优先（主体须在支持地区） |
 | **B. OV/EV + 硬件 Token** | ⚠️ 只能用**自托管 runner**（Token 插不上托管 runner） | OV ≈ $200–400/年；EV ≈ $400–700/年 | 组织验证 + 邮寄 1–3 周 | 客户/招标指定 CA |
 | C. 自签名 | ✅ 随便签 | 0 | 分钟级 | 只用于内部流程演练 |
 
-## 2. 路线 A：Azure Trusted Signing（推荐，纯 CI）
+## 2. 路线 A：Azure Artifact Signing（原 Trusted Signing，纯 CI）
 
 ```
-1. Azure 订阅 → 创建 Trusted Signing Account（East US / West Europe）
+1. Azure 订阅 → 创建 Artifact Signing Account（East US / West Europe）
 2. Identity Validation（组织：营业执照；个人：证件）→ 1–3 工作日
 3. 建 Certificate Profile（Public Trust）
-4. 建 Service Principal，授予该账户的 "Trusted Signing Certificate Profile Signer"
+4. 建 Service Principal，授予该账户的 "Artifact Signing Certificate Profile Signer"
 5. 在 GitHub 仓库配置：
      secrets: AZURE_TENANT_ID / AZURE_CLIENT_ID / AZURE_CLIENT_SECRET
      vars:    ENABLE_CODE_SIGNING=true
@@ -37,6 +51,10 @@
 
 CI 已经接好（`.github/workflows/release.yml`）：签名步骤在 **打包之前** 签 exe，
 随后有一步 `Verify signatures` 做 `Get-AuthenticodeSignature` 校验，不通过就让发布失败。
+
+> 服务已更名为 **Artifact Signing**；GitHub Action 也从 `azure/trusted-signing-action`
+> 改名为 **`azure/artifact-signing-action`**，输入名改为 `signing-account-name`。
+> 当前 `release.yml` 仍是旧 action/旧输入名；真正启用 Azure 前要先同步升级。
 
 > 为什么签名必须在打包之前：zip 是快照。先打 zip 再签 exe，zip 里仍是未签名的那一份
 > —— 这也是本地打包脚本 `dev/package-agentd-windows.ps1` 早期的一个真 bug，已修。
@@ -80,8 +98,9 @@ Get-AuthenticodeSignature .\wist-agentd.exe | Select-Object -ExpandProperty Time
 | 价格 | 便宜一半 | 贵 |
 | 适用 | 内部推广 / 灰度 | 对外大规模分发、客户要求 |
 
-我们当前处境（试点 + 少量客户机器）：**先上 Azure Trusted Signing**；
-若客户招标指定 CA，再按路线 B 买 OV（对外大规模分发时升级 EV）。
+我们当前处境（试点 + 少量客户机器）：**如果签名主体在支持地区，先上 Azure
+Artifact Signing**；若客户招标指定 CA，再按路线 B 买 OV（对外大规模分发时升级 EV）。
+中国大陆主体不满足 Public Trust 地域要求，见 §0.1。
 
 ## 6. 自签名（今天就能跑通流水线）
 
@@ -94,6 +113,25 @@ pwsh dev/package-agentd-windows.ps1 -Version <v> -BinDir <release> -CertThumbpri
 ```
 
 自签名制品**外部机器仍会拦**，只用于验证"签名 → 验签 → 打包"链路。
+
+### 6.1 GitHub Actions 自签名冒烟（已落地）
+
+`.github/workflows/signing-smoke.yml` 在 `windows-2022` 上完整验证：
+
+1. `cargo build --release --target x86_64-pc-windows-msvc`
+2. 生成一次性自签名 Code Signing 证书（`New-SelfSignedCertificate`，私钥只在本次
+   runner 的 CurrentUser store；证书仅导出 `.cer` 公钥）；
+3. 把公钥证书临时导入 **LocalMachine Root + TrustedPublisher**（只在本 runner 内，
+   不改变任何客户机信任）；
+4. 用 `dev/package-agentd-windows.ps1 -BuildMsi -CertThumbprint`：先签三件 exe，再打
+   zip，最后签 MSI；
+5. 解压 zip 并用 `Get-AuthenticodeSignature` 逐件校验：`Status = Valid`、发布者
+   thumbprint 与本次证书一致、`TimeStamperCertificate` 非空；MSI 同样校验；
+6. 上传 zip / MSI / 公钥证书为 **workflow artifact**（不创建 GitHub Release）。
+
+- 触发：手动 `workflow_dispatch`，或推送 `signing-smoke-*` tag；
+- 该自签名证书**只用于验证流程**，制品不可对客户分发；正式签名仍走路线 A/B。
+- 当前 workflow 已在 `1d02d77` 提交并跑通（run 50631235464）。
 
 ## 7. macOS（如果继续做）
 
