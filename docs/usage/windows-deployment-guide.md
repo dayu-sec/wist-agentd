@@ -80,7 +80,8 @@ cd C:\Wist\wist-agentd-<version>-x86_64-pc-windows-msvc
   `C:\Program Files\Wist\WARP Agent` → 写 `C:\ProgramData\wist-agentd\conf\agentd.toml`
   → `enroll --token` → `service install`（SCM，LocalSystem）；
 - 重跑等价于升级（换二进制与配置、保留已注册身份）；重装模式（`enroll --force`）才替换本机
-  客户端证书；`WIST_AGENTD_SERVICE=0` 时只装二进制与配置、跳过注册与服务托管。
+  客户端证书；`WIST_AGENTD_SERVICE=0` 时只装二进制与配置、跳过注册与服务托管（若本机已有
+  `wist-agentd` 服务，会先停掉但保留注册，装完需手工启动或重装服务）。
 
 同一套能力的手工等价步骤见 §1.2、§2；远程安装脚本的设计见
 `wist-gateway/docs/design/windows-agent-install.md`。

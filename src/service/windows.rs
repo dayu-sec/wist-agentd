@@ -46,8 +46,8 @@ use orion_error::{conversion::ToStructError, prelude::*};
 use crate::error::{AgentdReason, AgentdResult};
 
 pub const SERVICE_NAME: &str = "wist-agentd";
-const SERVICE_DISPLAY_NAME: &str = "Wist Agent";
-const SERVICE_DESCRIPTION: &str = "Wist 主机采集代理（agentd）";
+const SERVICE_DISPLAY_NAME: &str = "WARP Agent";
+const SERVICE_DESCRIPTION: &str = "WARP 主机采集代理（agentd）";
 /// 服务停止的最长等待。超过就报错，不假装成功。
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -568,6 +568,8 @@ mod tests {
             "restart/30000",
             "restart/60000",
             "--service",
+            "WARP Agent",
+            "WARP 主机采集代理（agentd）",
         ] {
             assert!(text.contains(needle), "定义里缺少 {needle}:\n{text}");
         }
