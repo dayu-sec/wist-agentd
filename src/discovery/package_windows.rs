@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Registry::{
 /// 一条软件/系统版本记录（平台无关中间形态，便于单测）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PackageEntry {
-    /// `application` / `os`
+    /// `application` / `appx` / `os_update` / `os`
     pub kind: &'static str,
     pub name: String,
     pub version: Option<String>,
@@ -736,7 +736,11 @@ mod tests {
             return;
         }
         for entry in entries {
-            assert!(["application", "os"].contains(&entry.kind));
+            assert!(
+                ["application", "appx", "os_update", "os"].contains(&entry.kind),
+                "unexpected package kind: {}",
+                entry.kind
+            );
             assert!(!entry.name.is_empty());
             if let Some(location) = &entry.install_location {
                 assert!(location.chars().count() <= MAX_LOCATION_CHARS + 1);

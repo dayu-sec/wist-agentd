@@ -3954,8 +3954,8 @@ mod tests {
                 .find(|line| line.contains(&format!("\"record_schema\":\"{schema}\"")))
                 .unwrap_or_else(|| panic!("{schema} 没出现（同一个五元组）：{body}"))
         };
-        let internet = frame_for("wist.host_flow/v1");
-        let full = frame_for("wist.nic_flow/v1");
+        let internet = frame_for("wist.host_flow/v2");
+        let full = frame_for("wist.nic_flow/v2");
         for line in [internet, full] {
             assert!(line.contains(&format!("\"ifname\":\"{ifname}\"")), "{line}");
             assert!(line.contains("\"direction\":\"out\""), "{line}");
@@ -3968,8 +3968,8 @@ mod tests {
             serde_json::from_str(flow_body).expect("flow body json")
         };
         let (a, b) = (json(internet), json(full));
-        assert_eq!(a["src"], b["src"]);
-        assert_eq!(a["dst"], b["dst"]);
+        assert_eq!(a["srcaddr"], b["srcaddr"]);
+        assert_eq!(a["dstaddr"], b["dstaddr"]);
         assert_eq!(a["packets"], b["packets"], "{internet}\n{full}");
         assert_eq!(a["bytes"], b["bytes"], "{internet}\n{full}");
         // `--nocapture` 时把两条记录打出来：现场核对「同一批包、两个面」最直接。
