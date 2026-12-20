@@ -1,4 +1,4 @@
-# 设计（待评审）：Sysmon Event ID 3 → Windows 网络流记录
+# 设计（已实现）：Sysmon Event ID 3 → Windows 网络流记录
 
 > 记录时间：2026-12-20（评审通过，同日实现）
 > 状态：**已实现** —— contracts 0.24.0 / knowledge 0.24.0 / gateway 0.92.0-alpha / agentd 0.74.0-alpha（见 §8）
@@ -112,7 +112,7 @@ DestinationIsIpv6, DestinationIp, DestinationHostname, DestinationPort
 HTTP/共享）后核对条数/字段/去重；没装 Sysmon 的机器上采集结果是有原因的空（不是「一切正常」）；
 非管理员/无权限场景给出明确原因。
 
-## 6. 待评审的问题
+## 6. 评审问题（结论见 §8）
 
 1. **schema 名与字段集**：`wist.sysmon_flow/v1` 接不接受？数据面是同一张 flow 表还是新表？
    若必须复用 `NetworkFlow` 的现有表结构，字段清单要按表结构重新对齐。
