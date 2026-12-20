@@ -647,4 +647,67 @@ mod tests {
             assert!(first.record_id > *ids.last().unwrap(), "游标之后不应重复");
         }
     }
+
+    /// 性能实测（默认忽略）：读最近 500 条事件与游标向前 500 条的耗时/体积。
+    ///
+    /// 运行：`cargo test --lib -- --ignored bench_eventlog_collect --nocapture`
+    /// 默认测 System / Application；`WIST_BENCH_CHANNEL=Microsoft-Windows-Sysmon/Operational`
+    /// 可指定通道（Sysmon 需要管理员 / `SeSecurityPrivilege`）。
+    #[test]
+    #[ignore = "性能实测：需要真实事件日志通道"]
+    fn bench_eventlog_collect() {
+        let channels: Vec<String> = match std::env::var("WIST_BENCH_CHANNEL") {
+            Ok(value) if !value.trim().is_empty() => vec![value],
+            _ => vec!["System".to_string(), "Application".to_string()],
+        };
+        let rounds: usize = std::env::var("WIST_BENCH_ROUNDS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(3)
+            .max(1);
+        for channel in &channels {
+            let mut events: Vec<crate::telemetry::eventlog::RawEvent> = Vec::new();
+            for round in 1..=rounds {
+                let started = std::time::Instant::now();
+                match collect(channel, None, 500) {
+                    Ok(batch) => {
+                        let elapsed = started.elapsed();
+                        let bytes = batch.render().len();
+                        println!(
+                            "bench_eventlog_latest channel={channel} round={round} elapsed_ms={} events={} bytes={} gap={} next={:?}",
+                            elapsed.as_millis(),
+                            batch.events.len(),
+                            bytes,
+                            batch.gap.is_some(),
+                            batch.next
+                        );
+                        if round == rounds {
+                            events = batch.events;
+                        }
+                    }
+                    Err(err) => println!(
+                        "bench_eventlog_latest channel={channel} round={round} error={err:?}"
+                    ),
+                }
+            }
+            // 向前读（导出器游标续读时的形态）：从这批里最小 record_id 的前一条开始。
+            if let (Some(first), Some(last)) = (events.first(), events.last()) {
+                let after = first.record_id.saturating_sub(1);
+                let started = std::time::Instant::now();
+                match collect(channel, Some(after), 500) {
+                    Ok(batch) => {
+                        println!(
+                            "bench_eventlog_forward channel={channel} since={after} elapsed_ms={} events={} bytes={} next={:?}",
+                            started.elapsed().as_millis(),
+                            batch.events.len(),
+                            batch.render().len(),
+                            batch.next
+                        );
+                    }
+                    Err(err) => println!("bench_eventlog_forward channel={channel} error={err:?}"),
+                }
+                let _ = last;
+            }
+        }
+    }
 }

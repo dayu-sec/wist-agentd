@@ -257,4 +257,8 @@ daemon 用 `eventlog::failure_tag` 归类——**不依赖本地化文本**。`f
 真机测试 `forwarded_events_keep_the_origin_computer` 钉住这一点：解析出的 `computer`
 与记录体里的值必须都是来源主机，且不出现本机名。
 
+验证状态（2026-12-20）：该单测通过（合成 XML）。真实 WEC 收集器搭建（WinRM listener + Wecsvc +
+订阅 → ForwardedEvents）**未完成**——需要管理员权限，本机 UAC 未获同意；因此真实转发事件的
+`computer` 归属还没有在本机现场验证过。
+
 ## 13. 仍未做（切片 D）

@@ -136,7 +136,7 @@ SYSTEM 把 mTLS 客户端**私钥**写在 `C:\ProgramData\wist-agentd\state` —
 | 风险 | 影响 | 现状 |
 |---|---|---|
 | **无代码签名证书** | SmartScreen/EDR 拦截，企业可能直接拒装 | 打包脚本已支持签名，缺证书 |
-| **WiX 源未编译**（本机无 WiX） | 首次在发布机构建可能报 schema 拼写错 | 已通过 XML 合法性校验；需发布机首编 |
+| ~~WiX 源未编译~~ | — | ✅ 已关闭（2026-12-20）：本机 WiX 4.0.6 首编通过；MSI 13,078,528 bytes（0.74.0），`msiexec /a` 解包验证 3 exe + compat.json；发现并修复打包脚本的 WiX v4 `-d` 参数写法（`-dName=Value` → `-d Name=Value`，原写法报 WIX0118） |
 | ~~无管理员机器验证 BitLocker 正向路径~~ | — | ✅ 已关闭：管理员机上四项自检全绿（Appx 101 / KB 6 / BitLocker 3 卷） |
 | **macOS 全部未实现** | 桌面方案只覆盖一半 | 计划见 `work-endpoint-delivery-plan.md` |
 | **清单明细上限 1000 条** | 超过 1000 条的软件明细不全（摘要仍完整） | 已提到 1000（2026-12-20）；旧 `investigate packages` 分页已随调查收敛退役，**无分页入口** |
@@ -190,8 +190,10 @@ SYSTEM 把 mTLS 客户端**私钥**写在 `C:\ProgramData\wist-agentd\state` —
 | 补丁证据粒度（Get-HotFix 之外的规则映射） | 2–3 人日 |
 | Sysmon Event ID 3 → flow 记录 | ✅ 已实现（agentd 0.74.0-alpha；contracts 0.24.0 / knowledge 0.24.0 / gateway 0.92.0-alpha）：schema `wist.sysmon_flow/v1`，单元 `windows-sysmon-flow` 在 Feature 包 `windows-flow`（不进基线） |
 
-**工程与交付**：MSI 首编（缺一次真编译）、代码签名（缺证书）、Win10/11/Server + 非英文 + 域/AAD + ARM64 矩阵、
-PowerShell 采集性能实测、WEC 验证。
+**工程与交付**：MSI 首编 ✅（2026-12-20，WiX 4.0.6；见 §7）；PowerShell 采集性能 ✅ 已实测（见
+`windows-collection-performance.md`）；WEC 验证：agent 侧 `computer` 字段单测通过，**真实 WEC
+收集器搭建未完成**（需管理员：WinRM / Wecsvc / 订阅；本机 UAC 未获同意）；代码签名（缺证书）、
+Win10/11/Server + 非英文 + 域/AAD + ARM64 矩阵。
 
 **明确不做 / 已另有决策**
 
@@ -232,7 +234,7 @@ contracts 0.18.0（已发）→ api 0.17 / metrics 0.25 / validate 0.16（已发
 
 ## 10. 建议的下一步（按价值）
 
-1. 发布机上跑一次 `wix build`（确认 MSI 源）+ 拿证书签名；
+1. ~~发布机上跑一次 `wix build`~~ ✅（2026-12-20，WiX 4.0.6）；拿证书签名；
 2. 提权机器验证 BitLocker 正向路径；
 3. 网关/知识库分支合并 + 主干 CI；
 4. macOS 侧按方案推进；

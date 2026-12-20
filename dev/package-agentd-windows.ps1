@@ -176,10 +176,12 @@ if ($wix) {
         Fail "检测到 WiX v3（$wixVersion），本项目源是 v4 schema。升级：dotnet tool update --global wix --version 4.* 或装 WiX Toolset v4"
     }
     Write-Host "   wix: $wixVersion"
+    # WiX v4 的 `-d` 要把变量作为**独立参数**传（`-d Name=Value`）：
+    # v3 时代惯用的 `-dName=Value` 会被当成未知参数（WIX0118），首编才会暴露。
     & $wix.Source build -arch x64 `
-        "-dVersion=$Version" `
-        "-dBinDir=$resolvedBin" `
-        "-dCompatFile=$compat" `
+        -d "Version=$Version" `
+        -d "BinDir=$resolvedBin" `
+        -d "CompatFile=$compat" `
         -o $msi $wxs
     if ($LASTEXITCODE -ne 0) { Fail "wix build 失败（退出码 $LASTEXITCODE）" }
     $msiBuilt = $true

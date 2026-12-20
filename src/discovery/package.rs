@@ -400,4 +400,60 @@ mod tests {
         assert!(output.resources.is_empty());
         assert_eq!(output.unobserved[0].subject, "package");
     }
+
+    /// 性能实测（默认忽略）：完整 package 探针刷新耗时。
+    ///
+    /// 运行：`cargo test --lib -- --ignored bench_package_probe --nocapture`
+    /// 会起两次 PowerShell（Appx / HotFix），所以默认不跑。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "性能实测：需要真实 Windows 环境（Appx/HotFix 会起 PowerShell）"]
+    fn bench_package_probe_refresh() {
+        let rounds: usize = std::env::var("WIST_BENCH_ROUNDS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(2)
+            .max(1);
+        for round in 1..=rounds {
+            let started = std::time::Instant::now();
+            let output = PackageDiscoveryProbe
+                .refresh(std::time::SystemTime::now())
+                .expect("probe must not fail");
+            let elapsed = started.elapsed();
+            let summary = output
+                .resources
+                .iter()
+                .find(|resource| {
+                    resource.attributes.get("package.kind").map(String::as_str) == Some("summary")
+                })
+                .map(|resource| &resource.attributes);
+            let count = summary
+                .and_then(|attrs| attrs.get("package.count"))
+                .cloned()
+                .unwrap_or_default();
+            let truncated = summary
+                .and_then(|attrs| attrs.get("package.truncated"))
+                .cloned()
+                .unwrap_or_default();
+            let appx = summary
+                .and_then(|attrs| attrs.get("package.appx_status"))
+                .cloned()
+                .unwrap_or_default();
+            let hotfix = summary
+                .and_then(|attrs| attrs.get("package.hotfix_status"))
+                .cloned()
+                .unwrap_or_default();
+            println!(
+                "bench_package_probe round={round} elapsed_ms={} resources={} targets={} count={} truncated={} appx={} hotfix={} unobserved={}",
+                elapsed.as_millis(),
+                output.resources.len(),
+                output.targets.len(),
+                count,
+                truncated,
+                appx,
+                hotfix,
+                output.unobserved.len()
+            );
+        }
+    }
 }
