@@ -27,7 +27,9 @@ use super::telemetry_support::{
     ExporterFailure, ExporterFailureKind, ExporterReport, TelemetryFailure, TelemetryFailureKind,
     TelemetryTick,
 };
-use crate::control::work::{AppliedWorkGrant, UnsupportedUnit, WorkExporterRun, WorkFlowGrant};
+use crate::control::work::{
+    AppliedWorkGrant, UnsupportedUnit, WorkExporterRun, WorkFlowGrant, is_flow_capability,
+};
 use crate::runtime::daemon::flows_support::FlowFailure;
 use crate::state_store::work::StandingWorkRecord;
 use crate::telemetry::flows::FlowPlane;
@@ -623,6 +625,14 @@ fn assess_inner(
                 && wist_contracts::work::is_executable_source(&source.kind, &source.target)
         })
     });
+    // Sysmon 网络连接（Windows）是独立采集面：与 eBPF 的两个 FlowPlane 互不折叠。
+    let sysmon_granted = standing.units.iter().any(|unit| {
+        is_flow_capability(&unit.capability)
+            && unit.sources.iter().any(|source| {
+                source.kind == CollectionSourceKind::SysmonFlow.as_str()
+                    && CollectionSourceKind::SysmonFlow.accepts_target(&source.target)
+            })
+    });
     let flow_granted = !granted_planes.is_empty() || internal_granted;
     let mut flow_healthy = 0usize;
     if flow_granted {
@@ -720,8 +730,64 @@ fn assess_inner(
             }
         }
     }
-    let healthy = task_healthy + exporter_healthy + metric_healthy + flow_healthy;
-    let has_content = !task_ids.is_empty() || !runs.is_empty() || has_metrics_units || flow_granted;
+    // Sysmon 网络连接面：授权了就看 Sysmon 自己的采集证据与失败（共享失败也影响它）。
+    // 它与 eBPF 面分开计数、分开上报，不让一个面的状态冒充另一个面。
+    let mut sysmon_healthy = 0usize;
+    if sysmon_granted {
+        let sysmon_failures: Vec<&FlowFailure> = flow
+            .failures
+            .iter()
+            // 只吃真正与 Sysmon 共享的上送/出口失败；eBPF 专属的物理失败（qdisc /
+            // 内核 / 权限 / BPF 加载）虽然 `plane=None`，但和 Sysmon 无关，不能污染它。
+            .filter(|failure| {
+                failure.plane.is_none()
+                    && matches!(failure.subject.as_str(), "uplink" | "flow_output")
+            })
+            .chain(flow.sysmon.failures.iter())
+            .collect();
+        for failure in &sysmon_failures {
+            match failure.kind {
+                collection_reason_kind::UNSUPPORTED | collection_reason_kind::PERMISSION => {
+                    blocked_tool += 1;
+                }
+                collection_reason_kind::SOURCE_NOT_READY
+                | collection_reason_kind::TARGET_NOT_READY => {
+                    blocked_input += 1;
+                }
+                collection_reason_kind::INCOMPLETE_DATA | collection_reason_kind::TRUNCATED => {
+                    soft += 1;
+                }
+                _ => hard += 1,
+            }
+            push_reason(
+                &mut reasons,
+                reason(
+                    failure.kind,
+                    failure.subject.clone(),
+                    failure.detail.clone(),
+                ),
+            );
+        }
+        if flow.sysmon.collecting {
+            sysmon_healthy += 1;
+        } else if sysmon_failures.is_empty() {
+            blocked_input += 1;
+            push_reason(
+                &mut reasons,
+                reason(
+                    collection_reason_kind::TARGET_NOT_READY,
+                    "sysmon_flow",
+                    "Sysmon 网络连接面已授权，采集器尚未启动（本拍刚开始或正在等待通道/游标就绪）",
+                ),
+            );
+        }
+    }
+    let healthy = task_healthy + exporter_healthy + metric_healthy + flow_healthy + sysmon_healthy;
+    let has_content = !task_ids.is_empty()
+        || !runs.is_empty()
+        || has_metrics_units
+        || flow_granted
+        || sysmon_granted;
     let has_unsupported = !unsupported.is_empty();
 
     if !has_content && !has_unsupported {
@@ -2958,6 +3024,91 @@ mod tests {
                 .iter()
                 .any(|reason| reason.subject == "iface:eth9"),
             "面无关失败要出现在内网关注面上：{:?}",
+            entry.reasons
+        );
+    }
+
+    /// 只有 SysmonFlow（Windows）授权的工作：不能报 NO_CONTENT；通道可读即 SUCCESS。
+    #[test]
+    fn sysmon_flow_only_work_is_collecting_and_is_not_no_content() {
+        let work = AppliedWorkGrant::restore(&flow_grant_record_with(&[(
+            "sysmon",
+            "collect_flows",
+            "SysmonFlow:Microsoft-Windows-Sysmon/Operational",
+        )]));
+        let mut report = FlowReport::default();
+        report.sysmon.collecting = true;
+        let health = observe_flow_with(&work, &report);
+        let entry = health.get("w-flow").expect("flow entry");
+        assert_eq!(
+            entry.result,
+            collection_result::SUCCESS,
+            "{:?}",
+            entry.reasons
+        );
+        assert!(
+            entry
+                .reasons
+                .iter()
+                .all(|reason| reason.kind != collection_reason_kind::NO_CONTENT),
+            "SysmonFlow-only 工作不能报 NO_CONTENT：{:?}",
+            entry.reasons
+        );
+    }
+
+    /// Sysmon 专属失败进采集状态（原因码原样透传），不是 `unknown` 也不是静默。
+    #[test]
+    fn sysmon_flow_failures_are_reported_with_their_reason_kind() {
+        let work = AppliedWorkGrant::restore(&flow_grant_record_with(&[(
+            "sysmon",
+            "collect_flows",
+            "SysmonFlow:Microsoft-Windows-Sysmon/Operational",
+        )]));
+        let mut report = FlowReport::default();
+        report.sysmon.failures.push(FlowFailure {
+            plane: None,
+            kind: collection_reason_kind::CHANNEL_MISSING,
+            subject: "sysmon_flow".to_string(),
+            detail: "Microsoft-Windows-Sysmon/Operational: 通道不存在".to_string(),
+        });
+        let health = observe_flow_with(&work, &report);
+        let entry = health.get("w-flow").expect("flow entry");
+        assert_eq!(
+            entry.result,
+            collection_result::FAILURE,
+            "{:?}",
+            entry.reasons
+        );
+        assert!(
+            entry.reasons.iter().any(|reason| reason.kind
+                == collection_reason_kind::CHANNEL_MISSING
+                && reason.subject == "sysmon_flow"),
+            "{:?}",
+            entry.reasons
+        );
+    }
+
+    /// 已授权但 Sysmon 采集器还没跑起来：pending（target_not_ready），不是 failure。
+    #[test]
+    fn authorized_sysmon_flow_face_that_has_not_started_is_pending() {
+        let work = AppliedWorkGrant::restore(&flow_grant_record_with(&[(
+            "sysmon",
+            "collect_flows",
+            "SysmonFlow:Microsoft-Windows-Sysmon/Operational",
+        )]));
+        let health = observe_flow_with(&work, &FlowReport::default());
+        let entry = health.get("w-flow").expect("flow entry");
+        assert_eq!(
+            entry.result,
+            collection_result::PENDING,
+            "{:?}",
+            entry.reasons
+        );
+        assert!(
+            entry.reasons.iter().any(|reason| reason.kind
+                == collection_reason_kind::TARGET_NOT_READY
+                && reason.subject == "sysmon_flow"),
+            "{:?}",
             entry.reasons
         );
     }

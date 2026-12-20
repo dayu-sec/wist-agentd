@@ -131,9 +131,16 @@ wevtutil gl Microsoft-Windows-Sysmon/Operational | Select-String "enabled"
 - `Security` 通道与 Sysmon 通道需要管理员权限 —— 服务身份是 SYSTEM，满足；
 - 通道名里不允许 `*` / `?` / `:`（前者能一次问遍全系统，后者是 `exporter:arg` 分隔符）。
 
-知识库侧已登记四个 Windows 采集单元（`win-eventlog-system` / `-application` /
-`win-sysmon` / `win-eventlog-security`）与 `windows-base` 包；Sysmon 单元只在检测到
-`C:\Windows\Sysmon64.exe`（或 `Sysmon.exe`）时才采。
+知识库侧已登记四个 Windows 采集单元（`windows-evtlog-system` / `windows-evtlog-application` /
+`windows-evtlog-sysmon` / `windows-evtlog-security`）与 `windows-base` 包（基线）；Sysmon 单元直接读
+`Microsoft-Windows-Sysmon/Operational`，通道缺失/被禁由 agentd 如实报 `channel_missing` /
+`channel_disabled`（目录里不做路径预判）。
+
+**Windows 网络流（可选，agentd 0.74.0+）**：知识库 Feature 包 `windows-flow` 的单元
+`windows-sysmon-flow` 读同一个 Sysmon 通道的 **Event ID 3**，产出 `wist.sysmon_flow/v1`
+连接事件记录（一条 = 一次连接，**没有流量字节/包数**）。它**不在 `windows-base` 基线里**，
+需要单独授权 `NetworkFlow` family；没装 Sysmon 时采集状态带 `channel_missing` 等原因，
+不是"没有流量"。与 `windows-evtlog-sysmon` 日志单元各自独立游标；限时观测 `watch_flow` 仅 Linux。
 
 ## 4. 与 AV/EDR（如 ESET）共存
 

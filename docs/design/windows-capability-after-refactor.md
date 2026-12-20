@@ -11,7 +11,7 @@
 | 事件日志单元 | 4 条 Windows 单元保留（system / application / security / sysmon），family、origin 齐；新的「产物来源必填」满足 |
 | 调查题 | 契约收敛为 7 题，Windows 覆盖 7/7；我们的 accounts / exposure / logins 未受影响 |
 | 退役题 | sessions / packages 的**旧调查模块已被上游删除**（数据仍在 discovery 面）；diagnose → 自检通道、process → extract_fact、flow-watch → watch_flow |
-| 最大缺口 | Windows 没有 flow 记录（network flow family 仅 Linux、watch_flow 不支持）——Sysmon Event ID 3 → flow 仍未实现（设计见 `windows-sysmon-flow-design.md`，待评审） |
+| 最大缺口 | ~~flow 记录~~ **已补**（2026-12-20，agentd 0.74.0-alpha）：Sysmon Event ID 3 → `wist.sysmon_flow/v1`、单元 `windows-sysmon-flow`（Feature 包 `windows-flow`，需 Sysmon 基线）；无字节/包数；`watch_flow` 仍仅 Linux；`InternalFlow` 仍仅 Linux |
 | 文档债 | ✅ 已清（2026-12-20）：部署指南 §7.6 按新模型重写；status/delivery 的退役题已改；本清单按 7 题口径 |
 
 ## 2. 这轮设计变更（和 Windows 相关的）
@@ -67,10 +67,11 @@ package.hotfix / bitlocker / sysmon）都还在。
 
 ### 3.3 Windows 没有的东西
 
-- **flow 记录**：`NetworkFlow` / `InternalFlow` / `TrafficInspection` 等 family 的
-  `platforms` 目前只有 linux。流记录 v2 与 `collect_flows` 能力是 Linux 语境的；
-  Windows 侧只有「决策 A（Sysmon Event ID 3）+ Sysmon 安全基线」，**Event 3 → flow 记录未实现**。
-  按新契约落地时要同步：family 加 Windows 平台、流单元/网关、`min_agentd_version=0.71` 的流单元口径。
+- **flow 记录（原缺口，2026-12-20 补上）**：`NetworkFlow` 已加 `windows` 平台，新增
+  `windows-sysmon-flow`（来源 `SysmonFlow` → Sysmon Event ID 3 → `wist.sysmon_flow/v1` 连接事件，
+  一连接一条、**无字节/包数**）；它在 Feature 包 `windows-flow` 里、**不进 `windows-base`**，
+  需要 Sysmon 基线（没装时采集状态带 `channel_missing` 等原因）。遗留：`InternalFlow` /
+  `TrafficInspection` 仍仅 Linux；Sysmon 的 Event 1/22 未加；数据面入库按新 schema 另行对齐。
 - **限时观测**：`watch_flow.capabilities().supported` 在 Windows 是 `false`（仅 Linux eBPF）。
 - **限时观测的替代**：没有。Windows 若收到 watch_flow 会明确报不支持（能力表已说）。
 
@@ -117,12 +118,12 @@ package.hotfix / bitlocker / sysmon）都还在。
 2. ~~确认敏感度基线~~：暂不处理（保留时间由中心/数据面逻辑决定）。
 3. ~~packages 退役后的清单入口~~：明细上限已提到 **1000**（2026-12-20）；仍无分页入口，超过 1000 条只给 count/digest/truncated。
    是否要 `extract_fact` 新 fact_kind / 更高上限，待再评。
-4. **Sysmon Event ID 3 → flow**：设计已出——`windows-sysmon-flow-design.md`（新 `wist.sysmon_flow/v1` 形状、`SysmonFlow` 来源、知识库流单元与平台、网关/agentd 改动清单，待评审）。
+4. **Sysmon Event ID 3 → flow**：✅ 已实现（2026-12-20，agentd 0.74.0-alpha）：`wist.sysmon_flow/v1`、`SysmonFlow`、`windows-sysmon-flow` 单元（Feature 包 `windows-flow`）、游标/健康/上送；见 `windows-sysmon-flow-design.md` §8。
 5. **确认 discovery 面无敏感度元数据是设计预期**（它不属 logs/metrics/flows；如要分级需另议）。
 6. **自检可用于 Sysmon 基线验收**：self_check 在 Windows 可用，且带 `windows.sysmon` 与 `host.sysmon.*`。
 
 ## 6. 本轮没有做的事
 
-- 2026-12-20 已做：过期文档已改（§4.3）、package 明细上限 200 → 1000、Sysmon Event 3 → flow 设计文档（待评审）；
-  flow 仍未实现。
+- 2026-12-20 已做：过期文档已改（§4.3）、package 明细上限 200 → 1000、Sysmon Event 3 → flow 已实现
+  （contracts 0.24.0 / knowledge 0.24.0 / gateway 0.92.0-alpha / agentd 0.74.0-alpha）。
 - 没有重新 vendor（工作区已拉新，测试用网络 CARGO_HOME 验证过 2451 条通过）。

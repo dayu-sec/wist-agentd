@@ -19,4 +19,6 @@ pub(crate) mod log_seq_state;
 pub mod planner_candidates;
 pub mod reporting;
 pub mod running;
+/// Sysmon 流采集的每单元游标（Windows）。
+pub(crate) mod sysmon_flow;
 pub mod work;

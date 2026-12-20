@@ -2,7 +2,7 @@
 
 > 记录时间：2026-12-14
 > 状态：生效。配套实现：`host.sysmon.*` 事实 + `diagnose` 的 `windows.sysmon` 检查
-> 后续设计：`windows-sysmon-flow-design.md`（Event ID 3 → flow 记录，待评审）
+> 后续设计：`windows-sysmon-flow-design.md`（Event ID 3 → flow 记录；**已实现**：contracts 0.24.0 / knowledge 0.24.0 / gateway 0.92.0-alpha / agentd 0.74.0-alpha）
 > 背景：`windows-server-v1-scope.md` §2 写明 v1 不做流量（ETW/WFP）；本决策回答"之后怎么做"。
 
 ## 1. 决定
@@ -43,7 +43,7 @@
 
 | 用途 | Sysmon 事件 | 状态 |
 |---|---|---|
-| 网络连接 → flow 记录 | Event ID 3（Network connection detected） | **设计已出**：`windows-sysmon-flow-design.md`（待评审）。注意现状 flow 记录是 eBPF 形状（`wist.host_flow/v2`），Sysmon 没有 ifname/bytes，不能硬套 |
+| 网络连接 → flow 记录 | Event ID 3（Network connection detected） | ✅ **已实现**（agentd 0.74.0-alpha）：新 schema `wist.sysmon_flow/v1`、来源 kind `SysmonFlow`、单元 `windows-sysmon-flow`（知识库 Feature 包 `windows-flow`）；一条记录 = 一次连接事件，**不含 packets/bytes**（有 eBPF 形状的 `wist.host_flow/v2` 参数不同，未硬套）。见 `windows-sysmon-flow-design.md` §8 |
 | DNS 查询 | Event ID 22 | 后续（先不做） |
 | 进程创建（补强 persistence/sessions 证据） | Event ID 1 | 后续（现有 process 面已覆盖基础字段） |
 | **不做** | 应用层 payload、抓包 | 红线 |
@@ -58,13 +58,13 @@
   基线只做**检测与提示**，安装由客户 MDM/Intune 完成。
 - 不建议双开：装了 Sysmon 就不要再让 agentd 开一份等价的 kernel 会话。
 - `watch_flow`（限时观测）仅 Linux eBPF；Windows 的 flow 只走 Sysmon 事件，不做 WatchFlow。
-- 知识库 flow 家族（`NetworkFlow` / `InternalFlow`）目前 `platforms = ["linux"]`；Windows flow 要落地需给 family 加平台并新增流单元（见设计文档 §4）。
+- 知识库 flow 家族：`NetworkFlow` 已加 `windows`（`InternalFlow` 仍仅 Linux）；Windows flow 只有 Sysmon 连接事件（无字节/包数），不是 HostFlow 的等价物。
 
 ## 6. 后续（未承诺）
 
 | 步骤 | 内容 | 估工 |
 |---|---|---|
-| 1 | flow 映射设计：Sysmon Event ID 3 → flow 记录 | ✅ `windows-sysmon-flow-design.md`（待评审） |
-| 2 | 契约 / 知识库 / agentd 实现（新记录 schema + `SysmonFlow` 来源 + flow 单元 + 采集器） | 见设计文档 §4（合计 ~5–10 人日，跨 3–4 个仓） |
+| 1 | flow 映射设计：Sysmon Event ID 3 → flow 记录 | ✅ `windows-sysmon-flow-design.md` |
+| 2 | 契约 / 知识库 / agentd 实现（新记录 schema + `SysmonFlow` 来源 + flow 单元 + 采集器） | ✅ 已落地：contracts 0.24.0 / knowledge 0.24.0 / gateway 0.92.0-alpha / agentd 0.74.0-alpha（见设计文档 §8） |
 | 3 | 知识库：为 Sysmon 列最小事件集（ID 1/3/22）与配置建议 | 0.5–1 人日 |
 | 4 | 客户侧：MDM 下发 Sysmon 安装与配置（文档 + 包） | 外部依赖 |

@@ -1,7 +1,7 @@
 # 设计（待评审）：Sysmon Event ID 3 → Windows 网络流记录
 
-> 记录时间：2026-12-20
-> 状态：**设计稿，等评审**（下一阶段才改契约/知识库/网关/agentd）
+> 记录时间：2026-12-20（评审通过，同日实现）
+> 状态：**已实现** —— contracts 0.24.0 / knowledge 0.24.0 / gateway 0.92.0-alpha / agentd 0.74.0-alpha（见 §8）
 > 前置：`windows-flow-decision.md`（路线 A：Sysmon 事件；Sysmon 安装作为安全基线）；
 > 基线：agentd 0.73.0-alpha、contracts 0.23.1、knowledge catalog_version 42。
 
@@ -132,3 +132,46 @@ HTTP/共享）后核对条数/字段/去重；没装 Sysmon 的机器上采集�
 - 不把 Sysmon 安装/配置打进我们的包（第三方分发；基线只做检测，已实现）。
 - 不做 ID 1 / ID 22（后续）；不做 WatchFlow（仅 Linux）；不做 Windows 的 `watch_flow` 通道。
 - **没有流量字节/包数**：`sysmon_flow` 不能回答「用了多少带宽」；那是 HostFlow/指标面的问题。
+
+## 8. 实现对照（2026-12-20）
+
+评审通过后按本设计落地，跨仓版本：**contracts 0.24.0 → api 0.24.0 / validate 0.23.0 /
+metrics 0.32.0 → gateway 0.92.0-alpha → knowledge 0.24.0 → agentd 0.74.0-alpha**。
+
+### 评审问题结论
+
+| §6 问题 | 结论 |
+|---|---|
+| 1. schema 名与字段集 | 按 §3 落地为 `wist.sysmon_flow/v1`（`SysmonFlowRecord`，`deny_unknown_fields`，`validate()`）；数据面入库表由数据面侧对齐（本仓不含） |
+| 2. 是否进 `windows-base` | **不进**；新 Feature 包 `windows-flow`（`families=["NetworkFlow"]`、`unit_refs=["windows-sysmon-flow"]`），`windows-server` 模板引用该包；单独授权才采 |
+| 3. `User` / hostname | 事件里有就带上（可选字段、空值不写）；脱敏由数据面按策略执行，agentd 不预脱敏（flow 体仍走既有 `redact_flow_body`） |
+| 4. source kind / target | `SysmonFlow` / `Microsoft-Windows-Sysmon/Operational`（大小写不敏感；`accepts_target` 校验） |
+| 5. 能力上报 | `content_kinds` 不改（`LogsCapabilities.content_kinds` 本来就来自契约 `ALL`，含 `FlowRecords`） |
+| 6. 是否聚合 | 先「一连接一记录」（v1）；聚合留给后续/消费端 |
+
+### 各仓落地
+
+| 仓 | 版本 | 内容 |
+|---|---|---|
+| contracts | 0.24.0 | `sysmon_flow` 模块（记录 + 常量 + `validate`）；`CollectionSourceKind::SysmonFlow`（ALL 13→14，`FlowRecords` / `periodic_export` / `curated_exporter`）；`WorkSpecSourceV2::SysmonFlow { target }` 与 v1↔v2 互转；`EXECUTABLE_SOURCE_KINDS` / `is_executable_source` |
+| api / validate / metrics | 0.24.0 / 0.23.0 / 0.32.0 | 只升依赖与版本（contracts 0.24）；无代码改动 |
+| gateway | 0.92.0-alpha | 只升依赖（contracts 0.24 等）；来源 kind 闭集与内容形态由契约派生，无源码逻辑改动；checked-in 表 catalog_version 断言 42→43 |
+| knowledge | 0.24.0 | `NetworkFlow.platforms += windows`；单元 `windows-sysmon-flow`（`collect_flows` / windows / curated / `agent_uplink` / `min_agentd_version=0.74.0`）；Feature 包 `windows-flow`；`windows-server` 模板引用；catalog_version 42→43；`compat.json` 要求网关 `>=0.92.0` |
+| agentd | 0.74.0-alpha | 见下 |
+
+### agentd（0.74.0-alpha）实现要点
+
+- **Work apply**（`control/work.rs`）：`WorkSysmonFlowGrant` + `AppliedWorkGrant::sysmon_flow_grants()`（仅 `collect_flows` / 兼容 `collect_logs` + 合法 target）；`sysmon_origin()` 取最严 origin；`unsupported_reason` 给出 target 提示；`all_flow_grants` **不**扩（那是 eBPF 的 `FlowPlane` 面）。
+- **纯映射**（`telemetry/flows/sysmon.rs`，全平台编译）：`record_from_event` 只收通道 + ID 3；`Initiated` → `instigated_by`/`initiated_direction`（local→out、remote→in）并交换 local/remote；`tcp/udp`→`6/17`；`UtcTime`（`YYYY-MM-DD HH:MM:SS[.fraction]`，无时区）→ RFC3339 UTC；必填字段缺失/非法整条跳过；最终过 `validate()`。
+- **运行时**（`runtime/daemon_flows.rs`）：`FlowRuntime` 内与 eBPF 分离的 Sysmon 分支；`collect_sysmon()` 按授权读通道（`eventlog_windows::collect(..., after, 500)`，**取回后**过滤 ID 3），复用 `encode_flow_frames`（同一全局 seq、`DataFrame`、` FLOW: `、`with_origin`、待发队列/重试）；`PendingFrame.sysmon_cursor` 把「帧真的写出」与游标推进绑定。sysmon-only 授权不触发 BPF 启动（Windows 的 HostFlow 仍报 unsupported）。
+- **游标**（`state_store/sysmon_flow.rs`）：`state/flows/sysmon/<run_id>.json`（`run_id = work-<family>-<unit>-sysmon`，与日志单元游标分开）；内存读位置读后前进，**持久游标只在帧 `Complete` 后**在 tick 末尾原子落盘；写失败下一拍重试；`abandon_pending` 清内存读位置→从已交付游标重读（至少一次，可能重复不丢）。首次无游标 `after=None`（最新 ≤500 条，不回放历史）。
+- **健康**（`runtime/collection_health.rs`）：Sysmon 独立面：只认 `flow.sysmon.failures` + 共享 `uplink`/`flow_output` 失败（eBPF 的 `plane=None` 物理失败不毒化 Sysmon）；失败原因映射闭集（`permission` / `channel_missing` / `channel_disabled` / `audit_policy_off` / `run_failed`）；没跑起来 `target_not_ready`（subject `sysmon_flow`）；有内容计数，只 Sysmon 的工作不报 `NO_CONTENT`。
+- **测试**：映射/游标/健康/授权/帧队列测试；Windows 真机 `#[ignore]` 两条（通道状态、游标重启不重发）；`cargo test --lib → 2470 passed / 0 failed / 21 ignored`。
+
+### 已知限制 / 后续
+
+- EvtApi 查询**没有**事件 ID 过滤参数：ID 3 是在取回后过滤的；通道很忙时可能要多拍/多扫（后续可给 `collect` 加 XPath 过滤）。
+- 游标是「至少一次」：崩溃/重传可能重复（下游按键去重）；队列溢出的丢弃沿用既有 flow 计数（可见）。
+- 每个 Sysmon 单元一条独立游标、各读一遍通道；同机多个 Sysmon 单元会重复产记录（与多个 Exporter 运行同性质）。
+- 未做：`windows.sysmon.flow` 自检项、`state/flows/status.json` 的 Sysmon 面、聚合、ID 22/1、`watch_flow`（仍仅 Linux）。
+- 真机验证仍需装 Sysmon 并产生真实连接；数据面入库/查询按 schema 另行对齐。

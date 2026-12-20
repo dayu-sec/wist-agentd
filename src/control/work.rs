@@ -109,6 +109,18 @@ fn watch_flow_rule(target: &str) -> Option<wist_contracts::work::WatchFlowTarget
     wist_contracts::work::parse_watch_flow_target(target).ok()
 }
 
+/// Sysmon 网络连接来源的 `kind`（与 `wist-contracts` 同一份定义）。
+///
+/// 第四个流采集面，只在 Windows 上可采：读 Sysmon Operational 通道的 Event ID 3，
+/// 产出 `wist.sysmon_flow/v1` 连接事件记录（不是窗口聚合，没有网卡 / 字节数）。
+/// 与 Windows 事件日志导出器是两个独立的采集单元、两套独立游标。
+pub(crate) const SYSMON_FLOW_SOURCE_KIND: &str = CollectionSourceKind::SysmonFlow.as_str();
+
+/// 这条来源是不是「Sysmon 网络连接」（只看 kind）。
+pub(crate) fn is_sysmon_flow_source(kind: &str) -> bool {
+    kind == SYSMON_FLOW_SOURCE_KIND
+}
+
 /// 关键进程指标的授权：按哪些签名认。
 ///
 /// 不携带周期：采多密由 [`AppliedWorkGrant::metrics_interval`] 统一算（这个来源也是一个
@@ -239,6 +251,20 @@ pub(crate) struct WorkWatchFlowGrant {
     pub(crate) family: String,
     pub(crate) unit_id: String,
     pub(crate) rule: wist_contracts::work::WatchFlowTarget,
+    pub(crate) sensitivity: Option<UnitSensitivity>,
+}
+
+/// 从工作折算出来的一条 **Sysmon 网络连接**授权（`SysmonFlow` 来源，Windows）。
+///
+/// 目标只认固定的 Sysmon Operational 通道（由契约校验），所以授权只需要回答
+/// 「哪个工作 / 单元要采」；每个单元一条独立游标（`run_id`），互不共享。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkSysmonFlowGrant {
+    pub(crate) work_id: String,
+    pub(crate) family: String,
+    pub(crate) unit_id: String,
+    /// 每单元独立的运行 / 游标标识（`state/flows/sysmon/<run_id>.json`）。
+    pub(crate) run_id: String,
     pub(crate) sensitivity: Option<UnitSensitivity>,
 }
 
@@ -988,10 +1014,51 @@ impl AppliedWorkGrant {
         grants
     }
 
+    /// 折算出的 Sysmon 网络连接授权（只来自**正在干活**的流能力单元）。
+    ///
+    /// 一个采集单元只算一条授权：通道是固定的，同一单元里写多条同 kind 来源没有额外含义。
+    /// target 不合法的来源不在这里过滤报错，而是进 [`Self::unsupported_units`]。
+    pub(crate) fn sysmon_flow_grants(&self) -> Vec<WorkSysmonFlowGrant> {
+        let mut grants = Vec::new();
+        for (work_id, work) in &self.works {
+            if !work.is_working() {
+                continue;
+            }
+            let Some(spec) = work.spec.as_ref() else {
+                continue;
+            };
+            for unit in &spec.units {
+                if !is_flow_capability(&unit.capability) {
+                    continue;
+                }
+                let granted = unit.sources.iter().any(|source| {
+                    is_sysmon_flow_source(&source.kind)
+                        && CollectionSourceKind::SysmonFlow.accepts_target(&source.target)
+                });
+                if !granted {
+                    continue;
+                }
+                grants.push(WorkSysmonFlowGrant {
+                    work_id: work_id.clone(),
+                    family: work.family.clone(),
+                    unit_id: unit.unit_id.clone(),
+                    run_id: format!(
+                        "work-{}-{}-sysmon",
+                        safe_token(&work.family),
+                        safe_token(&unit.unit_id)
+                    ),
+                    sensitivity: unit.sensitivity.clone(),
+                });
+            }
+        }
+        grants
+    }
+
     /// 两路流授权**合成一份带面标签**的列表（采集状态按面折叠用）。
     ///
     /// 采集器那边仍分开用（两个面要各建自己的采集计划），这里只给“某个 work 到底要哪个面”
     /// 提供一个出口，避免调用方自己写两遍过滤。
+    /// Sysmon 网络连接（`SysmonFlow`）不属于这两个 eBPF 面，单独走 [`Self::sysmon_flow_grants`]。
     pub(crate) fn all_flow_grants(&self) -> Vec<WorkFlowGrant> {
         let mut grants = self.flow_grants();
         grants.extend(
@@ -1097,6 +1164,23 @@ impl AppliedWorkGrant {
             {
                 continue;
             }
+            let candidate = UnitOriginMeta {
+                family: grant.family,
+                unit_id: grant.unit_id,
+                sensitivity: grant.sensitivity,
+            };
+            chosen = Some(match chosen {
+                Some(current) => stricter_origin(current, candidate),
+                None => candidate,
+            });
+        }
+        chosen
+    }
+
+    /// Sysmon 网络连接面的有效来源/策略元数据（多个单元贡献同一面时取最严档）。
+    pub(crate) fn sysmon_origin(&self) -> Option<UnitOriginMeta> {
+        let mut chosen: Option<UnitOriginMeta> = None;
+        for grant in self.sysmon_flow_grants() {
             let candidate = UnitOriginMeta {
                 family: grant.family,
                 unit_id: grant.unit_id,
@@ -1428,7 +1512,7 @@ impl AppliedWorkGrant {
 }
 
 /// 一条流记录单元的能力名：D3 新能力 `collect_flows`，旧单元用 `collect_logs` 过渡兼容。
-fn is_flow_capability(capability: &str) -> bool {
+pub(crate) fn is_flow_capability(capability: &str) -> bool {
     capability == wist_contracts::work::capability::COLLECT_FLOWS
         || capability == wist_contracts::work::capability::COLLECT_LOGS
 }
@@ -1508,6 +1592,11 @@ fn unsupported_reason(source: &WorkSpecSource) -> String {
             "WatchFlow target {:?} is not supported \
              (expected `rule:<id>|cidr:<cidr>[|port:<n>][|iface:<name>]`)",
             source.target
+        ),
+        SYSMON_FLOW_SOURCE_KIND => format!(
+            "SysmonFlow target {:?} is not supported (expected `{}`)",
+            source.target,
+            wist_contracts::sysmon_flow::CHANNEL_SYSMON_OPERATIONAL
         ),
         _ => format!(
             "source kind {} is not collectable on this agent",
@@ -2157,6 +2246,121 @@ mod tests {
             "{}",
             applied.summary()
         );
+    }
+
+    /// Sysmon 网络连接是第四个流采集面：有授权、有独立 origin，但不是 `FlowPlane` 的
+    /// 两个 eBPF 面，也不进日志文件任务。
+    #[test]
+    fn sysmon_flow_is_a_grant_with_its_own_origin_and_not_an_unsupported_unit() {
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![standing(
+                "w-sysmon",
+                "NetworkFlow",
+                1,
+                "active",
+                &spec(&[(
+                    "sysmon",
+                    "collect_flows",
+                    "SysmonFlow:Microsoft-Windows-Sysmon/Operational",
+                )]),
+            )],
+        ));
+
+        assert!(applied.log_inputs().is_empty());
+        assert!(
+            applied.unsupported_units().is_empty(),
+            "SysmonFlow valid target must not be unsupported: {:?}",
+            applied.unsupported_units()
+        );
+        assert!(
+            applied.flow_grants().is_empty(),
+            "SysmonFlow is not a FlowPlane eBPF face"
+        );
+        assert!(applied.interface_flow_grants().is_empty());
+        assert!(applied.watch_flow_grants().is_empty());
+
+        let grants = applied.sysmon_flow_grants();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].work_id, "w-sysmon");
+        assert_eq!(grants[0].family, "NetworkFlow");
+        assert_eq!(grants[0].unit_id, "sysmon");
+        assert_eq!(grants[0].run_id, "work-NetworkFlow-sysmon-sysmon");
+
+        let origin = applied.sysmon_origin().expect("sysmon origin");
+        assert_eq!(origin.family, "NetworkFlow");
+        assert_eq!(origin.unit_id, "sysmon");
+    }
+
+    /// 授权必须同时满足「流能力」与「合法 target」；老的 `collect_logs` 仍兼容。
+    #[test]
+    fn sysmon_flow_grants_need_flow_capability_and_a_valid_target() {
+        let target = "SysmonFlow:Microsoft-Windows-Sysmon/Operational";
+
+        // collect_metrics 单元带 SysmonFlow 来源：不是流采集单元，不折算授权。
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![standing(
+                "w-metrics",
+                "NetworkFlow",
+                1,
+                "active",
+                &spec(&[("m", "collect_metrics", target)]),
+            )],
+        ));
+        assert!(applied.sysmon_flow_grants().is_empty());
+        assert!(applied.sysmon_origin().is_none());
+
+        // target 写错：不折算授权，并如实进 unsupported（带预期目标）。
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![standing(
+                "w-bad-target",
+                "NetworkFlow",
+                1,
+                "active",
+                &spec(&[("sysmon", "collect_flows", "SysmonFlow:Security")]),
+            )],
+        ));
+        assert!(applied.sysmon_flow_grants().is_empty());
+        let unsupported = applied.unsupported_units();
+        assert_eq!(unsupported.len(), 1);
+        assert!(
+            unsupported[0].detail.contains("SysmonFlow target"),
+            "{unsupported:?}"
+        );
+
+        // 暂停的工作不算授权。
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![standing(
+                "w-paused",
+                "NetworkFlow",
+                1,
+                "paused",
+                &spec(&[("sysmon", "collect_flows", target)]),
+            )],
+        ));
+        assert!(applied.sysmon_flow_grants().is_empty());
+
+        // 旧单元 capability=collect_logs 仍然兼容。
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![standing(
+                "w-legacy",
+                "NetworkFlow",
+                1,
+                "active",
+                &spec(&[("sysmon", "collect_logs", target)]),
+            )],
+        ));
+        assert_eq!(applied.sysmon_flow_grants().len(), 1);
+        assert!(applied.unsupported_units().is_empty());
     }
 
     /// `flow_grants()` 只认「在干活 + HostFlow + auto」：暂停的不算，写死网卡的不算。

@@ -20,6 +20,8 @@ pub mod origin;
 pub mod record;
 pub mod scope;
 pub mod support;
+/// Sysmon Event ID 3 → `wist.sysmon_flow/v1`（Windows 上的流记录来源）。
+pub mod sysmon;
 /// 互联网出入流量的进程内累计（主机指标的读侧与流采集共享）。
 pub mod traffic;
 

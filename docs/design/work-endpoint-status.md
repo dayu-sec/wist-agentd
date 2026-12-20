@@ -188,7 +188,7 @@ SYSTEM 把 mTLS 客户端**私钥**写在 `C:\ProgramData\wist-agentd\state` —
 | 启动项深度（触发器 / .lnk 目标 / WMI 订阅 / BITS） | 3–5 人日 |
 | 会话补 SID 与登录时间 | 1 人日 |
 | 补丁证据粒度（Get-HotFix 之外的规则映射） | 2–3 人日 |
-| Sysmon Event ID 3 → flow 记录 | 设计见 `windows-sysmon-flow-design.md`（待评审） |
+| Sysmon Event ID 3 → flow 记录 | ✅ 已实现（agentd 0.74.0-alpha；contracts 0.24.0 / knowledge 0.24.0 / gateway 0.92.0-alpha）：schema `wist.sysmon_flow/v1`，单元 `windows-sysmon-flow` 在 Feature 包 `windows-flow`（不进基线） |
 
 **工程与交付**：MSI 首编（缺一次真编译）、代码签名（缺证书）、Win10/11/Server + 非英文 + 域/AAD + ARM64 矩阵、
 PowerShell 采集性能实测、WEC 验证。

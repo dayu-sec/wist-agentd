@@ -3,6 +3,37 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.74.0-alpha] - 2026-12-20
+
+**Windows 网络流：Sysmon Event ID 3 → 流记录（`wist.sysmon_flow/v1`）。**
+
+### 新增
+
+- Windows 流采集：新来源 kind `SysmonFlow` 的单元（`windows-sysmon-flow`，family `NetworkFlow`）
+  读取 `Microsoft-Windows-Sysmon/Operational` 的 Event ID 3，映射为 `wist.sysmon_flow/v1`
+  连接事件记录（一条 = 一次连接，**不含 `packets` / `bytes`**）；经既有全局 seq / `DataFrame` /
+  ` FLOW: ` 帧 / 待发队列与重试上送（origin 来自工作授权的 family/unit/sensitivity）。
+- 纯映射模块 `telemetry/flows/sysmon.rs`（全平台可测）+ Windows EvtApi 读取；失败按闭集原因
+  上报（`permission` / `channel_missing` / `channel_disabled` / `audit_policy_off` / `run_failed`）。
+- 游标：每单元独立（与 `windows-evtlog-sysmon` 日志单元分开），`state/flows/sysmon/<run_id>.json`；
+  内存读位置在读取后前进，**持久游标只在帧真正写出后**推进（至少一次）；首轮不回放历史；
+  队列被放弃（abandon）时清内存读位置，从持久游标重读。
+- 采集健康：Sysmon 是独立面（不与 eBPF 两个 `FlowPlane` 混用）；只有 Sysmon 授权的工作不会被
+  报 `NO_CONTENT`；没跑起来报 `target_not_ready`（subject `sysmon_flow`），通道/权限失败如实报。
+- 非 Windows 上 SysmonFlow 单位报 `unsupported`（不给空数据）。
+
+### 变更
+
+- 依赖升级：`wist-contracts` 0.24.0（`SysmonFlow` + `wist.sysmon_flow/v1`）、`wist-api` 0.24、
+  `wist-validate` 0.23、`wist-metrics` 0.32；`compat.json` 要求网关 `>=0.92.0`。
+
+### 测试
+
+- 映射纯函数（出向 / 被发起 / udp+IPv6 / 时间格式 / 缺字段 / 非 ID3）、grant/origin、
+  FLOW 帧 + seq + 游标仅在交付后推进、EvtApi 失败原因闭集、游标存储 round-trip/损坏场景；
+  Windows 真机 `#[ignore]` 两条。
+- `cargo test --lib → 2470 passed / 0 failed / 21 ignored`。
+
 ## [0.73.0-alpha] - 2026-12-20
 
 **P1 契约收口：采集产物来源（family / unit）写入前强制非空，敏感度缺省回落保守默认。**

@@ -71,7 +71,7 @@ wist-agentd（edge daemon）实现时最重要的设计文档。
 | [windows-av-coexistence.md](./windows-av-coexistence.md) | **与 AV/EDR 共存的产品目标**：我们不做防护，做"防护是否真的有效"——四种守护（活着/实时保护/特征库/排除项基线）与非目标、与 ESET 的共存前提、P0–P3 路线。落点 `host.av.*` | 目标已定 + P0 已实现 |
 | [windows-exec-v1-decision.md](./windows-exec-v1-decision.md) | **决策记录**：Windows 执行面（exec）v1 不下发（`current_platform()` 返回 None）；范围里也没有 `process.kill` / `service.restart`；含本次越界实现被 revert 的经过与教训 | 生效 |
 | [windows-flow-decision.md](./windows-flow-decision.md) | **决策记录**：Windows 网络流复用 Sysmon 事件（A），不自建 ETW 会话；Sysmon 安装作为安全基线（`host.sysmon.*` + `diagnose` 的 `windows.sysmon`） | 生效 |
-| [windows-sysmon-flow-design.md](./windows-sysmon-flow-design.md) | **设计（待评审）**：Sysmon Event ID 3 → flow 记录（新 `wist.sysmon_flow/v1` 形状、`SysmonFlow` 来源、知识库流单元/平台、各仓改动清单） | 2026-12-20 |
+| [windows-sysmon-flow-design.md](./windows-sysmon-flow-design.md) | **已实现**（agentd 0.74.0-alpha / contracts 0.24.0 / knowledge 0.24.0 / gateway 0.92.0-alpha）：Sysmon Event ID 3 → `wist.sysmon_flow/v1` 连接事件，`SysmonFlow` 来源、`windows-sysmon-flow` 单元（Feature 包 `windows-flow`） | 2026-12-20 |
 | [windows-capability-after-refactor.md](./windows-capability-after-refactor.md) | **现状分析**：采集正交化 + 调查收敛 7 题后，Windows 采集面的保留情况、事件日志单元的 family/敏感度/保留期、退役题的新入口、缺口与文档债务 | 2026-12-20 |
 | [work-endpoint-status.md](./work-endpoint-status.md) | **Windows 办公终端 v1 收口总结**：能力矩阵、14 个提交、验证证据（2275 passed）、六轮 review 的 4 个真缺陷、已知边界、剩余风险、合并顺序、PR 骨架 | 可评审 |
 | [work-endpoint-review.md](./work-endpoint-review.md) | **Windows 三面六轮 review**：4 个真缺陷（注册表枚举静默漏采、跨平台编译错误、空结果语义、大小写漏判）+ 6 条补充测试 + 已知边界清单 | 已修完 |

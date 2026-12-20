@@ -26,6 +26,7 @@ use crate::config::agent_config::FlowsSection;
 use crate::control::work::{AppliedWorkGrant, UnitOriginMeta};
 use crate::state_store::flows as flows_state;
 use crate::state_store::log_seq_state;
+use crate::state_store::sysmon_flow as sysmon_flow_state;
 use crate::telemetry::flows::iface::{
     IfaceSnapshot, is_flow_addr, select_internal_ifaces, select_observed, select_target,
 };
@@ -108,6 +109,9 @@ struct PendingFrame {
     bytes: usize,
     /// 已经失败过几次写出。> 0 表示最终送达时算「重发救回」（否则是首发送达）。
     failed_attempts: u32,
+    /// Sysmon 记录的游标归属 `(run_id, event_record_id)`：只有这一帧真的写出去之后，
+    /// 才允许把该单元的 `EventRecordID` 游标高水位推进到它（至少一次）。
+    sysmon_cursor: Option<(String, u64)>,
 }
 
 /// 一拍最多重发多少帧（与 `MAX_FLOWS_PER_FLUSH` 同量级）。
@@ -237,6 +241,24 @@ pub(super) struct FlowReport {
     /// 面级证据（索引 = [`FlowPlane::index`]）：采集状态按面折叠。
     /// 上面的汇总量照旧（总览与既有测试都用它），这里只多一份**按面**的。
     pub(super) planes: [PlaneFlowStats; 2],
+    /// Sysmon 网络连接面（Windows）的独立证据：不与 eBPF 的两个 `FlowPlane` 混用。
+    pub(super) sysmon: SysmonFlowStats,
+}
+
+/// Sysmon 网络连接面的一拍证据。
+///
+/// 游标 / 通道失败不混进 `FlowReport::failures`：那里是 eBPF 面与共享上送失败，
+/// 采集健康按 `plane` 折叠；Sysmon 是独立面，单独一份失败列表才能各报各的。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct SysmonFlowStats {
+    /// 本拍 Sysmon 通道读成功（通道可读 = 这条采集面在跑，即便没有新事件）。
+    pub(super) collecting: bool,
+    /// 本拍从通道读到的事件数（含被过滤的非 ID3 / 映射失败的）。
+    pub(super) events: usize,
+    /// 本拍映射成功并交给上送队列的记录数。
+    pub(super) records: usize,
+    /// Sysmon 专属失败（通道 / 权限 / 游标 / 非 Windows）。
+    pub(super) failures: Vec<FlowFailure>,
 }
 
 /// 本拍填记录所需的上下文（本机事实；`host_*` 与 `OBSFACT` 同源）。
@@ -306,6 +328,14 @@ pub(super) struct FlowRuntime {
     pending: VecDeque<PendingFrame>,
     /// `pending` 的字节数（与队列同步维护，避免每拍 O(n) 求和）。
     pending_bytes: usize,
+    /// Sysmon 读者的内存读位置（`run_id` → 已从通道取到的最大 EventRecordID）。
+    ///
+    /// 与已交付游标分开：先取到（内存前进），真正写出去了才落盘（见
+    /// [`Self::sysmon_delivered_cursors`]）。进程崩溃后内存丢失，从磁盘的已交付游标重读
+    /// → 至少一次，不静默丢事件。
+    sysmon_read_cursors: BTreeMap<String, u64>,
+    /// 本拍已经交付、待落盘的 Sysmon 游标推进（`run_id` → 最大已交付 EventRecordID）。
+    sysmon_delivered_cursors: BTreeMap<String, u64>,
     /// 队列边界（本机配置）。
     uplink: FlowUplinkLimits,
     /// 本拍已经用掉多少重发配额（每拍清零）。
@@ -367,6 +397,8 @@ impl FlowRuntime {
             ],
             pending: VecDeque::new(),
             pending_bytes: 0,
+            sysmon_read_cursors: BTreeMap::new(),
+            sysmon_delivered_cursors: BTreeMap::new(),
             uplink,
             retry_budget_used: 0,
             uplink_blocked: false,
@@ -471,8 +503,10 @@ impl FlowRuntime {
     ) -> FlowReport {
         let global_seq_path = log_seq_state::path_for(state_dir);
         let mut report = self
-            .run_tick(work, host, sink, next_seq, &global_seq_path)
+            .run_tick(work, host, sink, next_seq, &global_seq_path, state_dir)
             .await;
+        // Sysmon 游标只在本拍真正交付出去之后前进；写盘失败留到下一拍重试（至少一次）。
+        self.persist_sysmon_cursors(state_dir).await;
         // 「最终丢弃」是三个丢因之和：重发救回的不算丢，还在队列里等发的也不算。
         report.uplink_dropped_records = report
             .overflow_dropped
@@ -506,6 +540,7 @@ impl FlowRuntime {
         sink: &mut TelemetryRecordSink,
         next_seq: &mut u64,
         global_seq_path: &Path,
+        state_dir: &Path,
     ) -> FlowReport {
         let mut report = FlowReport::default();
         // 每拍重置重发配额与「本拍已失败」标记。
@@ -521,11 +556,12 @@ impl FlowRuntime {
             },
             host_name: host.host_name.map(str::to_string),
         });
-        if work.flow_grants().is_empty()
-            && work.interface_flow_grants().is_empty()
-            && work.watch_flow_grants().is_empty()
-            && self.temp_watch.is_empty()
-        {
+        let bpf_grants = !work.flow_grants().is_empty()
+            || !work.interface_flow_grants().is_empty()
+            || !work.watch_flow_grants().is_empty()
+            || !self.temp_watch.is_empty();
+        let sysmon_grants = !work.sysmon_flow_grants().is_empty();
+        if !bpf_grants && !sysmon_grants {
             // 撤授权 / 工作暂停：授权期内采到的在途窗口照发（标 `partial=paused`），再卸 filter。
             self.stop(
                 PartialReason::Paused,
@@ -588,7 +624,9 @@ impl FlowRuntime {
             .await;
         }
 
-        self.start_if_needed(work, &mut report);
+        if bpf_grants {
+            self.start_if_needed(work, &mut report);
+        }
 
         // “指定了但不存在”的网卡**每拍都报**：这一类失败不属于某一次启动，
         // 而是“这个面现在没在采”的持续事实。
@@ -658,6 +696,17 @@ impl FlowRuntime {
             )
             .await;
         }
+        // Sysmon 网络连接面（Windows）：与 eBPF 采集器独立，sysmon-only 授权也能跑。
+        self.collect_sysmon(
+            work,
+            host,
+            sink,
+            next_seq,
+            global_seq_path,
+            state_dir,
+            &mut report,
+        )
+        .await;
         // 刷新 BPF 侧的墙钟偏移：**必须在 flush 之后** —— 跳变那一拍表里还是旧时间线的桶，
         // 新偏移要等它们发完才生效（否则这批桶会按新墙钟重新对齐一遍）。
         if let Some(collector) = self.collector.as_mut() {
@@ -789,6 +838,193 @@ impl FlowRuntime {
         );
     }
 
+    /// 把本拍「已交付」的 Sysmon 游标原子落盘；失败的重试留到下一拍（不静默丢）。
+    async fn persist_sysmon_cursors(&mut self, state_dir: &Path) {
+        if self.sysmon_delivered_cursors.is_empty() {
+            return;
+        }
+        let delivered = std::mem::take(&mut self.sysmon_delivered_cursors);
+        for (run_id, record_id) in delivered {
+            match sysmon_flow_state::save_async(state_dir, &run_id, record_id).await {
+                Ok(()) => {}
+                Err(err) => {
+                    log::warn!(
+                        "event=SysmonFlowCursorPersistFailed run_id={run_id} record_id={record_id} detail=\"{err}\""
+                    );
+                    let entry = self
+                        .sysmon_delivered_cursors
+                        .entry(run_id)
+                        .or_insert(record_id);
+                    *entry = (*entry).max(record_id);
+                }
+            }
+        }
+    }
+
+    /// 跑一拍 Sysmon 网络连接面。与 eBPF 采集器独立：只看 `sysmon_flow_grants()`，
+    /// 所以只有 Sysmon 授权时也能采集；没有授权时什么也不做。
+    #[allow(clippy::too_many_arguments)]
+    async fn collect_sysmon(
+        &mut self,
+        work: &AppliedWorkGrant,
+        host: &FlowHostContext<'_>,
+        sink: &mut TelemetryRecordSink,
+        next_seq: &mut u64,
+        global_seq_path: &Path,
+        state_dir: &Path,
+        report: &mut FlowReport,
+    ) {
+        let grants = work.sysmon_flow_grants();
+        if grants.is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        self.collect_sysmon_windows(
+            work,
+            &grants,
+            host,
+            sink,
+            next_seq,
+            global_seq_path,
+            state_dir,
+            report,
+        )
+        .await;
+        #[cfg(not(windows))]
+        {
+            let _ = (work, host, sink, next_seq, global_seq_path, state_dir);
+            for _grant in &grants {
+                report.sysmon.failures.push(FlowFailure::shared(
+                    collection_reason_kind::UNSUPPORTED,
+                    "sysmon_flow",
+                    "SysmonFlow is only available on Windows (Sysmon event log channel)"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
+    /// Windows：逐个单元读 Sysmon 通道 → 映射 → 复用既有 FLOW 帧 / seq / 待发队列。
+    ///
+    /// 失败只进 `report.sysmon.failures`；共享上送失败走既有 `report.failures`。
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    async fn collect_sysmon_windows(
+        &mut self,
+        work: &AppliedWorkGrant,
+        grants: &[crate::control::work::WorkSysmonFlowGrant],
+        host: &FlowHostContext<'_>,
+        sink: &mut TelemetryRecordSink,
+        next_seq: &mut u64,
+        global_seq_path: &Path,
+        state_dir: &Path,
+        report: &mut FlowReport,
+    ) {
+        use crate::telemetry::flows::sysmon::{SysmonFlowCtx, record_from_event};
+
+        let ctx = SysmonFlowCtx {
+            collector_instance_id: host.agent_id,
+            host_id: if host.host_id.is_empty() {
+                host.agent_id
+            } else {
+                host.host_id
+            },
+            host_name: host.host_name,
+        };
+        let origin = work.sysmon_origin();
+        let mut frames = Vec::new();
+        for grant in grants {
+            let after = match self.sysmon_read_cursors.get(&grant.run_id).copied() {
+                Some(record_id) => Some(record_id),
+                None => match sysmon_flow_state::load_async(state_dir, &grant.run_id).await {
+                    Ok(record_id) => {
+                        if let Some(record_id) = record_id {
+                            self.sysmon_read_cursors
+                                .insert(grant.run_id.clone(), record_id);
+                        }
+                        record_id
+                    }
+                    Err(err) => {
+                        report.sysmon.failures.push(FlowFailure::shared(
+                            collection_reason_kind::RUN_FAILED,
+                            "sysmon_flow",
+                            format!("Sysmon 游标读取失败（{}）：{err}", grant.run_id),
+                        ));
+                        continue;
+                    }
+                },
+            };
+            let batch = match read_sysmon_batch(after) {
+                Ok(batch) => batch,
+                Err(failure) => {
+                    report.sysmon.failures.push(failure);
+                    continue;
+                }
+            };
+            report.sysmon.collecting = true;
+            if let Some(next) = batch.next {
+                self.sysmon_read_cursors.insert(grant.run_id.clone(), next);
+            }
+            report.sysmon.events = report.sysmon.events.saturating_add(batch.events.len());
+            let mut records = Vec::new();
+            for event in &batch.events {
+                if let Some(record) = record_from_event(event, &ctx) {
+                    records.push(record);
+                }
+            }
+            if records.is_empty() {
+                continue;
+            }
+            report.flushed += records.len();
+            let origins = vec![origin.clone(); records.len()];
+            match encode_flow_frames(
+                host.agent_id,
+                &records,
+                Some(&origins),
+                next_seq,
+                global_seq_path,
+            )
+            .await
+            {
+                Ok(mut encoded) => {
+                    report.sysmon.records = report.sysmon.records.saturating_add(records.len());
+                    for (frame, record) in encoded.iter_mut().zip(records.iter()) {
+                        frame.sysmon_cursor = Some((grant.run_id.clone(), record.event_record_id));
+                    }
+                    frames.extend(encoded);
+                }
+                Err(err) => {
+                    report.unretryable_dropped =
+                        report.unretryable_dropped.saturating_add(records.len());
+                    self.counters.uplink_failures = self.counters.uplink_failures.saturating_add(1);
+                    log::warn!(
+                        "wist-agentd sysmon flow frame encode failed: {err} (records={} dropped)",
+                        records.len()
+                    );
+                    report.sysmon.failures.push(FlowFailure::shared(
+                        collection_reason_kind::RUN_FAILED,
+                        "sysmon_flow",
+                        format!(
+                            "Sysmon FLOW 帧生成/取号失败：{err}（本批 {} 条无法重发）",
+                            records.len()
+                        ),
+                    ));
+                }
+            }
+        }
+        if frames.is_empty() {
+            return;
+        }
+        let record_count = frames.len();
+        self.push_pending(frames, report);
+        self.flush_pending(sink, report).await;
+        log::info!(
+            "event=SysmonFlowUplink records={record_count} delivered={} pending={}",
+            report.delivered,
+            self.pending.len()
+        );
+    }
+
     /// 尽力把待发队列送出去（最老的先走）。
     async fn flush_pending(&mut self, sink: &mut TelemetryRecordSink, report: &mut FlowReport) {
         if sink.carries_flow_frames() {
@@ -827,6 +1063,14 @@ impl FlowRuntime {
                     report.delivered += 1;
                     if frame.failed_attempts > 0 {
                         report.retried += 1;
+                    }
+                    // Sysmon 游标只在帧真正写出去后前进；落盘在 tick 末尾统一做。
+                    if let Some((run_id, record_id)) = frame.sysmon_cursor {
+                        let entry = self
+                            .sysmon_delivered_cursors
+                            .entry(run_id)
+                            .or_insert(record_id);
+                        *entry = (*entry).max(record_id);
                     }
                 }
                 FlowFrameWrite::NotSent(err) => {
@@ -911,6 +1155,10 @@ impl FlowRuntime {
         let dropped = self.pending.len();
         self.pending.clear();
         self.pending_bytes = 0;
+        // 队列里的 Sysmon 帧被丢掉了：内存读位置不能再越过磁盘的已交付游标，
+        // 否则同一进程恢复上送后会从更后面读、把这些事件永久跳过。清掉内存位置，
+        // 下一轮从磁盘游标重读（至少一次）。
+        self.sysmon_read_cursors.clear();
         if dropped > 0 {
             log::warn!(
                 "event=HostFlowPendingAbandoned records={dropped} detail=\"采集/上送已停，待发队列丢弃\""
@@ -1244,6 +1492,7 @@ impl FlowRuntime {
             )
             .await;
         }
+        self.persist_sysmon_cursors(state_dir).await;
         log::info!(
             "event=HostFlowStopped reason=shutdown flushed={} delivered={} pending={} sink={}",
             report.flushed,
@@ -1680,6 +1929,42 @@ impl FlowRuntime {
     }
 }
 
+/// Sysmon 通道一次查询的结果（只在 Windows 上构造）。
+#[cfg(windows)]
+struct SysmonBatch {
+    events: Vec<crate::telemetry::eventlog::RawEvent>,
+    next: Option<u64>,
+}
+
+/// 读一批 Sysmon 事件：`after=None` 取最新一批（首轮不回放历史），否则向后读。
+#[cfg(windows)]
+fn read_sysmon_batch(after: Option<u64>) -> Result<SysmonBatch, FlowFailure> {
+    use wist_contracts::sysmon_flow::CHANNEL_SYSMON_OPERATIONAL;
+
+    match crate::telemetry::eventlog_windows::collect(CHANNEL_SYSMON_OPERATIONAL, after, 500) {
+        Ok(batch) => Ok(SysmonBatch {
+            events: batch.events,
+            next: batch.next,
+        }),
+        Err(err) => Err(sysmon_read_failure(err)),
+    }
+}
+
+/// `EvtFailure` → 采集状态原因闭集。三类通道失败必须分开（提权 / 装角色 / 打开通道）。
+#[cfg(windows)]
+fn sysmon_read_failure(err: crate::telemetry::eventlog_windows::EvtFailure) -> FlowFailure {
+    use crate::telemetry::eventlog_windows::EvtFailure;
+
+    let kind = match &err {
+        EvtFailure::Permission(_) => collection_reason_kind::PERMISSION,
+        EvtFailure::ChannelMissing(_) => collection_reason_kind::CHANNEL_MISSING,
+        EvtFailure::ChannelDisabled(_) => collection_reason_kind::CHANNEL_DISABLED,
+        EvtFailure::AuditPolicyOff(_) => collection_reason_kind::AUDIT_POLICY_OFF,
+        EvtFailure::Other(_) => collection_reason_kind::RUN_FAILED,
+    };
+    FlowFailure::shared(kind, "sysmon_flow", err.into_io().to_string())
+}
+
 /// 本拍要采哪些网卡、每张卡出哪几个面（纯计算，单测直接盖）。
 struct CapturePlan {
     captures: Vec<CaptureIface>,
@@ -1984,6 +2269,7 @@ async fn encode_flow_frames<T: serde::Serialize>(
             body,
             enqueued_at: Instant::now(),
             failed_attempts: 0,
+            sysmon_cursor: None,
         });
     }
     // 前移一位持久化：崩溃只会浪费号，绝不回退撞号。
@@ -2679,6 +2965,7 @@ mod tests {
             enqueued_at: Instant::now(),
             bytes,
             failed_attempts: 0,
+            sysmon_cursor: None,
         }
     }
 
@@ -2734,6 +3021,152 @@ mod tests {
         );
         assert!(body.contains("\"direction\":\"out\""), "{body}");
         assert!(body.contains("\"srcport\":\"50123\""), "{body}");
+    }
+
+    /// Sysmon 记录复用同一套 FLOW 帧 / origin / seq / 待发队列；游标只在真的写出去后记到
+    /// 「待落盘」里，再由 tick 末尾原子落盘（本测试直接调落盘入口）。
+    #[tokio::test(flavor = "current_thread")]
+    async fn sysmon_records_reuse_flow_frames_and_advance_the_cursor_after_delivery() {
+        use crate::telemetry::eventlog::RawEvent;
+        use crate::telemetry::flows::sysmon::{SysmonFlowCtx, record_from_event};
+
+        let Some((listener, port)) = tcp_listener().await else {
+            return;
+        };
+        let server = drain(listener);
+        let mut sink = TelemetryRecordSink::Tcp(TcpRecordSink::new(
+            "127.0.0.1".to_string(),
+            port,
+            TcpFraming::Line,
+        ));
+        let state_dir = temp_dir("sysmon-flow-uplink");
+        let seq_path = log_seq_state::path_for(&state_dir);
+        let mut next_seq = 0u64;
+
+        let ctx = SysmonFlowCtx {
+            collector_instance_id: "agent-1",
+            host_id: "host-1",
+            host_name: Some("WIN-OFFICE-01"),
+        };
+        let raw_event = |record_id: u64| RawEvent {
+            channel: wist_contracts::sysmon_flow::CHANNEL_SYSMON_OPERATIONAL.to_string(),
+            record_id,
+            provider: "Microsoft-Windows-Sysmon".to_string(),
+            event_id: wist_contracts::sysmon_flow::EVENT_ID_NETWORK_CONNECTION,
+            data_fields: BTreeMap::from([
+                ("UtcTime".to_string(), "2026-12-20 07:00:00.123".to_string()),
+                ("Protocol".to_string(), "tcp".to_string()),
+                ("Initiated".to_string(), "true".to_string()),
+                ("SourceIp".to_string(), "10.0.0.5".to_string()),
+                ("SourcePort".to_string(), "50123".to_string()),
+                ("DestinationIp".to_string(), "93.184.216.34".to_string()),
+                ("DestinationPort".to_string(), "443".to_string()),
+            ]),
+            ..RawEvent::default()
+        };
+        let records: Vec<wist_contracts::sysmon_flow::SysmonFlowRecord> = [1_000u64, 1_001]
+            .iter()
+            .filter_map(|record_id| record_from_event(&raw_event(*record_id), &ctx))
+            .collect();
+        assert_eq!(records.len(), 2);
+
+        let origin = UnitOriginMeta {
+            family: "NetworkFlow".to_string(),
+            unit_id: "windows-sysmon-flow".to_string(),
+            sensitivity: None,
+        };
+        let origins = vec![Some(origin); records.len()];
+        let mut frames = encode_flow_frames(
+            "agent-1",
+            &records,
+            Some(&origins),
+            &mut next_seq,
+            &seq_path,
+        )
+        .await
+        .expect("encode");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].envelope.family, "NetworkFlow");
+        assert_eq!(frames[0].envelope.unit, "windows-sysmon-flow");
+        let body: wist_contracts::sysmon_flow::SysmonFlowRecord =
+            serde_json::from_slice(&frames[0].body).expect("body");
+        assert_eq!(body.validate(), Ok(()));
+        assert_eq!(body.event_record_id, 1_000);
+
+        let run_id = "work-NetworkFlow-windows-sysmon-flow-sysmon";
+        for (frame, record) in frames.iter_mut().zip(records.iter()) {
+            frame.sysmon_cursor = Some((run_id.to_string(), record.event_record_id));
+        }
+        let mut runtime = FlowRuntime::new(FlowScope::All, test_limits());
+        let mut report = FlowReport::default();
+        runtime.push_pending(frames, &mut report);
+        assert!(
+            runtime.sysmon_delivered_cursors.is_empty(),
+            "入队不等于交付，游标不能提前前进"
+        );
+        runtime.drain_pending(&mut sink, &mut report).await;
+        assert_eq!(report.delivered, 2);
+        assert_eq!(
+            runtime.sysmon_delivered_cursors.get(run_id),
+            Some(&1_001),
+            "只记最高已交付 EventRecordID"
+        );
+        runtime.persist_sysmon_cursors(&state_dir).await;
+        assert_eq!(
+            sysmon_flow_state::load_async(&state_dir, run_id)
+                .await
+                .expect("load")
+                .expect("cursor"),
+            1_001
+        );
+        drop(sink);
+
+        let body = server.await.expect("join");
+        assert_eq!(body.lines().count(), 2, "一条记录一帧：{body}");
+        assert_eq!(body.matches(" FLOW: ").count(), 2, "{body}");
+        assert!(
+            body.contains("\"record_schema\":\"wist.sysmon_flow/v1\""),
+            "{body}"
+        );
+        assert!(body.contains("\"event_record_id\":1000"), "{body}");
+        assert!(body.contains("\"family\":\"NetworkFlow\""), "{body}");
+        assert!(body.contains("\"unit\":\"windows-sysmon-flow\""), "{body}");
+    }
+
+    /// 通道/权限失败必须落到采集状态闭集的对应原因，不能都塌成 run_failed。
+    #[cfg(windows)]
+    #[test]
+    fn sysmon_eventlog_failures_map_to_the_closed_reason_set() {
+        use crate::telemetry::eventlog_windows::EvtFailure;
+
+        let cases: Vec<(EvtFailure, &'static str)> = vec![
+            (
+                EvtFailure::Permission("denied".into()),
+                collection_reason_kind::PERMISSION,
+            ),
+            (
+                EvtFailure::ChannelMissing("missing".into()),
+                collection_reason_kind::CHANNEL_MISSING,
+            ),
+            (
+                EvtFailure::ChannelDisabled("disabled".into()),
+                collection_reason_kind::CHANNEL_DISABLED,
+            ),
+            (
+                EvtFailure::AuditPolicyOff("off".into()),
+                collection_reason_kind::AUDIT_POLICY_OFF,
+            ),
+            (
+                EvtFailure::Other(std::io::Error::other("boom")),
+                collection_reason_kind::RUN_FAILED,
+            ),
+        ];
+        for (err, expected) in cases {
+            let failure = sysmon_read_failure(err);
+            assert_eq!(failure.kind, expected);
+            assert_eq!(failure.subject, "sysmon_flow");
+            assert!(failure.plane.is_none());
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
