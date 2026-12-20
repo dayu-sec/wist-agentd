@@ -1,5 +1,10 @@
 # 采集能力评估报告
 
+> ⚠️ **历史快照（2026-11-08）**：早于 2026-12-20 采集面清理（当前为 19 面 / 40 单元）；文中的已删除面
+> （`BackupJob` / `ComputeWorkload` / `DevToolchain` / `GatekeeperQuarantine` / `MiscSystem` /
+> `NetworkFirewall` / `NetworkService` / `PrivacyTcc`）已不在当前目录。当前清单以
+> `wist-knowledge/catalog.toml` 为准。
+>
 > 数据快照：2026-11-08 · 网关 `0.40.11` / stack `0.10.12` / agentd `0.30.0` / 知识包 `0.10.0-alpha`（`catalog_version=23`，`purpose_version=5`）
 > 数据来源：`GET /api/v1/admin/content`（网关实际装载的内容目录）+ `wist-agentd probe` 实测
 

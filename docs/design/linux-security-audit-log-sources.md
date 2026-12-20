@@ -40,6 +40,9 @@
 
 ## 4. 优先级总表
 
+> 注（2026-12-20 采集面清理）：`NetworkFirewall` / `MiscSystem` / `ComputeWorkload` / `BackupJob` /
+> `NetworkService` 已从采集面闭集删除；下表保留作为 Linux 主机可采源参考，不再对应采集面。
+
 优先级：**P0** 必采 / **P1** 建议 / **P2** 按需 / **—** 该类机器不采。
 
 | 采集面 | 计算服务器 | 数据服务器 | 主要位置 |
