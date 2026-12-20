@@ -140,6 +140,7 @@ impl MetricsUplinkOutcome {
 ///
 /// 指标帧与日志帧共用同一个 agent 级全局 `seq`（`next_seq`）：取号递增、先持久化高水位再发送，
 /// 保证跨重启不回退、且与日志帧在 `(agent, seq)` 去重键上不撞号。
+#[cfg(test)]
 pub(super) async fn write_metrics_uplink(
     sink: &mut TelemetryRecordSink,
     agent_id: &str,
@@ -148,9 +149,41 @@ pub(super) async fn write_metrics_uplink(
     next_seq: &mut u64,
     global_seq_path: &Path,
 ) -> MetricsUplinkOutcome {
-    let samples = samples::build_samples_snapshot(snapshot);
-    let lines = samples::build_vm_metric_lines_with(&samples, agent_id, selection);
-    if lines.is_empty() {
+    write_metrics_uplink_with_work(
+        sink,
+        agent_id,
+        snapshot,
+        selection,
+        next_seq,
+        global_seq_path,
+        None,
+    )
+    .await
+}
+
+/// 与 [`write_metrics_uplink`] 相同，但带上工作授权的来源/策略元数据（D9/P6）。
+pub(super) async fn write_metrics_uplink_with_work(
+    sink: &mut TelemetryRecordSink,
+    agent_id: &str,
+    snapshot: &MetricsRuntimeSnapshot,
+    selection: &std::collections::BTreeMap<String, String>,
+    next_seq: &mut u64,
+    global_seq_path: &Path,
+    work: Option<&crate::control::work::AppliedWorkGrant>,
+) -> MetricsUplinkOutcome {
+    let samples = match work {
+        Some(work) => samples::build_samples_snapshot_with_origins(snapshot, |kind| {
+            work.metrics_origin(kind)
+                .map(|origin| samples::SampleOrigin {
+                    family: origin.family,
+                    unit: origin.unit_id,
+                    sensitivity: origin.sensitivity,
+                })
+        }),
+        None => samples::build_samples_snapshot(snapshot),
+    };
+    let metric_frames = samples::build_vm_metric_frames_with(&samples, agent_id, selection);
+    if metric_frames.is_empty() {
         return MetricsUplinkOutcome {
             frames: 0,
             delivered: 0,
@@ -159,11 +192,16 @@ pub(super) async fn write_metrics_uplink(
     }
     let observed_at = now_rfc3339();
     // 先从全局计数器取号（与日志同源），再统一持久化高水位、最后发送。
-    let mut frames = Vec::with_capacity(lines.len());
-    for line in &lines {
+    let mut frames = Vec::with_capacity(metric_frames.len());
+    for frame in &metric_frames {
         let seq = *next_seq;
         *next_seq += 1;
-        frames.push((DataFrame::new(agent_id, observed_at.clone(), seq), line));
+        let envelope = DataFrame::new(agent_id, observed_at.clone(), seq).with_origin(
+            frame.family.clone(),
+            frame.unit.clone(),
+            frame.sensitivity.clone(),
+        );
+        frames.push((envelope, &frame.line));
     }
     let total = frames.len();
     // 前移一位持久化：崩溃只会浪费号，绝不回退撞号。

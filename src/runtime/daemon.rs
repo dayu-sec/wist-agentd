@@ -646,12 +646,12 @@ fn has_new_collection_fields(body: &serde_json::Value) -> bool {
         })
 }
 
-/// 把上报正文降级成**旧网关认得**的形状：只摘掉采集状态的新字段，其余原样。
+/// 把上报正文降级成**旧网关认得**的形状：摘掉采集状态的新字段，并用新模型合成旧 `status` / `detail`。
 ///
 /// 为什么需要：滚动升级时 agentd 往往**先于网关**发到机器上（制品先发、网关按站点排期）。
 /// 新字段撞上旧网关会在网关的 `Json` 提取器里直接 422 —— 那里不打业务日志，
-/// `last_seen_at` 也不再前进：机器在管理面上变成「离线」，而两边都查不到原因。
-/// 旧形状里的 `status` / `detail` 本来就还在（由新模型派生），降级后语义不减、只是不够细。
+/// `last_seen_at` 也不再前进：机器在管理面上变「离线」，而两边都查不到原因。
+/// 新契约已删除 `status` / `detail` 字段，降级时从 `(prerequisites, result, reasons)` 派生。
 fn legacy_status_body(body: &serde_json::Value) -> Option<serde_json::Value> {
     if !has_new_collection_fields(body) {
         return None;
@@ -669,12 +669,70 @@ fn legacy_status_body(body: &serde_json::Value) -> Option<serde_json::Value> {
             else {
                 continue;
             };
+            let status = legacy_status_from_collection(collection);
+            let detail = legacy_detail_from_collection(collection);
             for key in COLLECTION_NEW_FIELDS {
                 collection.remove(key);
             }
+            collection.insert("status".to_string(), serde_json::Value::String(status));
+            collection.insert("detail".to_string(), serde_json::Value::String(detail));
         }
     }
     Some(legacy)
+}
+
+fn legacy_status_from_collection(
+    collection: &serde_json::Map<String, serde_json::Value>,
+) -> String {
+    let result = collection
+        .get("result")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let prerequisites = collection
+        .get("prerequisites")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let status = match result {
+        "success" => "ok",
+        "partial" => "degraded",
+        "failure" => "failed",
+        "cancelled" if prerequisites == "blocked" => "unknown",
+        "cancelled" => "paused",
+        _ => "unknown",
+    };
+    status.to_string()
+}
+
+fn legacy_detail_from_collection(
+    collection: &serde_json::Map<String, serde_json::Value>,
+) -> String {
+    collection
+        .get("reasons")
+        .and_then(serde_json::Value::as_array)
+        .map(|reasons| {
+            reasons
+                .iter()
+                .filter_map(|reason| {
+                    let subject = reason
+                        .get("subject")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let detail = reason
+                        .get("detail")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    if subject.is_empty() {
+                        (!detail.is_empty()).then(|| detail.to_string())
+                    } else if detail.is_empty() {
+                        Some(subject.to_string())
+                    } else {
+                        Some(format!("{subject}: {detail}"))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("；")
+        })
+        .unwrap_or_default()
 }
 
 /// 「报文形状不被这个网关接受」的状态码：只有这一类降级重发才可能有用。
@@ -2763,7 +2821,8 @@ use flows_support::{FlowHostContext, FlowRuntime, FlowUplinkLimits};
 use metrics_support::{
     emit_metrics_failure, emit_metrics_failures, emit_metrics_tick,
     failure_signatures as metrics_failure_signatures,
-    filter_new_failures as filter_new_metrics_failures, process_metrics_tick, write_metrics_uplink,
+    filter_new_failures as filter_new_metrics_failures, process_metrics_tick,
+    write_metrics_uplink_with_work,
 };
 use recovery_support::recover_incomplete_executions_impl_async;
 use runtime_state_support::{
@@ -3884,13 +3943,14 @@ async fn run_once_with_failure_cache(
                 if let Some(snapshot) = metrics_tick.snapshot.as_ref()
                     && send_metrics
                 {
-                    let outcome = write_metrics_uplink(
+                    let outcome = write_metrics_uplink_with_work(
                         &mut *sink,
                         agent_id,
                         snapshot,
                         &loop_ctx.config.metrics.labels,
                         &mut next_seq,
                         &global_seq_path,
+                        Some(work),
                     )
                     .await;
                     // 失败时把「没送出去的采样条数」如实报出去：只记「中断轮次」无法回答
@@ -5676,9 +5736,7 @@ mod tests {
                             "status": "failed",
                             "last_error": "connection refused"
                         }],
-                        "observed_at": "2026-11-10T00:00:00Z",
-                        "status": "unknown",
-                        "detail": "工具缺失：/usr/sbin/smartctl（装上后自动恢复）"
+                        "observed_at": "2026-11-10T00:00:00Z"
                     }
                 }],
                 "one_shot": [],
@@ -5873,8 +5931,6 @@ mod tests {
                 detail: "工具缺失".to_string(),
             }],
             observed_at: "2026-11-10T00:00:00Z".to_string(),
-            status: "unknown".to_string(),
-            detail: "工具缺失".to_string(),
             // 必须非空：`targets` 空时 `skip_serializing_if` 会把它省掉，覆盖度断言就看不见了。
             targets: vec![wist_contracts::local_work::AgentLocalCollectionTarget {
                 target_ref: "postgres:127.0.0.1:55432".to_string(),
@@ -5891,7 +5947,8 @@ mod tests {
             .map(String::as_str)
             .collect();
 
-        // 旧契约（wist-contracts 0.10.4）只有这三个。
+        // 新契约：新字段 + 旧契约本来就有的 `observed_at`；旧 `status` / `detail` 已由
+        // 反序列化兼容读取，不再出现在新类型/序列化结果里。
         let legacy_keys: BTreeSet<&str> = ["status", "observed_at", "detail"].into_iter().collect();
         let new_keys: BTreeSet<&str> = COLLECTION_NEW_FIELDS.iter().copied().collect();
         assert!(
@@ -5900,12 +5957,24 @@ mod tests {
         );
         assert_eq!(
             keys,
-            legacy_keys
-                .union(&new_keys)
+            new_keys
+                .union(&["observed_at"].into_iter().collect::<BTreeSet<_>>())
                 .copied()
                 .collect::<BTreeSet<_>>(),
             "AgentLocalCollection 的字段变了：请把新增字段补进 COLLECTION_NEW_FIELDS"
         );
+        // 降级副本必须重新产出旧契约要求的 `status` / `detail` / `observed_at`。
+        let body = serde_json::json!({
+            "local_work": { "standing": [{ "collection": serialized }] }
+        });
+        let downgraded = legacy_status_body(&body).expect("downgrade");
+        let downgraded_collection = downgraded["local_work"]["standing"][0]["collection"]
+            .as_object()
+            .expect("collection");
+        let downgraded_keys: BTreeSet<&str> =
+            downgraded_collection.keys().map(String::as_str).collect();
+        assert_eq!(downgraded_keys, legacy_keys);
+        assert_eq!(downgraded_collection["status"], "unknown");
     }
 
     /// 只有「报文形状」类拒绝才值得降级；身份问题（401/403）与瞬时故障（429/5xx）不重发。
@@ -7237,6 +7306,7 @@ mod tests {
                         filters: Default::default(),
                         drop_if_contains: Vec::new(),
                     }],
+                    sensitivity: None,
                 }],
                 tasks: Vec::new(),
             }],
@@ -7264,18 +7334,15 @@ mod tests {
                 result: wist_contracts::local_work::collection_result::PARTIAL.to_string(),
                 reasons: Vec::new(),
                 observed_at: "2026-11-08T00:00:00Z".to_string(),
-                status: wist_contracts::local_work::collection_status::DEGRADED.to_string(),
-                detail: "1/2 个采集任务失败".to_string(),
                 targets: Vec::new(),
             },
         );
         let with = build_local_work(&grant, "2026-11-08T00:00:00Z", Some(&health));
         let collection = with.standing[0].collection.as_ref().expect("collection");
         assert_eq!(
-            collection.status,
-            wist_contracts::local_work::collection_status::DEGRADED
+            collection.result,
+            wist_contracts::local_work::collection_result::PARTIAL
         );
-        assert_eq!(collection.detail, "1/2 个采集任务失败");
     }
 
     /// 状态上报必须带上**本机工作内容视图**（授权折算出的采集任务），
@@ -7301,13 +7368,16 @@ mod tests {
                 "file_inputs 已废弃，local_inputs 必须恒空：{request}"
             );
             // 采集结果：和任务清单一起上报，页面才能回答「到底采成没采成」。
-            // 新模型三字段 + 兼容字段都要在。
+            // 新模型字段都在；旧的 `status` / `detail` 已不在新类型里。
             assert!(
                 request.contains("\"collection\":{\"prerequisites\":\"ready\""),
                 "{request}"
             );
             assert!(request.contains("\"result\":\"failure\""), "{request}");
-            assert!(request.contains("\"status\":\"failed\""), "{request}");
+            assert!(
+                request.contains("\"reasons\":[{\"kind\":\"missing_input\""),
+                "{request}"
+            );
             assert!(
                 request.contains("\"detail\":\"source path does not exist\""),
                 "{request}"
@@ -7345,8 +7415,6 @@ mod tests {
                     detail: "source path does not exist".to_string(),
                 }],
                 observed_at: "2026-11-08T00:00:00Z".to_string(),
-                status: wist_contracts::local_work::collection_status::FAILED.to_string(),
-                detail: "source path does not exist".to_string(),
                 targets: Vec::new(),
             },
         );

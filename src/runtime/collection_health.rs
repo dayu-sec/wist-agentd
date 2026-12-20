@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use wist_contracts::local_work::{
     AgentLocalCollection, AgentLocalCollectionTarget, CollectionReason, collection_prerequisites,
-    collection_reason_kind, collection_result, collection_status,
+    collection_reason_kind, collection_result,
 };
 use wist_metrics::provider::{MetricsCollectionOutcome, outcome_status};
 
@@ -837,9 +837,6 @@ fn metric_targets(
     targets
 }
 
-/// 旧 `detail` 的上限（与旧页面一致：最多 3 条 + 省略计数）。
-const MAX_DETAIL_ITEMS: usize = 3;
-
 fn reason(kind: &str, subject: impl Into<String>, detail: impl Into<String>) -> CollectionReason {
     CollectionReason {
         kind: kind.to_string(),
@@ -858,54 +855,18 @@ fn push_reason(reasons: &mut Vec<CollectionReason>, reason: CollectionReason) {
     }
 }
 
-fn reason_text(reason: &CollectionReason) -> String {
-    if reason.subject.is_empty() {
-        reason.detail.clone()
-    } else {
-        format!("{}: {}", reason.subject, reason.detail)
-    }
-}
-
-/// 折叠成旧 `status`（滚动升级期给旧消费方）。新消费方只看三字段。
-fn legacy_status(result: &str, prerequisites: &str) -> &'static str {
-    match result {
-        collection_result::SUCCESS => collection_status::OK,
-        collection_result::PARTIAL => collection_status::DEGRADED,
-        collection_result::FAILURE => collection_status::FAILED,
-        // 前置条件缺失不是“人为暂停”：旧页面没有对应值，用 unknown 更中性。
-        collection_result::CANCELLED if prerequisites == collection_prerequisites::BLOCKED => {
-            collection_status::UNKNOWN
-        }
-        collection_result::CANCELLED => collection_status::PAUSED,
-        _ => collection_status::UNKNOWN,
-    }
-}
-
-fn legacy_detail(reasons: &[CollectionReason]) -> String {
-    let mut items: Vec<String> = reasons.iter().map(reason_text).collect();
-    if items.len() > MAX_DETAIL_ITEMS {
-        let extra = items.len() - MAX_DETAIL_ITEMS;
-        items.truncate(MAX_DETAIL_ITEMS);
-        items.push(format!("等 {extra} 项"));
-    }
-    items.join("；")
-}
-
 fn build_collection(
     prerequisites: &str,
     result: &str,
     mut reasons: Vec<CollectionReason>,
     now: &str,
 ) -> AgentLocalCollection {
-    let detail = legacy_detail(&reasons);
     reasons.truncate(MAX_REASON_ITEMS);
     AgentLocalCollection {
         prerequisites: prerequisites.to_string(),
         result: result.to_string(),
         reasons,
         observed_at: now.to_string(),
-        status: legacy_status(result, prerequisites).to_string(),
-        detail,
         targets: Vec::new(),
     }
 }
@@ -987,6 +948,21 @@ mod tests {
 
     use super::super::flows_support::{FlowFailure, PlaneFlowStats};
     use super::*;
+
+    fn detail_text(collection: &AgentLocalCollection) -> String {
+        collection
+            .reasons
+            .iter()
+            .map(|reason| {
+                if reason.subject.is_empty() {
+                    reason.detail.clone()
+                } else {
+                    format!("{}: {}", reason.subject, reason.detail)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("；")
+    }
     use crate::control::work::UnsupportedUnit;
     use crate::state_store::work::{StandingWorkRecord, WorkTaskRecord};
     use wist_contracts::work::{WorkSpecSource, WorkSpecUnit};
@@ -1014,6 +990,7 @@ mod tests {
                 rule_ref: "r".to_string(),
                 requires_privilege: "none".to_string(),
                 sources: Vec::new(),
+                sensitivity: None,
             }],
             tasks,
         }
@@ -1095,6 +1072,7 @@ mod tests {
                         filters: Default::default(),
                         drop_if_contains: Vec::new(),
                     }],
+                    sensitivity: None,
                 }],
                 tasks: Vec::new(),
             }],
@@ -1121,6 +1099,7 @@ mod tests {
                 filters: Default::default(),
                 drop_if_contains: Vec::new(),
             }],
+            sensitivity: None,
         });
         AppliedWorkGrant::restore(&record)
     }
@@ -1152,6 +1131,7 @@ mod tests {
                         filters: Default::default(),
                         drop_if_contains: Vec::new(),
                     }],
+                    sensitivity: None,
                 }],
                 tasks: Vec::new(),
             }],
@@ -1184,6 +1164,7 @@ mod tests {
             rule_ref: String::new(),
             requires_privilege: "root".to_string(),
             sources,
+            sensitivity: None,
         }];
         work
     }
@@ -1202,6 +1183,7 @@ mod tests {
                 metric_source("MetricInterval", "15s"),
                 metric_source("ContainerMetrics", "auto"),
             ],
+            sensitivity: None,
         });
         work
     }
@@ -1425,8 +1407,8 @@ mod tests {
     #[test]
     fn a_quiet_file_with_no_failure_is_ok() {
         let result = assess_simple(&standing(vec![task("a", "/var/log/a.log")]), &[]);
-        assert_eq!(result.status, collection_status::OK);
-        assert!(result.detail.is_empty());
+        assert_eq!(result.result, collection_result::SUCCESS);
+        assert!(detail_text(&result).is_empty());
         assert_eq!(result.prerequisites, collection_prerequisites::READY);
         assert_eq!(result.result, collection_result::SUCCESS);
     }
@@ -1447,7 +1429,7 @@ mod tests {
                 "本机没有这个路径（不适用；不是采集故障）",
             )],
         );
-        assert_eq!(result.status, collection_status::OK);
+        assert_eq!(result.result, collection_result::SUCCESS);
         assert_eq!(result.result, collection_result::SUCCESS);
         assert_eq!(result.prerequisites, collection_prerequisites::READY);
         assert!(
@@ -1472,9 +1454,9 @@ mod tests {
                 "本机没有这个路径（不适用；不是采集故障）",
             )],
         );
-        assert_eq!(result.status, collection_status::UNKNOWN);
         assert_eq!(result.result, collection_result::PENDING);
-        assert_ne!(result.status, collection_status::FAILED);
+        assert_eq!(result.result, collection_result::PENDING);
+        assert_ne!(result.result, collection_result::FAILURE);
     }
 
     /// 形态不合法（`**` / `~` / 相对路径）仍然是**配置错误**，算硬失败。
@@ -1489,7 +1471,7 @@ mod tests {
                 "target must be an absolute path without `**`",
             )],
         );
-        assert_eq!(result.status, collection_status::FAILED);
+        assert_eq!(result.result, collection_result::FAILURE);
         assert_eq!(result.result, collection_result::FAILURE);
     }
 
@@ -1517,7 +1499,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(result.status, collection_status::DEGRADED);
+        assert_eq!(result.result, collection_result::PARTIAL);
         assert_eq!(result.result, collection_result::PARTIAL);
     }
 
@@ -1546,7 +1528,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(result.status, collection_status::UNKNOWN);
+        assert_eq!(result.result, collection_result::PENDING);
         assert_eq!(result.result, collection_result::PENDING);
         let missing = result
             .reasons
@@ -1620,7 +1602,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(result.status, collection_status::DEGRADED);
+        assert_eq!(result.result, collection_result::PARTIAL);
         assert_eq!(result.result, collection_result::PARTIAL);
     }
 
@@ -1647,7 +1629,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(result.status, collection_status::DEGRADED);
+        assert_eq!(result.result, collection_result::PARTIAL);
         assert_eq!(result.result, collection_result::PARTIAL);
     }
 
@@ -1670,7 +1652,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(result.status, collection_status::OK);
+        assert_eq!(result.result, collection_result::SUCCESS);
     }
 
     #[test]
@@ -1684,7 +1666,7 @@ mod tests {
                 "line exceeded max_line_bytes; submitted truncated",
             )],
         );
-        assert_eq!(result.status, collection_status::DEGRADED);
+        assert_eq!(result.result, collection_result::PARTIAL);
         assert_eq!(result.result, collection_result::PARTIAL);
         assert!(
             result
@@ -1694,7 +1676,11 @@ mod tests {
             "{:?}",
             result.reasons
         );
-        assert!(result.detail.contains("truncated"), "{}", result.detail);
+        assert!(
+            detail_text(&result).contains("truncated"),
+            "{}",
+            detail_text(&result)
+        );
     }
 
     #[test]
@@ -1718,7 +1704,7 @@ mod tests {
             false,
             "2026-11-08T00:00:00Z",
         );
-        assert_eq!(result.status, collection_status::PAUSED);
+        assert_eq!(result.result, collection_result::CANCELLED);
         assert_eq!(result.prerequisites, collection_prerequisites::READY);
         assert_eq!(result.result, collection_result::CANCELLED);
         assert!(
@@ -1736,7 +1722,7 @@ mod tests {
         let mut work = standing(vec![task("a", "/var/log/a.log")]);
         work.status = "paused".to_string();
         let result = assess_simple(&work, &[]);
-        assert_eq!(result.status, collection_status::PAUSED);
+        assert_eq!(result.result, collection_result::CANCELLED);
         assert_eq!(result.result, collection_result::CANCELLED);
         assert!(
             result
@@ -1768,8 +1754,12 @@ mod tests {
             true,
             "2026-11-08T00:00:00Z",
         );
-        assert_eq!(result.status, collection_status::DEGRADED);
-        assert!(result.detail.contains("unit-2"), "{}", result.detail);
+        assert_eq!(result.result, collection_result::PARTIAL);
+        assert!(
+            detail_text(&result).contains("unit-2"),
+            "{}",
+            detail_text(&result)
+        );
     }
 
     #[test]
@@ -1801,7 +1791,7 @@ mod tests {
             true,
             "2026-11-08T00:00:00Z",
         );
-        assert_eq!(result.status, collection_status::UNKNOWN);
+        assert_eq!(result.result, collection_result::PENDING);
         assert_eq!(result.prerequisites, collection_prerequisites::BLOCKED);
         assert_eq!(result.result, collection_result::PENDING);
         // 与「空集」的分界：`pending` 是**目标已配置、但这一轮还没有可判定结果**，
@@ -1855,7 +1845,7 @@ mod tests {
             "零域不该编原因（策展错配不在数据面上撑谎）: {:?}",
             result.reasons
         );
-        assert_eq!(result.detail, "");
+        assert_eq!(detail_text(&result), "");
     }
 
     /// 关键进程指标：授权了但本机没匹配到进程 → 面的采集结果带**具体原因**，
@@ -1922,6 +1912,7 @@ mod tests {
                 filters: Default::default(),
                 drop_if_contains: Vec::new(),
             }],
+            sensitivity: None,
         }];
         let process = outcome(
             "process_metrics",
@@ -1986,6 +1977,7 @@ mod tests {
             rule_ref: String::new(),
             requires_privilege: "none".to_string(),
             sources: Vec::new(),
+            sensitivity: None,
         };
         assert!(unit_metric_domains(&empty).is_empty());
         // 只有非指标来源（如导出器）的指标单元也一样：它是策展错配，但不能凭空冒出一个域。
@@ -1995,6 +1987,7 @@ mod tests {
             rule_ref: String::new(),
             requires_privilege: "none".to_string(),
             sources: vec![metric_source("Exporter", "dmesg:panic")],
+            sensitivity: None,
         };
         assert!(unit_metric_domains(&mislabelled).is_empty());
     }
@@ -2028,11 +2021,11 @@ mod tests {
             true,
             "2026-11-08T00:00:00Z",
         );
-        assert_eq!(result.status, collection_status::FAILED);
+        assert_eq!(result.result, collection_result::FAILURE);
         assert!(
-            result.detail.contains("connection refused"),
+            detail_text(&result).contains("connection refused"),
             "{}",
-            result.detail
+            detail_text(&result)
         );
     }
 
@@ -2078,7 +2071,7 @@ mod tests {
             "2026-11-08T00:00:00Z",
         );
 
-        assert_eq!(result.status, collection_status::FAILED);
+        assert_eq!(result.result, collection_result::FAILURE);
         assert_eq!(
             result.targets.len(),
             1,
@@ -2141,7 +2134,7 @@ mod tests {
             "2026-11-08T00:00:00Z",
         );
 
-        assert_eq!(result.status, collection_status::PAUSED);
+        assert_eq!(result.result, collection_result::CANCELLED);
         assert!(
             result.targets.is_empty(),
             "关闸时不能上报逐目标结果（会变成一条永不更新的旧失败）"
@@ -2164,11 +2157,11 @@ mod tests {
             true,
             "2026-11-08T00:00:00Z",
         );
-        assert_eq!(result.status, collection_status::FAILED);
+        assert_eq!(result.result, collection_result::FAILURE);
         assert!(
-            result.detail.contains("work spec is not json"),
+            detail_text(&result).contains("work spec is not json"),
             "{}",
-            result.detail
+            detail_text(&result)
         );
     }
 
@@ -2177,11 +2170,11 @@ mod tests {
         let mut work = standing(Vec::new());
         work.units.clear();
         let result = assess_simple(&work, &[]);
-        assert_eq!(result.status, collection_status::FAILED);
+        assert_eq!(result.result, collection_result::FAILURE);
         assert!(
-            result.detail.contains("没有可执行单元"),
+            detail_text(&result).contains("没有可执行单元"),
             "{}",
-            result.detail
+            detail_text(&result)
         );
     }
 
@@ -2206,8 +2199,12 @@ mod tests {
             true,
             "2026-11-08T00:00:00Z",
         );
-        assert_eq!(result.status, collection_status::FAILED);
-        assert!(result.detail.contains("u1"), "{}", result.detail);
+        assert_eq!(result.result, collection_result::FAILURE);
+        assert!(
+            detail_text(&result).contains("u1"),
+            "{}",
+            detail_text(&result)
+        );
     }
 
     #[test]
@@ -2235,7 +2232,7 @@ mod tests {
             true,
             "2026-11-08T00:00:00Z",
         );
-        assert_eq!(result.status, collection_status::OK);
+        assert_eq!(result.result, collection_result::SUCCESS);
     }
 
     #[test]
@@ -2249,7 +2246,7 @@ mod tests {
                 "output write failed; records buffered to spool",
             )],
         );
-        assert_eq!(result.status, collection_status::FAILED);
+        assert_eq!(result.result, collection_result::FAILURE);
     }
 
     #[test]
@@ -2273,8 +2270,12 @@ mod tests {
             true,
             "2026-11-08T00:00:00Z",
         );
-        assert_eq!(result.status, collection_status::DEGRADED);
-        assert!(result.detail.contains("pg_metrics"), "{}", result.detail);
+        assert_eq!(result.result, collection_result::PARTIAL);
+        assert!(
+            detail_text(&result).contains("pg_metrics"),
+            "{}",
+            detail_text(&result)
+        );
     }
 
     #[test]
@@ -2303,8 +2304,11 @@ mod tests {
             true,
             "2026-11-08T00:00:00Z",
         );
-        assert_eq!(result.status, collection_status::DEGRADED);
-        assert!(result.detail.contains("pg_metrics") || result.detail.contains("mysql_metrics"));
+        assert_eq!(result.result, collection_result::PARTIAL);
+        assert!(
+            detail_text(&result).contains("pg_metrics")
+                || detail_text(&result).contains("mysql_metrics")
+        );
     }
 
     #[test]
@@ -2326,7 +2330,7 @@ mod tests {
             true,
             "2026-11-08T00:00:00Z",
         );
-        assert_eq!(result.status, collection_status::OK);
+        assert_eq!(result.result, collection_result::SUCCESS);
     }
 
     /// 这台机器没有容器：`container_metrics` 是 `idle`（0 目标，而且本机说不出原因）。
@@ -2361,8 +2365,8 @@ mod tests {
         assert_eq!(result.prerequisites, collection_prerequisites::READY);
         assert_eq!(result.result, collection_result::SUCCESS);
         assert_eq!(
-            result.status,
-            collection_status::OK,
+            result.result,
+            collection_result::SUCCESS,
             "空集不得把面拉成「部分失败」"
         );
         assert!(
@@ -2376,9 +2380,9 @@ mod tests {
         );
         // 旧消费者看的是 `detail`：它必须能看懂“为什么没有”，而不是一句笼统的“待就绪”。
         assert!(
-            result.detail.contains("没有这一类采集目标"),
+            detail_text(&result).contains("没有这一类采集目标"),
             "{}",
-            result.detail
+            detail_text(&result)
         );
         assert!(
             !result
@@ -2524,17 +2528,17 @@ mod tests {
             "2026-11-08T00:00:00Z",
         );
         // 没有成功证据：不冒充 failed，也不冒充 ok —— 给出原因。
-        assert_eq!(result.status, collection_status::UNKNOWN);
+        assert_eq!(result.result, collection_result::PENDING);
         assert!(
-            result.detail.contains("target_view_load"),
+            detail_text(&result).contains("target_view_load"),
             "{}",
-            result.detail
+            detail_text(&result)
         );
     }
 
     /// 缺工具是**前置条件**，不是错误：只含导出器的工作不得报 failed。
     #[test]
-    fn a_missing_exporter_tool_is_unknown_not_failed() {
+    fn a_missing_exporter_tool_blocks_prerequisites_instead_of_failing() {
         let work = exporter_grant();
         let run = work
             .exporter_runs()
@@ -2561,7 +2565,6 @@ mod tests {
             "2026-11-08T00:00:00Z",
         );
         let entry = health.get("work-x").expect("entry");
-        assert_eq!(entry.status, collection_status::UNKNOWN);
         assert_eq!(entry.prerequisites, collection_prerequisites::BLOCKED);
         assert_eq!(entry.result, collection_result::CANCELLED);
         assert!(
@@ -2574,9 +2577,9 @@ mod tests {
             entry.reasons
         );
         assert!(
-            entry.detail.contains("工具缺失"),
+            detail_text(entry).contains("工具缺失"),
             "原因必须留给页面：{}",
-            entry.detail
+            detail_text(entry)
         );
     }
 
@@ -2612,7 +2615,7 @@ mod tests {
         // 前置条件不满足（工具缺失），但日志单元仍在采：结果是部分成功。
         assert_eq!(entry.prerequisites, collection_prerequisites::BLOCKED);
         assert_eq!(entry.result, collection_result::PARTIAL);
-        assert_eq!(entry.status, collection_status::DEGRADED);
+        assert_eq!(entry.result, collection_result::PARTIAL);
         assert!(
             entry
                 .reasons
@@ -2653,7 +2656,7 @@ mod tests {
             "2026-11-08T00:00:00Z",
         );
         let entry = health.get("work-x").expect("entry");
-        assert_eq!(entry.status, collection_status::FAILED);
+        assert_eq!(entry.result, collection_result::FAILURE);
         assert_eq!(entry.prerequisites, collection_prerequisites::READY);
         assert_eq!(entry.result, collection_result::FAILURE);
         assert!(
@@ -2696,8 +2699,8 @@ mod tests {
             "2026-11-08T00:00:00Z",
         );
         assert_eq!(
-            health.get("work-x").expect("entry").status,
-            collection_status::UNKNOWN
+            health.get("work-x").expect("entry").result,
+            collection_result::CANCELLED
         );
 
         // 导出器没到点（本轮没有新证据）：不能因为“这轮没报错”就假装好了。
@@ -2711,8 +2714,8 @@ mod tests {
             "2026-11-08T00:00:03Z",
         );
         assert_eq!(
-            health.get("work-x").expect("entry").status,
-            collection_status::UNKNOWN
+            health.get("work-x").expect("entry").result,
+            collection_result::CANCELLED
         );
 
         // 下一次真跑成功才清掉失败记忆。
@@ -2729,8 +2732,8 @@ mod tests {
             "2026-11-08T00:00:06Z",
         );
         assert_eq!(
-            health.get("work-x").expect("entry").status,
-            collection_status::OK
+            health.get("work-x").expect("entry").result,
+            collection_result::SUCCESS
         );
     }
 
@@ -2784,8 +2787,8 @@ mod tests {
             "2026-11-08T00:00:06Z",
         );
         assert_eq!(
-            health.get("work-x").expect("entry").status,
-            collection_status::OK,
+            health.get("work-x").expect("entry").result,
+            collection_result::SUCCESS,
             "清掉的失败记忆不能复活"
         );
     }
@@ -2816,8 +2819,12 @@ mod tests {
             "2026-11-08T00:00:00Z",
         );
         let entry = health.get("work-l").expect("entry");
-        assert_eq!(entry.status, collection_status::FAILED);
-        assert!(entry.detail.contains("spool"), "{}", entry.detail);
+        assert_eq!(entry.result, collection_result::FAILURE);
+        assert!(
+            detail_text(entry).contains("spool"),
+            "{}",
+            detail_text(entry)
+        );
 
         // 下一轮不再暂停（但没有新数据）：应回到 ok —— 状态要能恢复。
         health.observe(
@@ -2830,8 +2837,8 @@ mod tests {
             "2026-11-08T00:00:03Z",
         );
         assert_eq!(
-            health.get("work-l").expect("entry").status,
-            collection_status::OK
+            health.get("work-l").expect("entry").result,
+            collection_result::SUCCESS
         );
     }
 
@@ -2865,6 +2872,7 @@ mod tests {
                         filters: Default::default(),
                         drop_if_contains: Vec::new(),
                     }],
+                    sensitivity: None,
                 }
             })
             .collect();
@@ -3103,9 +3111,9 @@ mod tests {
         assert_eq!(entry.prerequisites, collection_prerequisites::READY);
         assert_eq!(entry.result, collection_result::FAILURE);
         assert!(
-            entry.detail.contains("qdisc:eth0"),
+            detail_text(entry).contains("qdisc:eth0"),
             "原因要能定位到哪张网卡：{}",
-            entry.detail
+            detail_text(entry)
         );
     }
 

@@ -3,6 +3,25 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.72.0-alpha] - 2026-12-20
+
+**采集敏感度 v3 与采集结果/授权模型收尾（D5/D6/D9/D10）。**
+
+### 新增
+
+- 解析 `WorkSpec` v3 的每单元 `sensitivity`，随日志 / 指标 / 流产物携带来源与策略元数据
+  （`TelemetryRecord` / `DataFrame` 加性字段，旧帧兼容）。
+- 密钥禁采硬编码 `src/telemetry/secret_guard.rs`（13 条规则，不读配置；命中整值替换为 `[redacted:<rule_id>]`）。
+
+### 变更
+
+- 删除 `collection/redaction-policy.toml` 与旧单源测试；采集敏感度由知识库策略表 + 网关物化下发，
+  通用脱敏由数据面执行。
+- `AgentLocalCollection` 不再写旧 `status` / `detail` 字段；旧网关降级副本由
+  `(prerequisites, result, reasons)` 动态派生。
+- `StandingWork` 消费侧去掉 `proposal_id`。
+- 依赖升级：`wist-contracts 0.23`、`wist-api 0.23`、`wist-validate 0.22`、`wist-metrics 0.31`；`compat.json` 要求网关 `>=0.89.0`。
+
 ## [0.71.0-alpha] - 2026-12-19
 
 **采集正交化 D0–D12 agentd 侧落地：WorkSpec v2 读取、流能力闭集、内网关注规则预算、采集脱敏单源。**

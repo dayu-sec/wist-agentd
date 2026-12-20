@@ -203,6 +203,7 @@ fn collect_logs_unit(
             filters: Default::default(),
             drop_if_contains: Vec::new(),
         }],
+        sensitivity: None,
     }
 }
 
@@ -237,6 +238,7 @@ fn collect_unit(
             filters: Default::default(),
             drop_if_contains: Vec::new(),
         }],
+        sensitivity: None,
     }
 }
 
@@ -254,7 +256,6 @@ fn grant_work_families(families: Vec<(&str, Vec<WorkSpecUnit>)>) -> AppliedWorkG
             family: family.to_string(),
             spec: WorkSpec { units }.encode().expect("encode spec"),
             catalog_version: 1,
-            proposal_id: None,
             plan_version: 1,
             effective_from: "2026-09-23T00:00:00Z".to_string(),
             status: "active".to_string(),
@@ -424,15 +425,28 @@ fn daemon_run_once_processes_granted_log_work() {
             .iter()
             .any(|probe| probe.probe == "process")
     );
-    // 容器探针自 0.9.11 起默认注册。宿主上没有可读的 runtime root 时它返回空，
-    // 但状态仍应是 ok —— 「看不见容器」不是故障（非 root 读不到 /run/containerd 也一样）。
+    // 容器探针只在 Linux 注册：办公终端（macOS）不跑容器编排，本平台不适用。
+    #[cfg(target_os = "linux")]
+    {
+        // 宿主上没有可读的 runtime root 时它返回空，但状态仍应是 ok ——
+        // 「看不见容器」不是故障（非 root 读不到 /run/containerd 也一样）。
+        assert!(
+            snapshot
+                .discovery
+                .probes
+                .iter()
+                .any(|probe| probe.probe == "container" && probe.status == "ok"),
+            "容器探针默认开启且不应因权限/根目录不存在而失败"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
     assert!(
-        snapshot
+        !snapshot
             .discovery
             .probes
             .iter()
-            .any(|probe| probe.probe == "container" && probe.status == "ok"),
-        "容器探针默认开启且不应因权限/根目录不存在而失败"
+            .any(|probe| probe.probe == "container"),
+        "办公终端不注册容器探针"
     );
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].body, "first\n");

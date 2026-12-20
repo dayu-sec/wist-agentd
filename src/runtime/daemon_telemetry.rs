@@ -345,7 +345,8 @@ pub(super) async fn process_telemetry_inputs(
         process_telemetry_input(
             config,
             &entry.input,
-            &InputOrigin::new(entry.family.clone(), entry.unit_id.clone()),
+            &InputOrigin::new(entry.family.clone(), entry.unit_id.clone())
+                .with_sensitivity(entry.sensitivity.clone()),
             sink,
             &mut tick,
             next_seq,
@@ -590,6 +591,7 @@ pub(super) async fn process_exporters(
                     exporters::emits_journald_json(&run.exporter_id),
                     &run.family,
                     &run.unit_id,
+                    run.sensitivity.as_ref(),
                     &output,
                     next_seq,
                 );
@@ -1281,12 +1283,12 @@ mod tests {
                         filters: Default::default(),
                         drop_if_contains: Vec::new(),
                     }],
+                    sensitivity: None,
                 }],
             }
             .encode()
             .expect("encode spec"),
             catalog_version: 1,
-            proposal_id: None,
             plan_version: 1,
             effective_from: "2026-11-18T00:00:00Z".to_string(),
             status: "active".to_string(),

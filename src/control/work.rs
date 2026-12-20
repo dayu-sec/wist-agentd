@@ -27,8 +27,8 @@ use wist_api::work::{
     WorkAccepted, WorkGrant, WorkResultAccepted,
 };
 use wist_contracts::work::{
-    CollectionSourceKind, OneShotWork, StandingWork, WorkSpec, WorkSpecSource, is_known_exporter,
-    parse_exporter_target, parse_key_process_target,
+    CollectionSourceKind, OneShotWork, StandingWork, UnitSensitivity, WorkSpec, WorkSpecSource,
+    is_known_exporter, parse_exporter_target, parse_key_process_target,
 };
 use wist_shared::time::now_rfc3339;
 
@@ -212,6 +212,7 @@ pub(crate) struct WorkFlowGrant {
     pub(crate) unit_id: String,
     /// 这个授权属于哪个采集面：`HostFlow` → internet，`InterfaceFlow` → full。
     pub(crate) plane: FlowPlane,
+    pub(crate) sensitivity: Option<UnitSensitivity>,
 }
 
 /// 从工作折算出来的一条**网卡全流量**授权（`InterfaceFlow:iface:<name>`）。
@@ -224,6 +225,7 @@ pub(crate) struct WorkInterfaceFlowGrant {
     pub(crate) family: String,
     pub(crate) unit_id: String,
     pub(crate) ifname: String,
+    pub(crate) sensitivity: Option<UnitSensitivity>,
 }
 
 /// 从工作折算出来的一条**内网关注规则**授权（`WatchFlow` 来源）。
@@ -237,6 +239,7 @@ pub(crate) struct WorkWatchFlowGrant {
     pub(crate) family: String,
     pub(crate) unit_id: String,
     pub(crate) rule: wist_contracts::work::WatchFlowTarget,
+    pub(crate) sensitivity: Option<UnitSensitivity>,
 }
 
 /// 从工作折算出来的一条日志采集任务。
@@ -249,6 +252,7 @@ pub struct WorkLogInput {
     pub family: String,
     pub unit_id: String,
     pub input: LogFileInputSection,
+    pub sensitivity: Option<UnitSensitivity>,
 }
 
 /// 从工作折算出来的一次导出器运行（`Exporter` 来源）。
@@ -259,6 +263,7 @@ pub struct WorkExporterRun {
     pub work_id: String,
     pub family: String,
     pub unit_id: String,
+    pub sensitivity: Option<UnitSensitivity>,
     /// 归一后的导出器 ID（`dmesg:panic` 的 `dmesg`）。
     pub exporter_id: String,
     /// 归一后的 `arg`（`dmesg:panic` 的 `panic`）。
@@ -267,6 +272,39 @@ pub struct WorkExporterRun {
     pub target: String,
     /// 任务 id：导出器记录与调度的键（前缀与文件任务区分开）。
     pub input_id: String,
+}
+
+/// 产物上携带的来源/策略元数据（给指标与流共用）：归属哪个面/单元 + 有效敏感度。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnitOriginMeta {
+    pub(crate) family: String,
+    pub(crate) unit_id: String,
+    pub(crate) sensitivity: Option<UnitSensitivity>,
+}
+
+fn sensitivity_strictness(sensitivity: &Option<UnitSensitivity>) -> (u8, u8, u8) {
+    use wist_contracts::sensitivity::{exploitability, impact_scope, policy_tier};
+    match sensitivity {
+        Some(sensitivity) => (
+            policy_tier::rank(&sensitivity.policy_tier),
+            impact_scope::rank(&sensitivity.impact_scope),
+            exploitability::rank(&sensitivity.exploitability),
+        ),
+        // 缺元数据按保守默认 `(organization, high_cost)` → `restricted`。
+        None => (
+            policy_tier::rank(policy_tier::RESTRICTED),
+            impact_scope::rank(impact_scope::ORGANIZATION),
+            exploitability::rank(exploitability::HIGH_COST),
+        ),
+    }
+}
+
+fn stricter_origin(a: UnitOriginMeta, b: UnitOriginMeta) -> UnitOriginMeta {
+    if sensitivity_strictness(&b.sensitivity) > sensitivity_strictness(&a.sensitivity) {
+        b
+    } else {
+        a
+    }
 }
 
 /// 折算不了的单元（来源类型 agentd 现在接不了）。
@@ -653,7 +691,6 @@ impl AppliedWorkGrant {
                 // 用空清单让它**报出参数坏**（与网关发了坏参数同一处置），不静默当没工作。
                 .unwrap_or_else(|_| "unparsable".to_string()),
                 catalog_version: 0,
-                proposal_id: None,
                 plan_version: entry.plan_version,
                 effective_from: entry.effective_from.clone(),
                 status: entry.status.clone(),
@@ -750,6 +787,7 @@ impl AppliedWorkGrant {
                         work_id: work_id.clone(),
                         family: work.family.clone(),
                         unit_id: unit.unit_id.clone(),
+                        sensitivity: unit.sensitivity.clone(),
                         input: LogFileInputSection {
                             input_id: format!(
                                 "work-{}-{}{}",
@@ -818,6 +856,7 @@ impl AppliedWorkGrant {
                         work_id: work_id.clone(),
                         family: work.family.clone(),
                         unit_id: unit.unit_id.clone(),
+                        sensitivity: unit.sensitivity.clone(),
                         exporter_id: id.to_string(),
                         arg: arg.map(|value| value.to_string()),
                         target: source.target.clone(),
@@ -863,6 +902,7 @@ impl AppliedWorkGrant {
                         family: work.family.clone(),
                         unit_id: unit.unit_id.clone(),
                         plane: FlowPlane::Internet,
+                        sensitivity: unit.sensitivity.clone(),
                     });
                 }
             }
@@ -902,6 +942,7 @@ impl AppliedWorkGrant {
                         family: work.family.clone(),
                         unit_id: unit.unit_id.clone(),
                         ifname: ifname.to_string(),
+                        sensitivity: unit.sensitivity.clone(),
                     });
                 }
             }
@@ -939,6 +980,7 @@ impl AppliedWorkGrant {
                         family: work.family.clone(),
                         unit_id: unit.unit_id.clone(),
                         rule,
+                        sensitivity: unit.sensitivity.clone(),
                     });
                 }
             }
@@ -960,9 +1002,112 @@ impl AppliedWorkGrant {
                     family: grant.family,
                     unit_id: grant.unit_id,
                     plane: FlowPlane::Full,
+                    sensitivity: grant.sensitivity,
                 }),
         );
         grants
+    }
+
+    /// 指标某采集域的有效来源/策略元数据（多个单元贡献同一流时取最严档）。
+    pub(crate) fn metrics_origin(&self, collection_kind: &str) -> Option<UnitOriginMeta> {
+        let matches: fn(&str, &str) -> bool = match collection_kind {
+            "host_metrics" => |kind, _| kind == CollectionSourceKind::MetricInterval.as_str(),
+            "container_metrics" => is_container_metrics_source,
+            "process_metrics" => is_key_process_source,
+            "kafka_broker_metrics" => is_kafka_cluster_source,
+            "mysql_metrics" => is_mysql_instance_source,
+            "pg_metrics" => is_pg_instance_source,
+            "doris_metrics" => is_doris_cluster_source,
+            _ => return None,
+        };
+        let mut chosen: Option<UnitOriginMeta> = None;
+        for work in self.works.values() {
+            if !work.is_working() {
+                continue;
+            }
+            let Some(spec) = work.spec.as_ref() else {
+                continue;
+            };
+            for unit in &spec.units {
+                if unit.capability != "collect_metrics" {
+                    continue;
+                }
+                if !unit
+                    .sources
+                    .iter()
+                    .any(|source| matches(&source.kind, &source.target))
+                {
+                    continue;
+                }
+                let candidate = UnitOriginMeta {
+                    family: work.family.clone(),
+                    unit_id: unit.unit_id.clone(),
+                    sensitivity: unit.sensitivity.clone(),
+                };
+                chosen = Some(match chosen {
+                    Some(current) => stricter_origin(current, candidate),
+                    None => candidate,
+                });
+            }
+        }
+        chosen
+    }
+
+    /// 某个流采集面的有效来源/策略元数据（多个单元/网卡贡献同面时取最严档）。
+    pub(crate) fn plane_origin(&self, plane: FlowPlane) -> Option<UnitOriginMeta> {
+        let grants = match plane {
+            FlowPlane::Internet => self.flow_grants(),
+            FlowPlane::Full => self
+                .interface_flow_grants()
+                .into_iter()
+                .map(|grant| WorkFlowGrant {
+                    work_id: grant.work_id,
+                    family: grant.family,
+                    unit_id: grant.unit_id,
+                    plane: FlowPlane::Full,
+                    sensitivity: grant.sensitivity,
+                })
+                .collect(),
+        };
+        let mut chosen: Option<UnitOriginMeta> = None;
+        for grant in grants {
+            let candidate = UnitOriginMeta {
+                family: grant.family,
+                unit_id: grant.unit_id,
+                sensitivity: grant.sensitivity,
+            };
+            chosen = Some(match chosen {
+                Some(current) => stricter_origin(current, candidate),
+                None => candidate,
+            });
+        }
+        chosen
+    }
+
+    /// 内网关注规则的有效来源/策略元数据（只取本批命中的规则；多条取最严档）。
+    pub(crate) fn watch_origin(&self, rule_ids: &[String]) -> Option<UnitOriginMeta> {
+        if rule_ids.is_empty() {
+            return None;
+        }
+        let mut chosen: Option<UnitOriginMeta> = None;
+        for grant in self.watch_flow_grants() {
+            if !rule_ids
+                .iter()
+                .any(|rule_id| rule_id == &grant.rule.rule_id)
+            {
+                continue;
+            }
+            let candidate = UnitOriginMeta {
+                family: grant.family,
+                unit_id: grant.unit_id,
+                sensitivity: grant.sensitivity,
+            };
+            chosen = Some(match chosen {
+                Some(current) => stricter_origin(current, candidate),
+                None => candidate,
+            });
+        }
+        chosen
     }
 
     /// 指标上送的周期；`None` = 现在不该上送（没有授权的指标工作）。
@@ -1615,6 +1760,12 @@ mod tests {
         format!(r#"{{"units":[{}]}}"#, units.join(","))
     }
 
+    fn v3_spec(unit_id: &str, capability: &str, source_json: &str, sensitivity: &str) -> String {
+        format!(
+            r#"{{"schema_version":"v3","units":[{{"unit_id":"{unit_id}","capability":"{capability}","rule_ref":"r","requires_privilege":"none","sources":[{source_json}],"sensitivity":{sensitivity}}}]}}"#
+        )
+    }
+
     fn standing(
         work_id: &str,
         family: &str,
@@ -1628,7 +1779,6 @@ mod tests {
             family: family.to_string(),
             spec: spec.to_string(),
             catalog_version: 1,
-            proposal_id: None,
             plan_version,
             effective_from: "2026-09-23T00:00:00Z".to_string(),
             status: status.to_string(),
@@ -1647,6 +1797,66 @@ mod tests {
             sequence,
             granted_at: "2026-09-23T00:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn v3_spec_sensitivity_is_carried_into_log_flow_and_metric_origins() {
+        let sensitivity = r#"{"impact_scope":"individual","exploitability":"low_cost","policy_tier":"strict","redaction_groups":["secrets_strict","identity_hash"]}"#;
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![
+                standing(
+                    "w-log",
+                    "LoginSession",
+                    1,
+                    "active",
+                    &v3_spec(
+                        "linux-auth-session",
+                        "collect_logs",
+                        r#"{"kind":"FileGlob","target":"/var/log/auth.log"}"#,
+                        sensitivity,
+                    ),
+                ),
+                standing(
+                    "w-flow",
+                    "NetworkFlow",
+                    1,
+                    "active",
+                    &v3_spec(
+                        "linux-host-flow",
+                        "collect_flows",
+                        r#"{"kind":"HostFlow"}"#,
+                        sensitivity,
+                    ),
+                ),
+                standing(
+                    "w-metrics",
+                    "HostMetrics",
+                    1,
+                    "active",
+                    &v3_spec(
+                        "linux-host-metrics",
+                        "collect_metrics",
+                        r#"{"kind":"MetricInterval","interval":"15s"}"#,
+                        sensitivity,
+                    ),
+                ),
+            ],
+        ));
+        let expected = serde_json::from_str::<UnitSensitivity>(sensitivity).expect("sensitivity");
+        let inputs = applied.log_inputs();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].sensitivity.as_ref(), Some(&expected));
+        let flow_grants = applied.flow_grants();
+        assert_eq!(flow_grants.len(), 1);
+        assert_eq!(flow_grants[0].sensitivity.as_ref(), Some(&expected));
+        let origin = applied
+            .metrics_origin("host_metrics")
+            .expect("metrics origin");
+        assert_eq!(origin.family, "HostMetrics");
+        assert_eq!(origin.unit_id, "linux-host-metrics");
+        assert_eq!(origin.sensitivity.as_ref(), Some(&expected));
     }
 
     #[test]

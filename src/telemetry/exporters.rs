@@ -625,6 +625,7 @@ pub fn records_from_output(
     journald_json: bool,
     family: &str,
     unit: &str,
+    sensitivity: Option<&wist_contracts::work::UnitSensitivity>,
     output: &str,
     next_seq: &mut u64,
 ) -> Vec<TelemetryRecord> {
@@ -649,12 +650,13 @@ pub fn records_from_output(
                 observed_at.clone(),
                 input_id.to_string(),
                 source_path.clone(),
-                line.to_string(),
+                crate::telemetry::secret_guard::redact_owned(line.to_string()),
                 offset,
                 offset + body_len,
                 seq,
             )
-            .with_origin(family.to_string(), unit.to_string()),
+            .with_origin(family.to_string(), unit.to_string())
+            .with_sensitivity(sensitivity.cloned()),
         );
         offset += body_len + 1;
     }
@@ -1069,6 +1071,7 @@ mod tests {
             emits_journald_json(wist_contracts::work::WIN_EVTX_SYSTEM),
             "Logs",
             "unit-1",
+            None,
             &output,
             &mut seq,
         );
@@ -1304,6 +1307,25 @@ mod tests {
     }
 
     #[test]
+    fn exported_lines_are_secret_guarded_before_leaving_the_agent() {
+        let mut seq = 0;
+        let records = records_from_output(
+            "agent-a",
+            "work-LoginSession-linux-auth-session",
+            "journalctl-unit",
+            false,
+            "LoginSession",
+            "linux-auth-session",
+            None,
+            "DB_PASSWORD=hunter2\nnormal line\n",
+            &mut seq,
+        );
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].body, "[redacted:cred.env_assignment]");
+        assert_eq!(records[1].body, "normal line");
+    }
+
+    #[test]
     fn output_becomes_one_record_per_line_with_origin_and_source() {
         let mut seq = 7;
         let records = records_from_output(
@@ -1313,6 +1335,7 @@ mod tests {
             false,
             "NetworkFirewall",
             "linux-network-firewall",
+            None,
             "table inet filter {\n\tchain input {\n}\n",
             &mut seq,
         );
@@ -1356,6 +1379,7 @@ mod tests {
             true,
             "KernelSystem",
             "linux-kernel-system",
+            None,
             output,
             &mut seq,
         );
@@ -1451,6 +1475,7 @@ mod tests {
             true,
             "ServiceLifecycle",
             "linux-service-lifecycle",
+            None,
             line,
             &mut seq,
         );

@@ -4,7 +4,8 @@
 >
 > 线上字段：`local.standing[].collection`，由 agentd 本机观测后随工作视图上报。
 > 状态是**多字段、正变的**：前置条件、执行结果、原因分开表达，不折叠成单一 `status`。
-> **D10 已采纳（2026-12-19）**：本模型是采集运行时唯一结果模型；`status`/`detail` 仅兼容派生；
+> **D10 已采纳（2026-12-19）**：本模型是采集运行时唯一结果模型；`status` / `detail` 已删除
+> （旧报文反序列化兼容读取；旧网关降级副本由新字段动态派生）；
 > 预检/选中排除/运行时原因收敛到 `wist-contracts` 单一 canonical 闭集（预检 state 由它派生）。
 
 ## 1. 字段
@@ -138,15 +139,16 @@
 
 ## 5. 兼容与迁移
 
-- 旧字段 `status` / `detail` 仍由 agentd 输出（由新字段派生），供未升级的网关 / 中心 / 页面使用；
-  新消费方**以 `result` 为准**。
-- 旧 agentd 只报 `status` / `detail` 时，新字段为空 —— 新消费方回退到旧字段。
+- `status` / `detail` 已从 `AgentLocalCollection` 删除，新报文不再携带这两个字段。
+- 旧 agentd 只报 `status` / `detail` 时，新消费方反序列化兼容读取并映射到
+  `(prerequisites, result)`：`ok → ready/success`、`degraded → ready/partial`、`failed → ready/failure`、
+  `paused → ready/cancelled`、`unknown → ready/pending`。
 - **新 agentd + 旧网关：降级重发，不会离线。** 网关的 v1 上报报文是 `deny_unknown_fields`，
-  新字段会让它整份拒收；agentd 遇 `400/413/415/422` 会改发一份摘掉新字段的**降级副本**
-  （`status` / `detail` 仍在，只是粒度粗），并打一行 `warn` 提醒升级网关。
+  新字段会让它整份拒收；agentd 遇 `400/413/415/422` 会改发一份摘掉新字段的**降级副本**，
+  其中 `status` / `detail` 由 `(prerequisites, result, reasons)` 动态派生（粒度粗），并打一行 `warn` 提醒升级网关。
   所以滚动升级里 **agentd 先发是安全的** —— 只是新字段要等网关升上来才看得见。
 - 但**不要据此反过来长期不升网关**：降级后页面只能看到三态，`reasons` 永远收不到。
-- 兼容字段在消费方全部升级后删除。
+- 旧端降级重发保留到旧网关淘汰。
 
 ## 6. 与其他状态的区别
 

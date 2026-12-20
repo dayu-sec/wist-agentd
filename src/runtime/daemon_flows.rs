@@ -23,7 +23,7 @@ use wist_contracts::work::WatchFlowTarget;
 use wist_shared::time::{now_rfc3339, now_ts_ms};
 
 use crate::config::agent_config::FlowsSection;
-use crate::control::work::AppliedWorkGrant;
+use crate::control::work::{AppliedWorkGrant, UnitOriginMeta};
 use crate::state_store::flows as flows_state;
 use crate::state_store::log_seq_state;
 use crate::telemetry::flows::iface::{
@@ -534,6 +534,7 @@ impl FlowRuntime {
                 next_seq,
                 global_seq_path,
                 &mut report,
+                Some(work),
             )
             .await;
             // 队列里已经采到的记录不因为撤授权就作废：数据面通常还活着，尽力送出去。
@@ -582,6 +583,7 @@ impl FlowRuntime {
                 next_seq,
                 global_seq_path,
                 &mut report,
+                Some(work),
             )
             .await;
         }
@@ -636,6 +638,7 @@ impl FlowRuntime {
                 next_seq,
                 global_seq_path,
                 &mut report,
+                Some(work),
             )
             .await;
             // 新锚点当「窗中启动」：跳变后的这一窗也是截断的。
@@ -645,8 +648,15 @@ impl FlowRuntime {
                 reason: PartialReason::ClockChanged,
             });
         } else if self.collector.is_some() {
-            self.collect_and_upload(host, sink, next_seq, global_seq_path, &mut report)
-                .await;
+            self.collect_and_upload(
+                host,
+                sink,
+                next_seq,
+                global_seq_path,
+                &mut report,
+                Some(work),
+            )
+            .await;
         }
         // 刷新 BPF 侧的墙钟偏移：**必须在 flush 之后** —— 跳变那一拍表里还是旧时间线的桶，
         // 新偏移要等它们发完才生效（否则这批桶会按新墙钟重新对齐一遍）。
@@ -1006,6 +1016,7 @@ impl FlowRuntime {
         next_seq: &mut u64,
         global_seq_path: &Path,
         report: &mut FlowReport,
+        work: Option<&AppliedWorkGrant>,
     ) {
         if self.collector.is_none() {
             return;
@@ -1018,6 +1029,7 @@ impl FlowRuntime {
             next_seq,
             global_seq_path,
             report,
+            work,
         )
         .await;
         let names: Vec<&str> = self
@@ -1228,6 +1240,7 @@ impl FlowRuntime {
                 next_seq,
                 &global_seq_path,
                 &mut report,
+                None,
             )
             .await;
         }
@@ -1280,9 +1293,19 @@ impl FlowRuntime {
         next_seq: &mut u64,
         global_seq_path: &Path,
         report: &mut FlowReport,
+        work: Option<&AppliedWorkGrant>,
     ) {
-        self.collect_and_upload_with(None, None, host, sink, next_seq, global_seq_path, report)
-            .await;
+        self.collect_and_upload_with(
+            None,
+            None,
+            host,
+            sink,
+            next_seq,
+            global_seq_path,
+            report,
+            work,
+        )
+        .await;
     }
 
     /// `force = Some(reason)` 表示停采：把在途窗口也取出来，并标记截断原因。
@@ -1300,6 +1323,7 @@ impl FlowRuntime {
         next_seq: &mut u64,
         global_seq_path: &Path,
         report: &mut FlowReport,
+        work: Option<&AppliedWorkGrant>,
     ) {
         let now_secs = as_of.unwrap_or_else(now_secs);
         // 水位用同一坐标系的桶号：否则跳变那一拍会按新墙钟判「已 settle」。
@@ -1465,8 +1489,18 @@ impl FlowRuntime {
         }
         if !internal_records.is_empty() {
             report.flushed += internal_records.len();
-            match encode_flow_frames(host.agent_id, &internal_records, next_seq, global_seq_path)
-                .await
+            let origins: Vec<Option<UnitOriginMeta>> = internal_records
+                .iter()
+                .map(|record| work.and_then(|work| work.watch_origin(&[record.rule_id.clone()])))
+                .collect();
+            match encode_flow_frames(
+                host.agent_id,
+                &internal_records,
+                Some(&origins),
+                next_seq,
+                global_seq_path,
+            )
+            .await
             {
                 Ok(frames) => self.push_pending(frames, report),
                 Err(err) => {
@@ -1501,6 +1535,7 @@ impl FlowRuntime {
         let planes = planes_label(&flushed);
 
         let mut v2_records = Vec::with_capacity(flushed.len());
+        let mut v2_origins: Vec<Option<UnitOriginMeta>> = Vec::with_capacity(flushed.len());
         let mut lost = [0usize; 2];
         let mut truncated = [0usize; 2];
         let mut kept = [0usize; 2];
@@ -1533,6 +1568,7 @@ impl FlowRuntime {
                 flow.initiator,
                 &local_addrs,
             ));
+            v2_origins.push(work.and_then(|work| work.plane_origin(flow.plane)));
         }
         for plane in FlowPlane::ALL {
             let idx = plane.index() as usize;
@@ -1568,8 +1604,14 @@ impl FlowRuntime {
         report.flushed += record_count;
         // 取号 + 序列化 + 入队，然后**立刻尝试送出**：多数情况下这一拍就能直发完，
         // 队列只在出口出问题时才真正攒起来。
-        let encoded =
-            encode_flow_frames(host.agent_id, &v2_records, next_seq, global_seq_path).await;
+        let encoded = encode_flow_frames(
+            host.agent_id,
+            &v2_records,
+            Some(&v2_origins),
+            next_seq,
+            global_seq_path,
+        )
+        .await;
         match encoded {
             Ok(frames) => self.push_pending(frames, report),
             Err(err) => {
@@ -1910,6 +1952,7 @@ fn window_ctx(host: &FlowHostContext<'_>, iface: &WatchedIface, kernel: &str) ->
 async fn encode_flow_frames<T: serde::Serialize>(
     agent_id: &str,
     records: &[T],
+    origins: Option<&[Option<UnitOriginMeta>]>,
     next_seq: &mut u64,
     global_seq_path: &Path,
 ) -> io::Result<Vec<PendingFrame>> {
@@ -1918,13 +1961,25 @@ async fn encode_flow_frames<T: serde::Serialize>(
     }
     let observed_at = now_rfc3339();
     let mut frames = Vec::with_capacity(records.len());
-    for record in records {
+    for (index, record) in records.iter().enumerate() {
         let body = serde_json::to_vec(record)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let body = redact_flow_body(body)?;
         let seq = *next_seq;
         *next_seq += 1;
+        let mut envelope = DataFrame::new(agent_id, observed_at.clone(), seq);
+        if let Some(origin) = origins
+            .and_then(|origins| origins.get(index))
+            .and_then(Option::as_ref)
+        {
+            envelope = envelope.with_origin(
+                origin.family.clone(),
+                origin.unit_id.clone(),
+                origin.sensitivity.clone(),
+            );
+        }
         frames.push(PendingFrame {
-            envelope: DataFrame::new(agent_id, observed_at.clone(), seq),
+            envelope,
             bytes: body.len().saturating_add(FRAME_ENVELOPE_BYTES),
             body,
             enqueued_at: Instant::now(),
@@ -1934,6 +1989,39 @@ async fn encode_flow_frames<T: serde::Serialize>(
     // 前移一位持久化：崩溃只会浪费号，绝不回退撞号。
     log_seq_state::store_async(global_seq_path, *next_seq).await?;
     Ok(frames)
+}
+
+/// 密钥禁采（D9/P6）：流记录是结构化字段，正常情况下不会带凭据；这里仍对序列化后的
+/// 字符串做一次廉价判定，命中才整值替换（无命中直接返回原字节，不额外分配）。
+fn redact_flow_body(body: Vec<u8>) -> io::Result<Vec<u8>> {
+    let Ok(text) = std::str::from_utf8(&body) else {
+        return Ok(body);
+    };
+    if !crate::telemetry::secret_guard::contains_secret(text) {
+        return Ok(body);
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    fn walk(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => {
+                *text = crate::telemetry::secret_guard::redact_owned(std::mem::take(text));
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for child in map.values_mut() {
+                    walk(child);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(&mut value);
+    serde_json::to_vec(&value).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 /// 失败面 + 采集态的签名：变了就立刻落盘（不等 [`STATUS_INTERVAL`]）。
@@ -2081,6 +2169,7 @@ mod tests {
                             drop_if_contains: Vec::new(),
                         })
                         .collect(),
+                    sensitivity: None,
                 }],
                 tasks: Vec::new(),
             }],
@@ -2610,6 +2699,7 @@ mod tests {
         let frames = encode_flow_frames(
             "agent-1",
             &[record(1_700_000_040), record(1_700_000_100)],
+            None,
             &mut next_seq,
             &seq_path,
         )
@@ -2647,6 +2737,46 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn flow_frames_carry_origin_sensitivity_and_mask_secret_fields() {
+        let state_dir = temp_dir("flow-origin");
+        let seq_path = log_seq_state::path_for(&state_dir);
+        let mut next_seq = 0u64;
+        let sensitivity = wist_contracts::work::UnitSensitivity {
+            impact_scope: "organization".to_string(),
+            exploitability: "high_cost".to_string(),
+            policy_tier: "restricted".to_string(),
+            redaction_groups: vec!["secrets_strict".to_string()],
+        };
+        let origin = UnitOriginMeta {
+            family: "NetworkFlow".to_string(),
+            unit_id: "linux-host-flow".to_string(),
+            sensitivity: Some(sensitivity.clone()),
+        };
+        let mut record = record(1_700_000_040);
+        record.host_name = Some("sk-0123456789abcdefghijklmnop".to_string());
+        let frames = encode_flow_frames(
+            "agent-1",
+            &[record],
+            Some(&[Some(origin)]),
+            &mut next_seq,
+            &seq_path,
+        )
+        .await
+        .expect("encode");
+        assert_eq!(frames.len(), 1);
+        let frame = &frames[0];
+        assert_eq!(frame.envelope.family, "NetworkFlow");
+        assert_eq!(frame.envelope.unit, "linux-host-flow");
+        assert_eq!(frame.envelope.sensitivity, Some(sensitivity));
+        let body = String::from_utf8_lossy(&frame.body);
+        assert!(
+            body.contains("\"host_name\":\"[redacted:token.openai]\""),
+            "{body}"
+        );
+        assert!(!body.contains("sk-0123456789"), "{body}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn encoding_persists_the_seq_high_water_mark_before_sending() {
         let state_dir = temp_dir("flow-seq");
         let seq_path = log_seq_state::path_for(&state_dir);
@@ -2655,6 +2785,7 @@ mod tests {
         let frames = encode_flow_frames(
             "agent-1",
             &[record(1_700_000_040)],
+            None,
             &mut next_seq,
             &seq_path,
         )
@@ -2693,6 +2824,7 @@ mod tests {
         let frames = encode_flow_frames(
             "agent-1",
             &[record(1_700_000_040), record(1_700_000_100)],
+            None,
             &mut next_seq,
             &seq_path,
         )
@@ -2743,6 +2875,7 @@ mod tests {
         let mut frames = encode_flow_frames(
             "agent-1",
             &[record(1_700_000_040)],
+            None,
             &mut next_seq,
             &seq_path,
         )

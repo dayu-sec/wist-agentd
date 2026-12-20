@@ -166,6 +166,7 @@ mod tests {
                         filters: Default::default(),
                         drop_if_contains: Vec::new(),
                     }],
+                    sensitivity: None,
                 }],
                 tasks: vec![WorkTaskRecord {
                     input_id: "work-CrashPanic-mac-crash-panic".to_string(),

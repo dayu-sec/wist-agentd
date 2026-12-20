@@ -47,13 +47,14 @@ pub fn parse_delimited_records(
                 observed_at.to_string(),
                 input_id.to_string(),
                 source_path.to_string(),
-                record.body,
+                crate::telemetry::secret_guard::redact_owned(record.body),
                 record.start_offset,
                 record.end_offset,
                 seq,
             )
             // 来源身份跟着记录走：它要进数据帧，否则两个面一起跑就分不出哪条是哪来的。
             .with_origin(origin.family.clone(), origin.unit.clone())
+            .with_sensitivity(origin.sensitivity.clone())
             .with_pod_log(pod_log.clone())
             .with_container(container.clone())
         })

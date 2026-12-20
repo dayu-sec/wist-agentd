@@ -20,6 +20,8 @@ mod platform_guard;
 pub struct InputOrigin {
     pub family: String,
     pub unit: String,
+    /// 网关在 `WorkSpec v3` 上算好的有效敏感度（旧 v1/v2 为 `None`）。
+    pub sensitivity: Option<wist_contracts::work::UnitSensitivity>,
 }
 
 impl InputOrigin {
@@ -27,6 +29,15 @@ impl InputOrigin {
         Self {
             family: family.into(),
             unit: unit.into(),
+            sensitivity: None,
         }
+    }
+
+    pub fn with_sensitivity(
+        mut self,
+        sensitivity: Option<wist_contracts::work::UnitSensitivity>,
+    ) -> Self {
+        self.sensitivity = sensitivity;
+        self
     }
 }

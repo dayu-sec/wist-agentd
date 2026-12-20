@@ -16,6 +16,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use wist_contracts::discovery::StringKeyValue;
+use wist_contracts::work::UnitSensitivity;
 // 规范名 / label 键的唯一来源：写侧与读侧（gateway / center）引用同一份常量。
 use wist_metrics::names::{agent as agent_metric, label};
 use wist_metrics::provider::target_status;
@@ -62,7 +63,15 @@ pub struct MetricsSamplesSnapshot {
     pub groups: Vec<MetricsSampleGroup>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ::jumo_derive::Jumo)]
+/// 指标采集域到来源/策略元数据的映射结果（`collection_kind -> origin`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SampleOrigin {
+    pub family: String,
+    pub unit: String,
+    pub sensitivity: Option<UnitSensitivity>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ::jumo_derive::Jumo)]
 #[serde(deny_unknown_fields)]
 #[jumo(kind = "struct", domain = "Discovery", module = "Discovery.Collect")]
 pub struct MetricsSampleGroup {
@@ -73,6 +82,14 @@ pub struct MetricsSampleGroup {
     pub instance: String,
     #[serde(default)]
     pub samples: Vec<MetricsSampleRecord>,
+    /// 来源/策略元数据（D9/P6）：派活来的指标带上面/单元与有效敏感度；
+    /// agent 自观测组 / 旧网关无此项。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub family: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<UnitSensitivity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ::jumo_derive::Jumo)]
@@ -172,12 +189,33 @@ pub struct VmMetricLabels {
     pub selection: BTreeMap<String, String>,
 }
 
+/// 一条指标帧：VM JSON line + 该组携带的来源/策略元数据（写进 DataFrame 信封）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct VmMetricFrame {
+    pub line: VmMetricLine,
+    pub family: String,
+    pub unit: String,
+    pub sensitivity: Option<UnitSensitivity>,
+}
+
 /// 把样本快照拍平成 VM JSON lines（一 sample 一行），并把选择类 label 贴到每条序列上。
 pub fn build_vm_metric_lines_with(
     snapshot: &MetricsSamplesSnapshot,
     agent_id: &str,
     selection: &BTreeMap<String, String>,
 ) -> Vec<VmMetricLine> {
+    build_vm_metric_frames_with(snapshot, agent_id, selection)
+        .into_iter()
+        .map(|frame| frame.line)
+        .collect()
+}
+
+/// 与 [`build_vm_metric_lines_with`] 相同，但同时带上每组的来源/策略元数据。
+pub fn build_vm_metric_frames_with(
+    snapshot: &MetricsSamplesSnapshot,
+    agent_id: &str,
+    selection: &BTreeMap<String, String>,
+) -> Vec<VmMetricFrame> {
     // 贴标前先把选择层过一遍键闭集。`selection` 是 `#[serde(flatten)]` 的 map：
     // 键一旦与身份 label（`agent` / `instance` / `__name__`）重名，序列里就会同时出现
     // 两个同名键 —— JSON 允许、语义上是后者赢，等于一条配置就能**改写身份**。
@@ -193,7 +231,7 @@ pub fn build_vm_metric_lines_with(
             let Some(value) = wire_number(&sample.value, &sample.value_type) else {
                 continue;
             };
-            lines.push(VmMetricLine {
+            let line = VmMetricLine {
                 metric: VmMetricLabels {
                     name: sample.name.clone(),
                     agent: agent_id.to_string(),
@@ -227,10 +265,58 @@ pub fn build_vm_metric_lines_with(
                 },
                 values: vec![value],
                 timestamps: vec![timestamp_ms],
+            };
+            lines.push(VmMetricFrame {
+                line: sanitize_vm_metric_line(line),
+                family: group.family.clone(),
+                unit: group.unit.clone(),
+                sensitivity: group.sensitivity.clone(),
             });
         }
     }
     lines
+}
+
+/// 采集侧密钥禁采（D9/P6）：对指标字符串 label 执行硬编码规则。
+fn sanitize_vm_metric_line(mut line: VmMetricLine) -> VmMetricLine {
+    use crate::telemetry::secret_guard::redact_owned;
+    let metric = &mut line.metric;
+    metric.name = redact_owned(std::mem::take(&mut metric.name));
+    metric.agent = redact_owned(std::mem::take(&mut metric.agent));
+    metric.instance = redact_owned(std::mem::take(&mut metric.instance));
+    for value in [
+        &mut metric.disk_role,
+        &mut metric.mountpoint,
+        &mut metric.fstype,
+        &mut metric.device,
+        &mut metric.disk_kind,
+        &mut metric.cpu,
+        &mut metric.mode,
+        &mut metric.state,
+        &mut metric.group,
+        &mut metric.topic,
+        &mut metric.be,
+        &mut metric.wait_type,
+        &mut metric.op,
+        &mut metric.backend,
+        &mut metric.table,
+        &mut metric.slot,
+        &mut metric.target_kind,
+        &mut metric.outcome,
+        &mut metric.host_name,
+        &mut metric.host_ip,
+        &mut metric.os,
+        &mut metric.arch,
+        &mut metric.kernel,
+    ] {
+        if let Some(text) = value.take() {
+            *value = Some(redact_owned(text));
+        }
+    }
+    for value in metric.selection.values_mut() {
+        *value = redact_owned(std::mem::take(value));
+    }
+    line
 }
 
 /// 过滤选择类 label：只保留键闭集内的，并把「与身份 label 重名」当作**安全事件**记一条。
@@ -277,11 +363,22 @@ fn wire_number(value: &Value, value_type: &str) -> Option<serde_json::Number> {
 }
 
 pub fn build_samples_snapshot(runtime: &MetricsRuntimeSnapshot) -> MetricsSamplesSnapshot {
+    build_samples_snapshot_with_origins(runtime, |_| None)
+}
+
+/// 与 [`build_samples_snapshot`] 相同，但按采集域填入来源/策略元数据。
+pub fn build_samples_snapshot_with_origins<F>(
+    runtime: &MetricsRuntimeSnapshot,
+    origin_for: F,
+) -> MetricsSamplesSnapshot
+where
+    F: Fn(&str) -> Option<SampleOrigin>,
+{
     let seq = METRICS_BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut groups = Vec::new();
 
     for outcome in &runtime.outcomes {
-        build_outcome_groups(outcome, &mut groups);
+        build_outcome_groups(outcome, &mut groups, origin_for(&outcome.collection_kind));
     }
     if let Some(group) = build_agent_group(runtime) {
         groups.push(group);
@@ -304,6 +401,7 @@ fn build_agent_group(runtime: &MetricsRuntimeSnapshot) -> Option<MetricsSampleGr
     (!samples.is_empty()).then(|| MetricsSampleGroup {
         instance: agent_instance(runtime),
         samples,
+        ..Default::default()
     })
 }
 
@@ -484,7 +582,11 @@ fn build_self_observation_samples(obs: &self_obs::SelfObservation) -> Vec<Metric
     samples
 }
 
-fn build_outcome_groups(outcome: &MetricsCollectionOutcome, groups: &mut Vec<MetricsSampleGroup>) {
+fn build_outcome_groups(
+    outcome: &MetricsCollectionOutcome,
+    groups: &mut Vec<MetricsSampleGroup>,
+    origin: Option<SampleOrigin>,
+) {
     for target in &outcome.sample_targets {
         // 失败目标没有可信读数：不上送，也不补 0。
         if target.status == target_status::FAILED {
@@ -512,9 +614,13 @@ fn build_outcome_groups(outcome: &MetricsCollectionOutcome, groups: &mut Vec<Met
         }
 
         if !samples.is_empty() {
+            let origin = origin.clone().unwrap_or_default();
             groups.push(MetricsSampleGroup {
                 instance: stable_instance(&outcome.collection_kind, target),
                 samples,
+                family: origin.family,
+                unit: origin.unit,
+                sensitivity: origin.sensitivity,
             });
         }
     }
@@ -654,8 +760,9 @@ mod tests {
     use wist_metrics::provider::outcome_status;
 
     use super::{
-        MetricsSampleGroup, MetricsSampleRecord, MetricsSamplesSnapshot, build_samples_snapshot,
-        build_vm_metric_lines_with, push_metric_sample,
+        MetricsSampleGroup, MetricsSampleRecord, MetricsSamplesSnapshot, SampleOrigin,
+        build_samples_snapshot, build_vm_metric_frames_with, build_vm_metric_lines_with,
+        push_metric_sample,
     };
     use crate::telemetry::metrics::runtime::{
         MetricsCollectionOutcome, MetricsCollectionTargetSample, MetricsLabeledFact,
@@ -964,6 +1071,7 @@ mod tests {
                     const_labels: Vec::new(),
                     labels: Vec::new(),
                 }],
+                ..Default::default()
             }],
         };
         let lines = build_vm_metric_lines_with(&snapshot, "agent-1", &BTreeMap::new());
@@ -985,6 +1093,7 @@ mod tests {
                     const_labels: Vec::new(),
                     labels: Vec::new(),
                 }],
+                ..Default::default()
             }],
         };
         let lines = build_vm_metric_lines_with(&snapshot, "agent-1", &BTreeMap::new());
@@ -1649,6 +1758,7 @@ mod tests {
                     const_labels: Vec::new(),
                     labels: Vec::new(),
                 }],
+                ..Default::default()
             }],
         };
         assert!(build_vm_metric_lines_with(&snapshot, "agent-1", &BTreeMap::new()).is_empty());
@@ -1703,6 +1813,89 @@ mod tests {
             state.values,
             vec![serde_json::Number::from(1)],
             "一热：样本值恒 1"
+        );
+    }
+
+    #[test]
+    fn metric_frames_carry_origin_and_mask_secret_labels() {
+        let sensitivity = wist_contracts::work::UnitSensitivity {
+            impact_scope: "organization".to_string(),
+            exploitability: "unusable".to_string(),
+            policy_tier: "internal".to_string(),
+            redaction_groups: vec!["secrets_basic".to_string()],
+        };
+        let snapshot = MetricsSamplesSnapshot {
+            batch_seq: 0,
+            collected_at: "2026-04-19T00:00:00Z".to_string(),
+            groups: vec![MetricsSampleGroup {
+                instance: "host-1".to_string(),
+                samples: vec![MetricsSampleRecord {
+                    name: "system_filesystem_size_bytes".to_string(),
+                    value: serde_json::json!(42),
+                    value_type: "gauge_i64".to_string(),
+                    const_labels: Vec::new(),
+                    labels: vec![StringKeyValue::new(
+                        label::MOUNTPOINT,
+                        "sk-0123456789abcdefghijklmnop",
+                    )],
+                }],
+                family: "HostMetrics".to_string(),
+                unit: "linux-host-metrics".to_string(),
+                sensitivity: Some(sensitivity.clone()),
+            }],
+        };
+        let frames = build_vm_metric_frames_with(&snapshot, "agent-1", &BTreeMap::new());
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].family, "HostMetrics");
+        assert_eq!(frames[0].unit, "linux-host-metrics");
+        assert_eq!(frames[0].sensitivity, Some(sensitivity));
+        assert_eq!(
+            frames[0].line.metric.mountpoint.as_deref(),
+            Some("[redacted:token.openai]")
+        );
+
+        // 按采集域填元数据：host_metrics → 对应面/单元/策略。
+        let origin = SampleOrigin {
+            family: "HostMetrics".to_string(),
+            unit: "linux-host-metrics".to_string(),
+            sensitivity: frames[0].sensitivity.clone(),
+        };
+        let runtime = MetricsRuntimeSnapshot {
+            generated_at: "2026-04-19T00:00:00Z".to_string(),
+            total_targets: 1,
+            host_targets: 1,
+            process_targets: 0,
+            container_targets: 0,
+            outcomes: vec![MetricsCollectionOutcome {
+                collection_kind: "host_metrics".to_string(),
+                status: "succeeded".to_string(),
+                attempted_targets: 1,
+                succeeded_targets: 1,
+                failed_targets: 0,
+                dropped_targets: 0,
+                last_error: None,
+                runtime_facts: Vec::new(),
+                labeled_facts: Vec::new(),
+                sample_targets: vec![MetricsCollectionTargetSample {
+                    candidate_id: "host-1".to_string(),
+                    target_ref: "host-1:host".to_string(),
+                    status: "succeeded".to_string(),
+                    last_error: None,
+                    resource_ref: "host-1".to_string(),
+                    execution_hints: Vec::new(),
+                    runtime_facts: vec![StringKeyValue::new("host.loadavg.1m", "0.5")],
+                    labeled_facts: Vec::new(),
+                }],
+            }],
+        };
+        let built = super::build_samples_snapshot_with_origins(&runtime, |kind| {
+            (kind == "host_metrics").then(|| origin.clone())
+        });
+        assert!(
+            built
+                .groups
+                .iter()
+                .any(|group| group.family == "HostMetrics" && group.unit == "linux-host-metrics")
         );
     }
 }
