@@ -3,6 +3,26 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.74.1-alpha] - 2026-12-20
+
+**Windows 服务显示名对齐，配套网关远程安装（install.ps1）。**
+
+### 变更
+
+- Windows 服务（`service install` 的 SCM 记录）显示名改为 `WARP Agent`、描述改为
+  `WARP 主机采集代理（agentd）`，与 MSI / 部署指南一致；服务名仍为 `wist-agentd`。
+- Windows 部署指南新增「网关远程安装（install.ps1）」：复用 `enroll --token` + `service install`，
+  支持重装（替换证书）与 `WIST_AGENTD_SERVICE=0`（只装二进制/配置；已有服务会被停止但保留注册）；
+  配套 `wist-gateway 0.93.0-alpha`。
+- MSI 打包脚本修复 WiX v4 `-d` 参数写法（`-d Name=Value`）；补采集性能基准/实测文档与 WEC 验证
+  状态记录（真实 WEC 收集器仍待有第二台源机后在管理员环境验证）。
+
+### 测试
+
+- Windows 采集测试对齐：流记录 v2（`host_flow/v2`、`nic_flow/v2`，`srcaddr` / `dstaddr`）；package
+  探针接受 `appx` / `os_update`；设备发现遇到无 USBSTOR 的精简/CI 环境诚实跳过。
+- 服务定义打印测试锁定显示名 `WARP Agent` 与描述。
+
 ## [0.74.0-alpha] - 2026-12-20
 
 **Windows 网络流：Sysmon Event ID 3 → 流记录（`wist.sysmon_flow/v1`）。**
