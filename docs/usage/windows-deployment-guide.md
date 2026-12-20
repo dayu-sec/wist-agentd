@@ -210,28 +210,20 @@ Windows 上会多出四项，专门回答"**通道通不通**"，而不是"有�
 **验收标准（服务身份）**：以 SYSTEM 跑一次 `diagnose`，这四项应当全绿；
 若 `windows.powershell` 绿而其余三项黄，说明是 WMI 权限问题，不是采集代码问题。
 
-## 7.6 软件清单翻页（超过 200 条时）
+## 7.6 软件清单（明细上限 1000 条）
 
-发现面的 `package` 只带 200 条明细（保护上行单帧预算），但摘要永远是全量：
+发现面的 `package` 明细上限是 **1000 条**（Win32 + Appx + KB；DSNAP 是数据面大包，不能无界），
+但摘要永远是全量：
 
 ```
 package.count     真实总数
-package.digest    排序后 sha256（同一 digest 下分页结果稳定）
+package.digest    排序后 sha256（同一清单下稳定）
 package.truncated true = 明细被截断
 ```
 
-拿全量用调查题（按需触发，不占快照预算）：
-
-```powershell
-# 每页 50 条，从第 0 条开始
-wist-agentd investigate packages --top 50 --offset 0
-wist-agentd investigate packages --top 50 --offset 50
-wist-agentd investigate packages --top 50 --offset 50 --json
-```
-
-- 每页返回都带 `total` 与 `digest`；**同一清单的 digest 不随页变化**，可据此把多页拼成完整清单；
-- 排序与发现面一致（kind、小写名、版本），所以翻页不会漏项或重复；
-- `--offset` 超过总数时给空页并明确提示，不报错。
+- `package.truncated = true` 表示只列了前 1000 条（排序：kind、小写名、版本）；**不等于没有这些软件**；
+- 旧的调查题 `investigate packages --top/--offset` 已在调查题收敛中退役（`packages` 并入发现面，
+  `--offset` 已移除）：目前**没有**"按需拉取剩余明细"的入口，超过 1000 条时只给 count/digest/truncated。
 
 ## 7.7 睡眠/唤醒：醒来第一拍就补采
 

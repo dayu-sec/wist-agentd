@@ -37,7 +37,7 @@
 | `autostart` 面 | Run/RunOnce×6 + 启动文件夹 + 自启服务 + 任务 XML | 计划任务读 XML 而非 schtasks（避开本地化） |
 | `device` 面 | USBSTOR + SetupAPI | `last_seen_at`（历史）与 `present`（在位）分列，三值语义 |
 | `investigate persistence` | 复用 autostart | 4 类可疑 token（未加引号的服务路径/LOLBin/编码 PowerShell/用户可写目录） |
-| `investigate sessions` | 复用 session | 并发用户 + RDP 会话两节 |
+| ~~`investigate sessions`~~ | 已退役（0.70.0 调查收敛）：并入发现面 `session` | 不再经调查通道 |
 | 合规事实 `host.encryption.*` | `Get-BitLockerVolume`（PowerShell + JSON） | 卷级 protection/status/method；**恢复密钥永不读取** |
 | 合规事实 `host.join.*` | `dsregcmd /status` | domain_joined / azure_ad_joined / hybrid_joined / workgroup |
 

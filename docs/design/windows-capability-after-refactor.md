@@ -11,8 +11,8 @@
 | 事件日志单元 | 4 条 Windows 单元保留（system / application / security / sysmon），family、origin 齐；新的「产物来源必填」满足 |
 | 调查题 | 契约收敛为 7 题，Windows 覆盖 7/7；我们的 accounts / exposure / logins 未受影响 |
 | 退役题 | sessions / packages 的**旧调查模块已被上游删除**（数据仍在 discovery 面）；diagnose → 自检通道、process → extract_fact、flow-watch → watch_flow |
-| 最大缺口 | Windows 没有 flow 记录（network flow family 仅 Linux、watch_flow 不支持）——Sysmon Event ID 3 → flow 仍未实现 |
-| 文档债 | 部署指南的 `investigate packages --offset` 等已过期 |
+| 最大缺口 | Windows 没有 flow 记录（network flow family 仅 Linux、watch_flow 不支持）——Sysmon Event ID 3 → flow 仍未实现（设计见 `windows-sysmon-flow-design.md`，待评审） |
+| 文档债 | ✅ 已清（2026-12-20）：部署指南 §7.6 按新模型重写；status/delivery 的退役题已改；本清单按 7 题口径 |
 
 ## 2. 这轮设计变更（和 Windows 相关的）
 
@@ -40,7 +40,7 @@
 | autostart | 注册表 Run / 计划任务 / 服务 | ✅ |
 | device | 外设/可移动存储 | ✅ |
 | endpoint | GetExtendedTcpTable/UDP | ✅ |
-| package | Win32 卸载项 + Appx + 热修复 | ✅（200 条上限） |
+| package | Win32 卸载项 + Appx + 热修复 | ✅（明细上限 **1000**，摘要全量） |
 | container | — | 仅 Linux（本平台不适用，不是未实现） |
 
 旁证：`runtime/daemon.rs` 探针列表仍注册 10 个探针（container 有 `#[cfg(target_os = "linux")]`）；
@@ -99,32 +99,30 @@ package.hotfix / bitlocker / sysmon）都还在。
 | `process` | `extract_fact`（`fact_kind=process`，`wist.extfact.process/v1`） | ✅ `investigate_process` 有 windows 分支（账号查询等） |
 | `flow-watch` | `watch_flow` 通道 | ❌ Windows `supported=false`（Linux only） |
 | `sessions` | 发现面 `session` 方向 | 探针在；**调查快照入口没有了**（我们此前的 Windows 模块被上游删除） |
-| `packages` | 发现面 `package` 方向 | 探针在；**调查分页入口没有了**：discovery 仍有 200 条上限 + `truncated`，`--offset` 已移除 |
+| `packages` | 发现面 `package` 方向 | 探针在；**调查分页入口没有了**：discovery 明细上限 1000 + `truncated`，`--offset` 已移除 |
 
-### 4.3 文档债务（改设计后我们这侧过期的内容）
+### 4.3 文档债务（✅ 2026-12-20 已清）
 
-| 文件 | 过期内容 |
-|---|---|
-| `docs/usage/windows-deployment-guide.md`（~227-234） | `investigate packages --top --offset`：题已退役、`--offset` 已移除 |
-| `docs/design/work-endpoint-status.md:22` | 表里仍写 `investigate sessions` |
-| `docs/design/work-endpoint-delivery-plan.md:40` | 表里仍写 `investigate sessions` |
-| `docs/design/work-endpoint-status.md` §7.5 | 缺口清单按旧题口径列的，需按 7 题重写（含 packages 表述） |
-| `docs/design/windows-flow-decision.md` | flow 形状引用旧 HostFlow 家族与 `host-flow-data-spec.md`，需对齐 flow v2 / `NetworkFlow`（且 knowledge 目前 NetworkFlow 仅 linux） |
+| 文件 | 原来过期内容 | 处置 |
+|---|---|---|
+| `docs/usage/windows-deployment-guide.md` §7.6 | `investigate packages --top --offset` | 重写为「明细上限 1000 条 + 旧题已退役、无分页入口」 |
+| `docs/design/work-endpoint-status.md` §2 | `investigate sessions` 行 | 标为退役（并入发现面 `session`） |
+| `docs/design/work-endpoint-status.md` §7.5 / §10 | 旧题口径的缺口清单、200 条上限 | 按 7 题 + 新通道重写；上限改 1000 |
+| `docs/design/work-endpoint-delivery-plan.md` | `investigate sessions` 行 | 标为退役 |
+| `docs/design/windows-flow-decision.md` | flow 形状引用旧 HostFlow 家族 | 指向 `windows-sysmon-flow-design.md`（flow 记录现状是 eBPF 形状、family 目前仅 Linux） |
 
 ## 5. 建议（按优先级）
 
-1. **改文档（半天）**：上面 3 处 + 缺口清单按 7 题重写；flow 决策文档对齐 v2 家族与平台限制。
-2. **确认敏感度基线（产品/数据面）**：Windows Security / Sysmon 日志默认 strict（3 天保留、
-   仅 explicit_user 可读、approved/isolated sink）。若客户要更长保留，租户无法放宽——需在基线冻结前确认。
-3. **packages 退役后的清单入口**：当前只有发现快照的 200 条（截断有标记）。
-   若需要完整软件清单：要么加 `extract_fact` 新 `fact_kind`（要扩契约闭集），要么评审提高 discovery 上限。
-   现状是「能做但会截断」，不要对外说成完整清单。
-4. **Sysmon Event ID 3 → flow**：按新契约做成 flow v2；前置条件是 knowledge 的 flow family 增 Windows 平台
-   与网关侧配合；先出设计再动代码。
+1. ~~改文档（半天）~~ ✅ 2026-12-20 已做（见 §4.3）。
+2. ~~确认敏感度基线~~：暂不处理（保留时间由中心/数据面逻辑决定）。
+3. ~~packages 退役后的清单入口~~：明细上限已提到 **1000**（2026-12-20）；仍无分页入口，超过 1000 条只给 count/digest/truncated。
+   是否要 `extract_fact` 新 fact_kind / 更高上限，待再评。
+4. **Sysmon Event ID 3 → flow**：设计已出——`windows-sysmon-flow-design.md`（新 `wist.sysmon_flow/v1` 形状、`SysmonFlow` 来源、知识库流单元与平台、网关/agentd 改动清单，待评审）。
 5. **确认 discovery 面无敏感度元数据是设计预期**（它不属 logs/metrics/flows；如要分级需另议）。
 6. **自检可用于 Sysmon 基线验收**：self_check 在 Windows 可用，且带 `windows.sysmon` 与 `host.sysmon.*`。
 
 ## 6. 本轮没有做的事
 
-- 没有改代码；没有为 flow / packages 补任何实现；没有改上述过期文档（等确认后一起改）。
+- 2026-12-20 已做：过期文档已改（§4.3）、package 明细上限 200 → 1000、Sysmon Event 3 → flow 设计文档（待评审）；
+  flow 仍未实现。
 - 没有重新 vendor（工作区已拉新，测试用网络 CARGO_HOME 验证过 2451 条通过）。

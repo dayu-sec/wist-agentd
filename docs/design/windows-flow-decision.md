@@ -2,6 +2,7 @@
 
 > 记录时间：2026-12-14
 > 状态：生效。配套实现：`host.sysmon.*` 事实 + `diagnose` 的 `windows.sysmon` 检查
+> 后续设计：`windows-sysmon-flow-design.md`（Event ID 3 → flow 记录，待评审）
 > 背景：`windows-server-v1-scope.md` §2 写明 v1 不做流量（ETW/WFP）；本决策回答"之后怎么做"。
 
 ## 1. 决定
@@ -42,7 +43,7 @@
 
 | 用途 | Sysmon 事件 | 状态 |
 |---|---|---|
-| 网络连接 → flow 记录 | Event ID 3（Network connection detected） | **下一步**：设计字段映射（沿用 `host-flow-data-spec.md` 的 flow 形状） |
+| 网络连接 → flow 记录 | Event ID 3（Network connection detected） | **设计已出**：`windows-sysmon-flow-design.md`（待评审）。注意现状 flow 记录是 eBPF 形状（`wist.host_flow/v2`），Sysmon 没有 ifname/bytes，不能硬套 |
 | DNS 查询 | Event ID 22 | 后续（先不做） |
 | 进程创建（补强 persistence/sessions 证据） | Event ID 1 | 后续（现有 process 面已覆盖基础字段） |
 | **不做** | 应用层 payload、抓包 | 红线 |
@@ -56,12 +57,14 @@
 - 不把 Sysmon 的可执行文件/配置打进我们的安装包——那是第三方（Sysinternals）分发，
   基线只做**检测与提示**，安装由客户 MDM/Intune 完成。
 - 不建议双开：装了 Sysmon 就不要再让 agentd 开一份等价的 kernel 会话。
+- `watch_flow`（限时观测）仅 Linux eBPF；Windows 的 flow 只走 Sysmon 事件，不做 WatchFlow。
+- 知识库 flow 家族（`NetworkFlow` / `InternalFlow`）目前 `platforms = ["linux"]`；Windows flow 要落地需给 family 加平台并新增流单元（见设计文档 §4）。
 
 ## 6. 后续（未承诺）
 
 | 步骤 | 内容 | 估工 |
 |---|---|---|
-| 1 | flow 映射设计：Sysmon Event ID 3 → flow 记录（字段、粒度、去重、时间窗、脱敏） | 1–2 人日（设计） |
-| 2 | 消费 Event ID 3 产出 flow 记录（数据路径复用 `FLOW:` 帧与 `HostFlow` 家族） | 2–4 人日 |
+| 1 | flow 映射设计：Sysmon Event ID 3 → flow 记录 | ✅ `windows-sysmon-flow-design.md`（待评审） |
+| 2 | 契约 / 知识库 / agentd 实现（新记录 schema + `SysmonFlow` 来源 + flow 单元 + 采集器） | 见设计文档 §4（合计 ~5–10 人日，跨 3–4 个仓） |
 | 3 | 知识库：为 Sysmon 列最小事件集（ID 1/3/22）与配置建议 | 0.5–1 人日 |
 | 4 | 客户侧：MDM 下发 Sysmon 安装与配置（文档 + 包） | 外部依赖 |

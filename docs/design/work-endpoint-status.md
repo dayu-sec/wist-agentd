@@ -2,7 +2,9 @@
 
 > 分支：`wist-agentd` 的 `feat/work-endpoint`（14 个提交，相对 `alpha` 的 `f1d0cd4`）。
 > 配套分支：`wist-gateway` / `wist-knowledge` 的 `feat/work-endpoint-aspects`。
-> 依赖发布：contracts **0.18.0** / api **0.17.0** / metrics **0.25.0** / validate **0.16.0**（均已上 crates.io）。
+> 依赖发布（历史基线）：contracts **0.18.0** / api **0.17.0** / metrics **0.25.0** / validate **0.16.0**。
+> 当前基线（2026-12-20）：agentd **0.73.0-alpha**、contracts **0.23.1** / api **0.23** / metrics **0.31** / validate **0.22**；
+> 设计变更后的 Windows 现状见 `windows-capability-after-refactor.md`。
 
 ## 1. 一句话交付
 
@@ -15,11 +17,11 @@
 | `session` | WTS API | ✅ 真机 | 每会话一条；不含 SID（需 SYSTEM，后续用进程表反查） |
 | `autostart` | Run/RunOnce×6、启动文件夹、自启服务、任务 XML | ✅ 真机 | 计划任务读 XML 而非 schtasks（避开本地化） |
 | `device` | USBSTOR + SetupAPI | ✅ 真机 | `last_seen_at`（历史）与 `present`（在位）分列，三值语义 |
-| `package` | Uninstall 三视角 + `Get-AppxPackage` + `Get-HotFix` | ✅ 真机 | 摘要 digest+count+200 条上限；KB 只作证据 |
+| `package` | Uninstall 三视角 + `Get-AppxPackage` + `Get-HotFix` | ✅ 真机 | 摘要 digest+count+1000 条上限；KB 只作证据 |
 | 合规事实 | `Get-BitLockerVolume` + `dsregcmd /status` | ✅ 真机 | `host.encryption.*` / `host.join.*`；读不到给原因，不写“没加密” |
 | AV 健康 | 服务枚举 + Defender 注册表 | ✅ 真机 | 15 家引擎；`host.av.*` |
 | `investigate persistence` | 复用 autostart | ✅ | 4 类可疑 token（未加引号服务路径 / LOLBin / 编码 PowerShell / 用户可写目录） |
-| `investigate sessions` | 复用 session | ✅ | 并发用户 + RDP 会话 |
+| ~~`investigate sessions`~~ | 已退役：并入发现面 `session`（0.70.0 调查收敛） | — | 不再经调查通道 |
 
 ## 3. 提交清单（14）
 
@@ -137,21 +139,35 @@ SYSTEM 把 mTLS 客户端**私钥**写在 `C:\ProgramData\wist-agentd\state` —
 | **WiX 源未编译**（本机无 WiX） | 首次在发布机构建可能报 schema 拼写错 | 已通过 XML 合法性校验；需发布机首编 |
 | ~~无管理员机器验证 BitLocker 正向路径~~ | — | ✅ 已关闭：管理员机上四项自检全绿（Appx 101 / KB 6 / BitLocker 3 卷） |
 | **macOS 全部未实现** | 桌面方案只覆盖一半 | 计划见 `work-endpoint-delivery-plan.md` |
-| **清单上限 200 条** | 软件极多的机器明细不全（摘要仍完整） | 后续做按需分页拉取 |
+| **清单明细上限 1000 条** | 超过 1000 条的软件明细不全（摘要仍完整） | 已提到 1000（2026-12-20）；旧 `investigate packages` 分页已随调查收敛退役，**无分页入口** |
 | **网关/K 库分支未合** | 三面已下发但网关默认表与策略行在分支上 | 合并顺序：contracts → 网关 → 知识库 → agentd |
 
-## 7.5 Windows 能力缺口（滚动清单，2026-12-15）
+## 7.5 Windows 能力缺口（滚动清单，2026-12-20 更新）
 
-> 只列**事实**；"要不要做、什么时候做"由范围与优先级决定（见 `windows-exec-v1-decision.md`
-> 的教训：缺口 ≠ 该做）。
+> 只列**事实**；是否做、何时做由范围与优先级决定。
+> 调查面已收敛为契约里的 7 题（`wist-contracts::investigation::INVESTIGATION_TOPIC_IDS`）。
 
-**调查题（已补齐 Windows 版）**
+**调查题（现行 7 题）**
 
-| 题 | Windows 取数 | 状态 |
+| 题 | Windows | 取数 / 边界 |
 |---|---|---|
-| `accounts` | `NetUserEnum`（本地账户）+ 已知 SID 查管理员组 | ✅ |
-| `exposure` | `discover_service_endpoints`（监听端点）+ 防火墙三配置 | ✅（SMB 共享未做） |
-| `logins` | Security 4624/4625 + WTS 会话 | ✅（依赖审核策略 × SeSecurityPrivilege） |
+| `disk` | ✅ | 跨平台；Windows 用通用 suspects；无 Linux 的"已删除仍打开"一节 |
+| `load` | ✅ | sysinfo；无 cgroup |
+| `accounts` | ✅ | `NetUserEnum` + 已知 SID 查管理员组 |
+| `persistence` | ✅ | 注册表 Run / 计划任务 / 服务 |
+| `exposure` | ✅ | 监听端点 + 防火墙；SMB 共享未做 |
+| `logins` | ✅ | Security 4624/4625（需权限 + 审核策略）+ WTS |
+| `telemetry-health` | ✅ | 跨平台 |
+
+**退役题的新入口**（旧 `investigate <题>` 不可用；`--offset` 已移除）
+
+| 旧题 | 现在走哪里 | Windows |
+|---|---|---|
+| `diagnose` | 自检通道 `command_kind=diagnose`（`wist.selfcheck.agent/v1`） | ✅ 带 5 个 `windows.*` 检查与 `host.sysmon.*` |
+| `process` | `extract_fact`（`fact_kind=process`，`wist.extfact.process/v1`） | ✅ |
+| `flow-watch` | `watch_flow` 通道 | ❌ 仅 Linux（eBPF） |
+| `sessions` | 发现面 `session` | 探针在；无调查快照 |
+| `packages` | 发现面 `package`（明细上限 **1000**，摘要永远全量） | 探针在；**无分页入口**（超 1000 只给 `truncated`） |
 
 **合规事实补全**
 
@@ -164,14 +180,15 @@ SYSTEM 把 mTLS 客户端**私钥**写在 `C:\ProgramData\wist-agentd\state` —
 
 | 缺口 | 估工 |
 |---|---|
-| 事件日志检索题（按时间/关键字） | 3–4 人日 |
-| 端口/网络排障题 | 2–3 人日 |
-| 服务排障题（为什么没起来） | 2–3 人日 |
-| USB 排障题 | 2–3 人日 |
-| 崩溃/蓝屏分析（minidump） | 3–5 人日 |
+| 事件日志检索（按时间 / 关键字） | 3–4 人日 |
+| 端口 / 网络排障 | 2–3 人日 |
+| 服务排障（为什么没起来） | 2–3 人日 |
+| USB 排障 | 2–3 人日 |
+| 崩溃 / 蓝屏分析（minidump） | 3–5 人日 |
 | 启动项深度（触发器 / .lnk 目标 / WMI 订阅 / BITS） | 3–5 人日 |
 | 会话补 SID 与登录时间 | 1 人日 |
 | 补丁证据粒度（Get-HotFix 之外的规则映射） | 2–3 人日 |
+| Sysmon Event ID 3 → flow 记录 | 设计见 `windows-sysmon-flow-design.md`（待评审） |
 
 **工程与交付**：MSI 首编（缺一次真编译）、代码签名（缺证书）、Win10/11/Server + 非英文 + 域/AAD + ARM64 矩阵、
 PowerShell 采集性能实测、WEC 验证。
@@ -181,9 +198,9 @@ PowerShell 采集性能实测、WEC 验证。
 | 项 | 依据 |
 |---|---|
 | Windows 执行面（exec） | `windows-exec-v1-decision.md`：v1 不下发 |
-| 网络流自建 ETW 会话 | `windows-flow-decision.md`：走 Sysmon（A），安装 Sysmon 作为安全基线 |
-| 容器/K8s | 办公终端不跑容器，平台不适用 |
-| 日志目录自发现、屏幕/键盘/剪贴板、内核驱动 | v1 不做 / 红线 |
+| 网络流自建 ETW 会话 | `windows-flow-decision.md`：走 Sysmon（A）；Event 3 → flow 见 `windows-sysmon-flow-design.md` |
+| 容器 / K8s | 办公终端不跑容器，平台不适用 |
+| 日志目录自发现、屏幕 / 键盘 / 剪贴板、内核驱动 | v1 不做 / 红线 |
 
 ---
 
@@ -219,4 +236,4 @@ contracts 0.18.0（已发）→ api 0.17 / metrics 0.25 / validate 0.16（已发
 2. 提权机器验证 BitLocker 正向路径；
 3. 网关/知识库分支合并 + 主干 CI；
 4. macOS 侧按方案推进；
-5. 清单分页拉取（解 200 条上限）。
+5. 清单超过 1000 条时的完整明细入口（需契约/网关一起设计；`investigate packages` 已退役）。

@@ -20,10 +20,12 @@ const PACKAGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(180
 
 /// 单次最多上报多少条软件明细。
 ///
-/// 上限存在的理由：一台办公机 100–300 条（Win32 + Appx + KB 加起来），全量塞进发现快照
-/// 会顶到上行单帧预算。**摘要（digest+count）永远完整**，明细按上限截断并标 `truncated`——
-/// 客户看到的是"我知道有 412 条，这里列了 200 条"，而不是一份看起来完整、其实被截掉的清单。
-const MAX_PACKAGE_RESOURCES: usize = 200;
+/// 上限存在的理由：DSNAP 是数据面的大包，不能无界；但 200 条对办公机不够
+/// （Win32 + Appx + KB 很容易超过，且 2026-12 起旧的 `investigate packages` 分页题已退役，
+/// 发现面是唯一入口）——2026-12-20 提到 **1000**。
+/// **摘要（digest+count）永远完整**，明细按上限截断并标 `truncated`——
+/// 客户看到的是"我知道有 1200 条，这里列了 1000 条"，而不是一份看起来完整、其实被截掉的清单。
+const MAX_PACKAGE_RESOURCES: usize = 1000;
 
 pub(crate) struct PackageDiscoveryProbe;
 
