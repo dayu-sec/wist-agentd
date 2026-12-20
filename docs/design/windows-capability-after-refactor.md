@@ -1,0 +1,130 @@
+# Windows 采集 / 调查能力：采集正交化与调查收敛后的现状分析
+
+> 基线：`wist-agentd` 0.73.0-alpha（`96f3da9`）、`wist-contracts` 0.23.1、`wist-knowledge` catalog_version 42
+> （19 个 family / 40 个单元）。写于 2026-12-20。本文只做**现状盘点与影响判断**，不含实现承诺。
+
+## 1. 结论
+
+| 维度 | 结论 |
+|---|---|
+| 发现面（采集） | Windows 9 个面全部还在注册：host / network / process / service / session / autostart / device / endpoint / package；`container` 仍仅 Linux |
+| 事件日志单元 | 4 条 Windows 单元保留（system / application / security / sysmon），family、origin 齐；新的「产物来源必填」满足 |
+| 调查题 | 契约收敛为 7 题，Windows 覆盖 7/7；我们的 accounts / exposure / logins 未受影响 |
+| 退役题 | sessions / packages 的**旧调查模块已被上游删除**（数据仍在 discovery 面）；diagnose → 自检通道、process → extract_fact、flow-watch → watch_flow |
+| 最大缺口 | Windows 没有 flow 记录（network flow family 仅 Linux、watch_flow 不支持）——Sysmon Event ID 3 → flow 仍未实现 |
+| 文档债 | 部署指南的 `investigate packages --offset` 等已过期 |
+
+## 2. 这轮设计变更（和 Windows 相关的）
+
+| 变更 | 内容 | 对 Windows 的影响 |
+|---|---|---|
+| 调查题闭集搬进 contracts | 7 题：disk / load / accounts / persistence / exposure / logins / telemetry-health；旧题给出新入口提示 | 三题（accounts/exposure/logins）照常；persistence/disk/load/telemetry-health 照常 |
+| 新通道 | `self_check`（command_kind=diagnose）、`extract_fact`（fact_kind=process）、`watch_flow` | 前两个 Windows 可用；watch_flow 仅 Linux |
+| 采集正交化 D0–D12 | WorkSpec v2/v3；family 带 content_kind / scope / impact_scope / exploitability / origin；流记录 v2 | 事件日志单元走 family→content_kind=Logs；Windows 无 flow 单元 |
+| 敏感度 v3（3×3） | family 两维 → policy_tier（open/internal/restricted/strict）+ 保留期 / 读角色 / 脱敏组 / sink | **直接改变 Windows 事件日志的保留期**（见 §3.4） |
+| 产物来源必填（P1） | Exporter 记录写入前校验 family/unit 非空，缺失拒绝产出、不消耗 seq | 事件日志单元带 family/unit（来自工作授权）→ 满足 |
+| 密钥禁采 | `telemetry/secret_guard.rs` 13 条规则（硬编码、不读配置）；导出行与 flow 命中整值替换 | 事件日志导出器行同样被遮 |
+| 知识库清理 | 19 families / 40 units；Windows 单元、packs、template 均保留 | 无损失 |
+
+## 3. Windows 采集现状
+
+### 3.1 发现面（探针）
+
+| 面（aspect） | Windows 来源 | 状态 |
+|---|---|---|
+| host | host 事实 + AV / 加密 / 加入 / **sysmon 基线** | ✅ |
+| network | 网卡/地址/路由 | ✅ |
+| process | sysinfo 进程表 | ✅ |
+| service | SCM 枚举 | ✅ |
+| session | WTS | ✅ |
+| autostart | 注册表 Run / 计划任务 / 服务 | ✅ |
+| device | 外设/可移动存储 | ✅ |
+| endpoint | GetExtendedTcpTable/UDP | ✅ |
+| package | Win32 卸载项 + Appx + 热修复 | ✅（200 条上限） |
+| container | — | 仅 Linux（本平台不适用，不是未实现） |
+
+旁证：`runtime/daemon.rs` 探针列表仍注册 10 个探针（container 有 `#[cfg(target_os = "linux")]`）；
+`host.rs` 仍在写 `host.sysmon.*`；`doctor` 的 5 个 Windows 自检项（powershell / package.appx /
+package.hotfix / bitlocker / sysmon）都还在。
+
+### 3.2 事件日志单元（敏感度是这轮变化最大的地方）
+
+| 单元 | family | content_kind / scope | 敏感度两维 | policy_tier | 默认日志保留 |
+|---|---|---|---|---|---|
+| windows-evtlog-system | KernelSystem | Logs / host | organization / high_cost | restricted | 7 天 |
+| windows-evtlog-application | ApplicationLog | Logs / host | organization / high_cost | restricted | 7 天 |
+| windows-evtlog-security | LoginSession | Logs / host | individual / low_cost | **strict** | **3 天** |
+| windows-evtlog-sysmon | PrivilegeExecution | Logs / host | individual / low_cost | **strict** | **3 天** |
+
+- `origin = "curated"`（curated / host_config 两值闭集），family 齐全 → **产物来源新规满足**；
+  family/unit 来自工作授权所带的单元，不需要额外补字段。
+- **安全事件日志与 Sysmon 默认落在 strict 档**：日志保留 3 天、`read_roles = ["explicit_user"]`、
+  脱敏组 `secrets_strict` + `identity_hash`、`allowed_sinks = ["isolated", "approved"]`。
+  这是「敏感度 v3」对 Windows 最实质的影响——**如果客户期望更长保留，租户只能收紧不能放宽**，
+  需要在基线评审里确认（System/Application 的 restricted 档是 7 天）。
+- discovery 面（host/session/autostart/package…）不在 logs / metrics / flow 三类内容里，
+  知识库 `aspect-policies.toml` 也不带敏感度字段；敏感度表只覆盖采集内容单元。
+
+### 3.3 Windows 没有的东西
+
+- **flow 记录**：`NetworkFlow` / `InternalFlow` / `TrafficInspection` 等 family 的
+  `platforms` 目前只有 linux。流记录 v2 与 `collect_flows` 能力是 Linux 语境的；
+  Windows 侧只有「决策 A（Sysmon Event ID 3）+ Sysmon 安全基线」，**Event 3 → flow 记录未实现**。
+  按新契约落地时要同步：family 加 Windows 平台、流单元/网关、`min_agentd_version=0.71` 的流单元口径。
+- **限时观测**：`watch_flow.capabilities().supported` 在 Windows 是 `false`（仅 Linux eBPF）。
+- **限时观测的替代**：没有。Windows 若收到 watch_flow 会明确报不支持（能力表已说）。
+
+## 4. Windows 调查现状
+
+### 4.1 7 题覆盖
+
+| 题 | Windows | 实现 / 边界 |
+|---|---|---|
+| disk | ✅ | 跨平台；Windows 用通用 `USUAL_SUSPECTS` 文案；没有 Linux 的「已删除仍打开」一节 |
+| load | ✅ | sysinfo；Linux 专有的 cgroup 指标不适用 |
+| accounts | ✅ | 我们的 `NetUserEnum` + 已知 SID 查管理员组 |
+| persistence | ✅ | 注册表 Run / 计划任务 / 服务 |
+| exposure | ✅ | 监听端点 + 防火墙三配置；**SMB 共享未做** |
+| logins | ✅ | Security 4624/4625（需权限 + 审核策略）+ WTS 会话 |
+| telemetry-health | ✅ | 跨平台（仅测试里有 unix-only 分支） |
+
+`topic_supported_here` 对 7 题在 Windows 均返回 true；`windows_advertises_accounts_exposure_logins`
+测试仍通过。
+
+### 4.2 退役题与新入口
+
+| 旧题 | 现在走哪里 | Windows 状态 |
+|---|---|---|
+| `diagnose` | 自检通道 `command_kind=diagnose`（`wist.selfcheck.agent/v1`） | ✅ `supported: true`；doctor 的 5 个 `windows.*` 检查都在 |
+| `process` | `extract_fact`（`fact_kind=process`，`wist.extfact.process/v1`） | ✅ `investigate_process` 有 windows 分支（账号查询等） |
+| `flow-watch` | `watch_flow` 通道 | ❌ Windows `supported=false`（Linux only） |
+| `sessions` | 发现面 `session` 方向 | 探针在；**调查快照入口没有了**（我们此前的 Windows 模块被上游删除） |
+| `packages` | 发现面 `package` 方向 | 探针在；**调查分页入口没有了**：discovery 仍有 200 条上限 + `truncated`，`--offset` 已移除 |
+
+### 4.3 文档债务（改设计后我们这侧过期的内容）
+
+| 文件 | 过期内容 |
+|---|---|
+| `docs/usage/windows-deployment-guide.md`（~227-234） | `investigate packages --top --offset`：题已退役、`--offset` 已移除 |
+| `docs/design/work-endpoint-status.md:22` | 表里仍写 `investigate sessions` |
+| `docs/design/work-endpoint-delivery-plan.md:40` | 表里仍写 `investigate sessions` |
+| `docs/design/work-endpoint-status.md` §7.5 | 缺口清单按旧题口径列的，需按 7 题重写（含 packages 表述） |
+| `docs/design/windows-flow-decision.md` | flow 形状引用旧 HostFlow 家族与 `host-flow-data-spec.md`，需对齐 flow v2 / `NetworkFlow`（且 knowledge 目前 NetworkFlow 仅 linux） |
+
+## 5. 建议（按优先级）
+
+1. **改文档（半天）**：上面 3 处 + 缺口清单按 7 题重写；flow 决策文档对齐 v2 家族与平台限制。
+2. **确认敏感度基线（产品/数据面）**：Windows Security / Sysmon 日志默认 strict（3 天保留、
+   仅 explicit_user 可读、approved/isolated sink）。若客户要更长保留，租户无法放宽——需在基线冻结前确认。
+3. **packages 退役后的清单入口**：当前只有发现快照的 200 条（截断有标记）。
+   若需要完整软件清单：要么加 `extract_fact` 新 `fact_kind`（要扩契约闭集），要么评审提高 discovery 上限。
+   现状是「能做但会截断」，不要对外说成完整清单。
+4. **Sysmon Event ID 3 → flow**：按新契约做成 flow v2；前置条件是 knowledge 的 flow family 增 Windows 平台
+   与网关侧配合；先出设计再动代码。
+5. **确认 discovery 面无敏感度元数据是设计预期**（它不属 logs/metrics/flows；如要分级需另议）。
+6. **自检可用于 Sysmon 基线验收**：self_check 在 Windows 可用，且带 `windows.sysmon` 与 `host.sysmon.*`。
+
+## 6. 本轮没有做的事
+
+- 没有改代码；没有为 flow / packages 补任何实现；没有改上述过期文档（等确认后一起改）。
+- 没有重新 vendor（工作区已拉新，测试用网络 CARGO_HOME 验证过 2451 条通过）。
