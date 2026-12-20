@@ -14,8 +14,8 @@ mod platform_guard;
 /// 于是「这条来自哪个面」在数据里**没有位置** —— 两个面（如 launchd 与 wifi）一起跑就分不出来。
 /// 它从工作授权（`AppliedWorkGrant::log_inputs`）一路带到数据帧里。
 ///
-/// **两个字段都可能是空串**：空 = 这条不是平台派活来的（本机运维手工配置的输入）。
-/// 这本身就是有用的信息，所以不拿“未知”去填。
+/// **采集输入的 `family` / `unit` 必须非空（D8 配套）**：新输入写入前用 [`Self::validate`] 校验；
+/// 空串只用于旧数据 / 非采集路径的兼容读取，不再作为合法的采集输入。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InputOrigin {
     pub family: String,
@@ -31,6 +31,15 @@ impl InputOrigin {
             unit: unit.into(),
             sensitivity: None,
         }
+    }
+
+    /// 校验采集输入的来源身份（`family` / `unit` 必须非空；D8 配套）。
+    pub fn validate(&self) -> Result<(), String> {
+        wist_contracts::telemetry_record::validate_origin_fields(
+            "InputOrigin",
+            &self.family,
+            &self.unit,
+        )
     }
 
     pub fn with_sensitivity(

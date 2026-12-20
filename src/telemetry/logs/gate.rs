@@ -70,7 +70,7 @@ pub struct UplinkGate<'a> {
     input_id: &'a str,
     /// 这台机器的名字：k8s 容器日志的节点身份（路径里没有，只有本机知道）。
     node_name: &'a str,
-    /// 这条输入的来源身份（面 + 目录单元）：随记录进帧。空 = 非派活来源。
+    /// 这条输入的来源身份（面 + 目录单元）：随记录进帧。采集输入必须非空（D8 配套）。
     origin: InputOrigin,
     withheld: Withheld,
 }
@@ -161,8 +161,28 @@ mod tests {
             "2026-09-23T00:00:00Z",
             "input-a",
             "node-1",
-            InputOrigin::default(),
+            InputOrigin::new("LoginSession", "linux-auth-session"),
         )
+    }
+
+    #[test]
+    fn records_without_a_collection_origin_are_not_admitted() {
+        // 采集产物必须带 family/unit（D8 配套）：无名输入不得产出上送记录，也不消耗 seq。
+        let mut gate = UplinkGate::new(
+            "agent-1",
+            "2026-09-23T00:00:00Z",
+            "input-a",
+            "node-1",
+            InputOrigin::default(),
+        );
+        let mut seq = 10;
+        let admitted = gate.admit(
+            "/var/log/app.log",
+            vec![record("one\n", Completion::Boundary)],
+            &mut seq,
+        );
+        assert!(admitted.is_empty());
+        assert_eq!(seq, 10, "被拒的记录不取号");
     }
 
     #[test]

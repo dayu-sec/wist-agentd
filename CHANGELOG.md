@@ -3,6 +3,17 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.73.0-alpha] - 2026-12-20
+
+**P1 契约收口：采集产物来源（family / unit）写入前强制非空，敏感度缺省回落保守默认。**
+
+### 变更
+
+- 日志与导出器产物生成前校验 `family` / `unit` 非空（契约 `validate_origin_fields`），
+  缺失时记错误并拒绝产出（不消耗 `seq`）；正常路径来自工作授权的面/单元。
+- agent 自观测 / 记账指标与限时观测等非采集通道继续豁免（不带 family/unit）。
+- 依赖升级：`wist-contracts` 下限抬到 `0.23.1`（产物来源校验与 `UnitSensitivity::conservative()`）。
+
 ## [0.72.0-alpha] - 2026-12-20
 
 **采集敏感度 v3 与采集结果/授权模型收尾（D5/D6/D9/D10）。**

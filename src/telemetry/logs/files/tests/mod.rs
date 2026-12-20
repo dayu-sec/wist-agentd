@@ -73,8 +73,8 @@ fn config(root: &Path, source_path: &Path) -> FileInputConfig {
         agent_id: "agent-test".to_string(),
         input_id: "input-app".to_string(),
         node_name: "node-test".to_string(),
-        // 测试里的输入默认不带来源身份（相当于本机手工配置的那类）。
-        origin: crate::telemetry::logs::InputOrigin::default(),
+        // 采集输入必须带来源身份（D8 配套）；测试用一个固定的面/单元。
+        origin: crate::telemetry::logs::InputOrigin::new("ApplicationLog", "application-log-test"),
         source_path: source_path.to_path_buf(),
         exclude_globs: Vec::new(),
         suffixes: Vec::new(),

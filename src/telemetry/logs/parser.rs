@@ -22,6 +22,14 @@ pub fn parse_delimited_records(
     records: Vec<Record>,
     next_seq: &mut u64,
 ) -> Vec<TelemetryRecord> {
+    // 采集产物必须带非空来源身份（D8 配套）：正常路径来自工作授权；空说明调用方
+    // 绕过了授权管线（旧本机手工输入已废弃），不能把无名记录当采集产物上送。
+    if let Err(reason) = origin.validate() {
+        log::error!(
+            "event=TelemetryOriginMissing detail=\"{reason}\" action=\"拒绝上送无 family/unit 的日志记录\""
+        );
+        return Vec::new();
+    }
     // 身份按**文件**查一次（不是每条）：k8s 的身份在文件名 / pod 目录名里（外加一次
     // `readlink`），纯 Docker 主机的名字/镜像只在同目录的 `config.v2.json` 里。
     // 两条路径互斥：`/var/log/containers/*.log` 与 `<docker-root>/containers/<id>/*` 形状不同，

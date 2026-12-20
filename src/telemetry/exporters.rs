@@ -628,6 +628,15 @@ pub fn records_from_output(
     output: &str,
     next_seq: &mut u64,
 ) -> Vec<TelemetryRecord> {
+    // 采集产物必须带非空来源身份（D8 配套）：空说明调用方绕过了授权管线。
+    if let Err(reason) =
+        wist_contracts::telemetry_record::validate_origin_fields("ExporterRecord", family, unit)
+    {
+        log::error!(
+            "event=ExporterOriginMissing detail=\"{reason}\" action=\"拒绝上送无 family/unit 的导出器记录\""
+        );
+        return Vec::new();
+    }
     let observed_at = now_rfc3339();
     let source_path = format!("exporter:{target}");
     let mut records = Vec::new();
@@ -1322,6 +1331,25 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].body, "[redacted:cred.env_assignment]");
         assert_eq!(records[1].body, "normal line");
+    }
+
+    #[test]
+    fn exporter_output_without_a_collection_origin_is_rejected() {
+        // 采集产物必须带 family/unit（D8 配套）：空来源不得产出记录，也不取号。
+        let mut seq = 7;
+        let records = records_from_output(
+            "agent-a",
+            "work-KernelSystem-journalctl-kernel",
+            "journalctl-kernel",
+            false,
+            "",
+            "linux-kernel-system",
+            None,
+            "line one\n",
+            &mut seq,
+        );
+        assert!(records.is_empty());
+        assert_eq!(seq, 7);
     }
 
     #[test]

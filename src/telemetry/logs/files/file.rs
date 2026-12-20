@@ -80,7 +80,7 @@ pub struct FileInputConfig {
     pub input_id: String,
     /// 这台机器的名字（节点的 `node_name`）：随 k8s 容器日志的身份进帧。
     pub node_name: String,
-    /// 来源身份（面 + 目录单元）：随记录进帧。空 = 本机运维手工配置的输入。
+    /// 来源身份（面 + 目录单元）：随记录进帧。采集输入必须非空（D8 配套）。
     pub origin: InputOrigin,
     pub source_path: PathBuf,
     /// 文件族排除的路径（glob）；只对 glob/目录目标生效。

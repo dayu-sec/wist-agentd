@@ -395,6 +395,9 @@ where
 ///
 /// 合成一组而不是两组：它们共享同一个 `instance`（与主机指标一致的 host resource id），
 /// 分开写只会在 Gateway 上多一次合并。
+///
+/// 这些不是采集面产物（没有授权的单元归属），因此不带 `family` / `unit`，
+/// 不参与「采集产物来源必填」校验（D8 豁免）。
 fn build_agent_group(runtime: &MetricsRuntimeSnapshot) -> Option<MetricsSampleGroup> {
     let mut samples = build_collect_target_samples(runtime);
     samples.extend(build_self_observation_samples(&self_obs::snapshot()));
