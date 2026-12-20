@@ -13,7 +13,7 @@
 | 不依赖 VC 运行库 | 打包脚本已自证 | 无 `vcruntime140.dll` / `ucrtbase.dll` 依赖 |
 | 签名状态 | `Get-AuthenticodeSignature .\wist-agentd.exe` | `Status = Valid`（未签名会在 §5 说明影响） |
 
-## 1. 安装方式（三选一）
+## 1. 安装方式
 
 ### 1.1 MSI（推荐，适合 Intune / GPO）
 
@@ -66,6 +66,24 @@ cd C:\Wist\wist-agentd-<version>-x86_64-pc-windows-msvc
 
 - 使用 MSI，分配到"计算机"节点（**不要**用"用户"节点：服务需要系统上下文）；
 - 升级：勾选"卸载旧版本"。
+
+### 1.6 网关远程安装（install.ps1）
+
+网关「安装 Agent」页的 Windows 栏会生成一条 PowerShell 命令（网关先录入
+`wist-agentd-<版本>-x86_64-pc-windows-msvc.zip`）；在目标主机的**管理员 PowerShell**
+里粘贴执行即可（脚本也会在非管理员时请求 UAC 提权）：
+
+- 需要 Windows 10 1809+ / Server 2019+（脚本用系统自带的 `curl.exe`）；
+- 页面把一次性 token 注入命令外层 `$env:WIST_ENROLLMENT_TOKEN`，重装模式另加
+  `$env:WIST_AGENTD_REINSTALL='1'`；
+- 脚本顺序：平台校验 → 下载 zip 并校验摘要 → 停旧服务 → 装二进制到
+  `C:\Program Files\Wist\WARP Agent` → 写 `C:\ProgramData\wist-agentd\conf\agentd.toml`
+  → `enroll --token` → `service install`（SCM，LocalSystem）；
+- 重跑等价于升级（换二进制与配置、保留已注册身份）；重装模式（`enroll --force`）才替换本机
+  客户端证书；`WIST_AGENTD_SERVICE=0` 时只装二进制与配置、跳过注册与服务托管。
+
+同一套能力的手工等价步骤见 §1.2、§2；远程安装脚本的设计见
+`wist-gateway/docs/design/windows-agent-install.md`。
 
 ## 2. 首次配置与注册
 
