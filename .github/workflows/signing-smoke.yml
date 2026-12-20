@@ -1,0 +1,126 @@
+name: Windows self-signed signing smoke
+
+# 仅验证「生成自签名证书 → 签 exe → 签 MSI → 验签 → 打包」这条签名流水线。
+#
+# 自签名证书**不能被客户机信任**，不用于对外分发；本 workflow 只上传 GitHub Actions
+# artifact，不创建 GitHub Release。真正发布仍走 release.yml 的正式签名步骤。
+#
+# 触发：
+#   * 手动 workflow_dispatch
+#   * 打一个 `signing-smoke-*` 标签（不会触发 release.yml 的 `v*.*.*`）
+on:
+  workflow_dispatch:
+  push:
+    tags: ["signing-smoke-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-self-signed:
+    name: Self-signed Windows signing (x86_64-pc-windows-msvc)
+    runs-on: windows-2022
+    defaults:
+      run:
+        # package-agentd-windows.ps1 已在 Windows PowerShell 5.1 下验证过；
+        # PKI 的 New-SelfSignedCertificate / Import-Certificate 也用它最稳。
+        shell: powershell
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install .NET (for WiX 4)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Cargo build (release)
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      # 生成一次性自签名代码签名证书，并只信任本 runner 上的这个根/发布者 ——
+      # 这样 signtool verify /pa 与 Get-AuthenticodeSignature 才能给出 Valid。
+      - name: Generate self-signed code-signing certificate
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cert = New-SelfSignedCertificate `
+            -Type CodeSigningCert `
+            -Subject 'CN=Wist Agent Self-Signed Smoke' `
+            -KeyUsage DigitalSignature `
+            -CertStoreLocation Cert:\CurrentUser\My `
+            -NotAfter (Get-Date).AddDays(3)
+          $cer = Join-Path (Get-Location) 'dist\wist-agentd-selfsigned.cer'
+          New-Item -ItemType Directory -Force -Path (Split-Path $cer) | Out-Null
+          Export-Certificate -Cert $cert -FilePath $cer | Out-Null
+          Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+          Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+          "WIST_SELFSIGN_THUMBPRINT=$($cert.Thumbprint)" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding ascii
+          "self-signed cert: $($cert.Subject) thumbprint=$($cert.Thumbprint)"
+
+      - name: Install WiX 4 and expose signtool
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet tool install --global wix --version 4.0.6
+          if ($LASTEXITCODE -ne 0) { throw "wix tool install failed (exit $LASTEXITCODE)" }
+          $toolPath = Join-Path $env:USERPROFILE '.dotnet\tools'
+          $toolPath | Out-File -Append -FilePath $env:GITHUB_PATH -Encoding ascii
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' `
+            -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signtool) { throw 'signtool.exe not found in Windows Kits' }
+          (Split-Path $signtool.FullName) | Out-File -Append -FilePath $env:GITHUB_PATH -Encoding ascii
+          "signtool: $($signtool.FullName)"
+
+      - name: Build and self-sign zip + MSI
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:WIST_SELFSIGN_THUMBPRINT) { throw 'missing WIST_SELFSIGN_THUMBPRINT' }
+          $version = (Get-Content version.txt -Raw).Trim()
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File dev/package-agentd-windows.ps1 `
+            -Version $version `
+            -BinDir target/x86_64-pc-windows-msvc/release `
+            -OutDir dist `
+            -BuildMsi `
+            -CertThumbprint $env:WIST_SELFSIGN_THUMBPRINT
+          if ($LASTEXITCODE -ne 0) { throw "packaging failed (exit $LASTEXITCODE)" }
+
+      - name: Verify signatures (zip contents + MSI)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content version.txt -Raw).Trim()
+          $zip = Join-Path (Get-Location) "dist/wist-agentd-$version-x86_64-pc-windows-msvc.zip"
+          $msi = Join-Path (Get-Location) "dist/wist-agentd-$version-x86_64-pc-windows-msvc.msi"
+          if (-not (Test-Path $zip)) { throw "missing zip: $zip" }
+          if (-not (Test-Path $msi)) { throw "missing MSI: $msi" }
+          $extract = Join-Path (Get-Location) 'dist/verify-selfsigned'
+          if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract
+          $files = @(Get-ChildItem $extract -Recurse -File -Filter '*.exe') + @(Get-Item $msi)
+          if ($files.Count -ne 4) { throw "expected 3 exe + 1 msi, got $($files.Count)" }
+          foreach ($file in $files) {
+            $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+            if ($sig.Status -ne 'Valid') { throw "$($file.Name): signature status $($sig.Status) ($($sig.StatusMessage))" }
+            if (-not $sig.SignerCertificate) { throw "$($file.Name): missing signer certificate" }
+            if ($sig.SignerCertificate.Thumbprint -ne $env:WIST_SELFSIGN_THUMBPRINT) {
+              throw "$($file.Name): unexpected signer $($sig.SignerCertificate.Thumbprint)"
+            }
+            if (-not $sig.TimeStamperCertificate) { throw "$($file.Name): missing timestamp certificate" }
+            "OK: $($file.Name) -> $($sig.SignerCertificate.Subject)"
+          }
+
+      - name: Upload self-signed artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: wist-agentd-selfsigned-${{ github.run_id }}
+          path: |
+            dist/*.zip
+            dist/*.msi
+            dist/*.cer
+          if-no-files-found: error
