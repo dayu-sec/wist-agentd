@@ -334,7 +334,9 @@ fn exe_of(pid: u32, fallback: Option<&std::path::Path>) -> (Option<String>, Opti
     #[cfg(not(target_os = "linux"))]
     {
         let _ = pid;
-        let path = fallback.map(|path| path.to_string_lossy().to_string());
+        let path = fallback
+            .map(|path| path.to_string_lossy().to_string())
+            .filter(|path| !path.trim().is_empty());
         (path, None)
     }
 }
@@ -2532,5 +2534,12 @@ mod tests {
                 .topic,
             "load"
         );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn an_empty_process_executable_is_unavailable() {
+        let path = std::path::Path::new("");
+        assert_eq!(exe_of(0, Some(path)), (None, None));
     }
 }
