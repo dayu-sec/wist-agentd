@@ -757,6 +757,52 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "需要真实事件日志服务"]
+    fn live_filtered_powershell_rdp_and_privileged_channels_smoke() {
+        // PowerShell / RDP 在普通用户下可读；Security / Sysmon 需要管理员，
+        // 所以这条测试只要求“能读则结果必须被过滤；读不了则必须是明确的权限错误”。
+        let cases: [(&str, &[u32], bool); 4] = [
+            ("Microsoft-Windows-PowerShell/Operational", &[4104], true),
+            (
+                "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational",
+                &[21, 22, 24, 25],
+                true,
+            ),
+            ("Security", &[4624, 4625, 4688], false),
+            ("Microsoft-Windows-Sysmon/Operational", &[1, 3, 11], false),
+        ];
+        for (channel, include, readable_without_elevation) in cases {
+            let filter = ExporterEventFilter {
+                include_event_ids: include.to_vec(),
+                exclude_event_ids: vec![],
+            };
+            match collect_filtered(channel, None, 20, Some(&filter)) {
+                Ok(batch) => {
+                    assert!(
+                        batch
+                            .events
+                            .iter()
+                            .all(|event| include.contains(&event.event_id)),
+                        "{channel}: filtered query returned an event outside the whitelist"
+                    );
+                    if channel.contains("PowerShell") && !batch.events.is_empty() {
+                        assert!(
+                            batch
+                                .events
+                                .iter()
+                                .any(|event| !event.data_fields.is_empty()),
+                            "{channel}: 4104 应带 EventData 键值"
+                        );
+                    }
+                }
+                Err(EvtFailure::Permission(_)) if !readable_without_elevation => {}
+                Err(EvtFailure::ChannelMissing(_)) if !readable_without_elevation => {}
+                Err(err) => panic!("{channel}: unexpected eventlog failure: {err:?}"),
+            }
+        }
+    }
+
     /// 性能实测（默认忽略）：读最近 500 条事件与游标向前 500 条的耗时/体积。
     ///
     /// 运行：`cargo test --lib -- --ignored bench_eventlog_collect --nocapture`
