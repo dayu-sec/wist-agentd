@@ -25,6 +25,8 @@ use windows_sys::Win32::System::EventLog::{
     EvtQueryReverseDirection, EvtRender, EvtRenderEventXml,
 };
 
+use wist_contracts::work::ExporterEventFilter;
+
 use super::eventlog::{self, CursorGap, RawEvent};
 
 /// 单通道一次最多取多少条。太多会把一次 tick 拉长，太少会让尖峰时段落后。
@@ -166,6 +168,16 @@ pub(crate) fn collect(
     after: Option<u64>,
     limit: usize,
 ) -> Result<Batch, EvtFailure> {
+    collect_filtered(channel, after, limit, None)
+}
+
+/// 带 Event ID 过滤的采集。过滤条件来自 `WorkSpec` 的 `Exporter` 来源参数。
+pub(crate) fn collect_filtered(
+    channel: &str,
+    after: Option<u64>,
+    limit: usize,
+    event_filter: Option<&ExporterEventFilter>,
+) -> Result<Batch, EvtFailure> {
     let limit = limit.clamp(1, MAX_BATCH);
     // 先问通道开没开：关掉的通道查询只回空集，与"安静"无法区分。
     if !channel_enabled(channel)? {
@@ -173,18 +185,14 @@ pub(crate) fn collect(
             "{channel}: 通道已禁用（管理员关闭了日志通道）"
         )));
     }
-    let (query_text, flags) = match after {
-        Some(record_id) => (
-            format!("*[System[EventRecordID > {record_id}]]"),
-            EvtQueryChannelPath | EvtQueryForwardDirection,
-        ),
+    let query_text = event_query(after, event_filter);
+    let flags = if after.is_some() {
+        EvtQueryChannelPath | EvtQueryForwardDirection
+    } else {
         // 首轮：**反向**取最新的 limit 条。没有这个标志，`*` 会从**最旧**的记录开始，
         // 等于把整本历史日志以 500 条/轮的速度灌进网关（注释写的是“取最新”，之前没落实）。
         // 取回来的批次会按 `record_id` 升序排（见文件下部），所以游标推进到最后一条即最新。
-        None => (
-            "*".to_string(),
-            EvtQueryChannelPath | EvtQueryReverseDirection,
-        ),
+        EvtQueryChannelPath | EvtQueryReverseDirection
     };
     let result = unsafe { evt_query(channel, &query_text, flags) }?;
 
@@ -230,7 +238,7 @@ pub(crate) fn collect(
 
     // Security 空批：先分清"这轮没有"和"永远不会有"。
     // 只在这几类审计**明确关着**时才下结论；读不出来（无权限）一律不下结论。
-    if events.is_empty() && channel.eq_ignore_ascii_case("Security") {
+    if events.is_empty() && channel.eq_ignore_ascii_case("Security") && event_filter.is_none() {
         let baseline = crate::telemetry::audit_policy_windows::cached();
         if baseline.any_explicitly_off() {
             return Err(EvtFailure::AuditPolicyOff(format!(
@@ -242,12 +250,72 @@ pub(crate) fn collect(
         }
     }
     let ids: Vec<u64> = events.iter().map(|event| event.record_id).collect();
-    let step = eventlog::advance_cursor(after, &ids);
+    let step = suppress_filtered_rolloff(
+        eventlog::advance_cursor(after, &ids),
+        event_filter.is_some(),
+    );
     Ok(Batch {
         events,
         gap: step.gap,
         next: step.next,
     })
+}
+
+/// 带 Event ID 过滤时，记录号之间本来就可能因为被过滤的事件而跳号；
+/// 只有“记录号回退”能说明通道被清空，不能把过滤跳号误报成环形日志覆盖。
+fn suppress_filtered_rolloff(
+    mut step: eventlog::CursorStep,
+    filtered: bool,
+) -> eventlog::CursorStep {
+    if filtered
+        && matches!(
+            step.gap,
+            Some(CursorGap {
+                reason: eventlog::GapReason::RolledOff,
+                ..
+            })
+        )
+    {
+        step.gap = None;
+    }
+    step
+}
+
+/// 生成 EvtQuery 的 XPath。
+///
+/// `include`/`exclude` 都下推到查询层：否则白名单/黑名单只是"读完再丢"，
+/// 高噪声的 Security/Sysmon 通道既浪费一次 EvtNext，也无法保证在 500 条窗口里
+/// 很快推进到有内容的记录。
+fn event_query(after: Option<u64>, filter: Option<&ExporterEventFilter>) -> String {
+    let mut conditions = Vec::new();
+    if let Some(filter) = filter.filter(|filter| !filter.is_empty()) {
+        if !filter.include_event_ids.is_empty() {
+            let include = filter
+                .include_event_ids
+                .iter()
+                .map(|id| format!("EventID={id}"))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            conditions.push(format!("({include})"));
+        }
+        if !filter.exclude_event_ids.is_empty() {
+            let exclude = filter
+                .exclude_event_ids
+                .iter()
+                .map(|id| format!("EventID!={id}"))
+                .collect::<Vec<_>>()
+                .join(" and ");
+            conditions.push(format!("({exclude})"));
+        }
+    }
+    if let Some(record_id) = after {
+        conditions.push(format!("(EventRecordID > {record_id})"));
+    }
+    if conditions.is_empty() {
+        "*".to_string()
+    } else {
+        format!("*[System[{}]]", conditions.join(" and "))
+    }
 }
 
 unsafe fn evt_query(channel: &str, query: &str, flags: u32) -> Result<EVT_HANDLE, EvtFailure> {
@@ -645,6 +713,164 @@ mod tests {
         let again = collect("System", batch.next, 5).expect("query after cursor");
         if let Some(first) = again.events.first() {
             assert!(first.record_id > *ids.last().unwrap(), "游标之后不应重复");
+        }
+    }
+
+    #[test]
+    fn event_query_filters_include_exclude_and_cursor() {
+        let filter = ExporterEventFilter {
+            include_event_ids: vec![4624, 4625],
+            exclude_event_ids: vec![4688],
+        };
+        assert_eq!(
+            event_query(None, Some(&filter)),
+            "*[System[(EventID=4624 or EventID=4625) and (EventID!=4688)]]"
+        );
+        assert_eq!(
+            event_query(Some(99), Some(&filter)),
+            "*[System[(EventID=4624 or EventID=4625) and (EventID!=4688) and (EventRecordID > 99)]]"
+        );
+        assert_eq!(
+            event_query(Some(99), None),
+            "*[System[(EventRecordID > 99)]]"
+        );
+        assert_eq!(event_query(None, None), "*");
+
+        let exclude_only = ExporterEventFilter {
+            include_event_ids: vec![],
+            exclude_event_ids: vec![23, 24],
+        };
+        assert_eq!(
+            event_query(Some(7), Some(&exclude_only)),
+            "*[System[(EventID!=23 and EventID!=24) and (EventRecordID > 7)]]"
+        );
+
+        assert_eq!(event_query(Some(7), None), "*[System[(EventRecordID > 7)]]");
+    }
+
+    #[test]
+    fn event_filter_suppresses_only_rolled_off_gaps() {
+        let rolled = eventlog::CursorStep {
+            next: Some(10),
+            gap: Some(CursorGap {
+                reason: eventlog::GapReason::RolledOff,
+                expected_after: 5,
+                observed_first: 10,
+            }),
+        };
+        let cleared = eventlog::CursorStep {
+            next: Some(10),
+            gap: Some(CursorGap {
+                reason: eventlog::GapReason::Cleared,
+                expected_after: 5,
+                observed_first: 10,
+            }),
+        };
+        assert_eq!(suppress_filtered_rolloff(rolled.clone(), true).gap, None);
+        assert_eq!(
+            suppress_filtered_rolloff(cleared.clone(), true).gap,
+            cleared.gap
+        );
+        assert_eq!(
+            suppress_filtered_rolloff(rolled.clone(), false).gap,
+            rolled.gap
+        );
+    }
+
+    #[test]
+    #[ignore = "需要真实事件日志服务"]
+    fn live_filtered_system_query_smoke() {
+        let filter = ExporterEventFilter {
+            include_event_ids: vec![7001, 7045],
+            exclude_event_ids: vec![],
+        };
+        let batch = collect_filtered("System", None, 20, Some(&filter)).expect("query System");
+        assert!(
+            batch
+                .events
+                .iter()
+                .all(|event| event.event_id == 7001 || event.event_id == 7045),
+            "filtered query returned an event outside the whitelist"
+        );
+        assert_eq!(
+            batch.next,
+            batch.events.iter().map(|event| event.record_id).max()
+        );
+
+        // 第二轮带游标，确认 EventID 条件与 EventRecordID 条件能同时下推。
+        let after = batch.next;
+        let next_batch =
+            collect_filtered("System", after, 20, Some(&filter)).expect("query System with cursor");
+        assert!(
+            next_batch
+                .events
+                .iter()
+                .all(|event| event.event_id == 7001 || event.event_id == 7045),
+            "cursor query returned an event outside the whitelist"
+        );
+        assert!(
+            next_batch
+                .events
+                .iter()
+                .all(|event| Some(event.record_id) > after),
+            "cursor query returned a record at or before the cursor"
+        );
+
+        // 只设黑名单也必须下推到 EvtQuery，不能退化成“读回来再丢”。
+        let exclude = ExporterEventFilter {
+            include_event_ids: vec![],
+            exclude_event_ids: vec![7001],
+        };
+        let batch = collect_filtered("System", None, 20, Some(&exclude)).expect("exclude System");
+        assert!(
+            batch.events.iter().all(|event| event.event_id != 7001),
+            "exclude-only filter leaked an excluded event"
+        );
+    }
+
+    #[test]
+    #[ignore = "需要真实事件日志服务"]
+    fn live_filtered_powershell_rdp_and_privileged_channels_smoke() {
+        // PowerShell / RDP 在普通用户下可读；Security / Sysmon 需要管理员，
+        // 所以这条测试只要求“能读则结果必须被过滤；读不了则必须是明确的权限错误”。
+        let cases: [(&str, &[u32], bool); 4] = [
+            ("Microsoft-Windows-PowerShell/Operational", &[4104], true),
+            (
+                "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational",
+                &[21, 22, 24, 25],
+                true,
+            ),
+            ("Security", &[4624, 4625, 4688], false),
+            ("Microsoft-Windows-Sysmon/Operational", &[1, 3, 11], false),
+        ];
+        for (channel, include, readable_without_elevation) in cases {
+            let filter = ExporterEventFilter {
+                include_event_ids: include.to_vec(),
+                exclude_event_ids: vec![],
+            };
+            match collect_filtered(channel, None, 20, Some(&filter)) {
+                Ok(batch) => {
+                    assert!(
+                        batch
+                            .events
+                            .iter()
+                            .all(|event| include.contains(&event.event_id)),
+                        "{channel}: filtered query returned an event outside the whitelist"
+                    );
+                    if channel.contains("PowerShell") && !batch.events.is_empty() {
+                        assert!(
+                            batch
+                                .events
+                                .iter()
+                                .any(|event| !event.data_fields.is_empty()),
+                            "{channel}: 4104 应带 EventData 键值"
+                        );
+                    }
+                }
+                Err(EvtFailure::Permission(_)) if !readable_without_elevation => {}
+                Err(EvtFailure::ChannelMissing(_)) if !readable_without_elevation => {}
+                Err(err) => panic!("{channel}: unexpected eventlog failure: {err:?}"),
+            }
         }
     }
 

@@ -7298,6 +7298,7 @@ mod tests {
                     rule_ref: "r".to_string(),
                     requires_privilege: "root".to_string(),
                     sources: vec![WorkSpecSource {
+                        event_filter: None,
                         kind: "FileGlob".to_string(),
                         target: "/var/lib/systemd/coredump/core.1".to_string(),
                         multiline: "none".to_string(),

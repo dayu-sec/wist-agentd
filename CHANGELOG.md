@@ -3,7 +3,31 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.76.0-alpha] - 2026-12-21
+
+**Windows 安全审计采集：按内容面拆分的单元 + Event ID 来源过滤。**
+
+### 新增
+
+- `WorkSpec` 的 `Exporter` 来源支持强类型 `event_filter`（`include_event_ids` / `exclude_event_ids`）；
+  agentd 只对 Windows 事件日志导出器执行，过滤下推到 EvtQuery，不读取无用事件后再丢弃。
+- Windows 事件记录增加 `record_schema = "wist.windows_event/v1"`、`event_record_id` /
+  `event_data` 兼容字段；`event_data` 单字段 32KB 截断并标记 `truncated: true`。
+- 导出器记录/`DataFrame` 信封增加 `host_ip`（与 `system_host_info` 同口径：优先到平台的源地址），
+  供数据平面关联主机，不在事件正文里逐条复制。
+
+### 修复
+
+- 带 Event ID 过滤的事件日志通道不再把白名单造成的记录号跳号误报为 `records_rolled_off`；
+  通道清空的 `channel_cleared` 仍保留。
+
+### 设计边界
+
+- `event_type` / `parsed` 等语义标准化字段由数据平面 / SDM 2.0 生成，agentd 只提供原始
+  Windows 事件字段（`channel` / `provider` / `event_id` / `event_record_id` / `time_created` /
+  `computer` / `event_data`），并保留历史事件可重放。
+- 新的 Windows 单元按内容面归类（LoginSession / PrivilegeExecution / ServiceLifecycle），
+  Event ID 白名单作为来源参数由知识库下发；旧全量单元通过 `max_agentd_version` 只服务旧 agent。
 
 ### 文档
 

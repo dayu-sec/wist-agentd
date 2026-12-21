@@ -1,6 +1,6 @@
 [package]
 name = "wist-agentd"
-version = "0.75.0" #@gxl:set(version)
+version = "0.76.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 description = "Edge controller daemon and bundled executor for the wist agent runtime"
@@ -56,7 +56,7 @@ tokio = { version = "1.48", features = ["full"] }
 # 下限必须是 0.10.4：本仓用 `AgentLocalStandingWork.collection`（采集面采集结果），
 # 0.10.3 没这个字段。写成 `0.10.3` 时一个 `cargo update -Z minimal-versions`
 # 或 CI 的最小版本任务就能解析到编译不过的版本。
-wist-contracts = { version = "0.24.0" }
+wist-contracts = { version = "0.24.1" }
 # 本地联调：切 path（整条链一起切）
 #wist-contracts = { version = "0.12", path = "../wist-contracts" }
 # 跨进程 seam 报文（enrollment / agent_status / gateway / work / agent_uplink）。

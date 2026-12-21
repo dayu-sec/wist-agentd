@@ -53,6 +53,7 @@ fn estimate_record_size(record: &TelemetryRecord) -> usize {
         + record.input_id.len()
         + record.source_path.len()
         + record.agent_id.len()
+        + record.host_ip.as_deref().map_or(0, str::len)
         + 64
 }
 
@@ -72,6 +73,18 @@ mod tests {
             body.len() as u64,
             0,
         )
+    }
+
+    #[test]
+    fn host_ip_counts_toward_the_record_size() {
+        use super::estimate_record_size;
+
+        let plain = record("x");
+        let with_host_ip = plain.clone().with_host_ip(Some("10.0.0.5".to_string()));
+        assert_eq!(
+            estimate_record_size(&with_host_ip),
+            estimate_record_size(&plain) + "10.0.0.5".len()
+        );
     }
 
     #[test]

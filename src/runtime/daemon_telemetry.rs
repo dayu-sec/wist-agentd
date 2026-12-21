@@ -469,6 +469,7 @@ pub(super) async fn process_exporters(
     }
 
     let now = exporters::now_ms();
+    let host_ip = crate::telemetry::metrics::runtime::primary_host_ip();
     let mut ran_any = false;
     for run in runs {
         let Some(def) = exporters::def(&run.exporter_id) else {
@@ -566,9 +567,10 @@ pub(super) async fn process_exporters(
         state.last_run_ms.insert(run.input_id.clone(), now);
         changed = true;
         ran_any = true;
-        match exporters::run_with_cursor_fallback(
+        match exporters::run_with_cursor_fallback_filtered(
             &run.exporter_id,
             run.arg.as_deref(),
+            run.event_filter.as_ref(),
             cursor.as_deref(),
             exporters::effective_timeout_secs(def),
         )
@@ -584,7 +586,7 @@ pub(super) async fn process_exporters(
                     );
                 }
                 // 一行一条 JSON = 一条记录（body 原样）。
-                let records = exporters::records_from_output(
+                let records = exporters::records_from_output_with_host_ip(
                     agent_id,
                     &run.input_id,
                     &run.target,
@@ -592,6 +594,7 @@ pub(super) async fn process_exporters(
                     &run.family,
                     &run.unit_id,
                     run.sensitivity.as_ref(),
+                    host_ip.as_deref(),
                     &output,
                     next_seq,
                 );
@@ -1275,6 +1278,7 @@ mod tests {
                     rule_ref: "agent_uplink".to_string(),
                     requires_privilege: "none".to_string(),
                     sources: vec![WorkSpecSource {
+                        event_filter: None,
                         kind: "FileGlob".to_string(),
                         target: source.display().to_string(),
                         multiline: "none".to_string(),

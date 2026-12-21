@@ -158,6 +158,7 @@ mod tests {
                     rule_ref: "linux/crash-panic".to_string(),
                     requires_privilege: "root".to_string(),
                     sources: vec![WorkSpecSource {
+                        event_filter: None,
                         kind: "FileGlob".to_string(),
                         target: "/var/lib/systemd/coredump/*".to_string(),
                         multiline: "none".to_string(),

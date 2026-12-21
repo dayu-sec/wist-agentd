@@ -53,13 +53,24 @@ pub fn level_name(level: u8) -> &'static str {
 /// 截断**不丢事件**：给 `data_truncated: true`，参数键值仍完整保留。
 pub const MAX_DATA_RAW_BYTES: usize = 8 * 1024;
 
+/// 单个 `EventData` 字段值的上限（如 PowerShell 4104 的 `ScriptBlockText`）。
+///
+/// `data_raw` 的 8KB 上限只截原始 XML 片段，不会截 `data`/`event_data` 里的字段值；
+/// 不单独限制会让一条脚本块事件把上送帧撑爆。截断后保留 `truncated: true`。
+pub const MAX_EVENT_DATA_FIELD_BYTES: usize = 32 * 1024;
+
+/// Windows 事件原始记录体的 schema 标识；数据平面据此选择事件类型/字段抽取规则。
+pub const RECORD_SCHEMA: &str = "wist.windows_event/v1";
+
 /// 渲染成**一行** JSON（`records_from_output` 按行切成记录体）。
 pub fn record_json(event: &RawEvent) -> String {
     let mut value = serde_json::json!({
         // 与 journalctl 记录同一约定：游标随记录体走，宿主按最后一行推进。
         "__CURSOR": event.record_id.to_string(),
+        "record_schema": RECORD_SCHEMA,
         "channel": event.channel,
         "record_id": event.record_id,
+        "event_record_id": event.record_id,
         "provider": event.provider,
         "event_id": event.event_id,
         "level": event.level,
@@ -84,11 +95,22 @@ pub fn record_json(event: &RawEvent) -> String {
     if let Some(tid) = event.thread_id {
         object.insert("thread_id".into(), tid.into());
     }
+    let mut event_data_fields = BTreeMap::new();
+    let mut event_data_truncated = false;
+    for (key, value) in &event.data_fields {
+        let (text, truncated) = truncate_utf8(value, MAX_EVENT_DATA_FIELD_BYTES);
+        event_data_fields.insert(key.clone(), text.to_string());
+        event_data_truncated |= truncated;
+    }
+    let event_data = serde_json::to_value(&event_data_fields).unwrap_or_default();
+    // `data` 是旧字段；`event_data` 是给 SDM 2.0 的规范字段名。两者暂时同值，
+    // 等下游切换完成后再移除旧字段。
+    object.insert("event_data".into(), event_data.clone());
     if !event.data_fields.is_empty() {
-        object.insert(
-            "data".into(),
-            serde_json::to_value(&event.data_fields).unwrap_or_default(),
-        );
+        object.insert("data".into(), event_data);
+    }
+    if event_data_truncated {
+        object.insert("truncated".into(), true.into());
     }
     if let Some(raw) = &event.data_raw {
         let (text, truncated) = truncate_utf8(raw, MAX_DATA_RAW_BYTES);
@@ -332,11 +354,14 @@ mod tests {
     fn record_json_carries_the_join_keys() {
         let value: serde_json::Value = serde_json::from_str(&record_json(&event())).expect("json");
         assert_eq!(value["channel"], "Security");
+        assert_eq!(value["record_schema"], "wist.windows_event/v1");
         assert_eq!(value["record_id"], 42);
+        assert_eq!(value["event_record_id"], 42);
         assert_eq!(value["event_id"], 4624);
         assert_eq!(value["computer"], "SRV01.corp.example");
         assert_eq!(value["user_sid"], "S-1-5-18");
         assert_eq!(value["data"]["TargetUserSid"], "S-1-5-21-1");
+        assert_eq!(value["event_data"]["TargetUserSid"], "S-1-5-21-1");
         // 一行 = 一条记录体：JSON 里不能有裸换行。
         assert!(!record_json(&event()).contains('\n'));
     }
@@ -458,6 +483,23 @@ mod tests {
             body["data"]["CommandLine"], "whoami",
             "参数键值不受截断影响"
         );
+    }
+
+    #[test]
+    fn oversized_event_data_fields_are_truncated_with_a_marker() {
+        let mut event = event();
+        event.data_fields.insert(
+            "ScriptBlockText".to_string(),
+            "x".repeat(MAX_EVENT_DATA_FIELD_BYTES + 10),
+        );
+        event.data_raw = None;
+        let value: serde_json::Value = serde_json::from_str(&record_json(&event)).expect("json");
+        let text = value["event_data"]["ScriptBlockText"]
+            .as_str()
+            .expect("string");
+        assert_eq!(text.len(), MAX_EVENT_DATA_FIELD_BYTES);
+        assert_eq!(value["truncated"], true);
+        assert_eq!(value["data"]["ScriptBlockText"].as_str(), Some(text));
     }
 
     #[test]

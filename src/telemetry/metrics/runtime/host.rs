@@ -157,7 +157,7 @@ fn collect_host_info(labeled_facts: &mut Vec<MetricsLabeledFact>) {
 /// 一台主机天然有多个地址（物理网卡 / 容器网桥 / VPN / 虚拟化），没有一个天然是「唯一」的。
 /// 对平台来说唯一有意义的定义是「平台到达这台主机时用的那个源地址」—— 所以先按控制面
 /// endpoint 做一次**零报文**的路由探测（UDP connect 不发包，只让内核按路由表选源地址）。
-fn primary_host_ip() -> Option<String> {
+pub(crate) fn primary_host_ip() -> Option<String> {
     choose_primary_host_ip(
         super::platform_endpoint().and_then(platform_source_ip),
         crate::discovery::network::host_addresses(),

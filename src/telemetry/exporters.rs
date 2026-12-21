@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::RwLock;
 use tokio::process::Command;
 use wist_contracts::telemetry_record::TelemetryRecord;
-use wist_contracts::work::KERNEL_LOG_EXPORTER;
+use wist_contracts::work::{ExporterEventFilter, KERNEL_LOG_EXPORTER};
 use wist_shared::time::{now_rfc3339, now_ts_ms};
 
 /// 平台下发的搜索目录（`None` = 用内置 [`BIN_DIRS`]）。
@@ -628,6 +628,37 @@ pub fn records_from_output(
     output: &str,
     next_seq: &mut u64,
 ) -> Vec<TelemetryRecord> {
+    records_from_output_with_host_ip(
+        agent_id,
+        input_id,
+        target,
+        journald_json,
+        family,
+        unit,
+        sensitivity,
+        None,
+        output,
+        next_seq,
+    )
+}
+
+/// 与 [`records_from_output`] 相同，但把来源主机 IPv4 放进记录信封。
+///
+/// 主机 IP 是主机事实：只在这里按一次运行取一次，随后每条记录复用同一个值；
+/// 不逐事件重新探测，也不塞回事件正文。
+#[allow(clippy::too_many_arguments)]
+pub fn records_from_output_with_host_ip(
+    agent_id: &str,
+    input_id: &str,
+    target: &str,
+    journald_json: bool,
+    family: &str,
+    unit: &str,
+    sensitivity: Option<&wist_contracts::work::UnitSensitivity>,
+    host_ip: Option<&str>,
+    output: &str,
+    next_seq: &mut u64,
+) -> Vec<TelemetryRecord> {
     // 采集产物必须带非空来源身份（D8 配套）：空说明调用方绕过了授权管线。
     if let Err(reason) =
         wist_contracts::telemetry_record::validate_origin_fields("ExporterRecord", family, unit)
@@ -664,7 +695,8 @@ pub fn records_from_output(
                 seq,
             )
             .with_origin(family.to_string(), unit.to_string())
-            .with_sensitivity(sensitivity.cloned()),
+            .with_sensitivity(sensitivity.cloned())
+            .with_host_ip(host_ip.map(str::to_string)),
         );
         offset += body_len + 1;
     }
@@ -735,6 +767,20 @@ pub async fn run_with_cursor_fallback(
     cursor: Option<&str>,
     timeout_secs: u64,
 ) -> io::Result<(String, bool)> {
+    run_with_cursor_fallback_filtered(id, arg, None, cursor, timeout_secs).await
+}
+
+/// 与 [`run_with_cursor_fallback`] 相同，但带 Windows 事件日志的 Event ID 过滤参数。
+///
+/// 过滤是**来源参数**（见 `WorkSpec` 的 `Exporter` 来源）；只交给进程内 EvtApi 实现，
+/// 外部命令导出器不需要也不认识它。
+pub async fn run_with_cursor_fallback_filtered(
+    id: &str,
+    arg: Option<&str>,
+    event_filter: Option<&ExporterEventFilter>,
+    cursor: Option<&str>,
+    timeout_secs: u64,
+) -> io::Result<(String, bool)> {
     // 进程内 exporter：没有外部命令，直接把这一批记录渲染成 ndjson。
     #[cfg(windows)]
     if is_in_process(id) {
@@ -752,8 +798,9 @@ pub async fn run_with_cursor_fallback(
             }
         };
         let after = crate::telemetry::eventlog::cursor_to_record_id(cursor);
-        let batch = crate::telemetry::eventlog_windows::collect(channel, after, 500)
-            .map_err(crate::telemetry::eventlog_windows::EvtFailure::into_io)?;
+        let batch =
+            crate::telemetry::eventlog_windows::collect_filtered(channel, after, 500, event_filter)
+                .map_err(crate::telemetry::eventlog_windows::EvtFailure::into_io)?;
         if let Some(gap) = &batch.gap {
             log::warn!(
                 "event=EventLogGap channel={channel} reason={} expected_after={} observed_first={}",
@@ -1092,6 +1139,27 @@ mod tests {
             records[0].body
         );
         assert!(records[1].body.contains("\"record_id\":101"));
+    }
+
+    #[test]
+    fn host_ip_travels_on_exporter_records_and_frames() {
+        let mut seq = 0u64;
+        let records = records_from_output_with_host_ip(
+            "agent-1",
+            "input-1",
+            "win-evtx-system",
+            false,
+            "LoginSession",
+            "windows-evtlog-logon",
+            None,
+            Some("10.0.0.5"),
+            "{}",
+            &mut seq,
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].host_ip.as_deref(), Some("10.0.0.5"));
+        let frame = wist_contracts::telemetry_record::DataFrame::from(&records[0]);
+        assert_eq!(frame.host_ip, "10.0.0.5");
     }
 
     /// 附加通道名必须显式：通配一条就能把整机所有通道灌进网关。

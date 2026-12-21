@@ -27,8 +27,8 @@ use wist_api::work::{
     WorkAccepted, WorkGrant, WorkResultAccepted,
 };
 use wist_contracts::work::{
-    CollectionSourceKind, OneShotWork, StandingWork, UnitSensitivity, WorkSpec, WorkSpecSource,
-    is_known_exporter, parse_exporter_target, parse_key_process_target,
+    CollectionSourceKind, ExporterEventFilter, OneShotWork, StandingWork, UnitSensitivity,
+    WorkSpec, WorkSpecSource, is_known_exporter, parse_exporter_target, parse_key_process_target,
 };
 use wist_shared::time::now_rfc3339;
 
@@ -294,6 +294,8 @@ pub struct WorkExporterRun {
     pub exporter_id: String,
     /// 归一后的 `arg`（`dmesg:panic` 的 `panic`）。
     pub arg: Option<String>,
+    /// Windows 事件日志的 Event ID 白名单/黑名单（其余导出器为 `None`）。
+    pub event_filter: Option<ExporterEventFilter>,
     /// 原始 `target`（记录与审计用）。
     pub target: String,
     /// 任务 id：导出器记录与调度的键（前缀与文件任务区分开）。
@@ -885,6 +887,7 @@ impl AppliedWorkGrant {
                         sensitivity: unit.sensitivity.clone(),
                         exporter_id: id.to_string(),
                         arg: arg.map(|value| value.to_string()),
+                        event_filter: source.event_filter.clone(),
                         target: source.target.clone(),
                         input_id: format!(
                             "work-{}-{}-exporter{}",
@@ -2853,6 +2856,51 @@ mod tests {
         // 导出器不是文件输入：不产生 log_inputs，也不算“接不了”。
         assert!(applied.log_inputs().is_empty());
         assert!(applied.unsupported_units().is_empty());
+    }
+
+    #[test]
+    fn a_windows_event_exporter_keeps_its_event_filter() {
+        let source = r#"{"kind":"Exporter","id":"win-evtx-channel","arg":"Security","event_filter":{"include_event_ids":[4624,4625],"exclude_event_ids":[4688]}}"#;
+        let spec = format!(
+            r#"{{"schema_version":"v2","units":[{{"unit_id":"windows-evtlog-logon","capability":"collect_logs","rule_ref":"","requires_privilege":"root","sources":[{source}]}}]}}"#
+        );
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![standing("work-1", "LoginSession", 1, "active", &spec)],
+        ));
+        let runs = applied.exporter_runs();
+        assert_eq!(runs.len(), 1);
+        let filter = runs[0]
+            .event_filter
+            .as_ref()
+            .expect("event_filter must be preserved");
+        assert_eq!(filter.include_event_ids, vec![4624, 4625]);
+        assert_eq!(filter.exclude_event_ids, vec![4688]);
+        assert_eq!(runs[0].exporter_id, "win-evtx-channel");
+        assert_eq!(runs[0].arg.as_deref(), Some("Security"));
+    }
+
+    #[test]
+    fn a_v1_windows_event_exporter_keeps_its_event_filter() {
+        // gateway 实际下发的 v1 spec 也必须保留 event_filter（v2/v3 只在上层协议里）。
+        let unit = r#"{"unit_id":"windows-evtlog-logon","capability":"collect_logs","rule_ref":"","requires_privilege":"root","sources":[{"kind":"Exporter","target":"win-evtx-channel:Security","event_filter":{"include_event_ids":[4624,4625]}}]}"#;
+        let spec = format!(r#"{{"units":[{unit}]}}"#);
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![standing("work-v1", "LoginSession", 1, "active", &spec)],
+        ));
+        let runs = applied.exporter_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0]
+                .event_filter
+                .as_ref()
+                .expect("v1 event_filter")
+                .include_event_ids,
+            vec![4624, 4625]
+        );
     }
 
     #[test]
