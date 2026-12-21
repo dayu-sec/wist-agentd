@@ -59,11 +59,15 @@ pub const MAX_DATA_RAW_BYTES: usize = 8 * 1024;
 /// 不单独限制会让一条脚本块事件把上送帧撑爆。截断后保留 `truncated: true`。
 pub const MAX_EVENT_DATA_FIELD_BYTES: usize = 32 * 1024;
 
+/// Windows 事件原始记录体的 schema 标识；数据平面据此选择事件类型/字段抽取规则。
+pub const RECORD_SCHEMA: &str = "wist.windows_event/v1";
+
 /// 渲染成**一行** JSON（`records_from_output` 按行切成记录体）。
 pub fn record_json(event: &RawEvent) -> String {
     let mut value = serde_json::json!({
         // 与 journalctl 记录同一约定：游标随记录体走，宿主按最后一行推进。
         "__CURSOR": event.record_id.to_string(),
+        "record_schema": RECORD_SCHEMA,
         "channel": event.channel,
         "record_id": event.record_id,
         "event_record_id": event.record_id,
@@ -350,6 +354,7 @@ mod tests {
     fn record_json_carries_the_join_keys() {
         let value: serde_json::Value = serde_json::from_str(&record_json(&event())).expect("json");
         assert_eq!(value["channel"], "Security");
+        assert_eq!(value["record_schema"], "wist.windows_event/v1");
         assert_eq!(value["record_id"], 42);
         assert_eq!(value["event_record_id"], 42);
         assert_eq!(value["event_id"], 4624);

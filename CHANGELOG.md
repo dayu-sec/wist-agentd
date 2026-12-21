@@ -11,8 +11,8 @@
 
 - `WorkSpec` 的 `Exporter` 来源支持强类型 `event_filter`（`include_event_ids` / `exclude_event_ids`）；
   agentd 只对 Windows 事件日志导出器执行，过滤下推到 EvtQuery，不读取无用事件后再丢弃。
-- Windows 事件记录增加 `event_record_id` / `event_data` 兼容字段；`event_data` 单字段 32KB
-  截断并标记 `truncated: true`。
+- Windows 事件记录增加 `record_schema = "wist.windows_event/v1"`、`event_record_id` /
+  `event_data` 兼容字段；`event_data` 单字段 32KB 截断并标记 `truncated: true`。
 - 导出器记录/`DataFrame` 信封增加 `host_ip`（与 `system_host_info` 同口径：优先到平台的源地址），
   供数据平面关联主机，不在事件正文里逐条复制。
 

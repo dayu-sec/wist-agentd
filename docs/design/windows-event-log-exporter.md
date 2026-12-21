@@ -305,7 +305,8 @@ Event ID 过滤是**强类型来源参数**（`WorkSpecSource.event_filter`）�
 ### 14.3 数据平面交接口径
 
 WPL/OML 侧需要的原始字段：
-`channel`、`provider`、`provider_guid`、`event_id`、`level`、`time_created`、
+`record_schema`（`wist.windows_event/v1`）、`channel`、`provider`、`provider_guid`、
+`event_id`、`level`、`time_created`、
 `computer`、`record_id`/`event_record_id`、`event_data`、`data_raw`、`truncated`。
 `event_type` 应按 `(family, event_id)` 映射；`parsed` 从 `event_data` 提取
 用户/进程/服务/脚本/PowerShell 字段；未知 Event ID 或缺失字段不编造值。
