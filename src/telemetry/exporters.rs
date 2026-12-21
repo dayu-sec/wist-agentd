@@ -628,6 +628,37 @@ pub fn records_from_output(
     output: &str,
     next_seq: &mut u64,
 ) -> Vec<TelemetryRecord> {
+    records_from_output_with_host_ip(
+        agent_id,
+        input_id,
+        target,
+        journald_json,
+        family,
+        unit,
+        sensitivity,
+        None,
+        output,
+        next_seq,
+    )
+}
+
+/// 与 [`records_from_output`] 相同，但把来源主机 IPv4 放进记录信封。
+///
+/// 主机 IP 是主机事实：只在这里按一次运行取一次，随后每条记录复用同一个值；
+/// 不逐事件重新探测，也不塞回事件正文。
+#[allow(clippy::too_many_arguments)]
+pub fn records_from_output_with_host_ip(
+    agent_id: &str,
+    input_id: &str,
+    target: &str,
+    journald_json: bool,
+    family: &str,
+    unit: &str,
+    sensitivity: Option<&wist_contracts::work::UnitSensitivity>,
+    host_ip: Option<&str>,
+    output: &str,
+    next_seq: &mut u64,
+) -> Vec<TelemetryRecord> {
     // 采集产物必须带非空来源身份（D8 配套）：空说明调用方绕过了授权管线。
     if let Err(reason) =
         wist_contracts::telemetry_record::validate_origin_fields("ExporterRecord", family, unit)
@@ -664,7 +695,8 @@ pub fn records_from_output(
                 seq,
             )
             .with_origin(family.to_string(), unit.to_string())
-            .with_sensitivity(sensitivity.cloned()),
+            .with_sensitivity(sensitivity.cloned())
+            .with_host_ip(host_ip.map(str::to_string)),
         );
         offset += body_len + 1;
     }
@@ -1107,6 +1139,27 @@ mod tests {
             records[0].body
         );
         assert!(records[1].body.contains("\"record_id\":101"));
+    }
+
+    #[test]
+    fn host_ip_travels_on_exporter_records_and_frames() {
+        let mut seq = 0u64;
+        let records = records_from_output_with_host_ip(
+            "agent-1",
+            "input-1",
+            "win-evtx-system",
+            false,
+            "LoginSession",
+            "windows-evtlog-logon",
+            None,
+            Some("10.0.0.5"),
+            "{}",
+            &mut seq,
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].host_ip.as_deref(), Some("10.0.0.5"));
+        let frame = wist_contracts::telemetry_record::DataFrame::from(&records[0]);
+        assert_eq!(frame.host_ip, "10.0.0.5");
     }
 
     /// 附加通道名必须显式：通配一条就能把整机所有通道灌进网关。

@@ -49,6 +49,12 @@ pub fn init_platform_endpoint(endpoint: Option<String>) {
 pub(crate) fn platform_endpoint() -> Option<&'static str> {
     PLATFORM_ENDPOINT.get().map(String::as_str)
 }
+
+/// 日志/流信封用的主机 IPv4：与 `system_host_info` 的 `host_ip` 同一口径
+/// （优先到平台的源地址），未初始化时走默认路由/网卡兜底。
+pub(crate) fn primary_host_ip() -> Option<String> {
+    host::primary_host_ip()
+}
 #[cfg(test)]
 use wist_shared::fs::read_json;
 
