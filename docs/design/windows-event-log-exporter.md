@@ -262,3 +262,51 @@ daemon 用 `eventlog::failure_tag` 归类——**不依赖本地化文本**。`f
 `computer` 归属还没有在本机现场验证过。
 
 ## 13. 仍未做（切片 D）
+
+真实 WEC 转发链路、Server 2016 中英文实机验收、数据平面 `event_type`/`parsed`
+规则仍未完成；其中数据平面规则属于上游 `warp-parse`，不在本仓库。
+
+## 14. 2026-12-21：按内容面拆单元 + Event ID 过滤（切片 E，已落地）
+
+### 14.1 采集正交化
+
+不再默认全量采 Security / System / Application，也不再按通道建一个大单元。新 agent
+（`>=0.76.0`）的 Windows 基线按内容面拆：
+
+| 单元 | 面 | 来源与过滤 |
+|---|---|---|
+| `windows-evtlog-logon` | LoginSession | Security：4624/4625/4634/4648/4672 |
+| `windows-evtlog-identity-audit` | PrivilegeExecution | Security：账号/组/审计策略事件 |
+| `windows-evtlog-service` | ServiceLifecycle | System 7045 + Security 4697/4698/4702 |
+| `windows-evtlog-powershell` | PrivilegeExecution | PowerShell/Operational：4104 |
+| `windows-evtlog-rdp` | LoginSession | RDP 21/22/24/25（P1 feature 包，不进基线） |
+| `windows-evtlog-process` | PrivilegeExecution | Security 4688（P1 feature 包，不进基线） |
+
+`windows-evtlog-sysmon` 保持原有全量 Sysmon 日志；`windows-sysmon-flow` 仍是独立流单元。
+旧全量 `windows-evtlog-system/application/security` 带 `max_agentd_version = "0.75.0"`，
+只服务旧 agent。
+
+Event ID 过滤是**强类型来源参数**（`WorkSpecSource.event_filter`），不写进 target 字符串，
+也不硬编码在 agentd。agentd 在 EvtQuery 里下推 include / exclude 条件；过滤模式不再做
+“Security 空批 → 检查审计策略”的判断，因为空结果可能是白名单过滤造成的。
+过滤造成的记录号跳号不报 `records_rolled_off`；通道清空（`channel_cleared`）仍保留。
+
+### 14.2 记录体与信封
+
+- 原始记录保留 `record_id` / `event_record_id`、`data` / `event_data` 两套别名；
+  `event_data` 保留完整键值，`data_raw` 仍受 8KB 上限约束。
+- `event_data` 单字段值超过 32KB 时截断，并附加 `truncated: true`；不伪造缺失字段。
+- `host_ip` 放在记录 / `DataFrame` 信封（与 `system_host_info` 的 `host_ip` 同口径，
+  取到平台源地址优先）。WEC 转发事件的 `computer` 仍是**来源主机**；`host_ip` 是
+  产生这条记录的 agent 主机地址，两者不混。
+- `event_type` / `parsed` 等语义标准化字段由数据平面 / SDM 2.0 生成，agentd 不在
+  这里做规则解析，也不在事件正文重复复制主机事实。
+
+### 14.3 数据平面交接口径
+
+WPL/OML 侧需要的原始字段：
+`channel`、`provider`、`provider_guid`、`event_id`、`level`、`time_created`、
+`computer`、`record_id`/`event_record_id`、`event_data`、`data_raw`、`truncated`。
+`event_type` 应按 `(family, event_id)` 映射；`parsed` 从 `event_data` 提取
+用户/进程/服务/脚本/PowerShell 字段；未知 Event ID 或缺失字段不编造值。
+数据平面字段清单与规则需要 `warp-parse` 仓同步。
