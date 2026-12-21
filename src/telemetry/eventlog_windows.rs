@@ -797,6 +797,25 @@ mod tests {
             batch.events.iter().map(|event| event.record_id).max()
         );
 
+        // 第二轮带游标，确认 EventID 条件与 EventRecordID 条件能同时下推。
+        let after = batch.next;
+        let next_batch =
+            collect_filtered("System", after, 20, Some(&filter)).expect("query System with cursor");
+        assert!(
+            next_batch
+                .events
+                .iter()
+                .all(|event| event.event_id == 7001 || event.event_id == 7045),
+            "cursor query returned an event outside the whitelist"
+        );
+        assert!(
+            next_batch
+                .events
+                .iter()
+                .all(|event| Some(event.record_id) > after),
+            "cursor query returned a record at or before the cursor"
+        );
+
         // 只设黑名单也必须下推到 EvtQuery，不能退化成“读回来再丢”。
         let exclude = ExporterEventFilter {
             include_event_ids: vec![],
