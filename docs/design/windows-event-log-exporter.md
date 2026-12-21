@@ -279,8 +279,8 @@ daemon 用 `eventlog::failure_tag` 归类——**不依赖本地化文本**。`f
 | `windows-evtlog-identity-audit` | PrivilegeExecution | Security：账号/组/审计策略事件 |
 | `windows-evtlog-service` | ServiceLifecycle | System 7045 + Security 4697/4698/4702 |
 | `windows-evtlog-powershell` | PrivilegeExecution | PowerShell/Operational：4104 |
-| `windows-evtlog-rdp` | LoginSession | RDP 21/22/24/25（P1 feature 包，不进基线） |
-| `windows-evtlog-process` | PrivilegeExecution | Security 4688（P1 feature 包，不进基线） |
+| `windows-evtlog-rdp` | LoginSession | RDP 21/22/24/25（P1 `draft`，不进基线，需手写 spec） |
+| `windows-evtlog-process` | PrivilegeExecution | Security 4688（P1 `draft`，不进基线，需手写 spec） |
 
 `windows-evtlog-sysmon` 保持原有全量 Sysmon 日志；`windows-sysmon-flow` 仍是独立流单元。
 旧全量 `windows-evtlog-system/application/security` 带 `max_agentd_version = "0.75.0"`，

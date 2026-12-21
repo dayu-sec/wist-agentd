@@ -2882,6 +2882,28 @@ mod tests {
     }
 
     #[test]
+    fn a_v1_windows_event_exporter_keeps_its_event_filter() {
+        // gateway 实际下发的 v1 spec 也必须保留 event_filter（v2/v3 只在上层协议里）。
+        let unit = r#"{"unit_id":"windows-evtlog-logon","capability":"collect_logs","rule_ref":"","requires_privilege":"root","sources":[{"kind":"Exporter","target":"win-evtx-channel:Security","event_filter":{"include_event_ids":[4624,4625]}}]}"#;
+        let spec = format!(r#"{{"units":[{unit}]}}"#);
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![standing("work-v1", "LoginSession", 1, "active", &spec)],
+        ));
+        let runs = applied.exporter_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0]
+                .event_filter
+                .as_ref()
+                .expect("v1 event_filter")
+                .include_event_ids,
+            vec![4624, 4625]
+        );
+    }
+
+    #[test]
     fn the_kernel_log_unit_becomes_a_scheduled_export_run() {
         // W3：目录里 `linux-kernel-system` 的唯一来源就是它。这条验的是“只有契约认识的 ID
         // 才能折算成任务”—— 词表漏了这个 ID，整台机器的内核日志会安静地变成 unsupported。

@@ -250,10 +250,24 @@ pub(crate) fn collect_filtered(
         }
     }
     let ids: Vec<u64> = events.iter().map(|event| event.record_id).collect();
-    let mut step = eventlog::advance_cursor(after, &ids);
-    // 带 Event ID 过滤时，记录号之间本来就可能因为被过滤的事件而跳号；
-    // 只有"记录号回退"能说明通道被清空，不能把过滤跳号误报成环形日志覆盖。
-    if event_filter.is_some()
+    let step = suppress_filtered_rolloff(
+        eventlog::advance_cursor(after, &ids),
+        event_filter.is_some(),
+    );
+    Ok(Batch {
+        events,
+        gap: step.gap,
+        next: step.next,
+    })
+}
+
+/// 带 Event ID 过滤时，记录号之间本来就可能因为被过滤的事件而跳号；
+/// 只有“记录号回退”能说明通道被清空，不能把过滤跳号误报成环形日志覆盖。
+fn suppress_filtered_rolloff(
+    mut step: eventlog::CursorStep,
+    filtered: bool,
+) -> eventlog::CursorStep {
+    if filtered
         && matches!(
             step.gap,
             Some(CursorGap {
@@ -264,11 +278,7 @@ pub(crate) fn collect_filtered(
     {
         step.gap = None;
     }
-    Ok(Batch {
-        events,
-        gap: step.gap,
-        next: step.next,
-    })
+    step
 }
 
 /// 生成 EvtQuery 的 XPath。
@@ -734,6 +744,37 @@ mod tests {
             event_query(Some(7), Some(&exclude_only)),
             "*[System[(EventID!=23 and EventID!=24) and (EventRecordID > 7)]]"
         );
+
+        assert_eq!(event_query(Some(7), None), "*[System[(EventRecordID > 7)]]");
+    }
+
+    #[test]
+    fn event_filter_suppresses_only_rolled_off_gaps() {
+        let rolled = eventlog::CursorStep {
+            next: Some(10),
+            gap: Some(CursorGap {
+                reason: eventlog::GapReason::RolledOff,
+                expected_after: 5,
+                observed_first: 10,
+            }),
+        };
+        let cleared = eventlog::CursorStep {
+            next: Some(10),
+            gap: Some(CursorGap {
+                reason: eventlog::GapReason::Cleared,
+                expected_after: 5,
+                observed_first: 10,
+            }),
+        };
+        assert_eq!(suppress_filtered_rolloff(rolled.clone(), true).gap, None);
+        assert_eq!(
+            suppress_filtered_rolloff(cleared.clone(), true).gap,
+            cleared.gap
+        );
+        assert_eq!(
+            suppress_filtered_rolloff(rolled.clone(), false).gap,
+            rolled.gap
+        );
     }
 
     #[test]
@@ -754,6 +795,17 @@ mod tests {
         assert_eq!(
             batch.next,
             batch.events.iter().map(|event| event.record_id).max()
+        );
+
+        // 只设黑名单也必须下推到 EvtQuery，不能退化成“读回来再丢”。
+        let exclude = ExporterEventFilter {
+            include_event_ids: vec![],
+            exclude_event_ids: vec![7001],
+        };
+        let batch = collect_filtered("System", None, 20, Some(&exclude)).expect("exclude System");
+        assert!(
+            batch.events.iter().all(|event| event.event_id != 7001),
+            "exclude-only filter leaked an excluded event"
         );
     }
 
