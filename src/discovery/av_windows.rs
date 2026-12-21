@@ -1,6 +1,6 @@
 //! 安全软件（AV/EDR）健康事实：把「杀软还活着吗」变成可观测的 `host.av.*`。
 //!
-//! 定位见 `docs/design/windows-av-coexistence.md`：WARP-AGENT **不做防护**，
+//! 定位见 `docs/design/windows-av-coexistence.md`：Wist Agent **不做防护**，
 //! 它验证防护是否真的有效。这个模块只回答三件事：
 //!
 //! 1. **检测到哪些引擎**（按已知服务名，厂商中立；ESET 的 `ekrn` 与 Defender 的

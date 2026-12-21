@@ -3,7 +3,7 @@
 > 目标读者：客户 IT 管理员。
 > 制品：`wist-agentd-<version>-x86_64-pc-windows-msvc.zip`（三件 exe + `compat.json`），
 > 或 `wist-agentd-<version>-x86_64-pc-windows-msvc.msi`。
-> 服务名固定为 **`wist-agentd`**（显示名 `WARP Agent`），以 **LocalSystem** 运行。
+> 服务名固定为 **`wist-agentd`**（显示名 `Wist Agent`），以 **LocalSystem** 运行。
 
 ## 0. 交付前必查
 
@@ -29,7 +29,7 @@
 msiexec /i wist-agentd-<version>-x86_64-pc-windows-msvc.msi /qn /norestart
 ```
 
-MSI 做三件事：装文件到 `C:\Program Files\Wist\WARP Agent`、注册服务（`--service --config-dir "C:\ProgramData\wist-agentd\conf"`）、卸载时停服务并删除。
+MSI 做三件事：装文件到 `C:\Program Files\Wist\WistAgent`、注册服务（`--service --config-dir "C:\ProgramData\wist-agentd\conf"`）、卸载时停服务并删除。
 
 **MSI 不写配置**：`agentd.toml` 由 `wist-agentd init-config` 或 Intune 下发，不由安装包替客户决定。
 
@@ -51,7 +51,7 @@ cd C:\Wist\wist-agentd-<version>-x86_64-pc-windows-msvc
 | 卸载命令 | `msiexec /x "{ProductCode}" /qn`（或用 `.\wist-agentd.exe service uninstall`） |
 | 安装行为 | 系统上下文（**必须**：服务要 LocalSystem） |
 | 重启行为 | 无 |
-| **检测规则** | 文件 `C:\Program Files\Wist\WARP Agent\wist-agentd.exe` 存在且版本 = `<version>`；**或** 注册表 `HKLM\SOFTWARE\Dayu\WARP Agent\Version`（若后续加） |
+| **检测规则** | 文件 `C:\Program Files\Wist\WistAgent\wist-agentd.exe` 存在且版本 = `<version>`；**或** 注册表 `HKLM\SOFTWARE\Dayu\WistAgent\Version`（若后续加） |
 | 返回码 | 0 / 3010 成功；1603 失败（多半是权限或已有服务） |
 
 > 检测规则用**文件版本**比用文件夹存在更可靠：升级后旧文件仍在，只看"文件存在"会导致误判"已安装"。
@@ -77,7 +77,7 @@ cd C:\Wist\wist-agentd-<version>-x86_64-pc-windows-msvc
 - 页面把一次性 token 注入命令外层 `$env:WIST_ENROLLMENT_TOKEN`，重装模式另加
   `$env:WIST_AGENTD_REINSTALL='1'`；
 - 脚本顺序：平台校验 → 下载 zip 并校验摘要 → 停旧服务 → 装二进制到
-  `C:\Program Files\Wist\WARP Agent` → 写 `C:\ProgramData\wist-agentd\conf\agentd.toml`
+  `C:\Program Files\Wist\WistAgent` → 写 `C:\ProgramData\wist-agentd\conf\agentd.toml`
   → `enroll --token` → `service install`（SCM，LocalSystem）；
 - 重跑等价于升级（换二进制与配置、保留已注册身份）；重装模式（`enroll --force`）才替换本机
   客户端证书；`WIST_AGENTD_SERVICE=0` 时只装二进制与配置、跳过注册与服务托管（若本机已有
@@ -150,10 +150,15 @@ wevtutil gl Microsoft-Windows-Sysmon/Operational | Select-String "enabled"
 - `Security` 通道与 Sysmon 通道需要管理员权限 —— 服务身份是 SYSTEM，满足；
 - 通道名里不允许 `*` / `?` / `:`（前者能一次问遍全系统，后者是 `exporter:arg` 分隔符）。
 
-知识库侧已登记四个 Windows 采集单元（`windows-evtlog-system` / `windows-evtlog-application` /
-`windows-evtlog-sysmon` / `windows-evtlog-security`）与 `windows-base` 包（基线）；Sysmon 单元直接读
-`Microsoft-Windows-Sysmon/Operational`，通道缺失/被禁由 agentd 如实报 `channel_missing` /
-`channel_disabled`（目录里不做路径预判）。
+知识库侧已登记五个 Windows 采集单元（`windows-evtlog-system` / `windows-evtlog-application` /
+`windows-evtlog-sysmon` / `windows-evtlog-security` / `windows-host-metrics`）与 `windows-base` 包（基线）；
+Sysmon 单元直接读 `Microsoft-Windows-Sysmon/Operational`，通道缺失/被禁由 agentd 如实报
+`channel_missing` / `channel_disabled`（目录里不做路径预判）。
+
+**Windows 主机指标**：单元 `windows-host-metrics`（`MetricInterval 15s`）随 `windows-base` 基线下发。
+Windows 上采逐核 CPU（`user` / `system` / `idle`，`NtQuerySystemInformation`）、内存、卷容量与开机时长；
+Windows 没有 load average，所以不产出 `system_load_average_*`，管理页的「CPU 使用率」卡片读
+`system_cpu_usage_ratio`（需 agentd 含 Windows CPU 实现的版本）。
 
 **Windows 网络流（可选，agentd 0.74.0+）**：知识库 Feature 包 `windows-flow` 的单元
 `windows-sysmon-flow` 读同一个 Sysmon 通道的 **Event ID 3**，产出 `wist.sysmon_flow/v1`
@@ -165,7 +170,7 @@ wevtutil gl Microsoft-Windows-Sysmon/Operational | Select-String "enabled"
 
 | 项 | 要求 |
 |---|---|
-| ESET 排除（性能） | 排除 `C:\Program Files\Wist\WARP Agent`、`C:\ProgramData\wist-agentd`（spool/state 目录） |
+| ESET 排除（性能） | 排除 `C:\Program Files\Wist\WistAgent`、`C:\ProgramData\wist-agentd`（spool/state 目录） |
 | ESET 放行（安装） | HIPS 可能拦 `service install`：部署前在 ESET 策略里放行 |
 | 我们不扫 ESET | agentd 不读 ESET 目录、不读隔离区；读不到按 `unavailable` 记因，不报故障 |
 | 我们不取代 ESET | agentd 是证据层；`host.av.*` 只报"杀软是否有效" |
@@ -198,7 +203,7 @@ signtool verify /pa /v <file>
 ```powershell
 .\wist-agentd.exe --version
 .\wist-agentd.exe service status
-Get-ChildItem "C:\Program Files\Wist\WARP Agent" -Filter *.old   # 应被下次启动清理
+Get-ChildItem "C:\Program Files\Wist\WistAgent" -Filter *.old   # 应被下次启动清理
 ```
 
 ## 7. 卸载
@@ -207,7 +212,7 @@ Get-ChildItem "C:\Program Files\Wist\WARP Agent" -Filter *.old   # 应被下次�
 msiexec /x "{ProductCode}" /qn            # MSI
 # 或（zip 安装）
 .\wist-agentd.exe service uninstall
-Remove-Item -Recurse "C:\Program Files\Wist\WARP Agent"
+Remove-Item -Recurse "C:\Program Files\Wist\WistAgent"
 ```
 
 **配置与状态默认保留**（`C:\ProgramData\wist-agentd`）：卸载重装不必重新注册。

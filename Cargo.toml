@@ -1,6 +1,6 @@
 [package]
 name = "wist-agentd"
-version = "0.74.1" #@gxl:set(version)
+version = "0.75.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 
@@ -200,4 +200,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_System_EventLog",
     "Win32_System_SystemInformation",
+    # 逐核 CPU 累计时间：`NtQuerySystemInformation(SystemProcessorPerformanceInformation)`
+    # （函数在 Wdk 模块，结构体在 WindowsProgramming 模块）。
+    "Wdk_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
 ] }

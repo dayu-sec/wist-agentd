@@ -65,6 +65,18 @@ package.hotfix / bitlocker / sysmon）都还在。
 - discovery 面（host/session/autostart/package…）不在 logs / metrics / flow 三类内容里，
   知识库 `aspect-policies.toml` 也不带敏感度字段；敏感度表只覆盖采集内容单元。
 
+### 3.2.1 主机指标（2026-12-21 补）
+
+- 知识库：新单元 `windows-host-metrics`（`HostMetrics` / `collect_metrics` / `windows` /
+  `MetricInterval 15s` / `rule_ref = agent_uplink` / `origin = curated`），并接入 `windows-base` 包
+  （`families` 增 `HostMetrics`，`catalog_version` 43 → 44）。
+- agentd：`telemetry/metrics/cpu.rs` 的 Windows 分支用
+  `NtQuerySystemInformation(SystemProcessorPerformanceInformation)` 取逐核累计时间（`user` / `system` / `idle`；
+  `KernelTime` 含 `IdleTime`，相减才是 `system`）。内存与开机时长走 `sysinfo`，卷容量走 `windows_disks`。
+- 负载均值（`system_load_average_*`）不是 Windows 内核概念，Windows 不产出；网关/页面在缺负载均值时
+  回落到 `system_cpu_usage_ratio`（接口字段 `cpu_usage_percent`，0–100）。
+- 旧版 agentd（含 0.73 / 0.74）收到该单元仍会采到内存 / 卷容量 / 开机时长，但 CPU 为空（等升级）。
+
 ### 3.3 Windows 没有的东西
 
 - **flow 记录（原缺口，2026-12-20 补上）**：`NetworkFlow` 已加 `windows` 平台，新增

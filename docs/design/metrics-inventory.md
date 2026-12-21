@@ -40,6 +40,11 @@
 | `system_load_average_5m` | gauge_f64 | 1 | — | 5 分钟负载 |
 | `system_load_average_15m` | gauge_f64 | 1 | — | 15 分钟负载 |
 
+- **Windows**：`system_cpu_seconds_total` 的 `mode` 只有 `user` / `system` / `idle`
+  （`NtQuerySystemInformation(SystemProcessorPerformanceInformation)` 的 100ns 计数；
+  `KernelTime` 含 `IdleTime`，相减才是 `system`）。`system_load_average_*` **不产出**
+  （Windows 没有这个内核概念，不伪造 0）；页面在缺负载均值时改用 `system_cpu_usage_ratio`。
+
 - **CPU 口径**：`1 - idle 占比` 与参考 PromQL `1 - avg(rate(system_cpu_seconds_total{mode="idle"}))`
   都把 `iowait` / `steal` / `irq` / `softirq` 计为「非 idle」。对照云监控若其口径不含 `iowait`，
   查询侧需写成 `1 - (rate(idle) + rate(iowait)) / (经过时间 × 核数)` 再比较；

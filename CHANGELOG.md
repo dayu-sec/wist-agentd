@@ -3,14 +3,42 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.75.0-alpha] - 2026-12-21
+
+**Windows 主机指标：逐核 CPU 累计时间（`NtQuerySystemInformation`）+ 显示名 / 安装目录统一为 Wist Agent / WistAgent。**
+
+### 新增
+
+- `telemetry/metrics/cpu.rs` 的 Windows 实现：`NtQuerySystemInformation(SystemProcessorPerformanceInformation)`
+  取逐核累计 100ns 计数 → `user` / `system` / `idle` 三个 mode 的累计秒（`KernelTime` 含 `IdleTime`，
+  相减才是 `system`）；`host.cpu.seconds` 与 `host.cpu.usage_ratio` 在三平台口径一致。
+  缓冲按 `ReturnLength` 截断（未写的 0 不当读数），长度不足（热插拔 / 多处理器组）时按内核告知大小重试一次。
+- `Cargo.toml`（windows-sys）增加 `Wdk_System_SystemInformation`、`Win32_System_WindowsProgramming`。
+
+### 变更
+
+- Windows 显示名 / 安装目录统一：MSI 包名与 `ServiceInstall` 显示名均为 `Wist Agent`、安装目录
+  `C:\Program Files\Wist\WistAgent`（`dev/windows/agentd.wxs`、`src/service/windows.rs` 测试夹具、
+  部署指南与 av-coexistence 文档同步）；服务名 / 配置目录仍为 `wist-agentd`。
+
+### 配套
+
+- 知识库 `windows-host-metrics`（接入 `windows-base` 基线）要求 `min_agentd_version = "0.75.0"`；
+  网关 `0.94.0` 读出 `cpu_usage_percent`；页面在无 load average 时展示 CPU 使用率。
+
+### 测试
+
+- `cargo test --lib`：Windows 逐核计数换算、零计数、usage 窗口联动、`windows_written_entries` 边界；
+  `host_cpu_times_is_present_on_supported_platforms` 纳入 windows 断言。
+
 ## [0.74.1-alpha] - 2026-12-20
 
 **Windows 服务显示名对齐，配套网关远程安装（install.ps1）。**
 
 ### 变更
 
-- Windows 服务（`service install` 的 SCM 记录）显示名改为 `WARP Agent`、描述改为
-  `WARP 主机采集代理（agentd）`，与 MSI / 部署指南一致；服务名仍为 `wist-agentd`。
+- Windows 服务（`service install` 的 SCM 记录）显示名改为 `Wist Agent`、描述改为
+  `Wist 主机采集代理（agentd）`，与 MSI / 部署指南一致；服务名仍为 `wist-agentd`。
 - Windows 部署指南新增「网关远程安装（install.ps1）」：复用 `enroll --token` + `service install`，
   支持重装（替换证书）与 `WIST_AGENTD_SERVICE=0`（只装二进制/配置；已有服务会被停止但保留注册）；
   配套 `wist-gateway 0.93.0-alpha`。
@@ -21,7 +49,7 @@
 
 - Windows 采集测试对齐：流记录 v2（`host_flow/v2`、`nic_flow/v2`，`srcaddr` / `dstaddr`）；package
   探针接受 `appx` / `os_update`；设备发现遇到无 USBSTOR 的精简/CI 环境诚实跳过。
-- 服务定义打印测试锁定显示名 `WARP Agent` 与描述。
+- 服务定义打印测试锁定显示名 `Wist Agent` 与描述。
 
 ## [0.74.0-alpha] - 2026-12-20
 

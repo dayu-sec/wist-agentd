@@ -203,6 +203,128 @@ pub(crate) fn parse_proc_stat(text: &str, hz: f64) -> Vec<CpuTime> {
     out
 }
 
+/// Windows 单个逻辑核的一轮 CPU 计数（单位 100ns，取自 `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION`）。
+///
+/// `kernel` 在 NT 口径下**包含** `idle`（还含 DPC / 中断时间），换算 `system` 时必须减掉。
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowsCpuCounters {
+    idle: i64,
+    kernel: i64,
+    user: i64,
+}
+
+/// Windows 逐核计数 → 逐核逐 mode 的累计秒（`user` / `system` / `idle`）。
+///
+/// 与 Linux / macOS 同一口径：`cpu` 是逻辑核编号（`0`、`1`…），`mode` 取闭集里的值，单位秒。
+/// 计数异常（负数 / `kernel < idle`）一律夹到 0，不产出负秒。
+#[cfg(any(windows, test))]
+fn cpu_times_from_windows_counters(counters: &[WindowsCpuCounters]) -> Vec<CpuTime> {
+    /// `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION` 的时间单位：100ns。
+    const TICKS_PER_SECOND: f64 = 10_000_000.0;
+
+    let mut out = Vec::with_capacity(counters.len() * 3);
+    for (index, counter) in counters.iter().enumerate() {
+        let cpu = index.to_string();
+        let user = counter.user.max(0) as f64 / TICKS_PER_SECOND;
+        // KernelTime 含 IdleTime（NT 口径）：相减才是真正的系统态时间。
+        let system = counter.kernel.saturating_sub(counter.idle).max(0) as f64 / TICKS_PER_SECOND;
+        let idle = counter.idle.max(0) as f64 / TICKS_PER_SECOND;
+        for (mode, seconds) in [("user", user), ("system", system), ("idle", idle)] {
+            out.push(CpuTime {
+                cpu: cpu.clone(),
+                mode,
+                seconds,
+            });
+        }
+    }
+    out
+}
+
+/// 内核写回字节数 → 实际有效的条目数（Windows）。
+///
+/// `returned == 0`（部分版本不填 `ReturnLength`）时按预分配条数算；否则按字节数截断，
+/// 且不超过缓冲容量 —— 处理器热插拔时内核可能只写回一部分，没写的 0 不能当真实计数。
+#[cfg(any(windows, test))]
+fn windows_written_entries(count: usize, returned_bytes: u32, entry_size: usize) -> usize {
+    if count == 0 || entry_size == 0 {
+        return 0;
+    }
+    if returned_bytes == 0 {
+        return count;
+    }
+    (returned_bytes as usize / entry_size).min(count)
+}
+
+#[cfg(windows)]
+mod platform {
+    use windows_sys::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemProcessorPerformanceInformation,
+    };
+    use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
+    use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION;
+
+    use super::{
+        CpuTime, WindowsCpuCounters, cpu_times_from_windows_counters, windows_written_entries,
+    };
+
+    /// `STATUS_INFO_LENGTH_MISMATCH`：缓冲区不够（处理器热插拔 / 多处理器组）。
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+
+    /// 一次 `NtQuerySystemInformation(SystemProcessorPerformanceInformation)` 拿全部逻辑核的
+    /// 累计时间（idle / kernel / user，单位 100ns）。
+    ///
+    /// 为什么不用 `GetSystemTimes`：那个只给全机汇总，拿不到逐核（`cpu` label 会塌成一条）。
+    pub(super) fn host_cpu_times() -> Vec<CpuTime> {
+        let entry_size = std::mem::size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>();
+        // SAFETY: 纯查询，返回活跃逻辑核总数（跨处理器组）。
+        let mut count = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } as usize;
+        if count == 0 {
+            return Vec::new();
+        }
+        // 最多重试一次：核数在两次调用之间又变了就放弃（宁可不报，不拿半份缓冲解码）。
+        for _ in 0..2 {
+            let mut buffer: Vec<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION> =
+                vec![SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION::default(); count];
+            let length = (count * entry_size) as u32;
+            let mut returned: u32 = 0;
+            // SAFETY: `buffer` 按 NT 结构数组对齐且长度 = count × entry_size；
+            // `returned` 是可写 out 参数。
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SystemProcessorPerformanceInformation,
+                    buffer.as_mut_ptr().cast(),
+                    length,
+                    &mut returned,
+                )
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH && returned as usize > length as usize {
+                // 预分配少了（热插拔 / 多处理器组）：按内核告知的大小重试。
+                count = returned as usize / entry_size;
+                if count == 0 {
+                    return Vec::new();
+                }
+                continue;
+            }
+            // NTSTATUS：最高位为符号位，`< 0` 即失败。
+            if status < 0 {
+                return Vec::new();
+            }
+            let written = windows_written_entries(count, returned, entry_size);
+            let counters: Vec<WindowsCpuCounters> = buffer[..written]
+                .iter()
+                .map(|info| WindowsCpuCounters {
+                    idle: info.IdleTime,
+                    kernel: info.KernelTime,
+                    user: info.UserTime,
+                })
+                .collect();
+            return cpu_times_from_windows_counters(&counters);
+        }
+        Vec::new()
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
     use super::CpuTime;
@@ -279,7 +401,7 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod platform {
     use super::CpuTime;
 
@@ -292,7 +414,10 @@ mod platform {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{CpuTime, CpuUsageWindow, LINUX_MODES, USAGE_WINDOW, idle_total, parse_proc_stat};
+    use super::{
+        CpuTime, CpuUsageWindow, LINUX_MODES, USAGE_WINDOW, WindowsCpuCounters,
+        cpu_times_from_windows_counters, idle_total, parse_proc_stat, windows_written_entries,
+    };
 
     fn idle(cpu: &str, seconds: f64) -> CpuTime {
         CpuTime {
@@ -555,9 +680,130 @@ mod tests {
     }
 
     #[test]
+    fn windows_counters_become_user_system_idle_seconds() {
+        // 两核：核 0 idle 3s / kernel 5s / user 2s；核 1 idle 1s / kernel 1s / user 0.5s。
+        let counters = [
+            WindowsCpuCounters {
+                idle: 30_000_000,
+                kernel: 50_000_000,
+                user: 20_000_000,
+            },
+            WindowsCpuCounters {
+                idle: 10_000_000,
+                kernel: 10_000_000,
+                user: 5_000_000,
+            },
+        ];
+        let times = cpu_times_from_windows_counters(&counters);
+        assert_eq!(times.len(), 6);
+        let seconds = |cpu: &str, mode: &str| {
+            times
+                .iter()
+                .find(|t| t.cpu == cpu && t.mode == mode)
+                .unwrap_or_else(|| panic!("missing {cpu}/{mode}"))
+                .seconds
+        };
+        // kernel 含 idle：核 0 system = 5s - 3s = 2s（不是 5s）。
+        assert!((seconds("0", "user") - 2.0).abs() < 1e-9);
+        assert!((seconds("0", "system") - 2.0).abs() < 1e-9);
+        assert!((seconds("0", "idle") - 3.0).abs() < 1e-9);
+        assert!((seconds("1", "user") - 0.5).abs() < 1e-9);
+        assert!((seconds("1", "system") - 0.0).abs() < 1e-9);
+        assert!((seconds("1", "idle") - 1.0).abs() < 1e-9);
+        assert_eq!(idle_total(&times), (4.0, 2));
+    }
+
+    #[test]
+    fn windows_counters_clamp_negative_or_inconsistent_reads() {
+        let counters = [WindowsCpuCounters {
+            idle: 5_000_000,
+            kernel: 2_000_000,
+            user: -1,
+        }];
+        let times = cpu_times_from_windows_counters(&counters);
+        assert!(times.iter().all(|t| t.seconds >= 0.0), "{times:?}");
+        let system = times
+            .iter()
+            .find(|t| t.mode == "system")
+            .expect("system row")
+            .seconds;
+        assert!(
+            system.abs() < 1e-9,
+            "kernel < idle 时 system 不得为负：got {system}"
+        );
+    }
+
+    #[test]
+    fn windows_counters_at_zero_are_kept_as_zero_not_dropped() {
+        let counters = [WindowsCpuCounters {
+            idle: 0,
+            kernel: 0,
+            user: 0,
+        }];
+        let times = cpu_times_from_windows_counters(&counters);
+        assert_eq!(times.len(), 3);
+        assert!(times.iter().all(|t| t.seconds == 0.0), "{times:?}");
+        assert_eq!(idle_total(&times), (0.0, 1), "零值仍然是一个核");
+    }
+
+    #[test]
+    fn windows_counters_feed_the_usage_window() {
+        // 2 核、3s 内 idle 涨 3s（核 0 涨 2s，核 1 涨 1s）→ idle_ratio = 3 / (3×2) = 0.5。
+        let first = cpu_times_from_windows_counters(&[
+            WindowsCpuCounters {
+                idle: 10_000_000,
+                kernel: 20_000_000,
+                user: 5_000_000,
+            },
+            WindowsCpuCounters {
+                idle: 10_000_000,
+                kernel: 15_000_000,
+                user: 5_000_000,
+            },
+        ]);
+        let second = cpu_times_from_windows_counters(&[
+            WindowsCpuCounters {
+                idle: 30_000_000,
+                kernel: 40_000_000,
+                user: 5_000_000,
+            },
+            WindowsCpuCounters {
+                idle: 20_000_000,
+                kernel: 25_000_000,
+                user: 5_000_000,
+            },
+        ]);
+        let mut window = CpuUsageWindow::new();
+        let t0 = Instant::now();
+        let (idle0, cores0) = idle_total(&first);
+        assert_eq!(cores0, 2);
+        window.observe(t0, idle0, cores0, USAGE_WINDOW);
+        let (idle1, cores1) = idle_total(&second);
+        let usage = window
+            .observe(t0 + Duration::from_secs(3), idle1, cores1, USAGE_WINDOW)
+            .expect("second sample");
+        assert!((usage - 0.5).abs() < 1e-9, "got {usage}");
+    }
+
+    #[test]
+    fn windows_written_entries_uses_returned_bytes_but_never_exceeds_buffer() {
+        // 正常：内核按条目写回 → 如实换算。
+        assert_eq!(windows_written_entries(4, 4 * 48, 48), 4);
+        // 只写回一部分（热插拔）：按字节截断，未写的 0 不能当读数。
+        assert_eq!(windows_written_entries(4, 2 * 48, 48), 2);
+        // 不填 ReturnLength：按预分配条数算。
+        assert_eq!(windows_written_entries(4, 0, 48), 4);
+        // 内核报的比缓还大：按缓冲封顶。
+        assert_eq!(windows_written_entries(2, 9 * 48, 48), 2);
+        // 退化输入：不 panic、返回 0。
+        assert_eq!(windows_written_entries(0, 48, 48), 0);
+        assert_eq!(windows_written_entries(4, 48, 0), 0);
+    }
+
+    #[test]
     fn host_cpu_times_is_present_on_supported_platforms() {
         let times = super::host_cpu_times();
-        if cfg!(any(target_os = "linux", target_os = "macos")) {
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             assert!(!times.is_empty(), "expected per-cpu times");
             assert!(times.iter().all(|t| t.seconds >= 0.0));
             assert!(times.iter().all(|t| !t.cpu.is_empty()));
