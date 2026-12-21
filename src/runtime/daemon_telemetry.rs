@@ -566,9 +566,10 @@ pub(super) async fn process_exporters(
         state.last_run_ms.insert(run.input_id.clone(), now);
         changed = true;
         ran_any = true;
-        match exporters::run_with_cursor_fallback(
+        match exporters::run_with_cursor_fallback_filtered(
             &run.exporter_id,
             run.arg.as_deref(),
+            run.event_filter.as_ref(),
             cursor.as_deref(),
             exporters::effective_timeout_secs(def),
         )
@@ -1275,6 +1276,7 @@ mod tests {
                     rule_ref: "agent_uplink".to_string(),
                     requires_privilege: "none".to_string(),
                     sources: vec![WorkSpecSource {
+                        event_filter: None,
                         kind: "FileGlob".to_string(),
                         target: source.display().to_string(),
                         multiline: "none".to_string(),

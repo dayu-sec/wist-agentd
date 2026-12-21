@@ -1130,6 +1130,7 @@ mod tests {
                     rule_ref: "r".to_string(),
                     requires_privilege: "root".to_string(),
                     sources: vec![WorkSpecSource {
+                        event_filter: None,
                         kind: "Exporter".to_string(),
                         target: "smartctl".to_string(),
                         multiline: "none".to_string(),
@@ -1157,6 +1158,7 @@ mod tests {
             rule_ref: "r".to_string(),
             requires_privilege: "root".to_string(),
             sources: vec![WorkSpecSource {
+                event_filter: None,
                 kind: "FileGlob".to_string(),
                 target: "/var/log/auth.log".to_string(),
                 multiline: "none".to_string(),
@@ -1189,6 +1191,7 @@ mod tests {
                     rule_ref: "r".to_string(),
                     requires_privilege: "root".to_string(),
                     sources: vec![WorkSpecSource {
+                        event_filter: None,
                         kind: "FileGlob".to_string(),
                         target: "/var/log/auth.log".to_string(),
                         multiline: "none".to_string(),
@@ -1209,6 +1212,7 @@ mod tests {
 
     fn metric_source(kind: &str, target: &str) -> WorkSpecSource {
         WorkSpecSource {
+            event_filter: None,
             kind: kind.to_string(),
             target: target.to_string(),
             multiline: "none".to_string(),
@@ -1970,6 +1974,7 @@ mod tests {
             rule_ref: String::new(),
             requires_privilege: "root".to_string(),
             sources: vec![WorkSpecSource {
+                event_filter: None,
                 kind: "KeyProcessMetrics".to_string(),
                 target: "unit:kafka".to_string(),
                 multiline: "none".to_string(),
@@ -2930,6 +2935,7 @@ mod tests {
                     rule_ref: "r".to_string(),
                     requires_privilege: "root".to_string(),
                     sources: vec![WorkSpecSource {
+                        event_filter: None,
                         kind: kind.to_string(),
                         target: target.to_string(),
                         multiline: "none".to_string(),

@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::RwLock;
 use tokio::process::Command;
 use wist_contracts::telemetry_record::TelemetryRecord;
-use wist_contracts::work::KERNEL_LOG_EXPORTER;
+use wist_contracts::work::{ExporterEventFilter, KERNEL_LOG_EXPORTER};
 use wist_shared::time::{now_rfc3339, now_ts_ms};
 
 /// 平台下发的搜索目录（`None` = 用内置 [`BIN_DIRS`]）。
@@ -735,6 +735,20 @@ pub async fn run_with_cursor_fallback(
     cursor: Option<&str>,
     timeout_secs: u64,
 ) -> io::Result<(String, bool)> {
+    run_with_cursor_fallback_filtered(id, arg, None, cursor, timeout_secs).await
+}
+
+/// 与 [`run_with_cursor_fallback`] 相同，但带 Windows 事件日志的 Event ID 过滤参数。
+///
+/// 过滤是**来源参数**（见 `WorkSpec` 的 `Exporter` 来源）；只交给进程内 EvtApi 实现，
+/// 外部命令导出器不需要也不认识它。
+pub async fn run_with_cursor_fallback_filtered(
+    id: &str,
+    arg: Option<&str>,
+    event_filter: Option<&ExporterEventFilter>,
+    cursor: Option<&str>,
+    timeout_secs: u64,
+) -> io::Result<(String, bool)> {
     // 进程内 exporter：没有外部命令，直接把这一批记录渲染成 ndjson。
     #[cfg(windows)]
     if is_in_process(id) {
@@ -752,8 +766,9 @@ pub async fn run_with_cursor_fallback(
             }
         };
         let after = crate::telemetry::eventlog::cursor_to_record_id(cursor);
-        let batch = crate::telemetry::eventlog_windows::collect(channel, after, 500)
-            .map_err(crate::telemetry::eventlog_windows::EvtFailure::into_io)?;
+        let batch =
+            crate::telemetry::eventlog_windows::collect_filtered(channel, after, 500, event_filter)
+                .map_err(crate::telemetry::eventlog_windows::EvtFailure::into_io)?;
         if let Some(gap) = &batch.gap {
             log::warn!(
                 "event=EventLogGap channel={channel} reason={} expected_after={} observed_first={}",

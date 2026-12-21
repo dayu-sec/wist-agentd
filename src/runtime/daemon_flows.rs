@@ -2446,6 +2446,7 @@ mod tests {
                     sources: sources
                         .iter()
                         .map(|(kind, target)| WorkSpecSource {
+                            event_filter: None,
                             kind: kind.to_string(),
                             target: target.to_string(),
                             multiline: "none".to_string(),
