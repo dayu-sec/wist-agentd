@@ -17,7 +17,7 @@ use windows_sys::Win32::System::SystemInformation::{
 };
 
 use super::posture_windows::PostureError;
-use super::win_cmd::{cached_result, run_with_timeout};
+use super::win_cmd::{TTL_FAILED, TTL_OK, run_with_timeout};
 
 const POWERSHELL_TIMEOUT: Duration = Duration::from_secs(8);
 const SECURE_BOOT_KEY: &str = r"SYSTEM\CurrentControlSet\Control\SecureBoot\State";
@@ -110,28 +110,34 @@ fn run_powershell_json(script: &str) -> Result<Value, PostureError> {
         .map_err(|_| PostureError::Unavailable("powershell output is not JSON".to_string()))
 }
 
-fn cached_map(
-    cache: &Mutex<Option<(Instant, Result<BTreeMap<String, String>, String>)>>,
+/// 成功 1h、失败（属性里有 `*unobserved`）5min。不要把权限失败缓存成 1h。
+fn cached_facts(
+    cache: &Mutex<Option<(Instant, BTreeMap<String, String>)>>,
     collect: impl FnOnce() -> BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    cached_result(cache, || Ok(collect())).unwrap_or_default()
+    if let Ok(guard) = cache.lock()
+        && let Some((at, value)) = guard.as_ref()
+    {
+        let failed = value.keys().any(|key| key.ends_with("unobserved"));
+        let ttl = if failed { TTL_FAILED } else { TTL_OK };
+        if at.elapsed() < ttl {
+            return value.clone();
+        }
+    }
+    let fresh = collect();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
 }
 
-fn cached_attributes(
-    cache: &Mutex<Option<(Instant, Result<BTreeMap<String, String>, String>)>>,
-    unobserved_key: &str,
-    collect: impl FnOnce() -> Result<BTreeMap<String, String>, PostureError>,
-) -> BTreeMap<String, String> {
-    match cached_result(cache, || collect().map_err(|err| err.token().to_string())) {
-        Ok(attributes) => attributes,
-        Err(token) => BTreeMap::from([(unobserved_key.to_string(), token)]),
-    }
+fn unobserved_map(key: &str, error: PostureError) -> BTreeMap<String, String> {
+    BTreeMap::from([(key.to_string(), error.token().to_string())])
 }
 
 // ---- Secure Boot（注册表 + 固件类型） ----
 
-static SECURE_BOOT_CACHE: Mutex<Option<(Instant, Result<BTreeMap<String, String>, String>)>> =
-    Mutex::new(None);
+static SECURE_BOOT_CACHE: Mutex<Option<(Instant, BTreeMap<String, String>)>> = Mutex::new(None);
 
 fn secure_boot_attributes_with(
     read: impl Fn(&str, &str) -> Result<Option<u32>, u32>,
@@ -175,8 +181,7 @@ fn secure_boot_attributes() -> BTreeMap<String, String> {
 
 // ---- TPM（WMI Win32_Tpm；需要管理员） ----
 
-static TPM_CACHE: Mutex<Option<(Instant, Result<BTreeMap<String, String>, String>)>> =
-    Mutex::new(None);
+static TPM_CACHE: Mutex<Option<(Instant, BTreeMap<String, String>)>> = Mutex::new(None);
 
 const TPM_SCRIPT: &str = r#"$ErrorActionPreference='Stop'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -259,8 +264,7 @@ fn tpm_attributes_uncached() -> Result<BTreeMap<String, String>, PostureError> {
 
 // ---- Defender（WMI/Defender 模块；状态通常非管理员可读，排除项通常需要管理员） ----
 
-static DEFENDER_CACHE: Mutex<Option<(Instant, Result<BTreeMap<String, String>, String>)>> =
-    Mutex::new(None);
+static DEFENDER_CACHE: Mutex<Option<(Instant, BTreeMap<String, String>)>> = Mutex::new(None);
 
 const DEFENDER_SCRIPT: &str = r#"$ErrorActionPreference='Stop'
 $out=@{}
@@ -282,9 +286,7 @@ if (Get-Command Get-MpPreference -ErrorAction SilentlyContinue) {
     $p=Get-MpPreference -ErrorAction Stop
     $paths=@($p.ExclusionPath | Where-Object { $_ })
     $procs=@($p.ExclusionProcess | Where-Object { $_ })
-    $marker = (@($paths + $procs) | Where-Object { $_ -match '(?i)administrator|管理员|N/A:' } | Measure-Object).Count -gt 0
-    if ($marker) { $out['prefs']='permission' }
-    else { $out['prefs']='ok'; $out['paths']=$paths; $out['procs']=$procs }
+    $out['prefs']='ok'; $out['paths']=$paths; $out['procs']=$procs
   } catch {
     $m=$_.Exception.Message
     $out['prefs'] = if ($m -match '(?i)access.*denied|拒绝访问|权限') { 'permission' } else { 'unavailable' }
@@ -309,6 +311,15 @@ fn truncated_list(mut values: Vec<String>) -> (Vec<String>, bool) {
     let truncated = values.len() > MAX_EXCLUSIONS;
     values.truncate(MAX_EXCLUSIONS);
     (values, truncated)
+}
+
+/// 非管理员时 Defender 模块把权限提示当作排除项字符串返回；这不是真实排除项。
+fn is_exclusion_marker(value: &str) -> bool {
+    let lowered = value.to_ascii_lowercase();
+    lowered.contains("administrator")
+        || lowered.contains("n/a:")
+        || value.contains("管理员")
+        || value.contains("权限")
 }
 
 fn defender_attributes_from_json(value: &Value) -> BTreeMap<String, String> {
@@ -359,21 +370,34 @@ fn defender_attributes_from_json(value: &Value) -> BTreeMap<String, String> {
         .unwrap_or("unavailable");
     match prefs {
         "ok" => {
-            let (paths, paths_truncated) = truncated_list(string_list(value.get("paths")));
-            let (procs, procs_truncated) = truncated_list(string_list(value.get("procs")));
-            attributes.insert(
-                "host.av.microsoft_defender.exclusion_paths".to_string(),
-                serde_json::to_string(&paths).unwrap_or_else(|_| "[]".to_string()),
-            );
-            attributes.insert(
-                "host.av.microsoft_defender.exclusion_processes".to_string(),
-                serde_json::to_string(&procs).unwrap_or_else(|_| "[]".to_string()),
-            );
-            if paths_truncated || procs_truncated {
+            let raw_paths = string_list(value.get("paths"));
+            let raw_procs = string_list(value.get("procs"));
+            if raw_paths
+                .iter()
+                .chain(raw_procs.iter())
+                .any(|value| is_exclusion_marker(value))
+            {
                 attributes.insert(
-                    "host.av.microsoft_defender.exclusions_truncated".to_string(),
-                    "true".to_string(),
+                    "host.av.microsoft_defender.exclusions_unobserved".to_string(),
+                    "permission".to_string(),
                 );
+            } else {
+                let (paths, paths_truncated) = truncated_list(raw_paths);
+                let (procs, procs_truncated) = truncated_list(raw_procs);
+                attributes.insert(
+                    "host.av.microsoft_defender.exclusion_paths".to_string(),
+                    serde_json::to_string(&paths).unwrap_or_else(|_| "[]".to_string()),
+                );
+                attributes.insert(
+                    "host.av.microsoft_defender.exclusion_processes".to_string(),
+                    serde_json::to_string(&procs).unwrap_or_else(|_| "[]".to_string()),
+                );
+                if paths_truncated || procs_truncated {
+                    attributes.insert(
+                        "host.av.microsoft_defender.exclusions_truncated".to_string(),
+                        "true".to_string(),
+                    );
+                }
             }
         }
         other => {
@@ -393,8 +417,7 @@ fn defender_attributes_uncached() -> Result<BTreeMap<String, String>, PostureErr
 
 // ---- Windows Update / 待重启 ----
 
-static UPDATE_CACHE: Mutex<Option<(Instant, Result<BTreeMap<String, String>, String>)>> =
-    Mutex::new(None);
+static UPDATE_CACHE: Mutex<Option<(Instant, BTreeMap<String, String>)>> = Mutex::new(None);
 
 const UPDATE_SCRIPT: &str = r#"$ErrorActionPreference='Stop'
 try {
@@ -459,8 +482,7 @@ fn update_attributes_uncached() -> Result<BTreeMap<String, String>, PostureError
 
 // ---- 防火墙（三份 profile 的 EnableFirewall，注册表直读） ----
 
-static FIREWALL_CACHE: Mutex<Option<(Instant, Result<BTreeMap<String, String>, String>)>> =
-    Mutex::new(None);
+static FIREWALL_CACHE: Mutex<Option<(Instant, BTreeMap<String, String>)>> = Mutex::new(None);
 
 const FIREWALL_PROFILES: [(&str, &str); 3] = [
     ("domain", "DomainProfile"),
@@ -511,23 +533,19 @@ fn firewall_attributes() -> BTreeMap<String, String> {
 /// 合规事实总入口；供 `host` 发现探针追加到属性 map。
 pub(crate) fn collect_attributes() -> BTreeMap<String, String> {
     let mut attributes = BTreeMap::new();
-    attributes.extend(cached_map(&SECURE_BOOT_CACHE, secure_boot_attributes));
-    attributes.extend(cached_attributes(
-        &TPM_CACHE,
-        "host.tpm.unobserved",
-        tpm_attributes_uncached,
-    ));
-    attributes.extend(cached_attributes(
-        &DEFENDER_CACHE,
-        "host.av.microsoft_defender.unobserved",
-        defender_attributes_uncached,
-    ));
-    attributes.extend(cached_attributes(
-        &UPDATE_CACHE,
-        "host.update.unobserved",
-        update_attributes_uncached,
-    ));
-    attributes.extend(cached_map(&FIREWALL_CACHE, firewall_attributes));
+    attributes.extend(cached_facts(&SECURE_BOOT_CACHE, secure_boot_attributes));
+    attributes.extend(cached_facts(&TPM_CACHE, || {
+        tpm_attributes_uncached().unwrap_or_else(|err| unobserved_map("host.tpm.unobserved", err))
+    }));
+    attributes.extend(cached_facts(&DEFENDER_CACHE, || {
+        defender_attributes_uncached()
+            .unwrap_or_else(|err| unobserved_map("host.av.microsoft_defender.unobserved", err))
+    }));
+    attributes.extend(cached_facts(&UPDATE_CACHE, || {
+        update_attributes_uncached()
+            .unwrap_or_else(|err| unobserved_map("host.update.unobserved", err))
+    }));
+    attributes.extend(cached_facts(&FIREWALL_CACHE, firewall_attributes));
     attributes
 }
 
@@ -653,7 +671,10 @@ mod tests {
         );
 
         let marker = serde_json::json!({
-            "status": "ok", "prefs": "permission"
+            "status": "ok",
+            "prefs": "ok",
+            "paths": ["N/A: Must be an administrator to view exclusions"],
+            "procs": []
         });
         let attributes = defender_attributes_from_json(&marker);
         assert_eq!(
@@ -661,6 +682,68 @@ mod tests {
             "permission"
         );
         assert!(!attributes.contains_key("host.av.microsoft_defender.exclusion_paths"));
+        assert!(
+            attributes
+                .values()
+                .all(|value| !value.contains("Must be an administrator")),
+            "权限提示不能作为排除路径上报：{attributes:?}"
+        );
+    }
+
+    #[test]
+    fn defender_exclusions_are_capped_and_marked_truncated() {
+        let paths: Vec<String> = (0..(MAX_EXCLUSIONS + 5))
+            .map(|index| format!(r"C:\excluded\{index}"))
+            .collect();
+        let value = serde_json::json!({
+            "status": "ok", "prefs": "ok", "paths": paths, "procs": []
+        });
+        let attributes = defender_attributes_from_json(&value);
+        let rendered = attributes["host.av.microsoft_defender.exclusion_paths"].clone();
+        let parsed: Vec<String> = serde_json::from_str(&rendered).expect("array");
+        assert_eq!(parsed.len(), MAX_EXCLUSIONS);
+        assert_eq!(
+            attributes["host.av.microsoft_defender.exclusions_truncated"],
+            "true"
+        );
+    }
+
+    #[test]
+    fn firewall_partial_failure_keeps_readable_profiles() {
+        let attributes = firewall_attributes_with(|subkey, _| match subkey {
+            key if key.ends_with(r"\DomainProfile") => Ok(Some(1)),
+            key if key.ends_with(r"\StandardProfile") => Err(ERROR_ACCESS_DENIED),
+            _ => Ok(Some(0)),
+        });
+        assert_eq!(attributes["host.firewall.domain.enabled"], "enabled");
+        assert_eq!(attributes["host.firewall.private.unobserved"], "permission");
+        assert_eq!(attributes["host.firewall.public.enabled"], "disabled");
+    }
+
+    #[test]
+    fn cached_facts_use_short_ttl_when_any_unobserved_key_exists() {
+        let cache = Mutex::new(None);
+        let mut calls = 0;
+        for _ in 0..2 {
+            let value = cached_facts(&cache, || {
+                calls += 1;
+                BTreeMap::from([("host.tpm.unobserved".to_string(), "permission".to_string())])
+            });
+            assert_eq!(value["host.tpm.unobserved"], "permission");
+        }
+        assert_eq!(calls, 1, "失败结果在 5min 内复用");
+
+        let expired = Mutex::new(Some((
+            Instant::now() - TTL_FAILED - Duration::from_secs(1),
+            BTreeMap::from([("host.tpm.unobserved".to_string(), "permission".to_string())]),
+        )));
+        let mut calls = 0;
+        let value = cached_facts(&expired, || {
+            calls += 1;
+            BTreeMap::from([("host.tpm.present".to_string(), "true".to_string())])
+        });
+        assert_eq!(value["host.tpm.present"], "true");
+        assert_eq!(calls, 1, "失败缓存过期后要重新取数");
     }
 
     #[test]
@@ -722,6 +805,11 @@ mod tests {
             attributes.contains_key("host.av.microsoft_defender.realtime_protection")
                 || attributes.contains_key("host.av.microsoft_defender.unobserved"),
             "Defender 必须给出状态或原因"
+        );
+        assert!(
+            attributes.contains_key("host.av.microsoft_defender.exclusion_paths")
+                || attributes.contains_key("host.av.microsoft_defender.exclusions_unobserved"),
+            "Defender 排除项必须给出列表或原因"
         );
     }
 
