@@ -3,7 +3,9 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.77.0-alpha] - 2026-12-22
+
+**Linux 安全相关共享库采集（`package` 面 `kind=library`）；Windows 自升级解包改为进程内完成。**
 
 ### 新增
 
@@ -21,6 +23,8 @@
 
 ### 修复
 
+- Windows 自升级解包改为进程内 `zip` / `tar.gz`，不再依赖系统 `tar.exe`：Windows Server 2016
+  无内置 tar，旧实现在现场报 `staging_failed: run tar: program not found`。
 - Linux 共享库采集实机验证发现的两处缺陷：
   - `dpkg-query -S` 对多架构包输出 `libssl3t64:amd64: /path`，原解析没剥架构限定符，
     导致 Ubuntu 24.04 上包版本全部查不到 → 剥掉 `:arch` 再查版本；
