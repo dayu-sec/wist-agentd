@@ -87,12 +87,17 @@
 
 IOPS 是**采集端按 60s 固定窗口**从 `system_disk_{reads,writes}_total` 求出的便利值（规范 §4.1）；
 累计量仍是权威源，查询层可用 `rate()` 重算。Linux 从 `/proc/diskstats` 取读写操作数；macOS 的
-`sysinfo` 只给累计字节、不给操作数，因此**不出** IOPS（不用字节数 / 块大小去猜）。
+`sysinfo` 只给累计字节、不给操作数，因此**不出** IOPS（不用字节数 / 块大小去猜）；
+Windows 通过 `IOCTL_DISK_PERFORMANCE` 按整盘 `PhysicalDriveN` 取读写字节/次数与 `ReadTime+WriteTime`，
+固定盘之外的网络盘/光驱/可移动盘不进入该枚举。
 
 - **磁盘 I/O 口径**：`system_disk_io_time_seconds_total` 来自 Linux `/proc/diskstats` 的**第 13 列**
   （1-based，`io_ticks`，单位毫秒）÷ 1000，**不是**第 14 列 weighted `time_in_queue`；
   读写字节按第 6/10 列扇区数 × 512 B。解析实现在 `runtime/host.rs::parse_diskstats`，
   回归测试同时给了 `io_ticks=40ms` 与 `weighted=60ms` 并断言输出 `0.040`。
+  Windows 没有 `io_ticks` 的直接等价字段：该项取 `IOCTL_DISK_PERFORMANCE` 的
+  `(ReadTime + WriteTime) / 10_000_000` 秒（`ReadTime`/`WriteTime` 为 100ns 单位），
+  `ReadCount`/`WriteCount` 为累计操作数；设备 label 为 `PhysicalDriveN`，按物理盘去重一次。
   因此如果主机空闲时原始计数器仍按固定比例增长，应直接在目标机读 `/proc/diskstats`
   第 13 列（以及第 7/11 列的读写耗时）复核，属于内核对 `io_ticks` 的统计口径/实际 I/O，
   采集侧不做补偿。

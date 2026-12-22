@@ -4,15 +4,15 @@
 //! 只产出 `fact_key`（单位中立），指标名/单位/类型由 `wist-metrics` 注册表决定。
 
 use std::collections::HashSet;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 use std::collections::{BTreeMap, VecDeque};
 #[cfg(target_os = "linux")]
 use std::fs;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::sync::{Mutex, OnceLock};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 use std::time::Duration;
 use std::time::Instant;
 
@@ -273,8 +273,9 @@ mod windows_disks {
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{
-        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
-        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE,
+        IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
     };
 
     use super::{StringKeyValue, push_disk_capacity_facts, push_fact_if_absent};
@@ -292,8 +293,21 @@ mod windows_disks {
         pub device: String,
         pub file_system: String,
         pub disk_kind: &'static str,
+        /// 承载这个卷的物理盘号；拿不到时不做块设备 I/O 归属。
+        pub physical_drive: Option<u32>,
         pub total_space: u64,
         pub available_space: u64,
+    }
+
+    /// `IOCTL_DISK_PERFORMANCE` 的累计读数（已换算为统一口径）。
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub(super) struct DiskPerformance {
+        pub reads: u64,
+        pub read_bytes: u64,
+        pub writes: u64,
+        pub written_bytes: u64,
+        /// `ReadTime + WriteTime`（100ns → 秒）；Windows 没有 Linux `io_ticks` 的直接等价。
+        pub io_seconds: f64,
     }
 
     fn system_drive() -> String {
@@ -415,6 +429,102 @@ mod windows_disks {
         }
     }
 
+    /// 卷所在的物理盘号（`IOCTL_STORAGE_GET_DEVICE_NUMBER`）。
+    /// 用固定盘符反查整盘，后续只按物理盘号取一次性能计数，分区/多盘符不会重复计数。
+    fn physical_drive(letter: char) -> Option<u32> {
+        let device = wide(&format!("\\\\.\\{letter}:"));
+        // SAFETY: 路径以 NUL 结尾；只读属性访问不要求管理员。
+        let handle = unsafe {
+            CreateFileW(
+                device.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut number = STORAGE_DEVICE_NUMBER::default();
+        let mut returned: u32 = 0;
+        // SAFETY: `handle` 有效；输出缓冲区是栈上的 `STORAGE_DEVICE_NUMBER`。
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                ptr::null(),
+                0,
+                &mut number as *mut _ as *mut _,
+                size_of_val(&number) as u32,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        // SAFETY: `handle` 是上面成功打开的有效句柄，只关闭一次。
+        unsafe {
+            CloseHandle(handle);
+        }
+        (ok != 0).then_some(number.DeviceNumber)
+    }
+
+    /// 读一块整盘的 `IOCTL_DISK_PERFORMANCE` 累计值。
+    ///
+    /// `ReadTime` / `WriteTime` 的单位是 100ns；这里把两者之和换算成秒作为
+    /// `host.disk.io_time_seconds`。Windows 没有 `/proc/diskstats` 的 `io_ticks`
+    /// 直接等价字段：这里不是“把 io_ticks 改名”，README/指标文档里写明了口径差异。
+    pub(super) fn disk_performance(number: u32) -> Option<DiskPerformance> {
+        let device = wide(&format!("\\\\.\\PhysicalDrive{number}"));
+        // SAFETY: 设备路径以 NUL 结尾；只读属性访问即可查询性能计数。
+        let handle = unsafe {
+            CreateFileW(
+                device.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut performance = DISK_PERFORMANCE::default();
+        let mut returned: u32 = 0;
+        // SAFETY: `handle` 有效；输出缓冲区是栈上的 `DISK_PERFORMANCE`。
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_DISK_PERFORMANCE,
+                ptr::null(),
+                0,
+                &mut performance as *mut _ as *mut _,
+                size_of_val(&performance) as u32,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        // SAFETY: `handle` 是上面成功打开的有效句柄，只关闭一次。
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 {
+            return None;
+        }
+        let read_time = performance.ReadTime.max(0);
+        let write_time = performance.WriteTime.max(0);
+        Some(DiskPerformance {
+            reads: performance.ReadCount as u64,
+            read_bytes: performance.BytesRead.max(0) as u64,
+            writes: performance.WriteCount as u64,
+            written_bytes: performance.BytesWritten.max(0) as u64,
+            io_seconds: (read_time.saturating_add(write_time) as f64) / 10_000_000.0,
+        })
+    }
+
     /// 枚举所有**固定盘**的卷级信息（系统盘排在最前）。
     pub(super) fn fixed_volumes() -> Vec<WindowsVolume> {
         // SAFETY: 无参数的位掩码查询。
@@ -449,6 +559,7 @@ mod windows_disks {
                 device,
                 file_system,
                 disk_kind: disk_kind(letter),
+                physical_drive: physical_drive(letter),
                 total_space: total,
                 available_space: available,
             });
@@ -569,8 +680,11 @@ mod windows_disks {
 
     #[cfg(test)]
     mod tests {
+        use std::collections::HashSet;
+
         use super::{
-            WindowsVolume, dedupe_volumes, fixed_volumes, list_filesystems, summarize, system_drive,
+            WindowsVolume, dedupe_volumes, disk_performance, fixed_volumes, list_filesystems,
+            summarize, system_drive,
         };
 
         #[test]
@@ -638,6 +752,7 @@ mod windows_disks {
                 device: device.to_string(),
                 file_system: "NTFS".to_string(),
                 disk_kind: "ssd",
+                physical_drive: None,
                 total_space: 100,
                 available_space: 50,
             };
@@ -656,6 +771,32 @@ mod windows_disks {
                 vec!['C', 'E', 'F', 'G'],
                 "同一 GUID/有效序列号只算一次；未知序列号不能误合并"
             );
+        }
+
+        #[test]
+        fn fixed_volumes_identify_their_physical_drive() {
+            let volumes = fixed_volumes();
+            let with_drive = volumes
+                .iter()
+                .filter_map(|volume| volume.physical_drive)
+                .collect::<HashSet<_>>();
+            assert!(
+                !with_drive.is_empty(),
+                "固定盘应能反查到 PhysicalDrive 编号: {volumes:?}"
+            );
+        }
+
+        #[test]
+        fn disk_performance_reads_cumulative_counters() {
+            let volumes = fixed_volumes();
+            let number = volumes
+                .iter()
+                .find_map(|volume| volume.physical_drive)
+                .expect("固定盘应能反查到物理盘号");
+            let performance = disk_performance(number).expect("IOCTL_DISK_PERFORMANCE 应可读");
+            assert!(performance.reads > 0 || performance.writes > 0);
+            assert!(performance.read_bytes > 0 || performance.written_bytes > 0);
+            assert!(performance.io_seconds >= 0.0);
         }
     }
 }
@@ -1191,7 +1332,7 @@ pub(super) fn filesystem_inode_counts(_mount: &str) -> Option<(u64, u64)> {
 }
 
 /// 解析 `/proc/diskstats` 的一行（纯函数，便于在任何平台跑测试）。
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DiskIoStat {
     pub device: String,
@@ -1243,21 +1384,21 @@ pub(super) fn is_partition(device: &str) -> bool {
 ///
 /// 与 `system_cpu_usage_ratio` 同口径（规范 §4.1 的便利值）：窗口内至少两个采样点才出值。
 /// 60s 与参考 PromQL `rate(...[60s])` 对齐；累计量仍是权威源，查询层可自行换窗口重算。
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 const IOPS_WINDOW: Duration = Duration::from_secs(60);
 
 /// 窗口内每个设备保留的最大采样点数。主机采集轮次是 3s，60s 正常只有 ~20 个点；
 /// 上限只防止调用方把间隔调得很小后无界增长。
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 const MAX_IOPS_SAMPLES: usize = 256;
 
 /// 局部差分窗口的下限。同一 tick 里可能被调多次（本地导出 + 上送），
 /// 毫秒级窗口会把一份“零增量”算成 0 IOPS（规范 §9.1 规则 5：局部窗口不得小于采集间隔）。
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 const MIN_IOPS_ELAPSED: Duration = Duration::from_secs(1);
 
 /// 一次「设备累计操作数」读数。时间用单调时钟：墙钟回拨不能把窗口算歪。
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DiskIoPoint {
     at: Instant,
@@ -1268,13 +1409,13 @@ struct DiskIoPoint {
 /// 逐设备的操作计数窗口：把累计 `reads` / `writes` 变成每秒操作数（IOPS）。
 ///
 /// 纯状态机，不读 `/proc`：首轮 / 计数器回退 / 设备消失这些边界单独可测。
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 #[derive(Debug, Default)]
 pub(crate) struct DiskIopsWindow {
     devices: BTreeMap<String, VecDeque<DiskIoPoint>>,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 impl DiskIopsWindow {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -1343,11 +1484,11 @@ impl DiskIopsWindow {
 }
 
 /// 进程内共享的窗口：采集线程只有一条，窗口必须跨轮次存活。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 static DISK_IOPS_WINDOW: OnceLock<Mutex<DiskIopsWindow>> = OnceLock::new();
 
 /// 记录一轮读数并返回各设备的 IOPS；窗口不足两个点时该设备不出值。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn disk_iops(at: Instant, stats: &[DiskIoStat]) -> Vec<(String, f64, f64)> {
     let mut window = DISK_IOPS_WINDOW
         .get_or_init(|| Mutex::new(DiskIopsWindow::new()))
@@ -1360,7 +1501,7 @@ fn disk_iops(at: Instant, stats: &[DiskIoStat]) -> Vec<(String, f64, f64)> {
 ///
 /// 纯函数（不读 `/proc`），因此在任何平台都能验证 fact key / 值格式 / label ——
 /// Linux 采集路径本身在 macOS 上编不进来，不能只靠它测。
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(super) fn disk_io_facts(
     stats: &[DiskIoStat],
     iops: &[(String, f64, f64)],
@@ -1415,6 +1556,36 @@ pub(super) fn collect_disk_io(_disks: &Disks, labeled: &mut Vec<MetricsLabeledFa
         .filter(|stat| !is_partition(&stat.device))
         .collect();
 
+    let iops = disk_iops(Instant::now(), &stats);
+    labeled.extend(disk_io_facts(&stats, &iops));
+}
+
+/// Windows：每块固定物理盘只统计一次（盘符 → `IOCTL_STORAGE_GET_DEVICE_NUMBER` →
+/// `PhysicalDriveN` 的 `IOCTL_DISK_PERFORMANCE`）。网络盘/光驱/可移动盘不会进
+/// `fixed_volumes`；分区不作为独立设备，避免与整盘重复计数。
+#[cfg(target_os = "windows")]
+pub(super) fn collect_disk_io(_disks: &Disks, labeled: &mut Vec<MetricsLabeledFact>) {
+    let mut seen = HashSet::new();
+    let mut stats = Vec::new();
+    for volume in windows_disks::fixed_volumes() {
+        let Some(number) = volume.physical_drive else {
+            continue;
+        };
+        if !seen.insert(number) {
+            continue;
+        }
+        let Some(performance) = windows_disks::disk_performance(number) else {
+            continue;
+        };
+        stats.push(DiskIoStat {
+            device: format!("PhysicalDrive{number}"),
+            reads: performance.reads,
+            read_bytes: performance.read_bytes,
+            writes: performance.writes,
+            written_bytes: performance.written_bytes,
+            io_seconds: performance.io_seconds,
+        });
+    }
     let iops = disk_iops(Instant::now(), &stats);
     labeled.extend(disk_io_facts(&stats, &iops));
 }
@@ -1481,7 +1652,7 @@ pub(super) fn macos_whole_disk(device: &str) -> String {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub(super) fn collect_disk_io(_disks: &Disks, _labeled: &mut Vec<MetricsLabeledFact>) {}
 
 /// 两个采集面的累计字节：公网面 → `host.net.internet_*`，全流量面 → `host.net.interface_*`。
@@ -1964,6 +2135,50 @@ mod tests {
                 && fact.labels[0].key == "device"
                 && fact.labels[0].value == "sda"),
             "所有事实都必须按 device 拆序列"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_disk_io_collects_physical_drive_facts() {
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        let mut facts = Vec::new();
+        super::collect_disk_io(&disks, &mut facts);
+        let disk_facts: Vec<_> = facts
+            .iter()
+            .filter(|fact| fact.key.starts_with("host.disk."))
+            .collect();
+        assert!(
+            !disk_facts.is_empty(),
+            "Windows 至少应能采集到一块固定物理盘的 I/O 事实"
+        );
+        assert!(
+            disk_facts
+                .iter()
+                .any(|fact| fact.key == "host.disk.read_bytes")
+        );
+        assert!(disk_facts.iter().any(|fact| fact.key == "host.disk.writes"));
+        assert!(disk_facts.iter().all(|fact| {
+            fact.labels
+                .iter()
+                .any(|label| label.key == "device" && label.value.starts_with("PhysicalDrive"))
+        }));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_disk_io_emits_iops_after_two_samples() {
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        let mut first = Vec::new();
+        super::collect_disk_io(&disks, &mut first);
+        std::thread::sleep(Duration::from_millis(1100));
+        let mut second = Vec::new();
+        super::collect_disk_io(&disks, &mut second);
+        assert!(
+            second
+                .iter()
+                .any(|fact| fact.key == "host.disk.read_iops" || fact.key == "host.disk.write_iops"),
+            "第二个采样点后应产出一个 60s 窗口 IOPS"
         );
     }
 
