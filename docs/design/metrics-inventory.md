@@ -178,6 +178,12 @@ label 基数不可控）、容量由存储系统管理，不是宿主机文件�
 - 容量 / inode 测量序列**不**带这两个 label（避免断历史、避免与 I/O 维度重复）；
 - 同一个挂载点取不到 `fstype` / `device` 时省略对应 label（与容量序列同口径）。
 
+- **Windows** 同样逐卷产出上述容量与 `system_filesystem_info`：`mountpoint` 是 `C:\` 这类卷根，
+  `fstype` 来自 `GetVolumeInformationW`，`device` 是卷 GUID，`disk_kind` 由
+  `IOCTL_STORAGE_QUERY_PROPERTY` 判定；只枚举 `DRIVE_FIXED` 固定卷（网络盘/光驱/可移动盘不进入），
+  **不产出 inode 指标**。`host.disk.system/data` 角色汇总与逐卷序列来自同一份固定卷枚举：
+  前者是粗粒度汇总，后者是细粒度明细，不是两套口径。
+
 ### 2.7 身份与运行时长
 
 | 指标 | 类型 | 单位 | label | 说明 |

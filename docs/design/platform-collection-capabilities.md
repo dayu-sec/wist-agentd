@@ -201,3 +201,4 @@
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #73） | Windows `investigate load` 明确无 load average，改用 CPU/每核/PDH 队列与上下文切换；SCM 按 PID 映射服务，区分同一 `svchost.exe` 承载的不同服务；补 Windows 单测 |
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #74） | Windows `investigate logins` 将 Security 4624/4625 的 EventID 过滤与 `since` 时间窗下推到 EvtQuery；保留权限/通道/审计策略失败原因；补过滤查询与时间窗测试 |
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #75） | Windows 主机指标接入整盘 `IOCTL_DISK_PERFORMANCE`：读写字节/操作数/读写耗时与 60s IOPS；按物理盘去重，网络盘/光驱不混入；同步指标口径文档 |
+| 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #76） | 确认 Windows 逐固定卷文件系统指标已由固定盘枚举提供：容量、`system_filesystem_info`（fstype/卷 GUID/disk_kind）、无 inode；补 Windows 事实/标签测试与指标文档 |

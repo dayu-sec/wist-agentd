@@ -402,7 +402,7 @@ process_state{state="running"} 1
 |---|---|---|
 | 进程/容器内存 | `*_memory_rss_bytes`（`By`） | 页数 × 页大小；`ps -o rss` 的 KiB × 1024 |
 | 进程状态 | `*_state{state}` 一热 | 状态字符 → 闭集枚举 |
-| 主机容量 | `system_filesystem_*{mountpoint,fstype}` | 只保留本地真实文件系统；虚拟/网络/临时挂载排除；**容器 / K8s 内部挂载**（`/var/lib/kubelet/**`、`/var/lib/containerd/**`、`/var/lib/docker/**`、`/var/lib/containers/**`、`/var/lib/rancher/**`、`/var/snap/microk8s/**`）也排除（恰好挂在这些目录本身的数据盘仍保留） |
+| 主机容量 | `system_filesystem_*{mountpoint,fstype}` | 只保留本地真实文件系统；虚拟/网络/临时挂载排除；**容器 / K8s 内部挂载**（`/var/lib/kubelet/**`、`/var/lib/containerd/**`、`/var/lib/docker/**`、`/var/lib/containers/**`、`/var/lib/rancher/**`、`/var/snap/microk8s/**`）也排除（恰好挂在这些目录本身的数据盘仍保留）；Windows 只枚举 `DRIVE_FIXED` 固定卷（`C:\` 等），网络盘/光驱/可移动盘不进入 |
 | 磁盘角色 | `system_disk_*{disk_role}` | 根文件系统 = `system`；其余本地块设备汇总 = `data`，同一设备的多挂载点只计一次 |
 | 块设备 I/O | `system_disk_{read,written}_bytes_total{device}` | Linux 读 `/proc/diskstats` 并过滤分区；macOS 的 IOKit 计数挂在整盘上，APFS 多卷共享同一组计数，必须按整盘 bsd 名去重后取一次（逐卷相加会按卷数放大）；Windows 按固定卷反查 `PhysicalDriveN` 读 `IOCTL_DISK_PERFORMANCE`，按物理盘去重 |
 | 主机主 IP | `system_host_info{host_ip}` | 只取**非回环 IPv4**：排除 IPv6 / 回环 / IPv4 自分配（`169.254/16`），剥掉 `/prefix`，按接口名排序取第一条（§7.7） |
@@ -605,6 +605,7 @@ process_state{state="running"} 1
   （见 [`host-flow-data-spec.md`](./host-flow-data-spec.md) §8.5）。做总量请用 `interface_*`（它不做地址过滤）。
 - `disk_role=system` 的磁盘序列**必须**存在；`disk_role=data` 仅在存在数据盘时出现。
 - `system_disk_*{disk_role}` 是角色汇总，`system_filesystem_*{mountpoint}` 是逐挂载点明细；两者对同一角色必须一致。
+- Windows 上角色汇总与逐卷明细使用同一份固定卷枚举（`DRIVE_FIXED`）：`host.disk.system/data` 是角色汇总，`host.filesystem.*` 是逐卷明细；不是两套口径，也不重复采集网络盘/光驱/可移动盘。
 - **CPU**：核数不上报，由 `count by (agent) (system_cpu_seconds_total{mode="idle"})` 派生。
   `system_cpu_usage_ratio` 由采集端按 **60s 窗口**从 `mode="idle"` 派生：
   `usage = 1 - idle 增量 / (经过时间 × 核数)`，取值夹在 0–1。首轮、计数器回退（重启/热插拔）、

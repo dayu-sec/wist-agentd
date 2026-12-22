@@ -2182,6 +2182,49 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_filesystem_metrics_cover_fixed_volumes_without_inodes() {
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        let mut facts = Vec::new();
+        super::collect_host_filesystem_usage(&disks, &mut facts);
+
+        let usage = facts
+            .iter()
+            .find(|fact| fact.key == "host.filesystem.usage_ratio")
+            .expect("Windows 固定卷应产出 usage_ratio");
+        assert!(
+            usage
+                .labels
+                .iter()
+                .any(|label| { label.key == "mountpoint" && label.value.contains(':') })
+        );
+        let info = facts
+            .iter()
+            .find(|fact| fact.key == "host.filesystem.info")
+            .expect("Windows 固定卷应产出 system_filesystem_info");
+        for key in ["mountpoint", "fstype", "device", "disk_kind"] {
+            assert!(
+                info.labels.iter().any(|label| label.key == key),
+                "info 缺 {key}: {:?}",
+                info.labels
+            );
+        }
+        let disk_kind = info
+            .labels
+            .iter()
+            .find(|label| label.key == "disk_kind")
+            .map(|label| label.value.as_str());
+        assert!(
+            matches!(disk_kind, Some("ssd" | "hdd" | "unknown")),
+            "{disk_kind:?}"
+        );
+        assert!(
+            !facts.iter().any(|fact| fact.key.contains("inodes")),
+            "Windows 没有 inode 概念，不应伪造 inode 指标"
+        );
+    }
+
     /// 两个采集面的指标名必须不同：一旦重名，下游按 device 求和就会把两种口径混在一起。
     #[test]
     fn the_two_planes_use_distinct_metric_names() {
