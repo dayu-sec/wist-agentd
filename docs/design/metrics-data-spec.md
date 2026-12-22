@@ -405,6 +405,7 @@ process_state{state="running"} 1
 | 主机容量 | `system_filesystem_*{mountpoint,fstype}` | 只保留本地真实文件系统；虚拟/网络/临时挂载排除；**容器 / K8s 内部挂载**（`/var/lib/kubelet/**`、`/var/lib/containerd/**`、`/var/lib/docker/**`、`/var/lib/containers/**`、`/var/lib/rancher/**`、`/var/snap/microk8s/**`）也排除（恰好挂在这些目录本身的数据盘仍保留）；Windows 只枚举 `DRIVE_FIXED` 固定卷（`C:\` 等），网络盘/光驱/可移动盘不进入 |
 | 磁盘角色 | `system_disk_*{disk_role}` | 根文件系统 = `system`；其余本地块设备汇总 = `data`，同一设备的多挂载点只计一次 |
 | 块设备 I/O | `system_disk_{read,written}_bytes_total{device}` | Linux 读 `/proc/diskstats` 并过滤分区；macOS 的 IOKit 计数挂在整盘上，APFS 多卷共享同一组计数，必须按整盘 bsd 名去重后取一次（逐卷相加会按卷数放大）；Windows 按固定卷反查 `PhysicalDriveN` 读 `IOCTL_DISK_PERFORMANCE`，按物理盘去重 |
+| 网卡累计计数 | `system_network_nic_{receive,transmit}_*_total{device}` | Windows 读 `GetIfTable2` / `MIB_IF_ROW2`，按接口 GUID（不可得时名称）拆序列；只收上线、硬件且非过滤接口（`HardwareInterface` / 非 `FilterInterface`）、非 loopback/隧道/PPP、非虚拟适配器；与 `internet_*` / `interface_*` 流口径隔离 |
 | 主机主 IP | `system_host_info{host_ip}` | 只取**非回环 IPv4**：排除 IPv6 / 回环 / IPv4 自分配（`169.254/16`），剥掉 `/prefix`，按接口名排序取第一条（§7.7） |
 | 可用量 | `*_available_bytes` | 必须夹取到 `[0, total]` |
 
@@ -598,11 +599,21 @@ process_state{state="running"} 1
 | `host.net.internet_transmit_bytes` | `system_network_internet_transmit_bytes_total` | counter_i64 | By | — | `device` | `system.network.io`（direction=transmit） |
 | `host.net.interface_receive_bytes` | `system_network_interface_receive_bytes_total` | counter_i64 | By | — | `device` | `system.network.io`（direction=receive） |
 | `host.net.interface_transmit_bytes` | `system_network_interface_transmit_bytes_total` | counter_i64 | By | — | `device` | `system.network.io`（direction=transmit） |
+| `host.net.nic.receive_bytes` | `system_network_nic_receive_bytes_total` | counter_i64 | By | — | `device` | `system.network.io`（direction=receive） |
+| `host.net.nic.transmit_bytes` | `system_network_nic_transmit_bytes_total` | counter_i64 | By | — | `device` | `system.network.io`（direction=transmit） |
+| `host.net.nic.receive_packets` | `system_network_nic_receive_packets_total` | counter_i64 | 1 | — | `device` | `system.network.packets`（direction=receive） |
+| `host.net.nic.transmit_packets` | `system_network_nic_transmit_packets_total` | counter_i64 | 1 | — | `device` | `system.network.packets`（direction=transmit） |
+| `host.net.nic.receive_errors` | `system_network_nic_receive_errors_total` | counter_i64 | 1 | — | `device` | `system.network.errors`（direction=receive） |
+| `host.net.nic.transmit_errors` | `system_network_nic_transmit_errors_total` | counter_i64 | 1 | — | `device` | `system.network.errors`（direction=transmit） |
+| `host.net.nic.receive_discards` | `system_network_nic_receive_discards_total` | counter_i64 | 1 | — | `device` | `system.network.dropped`（direction=receive） |
+| `host.net.nic.transmit_discards` | `system_network_nic_transmit_discards_total` | counter_i64 | 1 | — | `device` | `system.network.dropped`（direction=transmit） |
 | `host.info` | `system_host_info` | gauge_i64 | 1 | — | `host_name`,`host_ip`,`os`,`arch`,`kernel` | `host.name` / `host.ip` |
 
 - `system_cpu_usage_ratio` 不带 `cpu` / `mode`：核维度已在窗口内取平均，留下任一维度都会让「整机一个值」裂成多条序列。
 - `internet_*` 与 `interface_*` 两族**不是**可相加的分解项：同一张卡两面都授权时同一批字节两族各计一次
   （见 [`host-flow-data-spec.md`](./host-flow-data-spec.md) §8.5）。做总量请用 `interface_*`（它不做地址过滤）。
+- `system_network_nic_*` 是 Windows `GetIfTable2` 的 NIC 自开机累计计数（字节/包/错误/丢弃），
+  **不是** `internet_*` 的公网流口径，也不是 `interface_*` 的 eBPF 全流量口径；三者不能相加或互相替代。
 - `disk_role=system` 的磁盘序列**必须**存在；`disk_role=data` 仅在存在数据盘时出现。
 - `system_disk_*{disk_role}` 是角色汇总，`system_filesystem_*{mountpoint}` 是逐挂载点明细；两者对同一角色必须一致。
 - Windows 上角色汇总与逐卷明细使用同一份固定卷枚举（`DRIVE_FIXED`）：`host.disk.system/data` 是角色汇总，`host.filesystem.*` 是逐卷明细；不是两套口径，也不重复采集网络盘/光驱/可移动盘。

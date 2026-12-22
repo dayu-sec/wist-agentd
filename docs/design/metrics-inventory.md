@@ -148,6 +148,30 @@ Windows 通过 `IOCTL_DISK_PERFORMANCE` 按整盘 `PhysicalDriveN` 取读写字�
   `increase()` / 求和比，不能拿单点逐窗对齐。指标帧失败只丢一个采样点（下次快照自动补上），
   FLOW 记录失败则永久丢。
 
+### 2.5.1 Windows 网卡累计计数（NIC counters）
+
+| 指标 | 类型 | 单位 | label | 说明 |
+|---|---|---|---|---|
+| `system_network_nic_receive_bytes_total` | counter_i64 | By | `device` | 接口自开机累计接收字节（`MIB_IF_ROW2.InOctets`） |
+| `system_network_nic_transmit_bytes_total` | counter_i64 | By | `device` | 接口自开机累计发送字节（`OutOctets`） |
+| `system_network_nic_receive_packets_total` | counter_i64 | 1 | `device` | 接收包（`InUcastPkts + InNUcastPkts`） |
+| `system_network_nic_transmit_packets_total` | counter_i64 | 1 | `device` | 发送包（`OutUcastPkts + OutNUcastPkts`） |
+| `system_network_nic_receive_errors_total` | counter_i64 | 1 | `device` | 接收错误（`InErrors`） |
+| `system_network_nic_transmit_errors_total` | counter_i64 | 1 | `device` | 发送错误（`OutErrors`） |
+| `system_network_nic_receive_discards_total` | counter_i64 | 1 | `device` | 接收丢弃（`InDiscards`） |
+| `system_network_nic_transmit_discards_total` | counter_i64 | 1 | `device` | 发送丢弃（`OutDiscards`） |
+
+- **口径**：Windows `GetIfTable2` / `MIB_IF_ROW2` 的 NIC 累计值，从开机累计，不是流采集的
+  60s 窗口字节；**不是** `internet_*` 的公网面，也不是 `interface_*` 的 eBPF 全流量面。
+  这两族与 `nic_*` 不能相加或互相替代。
+- **device**：接口 GUID（小写、无花括号，与 network inventory 的 `net.if.guid` /
+  resource_id 稳定键一致）；拿不到 GUID 时退回接口别名。
+- **过滤**：`MIB_IF_ROW2.Type` 排除 loopback / tunnel / PPP；只收 `OperStatus = up` 且
+  `HardwareInterface`、非 `FilterInterface` 的硬件接口；别名或描述命中
+  `is_virtual_interface`（Hyper-V vEthernet、VMware、VirtualBox、TAP/Wintun、Tailscale 等）
+  的虚拟适配器跳过。接口消失后不再产出；不出值时不补 0。
+- 当前仅 Windows 产出本族指标；Linux/macOS 没有同口径的 NIC 累计计数实现。
+
 ### 2.6 文件系统（逐挂载点）
 
 | 指标 | 类型 | 单位 | label |
@@ -201,6 +225,8 @@ label 基数不可控）、容量由存储系统管理，不是宿主机文件�
   设备存在且窗口够长时，0 次操作是真实值，照常上报。
 - 网络流量指标来自流采集的 60s 窗口：**没有窗口就没有序列**（未授权 / 内核不支持 / 权限不足 /
   窗口尚未 settle 都不补 0）；某一方向真为 0 时（设备在场）照常上报 0。
+- Windows `system_network_nic_*` 是网卡累计计数：接口下线 / 热插拔后不再产出，不保留冻结序列；
+  上线接口的 0 次收发是真实值；回退由下游按 counter reset 处理。
 - 内存总量未知时不发 `system_memory_usage_ratio`（避免伪造「很空」）。
 - 主机身份（`host_name` / `host_ip` / `os` / `arch` / `kernel`）**不得**出现在测量序列上，
   否则改名 / 换 IP / 升级内核会把历史切断。

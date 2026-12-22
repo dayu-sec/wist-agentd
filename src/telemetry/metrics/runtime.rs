@@ -1594,6 +1594,28 @@ mod tests {
         }
     }
 
+    /// Windows 网卡累计计数同样必须先有 spec，否则采集端产出的事实会被静默丢弃。
+    #[test]
+    fn nic_counter_fact_keys_are_registered() {
+        use crate::telemetry::metrics::spec::find_metric_spec;
+
+        for key in [
+            "host.net.nic.receive_bytes",
+            "host.net.nic.transmit_bytes",
+            "host.net.nic.receive_packets",
+            "host.net.nic.transmit_packets",
+            "host.net.nic.receive_errors",
+            "host.net.nic.transmit_errors",
+            "host.net.nic.receive_discards",
+            "host.net.nic.transmit_discards",
+        ] {
+            assert!(
+                find_metric_spec("host_metrics", key).is_some(),
+                "`{key}` 没有在 wist-metrics 注册：Windows NIC 计数会被静默丢弃"
+            );
+        }
+    }
+
     /// 采集侧产出的 fact 必须能落到注册表，或在 ignore 表里明确登记。
     /// 这条测试是 §7.5「覆盖完整性」的可执行版本：新增 fact 忘了加注册表会在这里失败。
     #[test]

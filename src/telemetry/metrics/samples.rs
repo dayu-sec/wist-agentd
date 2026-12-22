@@ -873,6 +873,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nic_counter_facts_become_per_device_samples() {
+        for (fact_key, name) in [
+            (
+                "host.net.nic.receive_bytes",
+                "system_network_nic_receive_bytes_total",
+            ),
+            (
+                "host.net.nic.transmit_bytes",
+                "system_network_nic_transmit_bytes_total",
+            ),
+            (
+                "host.net.nic.receive_packets",
+                "system_network_nic_receive_packets_total",
+            ),
+            (
+                "host.net.nic.transmit_packets",
+                "system_network_nic_transmit_packets_total",
+            ),
+            (
+                "host.net.nic.receive_errors",
+                "system_network_nic_receive_errors_total",
+            ),
+            (
+                "host.net.nic.transmit_errors",
+                "system_network_nic_transmit_errors_total",
+            ),
+            (
+                "host.net.nic.receive_discards",
+                "system_network_nic_receive_discards_total",
+            ),
+            (
+                "host.net.nic.transmit_discards",
+                "system_network_nic_transmit_discards_total",
+            ),
+        ] {
+            let mut samples = Vec::new();
+            push_metric_sample(
+                &mut samples,
+                "host_metrics",
+                fact_key,
+                "4096",
+                &[StringKeyValue::new(
+                    "device",
+                    "4ed09975-1a2b-3c4d-aabb-ccddeeff0102",
+                )],
+            );
+            assert_eq!(samples.len(), 1, "{fact_key} 应当产出一条样本");
+            assert_eq!(samples[0].name, name);
+            assert_eq!(samples[0].value_type, "counter_i64");
+            assert_eq!(
+                samples[0].labels,
+                vec![StringKeyValue::new(
+                    "device",
+                    "4ed09975-1a2b-3c4d-aabb-ccddeeff0102"
+                )],
+                "`device` 维度不能丢"
+            );
+        }
+    }
+
     /// 注册表里没有的 fact：**不产样本**，而且不能 panic（重复调用还要能正常去重）。
     #[test]
     fn an_unregistered_fact_produces_no_sample() {

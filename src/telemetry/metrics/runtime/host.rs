@@ -115,6 +115,7 @@ pub(super) fn collect_host_runtime_facts(
     collect_host_filesystem_usage(&disks, &mut labeled_facts);
     collect_disk_io(&disks, &mut labeled_facts);
     collect_internet_traffic_facts(&mut labeled_facts);
+    collect_network_nic_facts(&mut labeled_facts);
     collect_host_info(&mut labeled_facts);
 
     HostRuntimeFacts {
@@ -813,6 +814,278 @@ mod windows_disks {
             assert!(performance.reads > 0 || performance.writes > 0);
             assert!(performance.read_bytes > 0 || performance.written_bytes > 0);
             assert!(performance.io_seconds >= 0.0);
+        }
+    }
+}
+
+/// Windows 网卡累计计数（`GetIfTable2` / `MIB_IF_ROW2`）。
+///
+/// 这是网卡自开机以来的累计值，**不是** eBPF 的 60s 流窗口字节：不要塞进
+/// `host.net.internet_*` / `host.net.interface_*`。每次采集重新枚举接口，
+/// 热插拔后旧接口自然停止上报，不保留旧序列、不补 0。
+#[cfg(windows)]
+mod windows_net {
+    use std::ptr;
+    use std::slice;
+
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, IF_TYPE_PPP, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
+        MIB_IF_ROW2, MIB_IF_TABLE2,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::core::GUID;
+
+    use super::{MetricsLabeledFact, StringKeyValue};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct NicCounters {
+        pub device: String,
+        pub receive_bytes: u64,
+        pub transmit_bytes: u64,
+        pub receive_packets: u64,
+        pub transmit_packets: u64,
+        pub receive_errors: u64,
+        pub transmit_errors: u64,
+        pub receive_discards: u64,
+        pub transmit_discards: u64,
+    }
+
+    fn wide_string(units: &[u16]) -> String {
+        let end = units
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(units.len());
+        String::from_utf16_lossy(&units[..end])
+    }
+
+    /// 与发现面 `AdapterName` 的稳定键格式一致：小写、无花括号的接口 GUID。
+    fn guid_string(guid: &GUID) -> String {
+        format!(
+            "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            guid.data1,
+            guid.data2,
+            guid.data3,
+            guid.data4[0],
+            guid.data4[1],
+            guid.data4[2],
+            guid.data4[3],
+            guid.data4[4],
+            guid.data4[5],
+            guid.data4[6],
+            guid.data4[7]
+        )
+    }
+
+    fn is_zero_guid(guid: &GUID) -> bool {
+        guid.data1 == 0 && guid.data2 == 0 && guid.data3 == 0 && guid.data4 == [0; 8]
+    }
+
+    /// 过滤策略：只保留硬件接口（`HardwareInterface`）且不是 NDIS 过滤接口；
+    /// loopback / 隧道 / PPP 不算；只保留 `OperStatus == up`；名称或描述命中
+    /// `is_virtual_interface` 的虚拟适配器跳过。
+    fn interface_kept(row: &MIB_IF_ROW2) -> bool {
+        let flags = row.InterfaceAndOperStatusFlags._bitfield;
+        if flags & 0x01 == 0 || flags & 0x02 != 0 {
+            return false;
+        }
+        if row.Type == IF_TYPE_SOFTWARE_LOOPBACK
+            || row.Type == IF_TYPE_TUNNEL
+            || row.Type == IF_TYPE_PPP
+        {
+            return false;
+        }
+        if row.OperStatus != IfOperStatusUp {
+            return false;
+        }
+        let alias = wide_string(&row.Alias);
+        let description = wide_string(&row.Description);
+        !crate::discovery::network::is_virtual_interface(&alias)
+            && !crate::discovery::network::is_virtual_interface(&description)
+    }
+
+    /// 读当前上线的非虚拟接口累计计数。
+    pub(super) fn snapshot() -> Vec<NicCounters> {
+        let mut table: *mut MIB_IF_TABLE2 = ptr::null_mut();
+        // SAFETY: `table` 指向由 GetIfTable2 分配的缓冲区，成功时由 FreeMibTable 释放。
+        let status = unsafe { GetIfTable2(&mut table) };
+        if status != 0 || table.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: `table` 非空且由 GetIfTable2 返回；`NumEntries` 给出行数，
+        // `Table` 是变长数组的首个元素。
+        let counters = unsafe {
+            let table = &*table;
+            let rows = slice::from_raw_parts(table.Table.as_ptr(), table.NumEntries as usize);
+            rows.iter()
+                .filter(|row| interface_kept(row))
+                .filter_map(|row| {
+                    let alias = wide_string(&row.Alias);
+                    let device = if is_zero_guid(&row.InterfaceGuid) {
+                        alias
+                    } else {
+                        guid_string(&row.InterfaceGuid)
+                    };
+                    if device.is_empty() {
+                        return None;
+                    }
+                    Some(NicCounters {
+                        device,
+                        receive_bytes: row.InOctets,
+                        transmit_bytes: row.OutOctets,
+                        receive_packets: row.InUcastPkts.saturating_add(row.InNUcastPkts),
+                        transmit_packets: row.OutUcastPkts.saturating_add(row.OutNUcastPkts),
+                        receive_errors: row.InErrors,
+                        transmit_errors: row.OutErrors,
+                        receive_discards: row.InDiscards,
+                        transmit_discards: row.OutDiscards,
+                    })
+                })
+                .collect()
+        };
+        // SAFETY: `table` 来自 GetIfTable2，且上面的借用已结束。
+        unsafe {
+            FreeMibTable(table as *const _);
+        }
+        counters
+    }
+
+    /// 纯函数：每个接口 8 条累计事实，label 只有 `device`。
+    pub(super) fn facts(counters: &[NicCounters]) -> Vec<MetricsLabeledFact> {
+        let mut facts = Vec::with_capacity(counters.len() * 8);
+        for counter in counters {
+            let labels = vec![StringKeyValue::new("device", counter.device.clone())];
+            for (key, value) in [
+                ("host.net.nic.receive_bytes", counter.receive_bytes),
+                ("host.net.nic.transmit_bytes", counter.transmit_bytes),
+                ("host.net.nic.receive_packets", counter.receive_packets),
+                ("host.net.nic.transmit_packets", counter.transmit_packets),
+                ("host.net.nic.receive_errors", counter.receive_errors),
+                ("host.net.nic.transmit_errors", counter.transmit_errors),
+                ("host.net.nic.receive_discards", counter.receive_discards),
+                ("host.net.nic.transmit_discards", counter.transmit_discards),
+            ] {
+                facts.push(MetricsLabeledFact {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                    labels: labels.clone(),
+                });
+            }
+        }
+        facts
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::super::MetricsLabeledFact;
+        use super::{NicCounters, facts, guid_string, interface_kept, is_zero_guid};
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_ROW2,
+        };
+        use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusDown, IfOperStatusUp};
+        use windows_sys::core::GUID;
+
+        fn set_wide<const N: usize>(target: &mut [u16; N], value: &str) {
+            let units: Vec<u16> = value.encode_utf16().collect();
+            assert!(units.len() < N);
+            target[..units.len()].copy_from_slice(&units);
+        }
+
+        fn row(alias: &str, description: &str) -> MIB_IF_ROW2 {
+            let mut row = MIB_IF_ROW2::default();
+            row.Type = 6; // IF_TYPE_ETHERNET_CSMACD
+            row.OperStatus = IfOperStatusUp;
+            // HardwareInterface = 1；NDIS 过滤接口会在用例中单独置位。
+            row.InterfaceAndOperStatusFlags._bitfield = 0x01;
+            set_wide(&mut row.Alias, alias);
+            set_wide(&mut row.Description, description);
+            row
+        }
+
+        #[test]
+        fn guid_format_matches_discovery_stable_key() {
+            let guid = GUID {
+                data1: 0x4ed09975,
+                data2: 0x1a2b,
+                data3: 0x3c4d,
+                data4: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02],
+            };
+            assert_eq!(guid_string(&guid), "4ed09975-1a2b-3c4d-aabb-ccddeeff0102");
+            assert!(!is_zero_guid(&guid));
+            assert!(is_zero_guid(&GUID::default()));
+        }
+
+        #[test]
+        fn interface_filter_skips_loopback_down_and_virtual_adapters() {
+            let mut loopback = row("Loopback Pseudo-Interface 1", "");
+            loopback.Type = IF_TYPE_SOFTWARE_LOOPBACK;
+            assert!(!interface_kept(&loopback));
+            let mut down = row("Ethernet", "Intel Ethernet");
+            down.OperStatus = IfOperStatusDown;
+            assert!(!interface_kept(&down));
+            let mut filter_interface = row("Ethernet", "Intel Ethernet");
+            filter_interface.InterfaceAndOperStatusFlags._bitfield = 0x01 | 0x02;
+            assert!(!interface_kept(&filter_interface));
+            let mut not_hardware = row("Ethernet", "Intel Ethernet");
+            not_hardware.InterfaceAndOperStatusFlags._bitfield = 0;
+            assert!(!interface_kept(&not_hardware));
+            assert!(!interface_kept(&row(
+                "vEthernet (Default Switch)",
+                "Hyper-V Virtual Ethernet Adapter"
+            )));
+            assert!(!interface_kept(&row(
+                "VMware Network Adapter VMnet8",
+                "VMware Virtual Ethernet Adapter"
+            )));
+            assert!(!interface_kept(&row(
+                "Ethernet 2",
+                "TAP-Windows Adapter V9"
+            )));
+            assert!(interface_kept(&row(
+                "Ethernet",
+                "Intel(R) Ethernet Connection"
+            )));
+            assert!(interface_kept(&row("Wi-Fi", "Intel(R) Wi-Fi 6 AX201")));
+        }
+
+        #[test]
+        fn nic_facts_are_eight_counters_per_device() {
+            let facts = facts(&[NicCounters {
+                device: "4ed09975-1a2b-3c4d-aabb-ccddeeff0102".to_string(),
+                receive_bytes: 100,
+                transmit_bytes: 200,
+                receive_packets: 10,
+                transmit_packets: 20,
+                receive_errors: 1,
+                transmit_errors: 2,
+                receive_discards: 3,
+                transmit_discards: 4,
+            }]);
+            assert_eq!(facts.len(), 8);
+            let value = |key: &str| {
+                facts
+                    .iter()
+                    .find(|fact| fact.key == key)
+                    .map(|fact| fact.value.as_str())
+            };
+            assert_eq!(value("host.net.nic.receive_bytes"), Some("100"));
+            assert_eq!(value("host.net.nic.transmit_packets"), Some("20"));
+            assert_eq!(value("host.net.nic.receive_errors"), Some("1"));
+            assert_eq!(value("host.net.nic.transmit_discards"), Some("4"));
+            assert!(facts.iter().all(|fact: &MetricsLabeledFact| {
+                fact.labels.len() == 1
+                    && fact.labels[0].key == "device"
+                    && fact.labels[0].value == "4ed09975-1a2b-3c4d-aabb-ccddeeff0102"
+            }));
+        }
+
+        #[test]
+        fn live_snapshot_has_counters() {
+            let counters = super::snapshot();
+            assert!(
+                !counters.is_empty(),
+                "Windows 应至少枚举到一块上线非虚拟网卡"
+            );
+            assert!(counters.iter().all(|counter| !counter.device.is_empty()));
         }
     }
 }
@@ -1699,6 +1972,14 @@ fn collect_internet_traffic_facts(labeled: &mut Vec<MetricsLabeledFact>) {
     }
 }
 
+/// Windows 网卡累计计数；其它平台暂无同口径数据源，不发任何事实。
+fn collect_network_nic_facts(labeled: &mut Vec<MetricsLabeledFact>) {
+    #[cfg(windows)]
+    labeled.extend(windows_net::facts(&windows_net::snapshot()));
+    #[cfg(not(windows))]
+    let _ = labeled;
+}
+
 /// 纯函数：`(device, received_bytes, transmitted_bytes)` → 两条计数事实。
 ///
 /// 拆出来是为了在 macOS / 非 eBPF 构建上也能验证 fact key / label / 值（流采集本身
@@ -2291,6 +2572,28 @@ mod tests {
         assert_eq!(
             per_volume_available, summary_available,
             "逐卷可用量必须等于 host.disk.system/data 汇总"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_nic_counters_are_emitted_only_as_nic_metrics() {
+        let mut facts = Vec::new();
+        super::collect_network_nic_facts(&mut facts);
+        assert!(
+            !facts.is_empty(),
+            "Windows 应至少产出一块网卡的 NIC 计数事实"
+        );
+        assert!(
+            facts
+                .iter()
+                .all(|fact| fact.key.starts_with("host.net.nic.")),
+            "NIC 计数不得混入 internet_* / interface_* 流口径"
+        );
+        assert!(
+            facts
+                .iter()
+                .all(|fact| fact.labels.len() == 1 && fact.labels[0].key == "device")
         );
     }
 

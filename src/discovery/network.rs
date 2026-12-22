@@ -309,6 +309,20 @@ pub(crate) fn is_virtual_interface(name: &str) -> bool {
         "lxc",
         "lxd",
         "podman",
+        // Windows 上常见的虚拟 / 隧道适配器（别名或描述都可能命中）。
+        "vethernet",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "hyper-v",
+        "wintun",
+        "tap-",
+        "wireguard",
+        "zerotier",
+        "npcap",
+        "pseudo-interface",
+        "teredo",
+        "isatap",
     ];
     let name = name.to_ascii_lowercase();
     PREFIXES.iter().any(|prefix| name.starts_with(prefix))
@@ -1023,6 +1037,10 @@ mod tests {
             "flannel.1",
             "vmnet8",
             "vmenet0",
+            "vEthernet (Default Switch)",
+            "VMware Network Adapter VMnet8",
+            "TAP-Windows Adapter V9",
+            "Tailscale Tunnel",
         ] {
             assert!(super::is_virtual_interface(name), "{name} 应被当作虚拟接口");
         }

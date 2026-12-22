@@ -70,7 +70,7 @@ wist-api = { version = "0.24" }
 # 本地联调：切 path（整条链一起切）
 #wist-api = { version = "0.13", path = "../wist-api" }
 # 规范指标名 / label 键 / 单位换算（与网关写入侧共用）。
-wist-metrics = { version = "0.32" }
+wist-metrics = { version = "0.33" }
 # 本地联调：切 path（整条链一起切）
 #wist-metrics = { version = "0.24", path = "../wist-metrics" }
 wist-shared = { version = "0.2" }

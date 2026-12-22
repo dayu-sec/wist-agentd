@@ -9,7 +9,7 @@
 > [`windows-exec-v1-decision.md`](./windows-exec-v1-decision.md)、
 > [`windows-sysmon-flow-design.md`](./windows-sysmon-flow-design.md)。
 >
-> **最近核对基线（2026-12-22）**：`wist-agentd` `0.77.1-alpha`（工作区含 #72–#77 修复）；
+> **最近核对基线（2026-12-22）**：`wist-agentd` `0.77.1-alpha`（工作区含 #72–#79 修复）；
 > `wist-knowledge` `0.26.0-alpha`（`0d735f7`，`catalog_version = 45`）已发布并安装到本地
 > WSL 验收网关；按内容面拆分的 Windows 事件日志新单元已生效。
 
@@ -96,7 +96,7 @@
 | 内存 / swap / uptime | ✅ | ✅（内存/启动时长走 `sysinfo`；swap 总量为 0 时不上报） |
 | 磁盘容量 | `system`/`data` 角色汇总 + 逐挂载点 filesystem/inode/`disk_kind`/`device` | 固定盘符按 `system`/`data` 角色汇总，另有逐卷 filesystem/`device`（卷 GUID）/`disk_kind`（`GetDiskFreeSpaceExW` + `GetVolumeInformationW` + `IOCTL_STORAGE_QUERY_PROPERTY`）；**无 inode** |
 | 块设备 I/O | `/proc/diskstats` 累计字节/操作数/`io_ticks` + 60s 窗口 IOPS | 固定整盘 `PhysicalDriveN`：`IOCTL_DISK_PERFORMANCE` 的累计字节/操作数 + 60s 窗口 IOPS；`io_time` 取 `ReadTime+WriteTime`（100ns→秒），不是 Linux `io_ticks` 的直接等价；分区/网络盘/光驱/可移动盘不计 |
-| 网络流量指标 | eBPF 流采集的 `host.net.internet_*` / `host.net.interface_*` | ❌ 无（Sysmon flow 不产出流量字节/包数） |
+| 网络流量指标 | eBPF 流采集的 `host.net.internet_*` / `host.net.interface_*` | 网卡累计计数 `system_network_nic_*`（`GetIfTable2`：字节/包/错误/丢弃，按接口 GUID，过滤 loopback/虚拟/未上线）；**无** `internet_*` / `interface_*` 流口径；Sysmon flow 不产出流量字节/包数 |
 | 进程指标 | ✅ 一轮 `/proc` 表 | ❌ `sys_proc` 在 Windows 返回不支持；provider 只有 `host_metrics` 产出实际数据 |
 | 容器指标 | ✅ 容器运行时 + cgroup | ❌ 不适用 |
 | 数据库 / 消息队列指标 | PostgreSQL / MySQL / Doris / Kafka（Linux/macOS，需凭据） | ❌ 暂无 |
@@ -138,7 +138,7 @@
 | 能力 | Linux | Windows |
 |---|---|---|
 | 主机流记录 | eBPF `HostFlow`/`InterfaceFlow` → `wist.host_flow/v2` / `wist.nic_flow/v2`：五元组、`packets`/`bytes`/`wire_bytes`、`truncated`/`dropped`、发起方证据 | Sysmon Event ID 3 → `wist.sysmon_flow/v1`：一条连接一条记录，TCP/UDP、local/remote、进程 image/user；**无 `ifname`、无 `packets`/`bytes`、不聚合** |
-| 流量字节指标 | `system_network_internet_*` / `system_network_interface_*` | ❌ 无 |
+| 流量字节指标 | `system_network_internet_*` / `system_network_interface_*` | ❌ 无流口径；另有接口累计计数 `system_network_nic_*`（§3，不按公网/东西向过滤，不能替代本行） |
 | 限时观测 / 内网关注 | `InternalFlow`、`watch_flow` | ❌ `watch_flow.capabilities().supported = false` |
 | 前提 | Linux + 构建期编入 BPF（clang）+ 内核/权限支持 | 需安装并启用 Sysmon；Feature 包 `windows-flow` 不在 `windows-base` 基线；通道不可用报 `channel_missing` 等原因 |
 | 流量检测（Suricata EVE） | ✅ `linux-suricata-eve` | ❌ 无 |
@@ -206,3 +206,4 @@
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #75） | Windows 主机指标接入整盘 `IOCTL_DISK_PERFORMANCE`：读写字节/操作数/读写耗时与 60s IOPS；按物理盘去重，网络盘/光驱不混入；同步指标口径文档 |
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #76） | 确认 Windows 逐固定卷文件系统指标已由固定盘枚举提供：容量、`system_filesystem_info`（fstype/卷 GUID/disk_kind）、无 inode；补 Windows 事实/标签测试与指标文档 |
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #77） | 确认 knowledge 0.26.0-alpha 已跟版并安装到验收网关；核对 gateway 0.75/0.76 版本闸门、Windows 单元内容与过滤空批分支；真实事件日志 live 测试通过（System/PowerShell/RDP；Security 需管理员），补文档与验收边界 |
+| 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #79） | Windows 主机指标新增 NIC 累计计数（收/发字节、包、错误、丢弃）：`GetIfTable2` 按接口 GUID 输出独立 `system_network_nic_*` 族，过滤 loopback/隧道/PPP/虚拟/未上线接口；同步 metrics spec、指标清单与数据规范 |
