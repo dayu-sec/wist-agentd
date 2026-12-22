@@ -25,7 +25,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
+    ERROR_INVALID_SERVICE_CONTROL, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE,
     ERROR_SERVICE_SPECIFIC_ERROR,
 };
 use windows_sys::Win32::System::Services::{
@@ -35,10 +36,10 @@ use windows_sys::Win32::System::Services::{
     SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
     SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
     SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
-    SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
-    SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
-    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
-    StartServiceW,
+    SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
+    SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
 };
 
 use orion_error::{conversion::ToStructError, prelude::*};
@@ -224,15 +225,21 @@ unsafe fn create_and_start(
     );
 
     // 启动（已是运行态不算错）
+    if let Err(err) = start_service(service) {
+        CloseServiceHandle(service);
+        return Err(err);
+    }
+    CloseServiceHandle(service);
+    Ok(())
+}
+
+unsafe fn start_service(service: SC_HANDLE) -> AgentdResult<()> {
     if StartServiceW(service, 0, std::ptr::null()) == 0 {
         let err = io::Error::last_os_error();
         if err.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING as i32) {
-            let message = scm_error("启动服务", err);
-            CloseServiceHandle(service);
-            return Err(message);
+            return Err(scm_error("启动服务", err));
         }
     }
-    CloseServiceHandle(service);
     Ok(())
 }
 
@@ -273,43 +280,107 @@ pub fn uninstall() -> AgentdResult<()> {
 }
 
 unsafe fn stop_then_delete(service: SC_HANDLE) -> AgentdResult<()> {
-    let mut status: SERVICE_STATUS = std::mem::zeroed();
-    if ControlService(service, SERVICE_CONTROL_STOP, &mut status) == 0 {
-        let err = io::Error::last_os_error();
-        // 1052 = 服务不可控制（已停）；其余是真错误
-        if err.raw_os_error() != Some(1052) {
-            return Err(scm_error("停止服务", err));
-        }
-    }
-    let deadline = Instant::now() + STOP_TIMEOUT;
-    loop {
-        let mut buffer = [0u64; 64];
-        let mut needed: u32 = 0;
-        let ok = QueryServiceStatusEx(
-            service,
-            SC_STATUS_PROCESS_INFO,
-            buffer.as_mut_ptr() as *mut u8,
-            (buffer.len() * std::mem::size_of::<u64>()) as u32,
-            &mut needed,
-        );
-        if ok == 0 {
-            return Err(scm_error("查询服务状态", io::Error::last_os_error()));
-        }
-        let process = &*(buffer.as_ptr() as *const SERVICE_STATUS_PROCESS);
-        if process.dwCurrentState == SERVICE_STOPPED {
-            break;
-        }
-        if Instant::now() >= deadline {
-            return Err(AgentdReason::ServiceCommandFailed
-                .to_err()
-                .with_detail("服务在 30s 内没有停下来；先看 `service status` 再删"));
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    request_stop_and_wait(service)?;
     if DeleteService(service) == 0 {
         return Err(scm_error("删除服务", io::Error::last_os_error()));
     }
     Ok(())
+}
+
+/// `ControlService(STOP)` 在服务已停止 / 当前状态不接受控制时返回的错误码：
+/// 这些不是失败，状态轮询与重试会给出确定结论。
+fn is_tolerated_stop_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == ERROR_INVALID_SERVICE_CONTROL as i32
+                || code == ERROR_SERVICE_CANNOT_ACCEPT_CTRL as i32
+                || code == ERROR_SERVICE_NOT_ACTIVE as i32
+    )
+}
+
+/// 发出 Stop 控制并等到 `SERVICE_STOPPED`。
+///
+/// 已经停着（`ERROR_SERVICE_NOT_ACTIVE`）或当前状态暂不接受控制，不算失败 ——
+/// 下面的状态轮询与重试会给出确定结论；只有真的超时或查询失败才报错。
+unsafe fn request_stop_and_wait(service: SC_HANDLE) -> AgentdResult<()> {
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    loop {
+        let state = query_state(service)?;
+        if state == SERVICE_STOPPED {
+            return Ok(());
+        }
+        // 已在停止过程就不用重复发；其它状态（含启动中暂时不接受控制的）继续尝试。
+        if state != SERVICE_STOP_PENDING {
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            if ControlService(service, SERVICE_CONTROL_STOP, &mut status) == 0 {
+                let err = io::Error::last_os_error();
+                if !is_tolerated_stop_error(&err) {
+                    return Err(scm_error("停止服务", err));
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(AgentdReason::ServiceCommandFailed
+                .to_err()
+                .with_detail("服务在 30s 内没有停下来；先看 `service status`"));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+unsafe fn query_state(service: SC_HANDLE) -> AgentdResult<u32> {
+    let mut buffer = [0u64; 64];
+    let mut needed: u32 = 0;
+    let ok = QueryServiceStatusEx(
+        service,
+        SC_STATUS_PROCESS_INFO,
+        buffer.as_mut_ptr() as *mut u8,
+        (buffer.len() * std::mem::size_of::<u64>()) as u32,
+        &mut needed,
+    );
+    if ok == 0 {
+        return Err(scm_error("查询服务状态", io::Error::last_os_error()));
+    }
+    let process = &*(buffer.as_ptr() as *const SERVICE_STATUS_PROCESS);
+    Ok(process.dwCurrentState)
+}
+
+/// 重启服务：先停（等到 `SERVICE_STOPPED`）再起。
+///
+/// 不能只 `StartServiceW` / `sc.exe start`：升级换件时旧进程还映射着旧映像、仍在运行，
+/// SCM 会返回 1056（`ERROR_SERVICE_ALREADY_RUNNING`），新版本永远不会真正被启动。
+/// 先停也顺带让旧进程释放被换下来的 `.old` 映像。
+pub fn restart_service(service_name: &str) -> AgentdResult<()> {
+    let name = wide(service_name);
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return Err(scm_error(
+                "打开服务管理器（需要管理员权限）",
+                io::Error::last_os_error(),
+            ));
+        }
+        let service = OpenServiceW(
+            scm,
+            name.as_ptr(),
+            SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS,
+        );
+        if service.is_null() {
+            let err = io::Error::last_os_error();
+            CloseServiceHandle(scm);
+            if err.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) {
+                return Err(AgentdReason::ServiceCommandFailed
+                    .to_err()
+                    .with_detail(format!("服务 {service_name} 未安装")));
+            }
+            return Err(scm_error("打开服务", err));
+        }
+        let result = request_stop_and_wait(service).and_then(|()| start_service(service));
+        CloseServiceHandle(service);
+        CloseServiceHandle(scm);
+        result
+    }
 }
 
 /// 打印服务状态（未安装也是一种明确状态，不是错误地假装"已停止"）。
@@ -373,25 +444,14 @@ pub(crate) fn service_installed() -> bool {
     }
 }
 
-/// 升级后的重启手段：装了服务交给 SCM，没装就直接拉新二进制。
+/// 升级后的重启手段：装了服务交给 SCM（先停后起），没装就直接拉新二进制。
 ///
 /// 为什么不一律 `sc.exe start`：手工托管（前台跑、计划任务）的机器上没有服务，
-/// 硬发 start 会让升级停在"换完件但没起来"。反过来，装了服务的机器上直接拉
-/// 二进制会**绕过 SCM** —— 之后再 stop 就找不到它了。
+/// 硬发 start 会让升级停在"换完件但没起来"；而服务模式下旧进程还在跑，
+/// 只 start 会得到 1056（`ERROR_SERVICE_ALREADY_RUNNING`）。反过来，装了服务的
+/// 机器上直接拉二进制会**绕过 SCM** —— 之后再 stop 就找不到它了。
 pub(crate) fn restart_plan(bin: &Path, config_dir: &Path) -> crate::upgrade::RestartPlan {
-    if service_installed() {
-        return crate::upgrade::RestartPlan::Command {
-            program: "sc.exe".to_string(),
-            args: vec!["start".to_string(), SERVICE_NAME.to_string()],
-        };
-    }
-    // 独立托管（手工跑 / 计划任务）：直接拉起**刚换好的**那个二进制，
-    // 并且带上同一份 `--config-dir` —— 不带的话它会去用默认目录，
-    // 看起来"起来了"，实际跑的是另一套配置。
-    crate::upgrade::RestartPlan::Command {
-        program: bin.display().to_string(),
-        args: vec!["--config-dir".to_string(), config_dir.display().to_string()],
-    }
+    crate::upgrade::windows_restart_plan(service_installed(), SERVICE_NAME, bin, config_dir)
 }
 
 fn state_name(state: u32) -> &'static str {
@@ -411,6 +471,25 @@ fn scm_error(what: &str, err: io::Error) -> crate::error::AgentdError {
     AgentdReason::ServiceCommandFailed
         .to_err()
         .with_detail(format!("{what}: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_errors_for_already_stopped_or_not_controllable_are_tolerated() {
+        for code in [
+            ERROR_INVALID_SERVICE_CONTROL as i32,
+            ERROR_SERVICE_CANNOT_ACCEPT_CTRL as i32,
+            ERROR_SERVICE_NOT_ACTIVE as i32,
+        ] {
+            assert!(is_tolerated_stop_error(&io::Error::from_raw_os_error(code)));
+        }
+        assert!(!is_tolerated_stop_error(&io::Error::from_raw_os_error(
+            ERROR_SERVICE_DOES_NOT_EXIST as i32
+        )));
+    }
 }
 
 // ---------------------------------------------------------------------------

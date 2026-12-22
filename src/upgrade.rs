@@ -136,6 +136,13 @@ pub enum RestartPlan {
         program: String,
         args: Vec<String>,
     },
+    /// Windows SCM 服务重启：**先停（等 `SERVICE_STOPPED`）再起**。
+    ///
+    /// 不能表示成 `sc.exe start <name>`：换件时旧进程还在运行，直接 start 会得到
+    /// 1056（`ERROR_SERVICE_ALREADY_RUNNING`），新版本永远不会真正起来。
+    WindowsService {
+        name: String,
+    },
 }
 
 /// 执行选项。
@@ -946,29 +953,11 @@ fn install_binaries(
                     )
                 })?;
             }
-            // unix：`install -m 0755` 先落到 `.new`（权限一并设好），再 `mv -f` 覆盖。
-            // 覆盖运行中的二进制在 unix 上是合法的（旧 inode 由进程继续持有）。
-            #[cfg(unix)]
-            {
-                let mode_args = vec![
-                    "-m".to_string(),
-                    "0755".to_string(),
-                    item.path.display().to_string(),
-                    new_path.display().to_string(),
-                ];
-                run_command("install", &mode_args)?;
-                let move_args = vec![
-                    "-f".to_string(),
-                    new_path.display().to_string(),
-                    installed.display().to_string(),
-                ];
-                run_command("mv", &move_args)
-            }
-            // Windows：**不能覆盖正在运行的映像**，但可以给它改名。
-            #[cfg(windows)]
-            {
-                swap_binary_windows(&item.path, &installed)
-            }
+            // 先落到同目录的 `.new`（权限一并设好），再换入正式路径。
+            // 不依赖外部 `install` / `mv`（Windows 上没有）：unix 覆盖运行中的二进制
+            // 合法（旧 inode 由进程继续持有），Windows 见 [`place_binary`]。
+            write_executable(&item.path, &new_path, "install_failed")?;
+            place_binary(&new_path, &installed, "install_failed")
         })();
 
         if let Err(err) = attempt {
@@ -993,6 +982,64 @@ fn install_binaries(
     Ok(backups)
 }
 
+/// 把源文件写成目标位置的**可执行**副本（跨平台，不依赖外部工具）。
+///
+/// unix 上显式设 `0755`；Windows 不需要执行位。用于安装新件与回滚旧件。
+fn write_executable(source: &Path, dest: &Path, reason: &'static str) -> Result<(), UpgradeError> {
+    std::fs::copy(source, dest)
+        .map_err(|err| fail(reason, format!("copy {}: {err}", source.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755))
+            .map_err(|err| fail(reason, format!("chmod {}: {err}", dest.display())))?;
+    }
+    Ok(())
+}
+
+/// 把 `staged` 放到正式路径 `installed`。
+///
+/// unix：`rename` 直接原子覆盖（旧 inode 由运行中的进程继续持有）。
+/// Windows：**不能覆盖正在运行的映像**，先把现有件改名退场，再把新文件改名入位；
+/// 若入位失败，尽力把退场件改名放回 —— 不让正式路径空着。
+fn place_binary(staged: &Path, installed: &Path, reason: &'static str) -> Result<(), UpgradeError> {
+    #[cfg(windows)]
+    {
+        let retired = retire_existing(installed, reason)?;
+        if let Err(err) = std::fs::rename(staged, installed) {
+            if let Some(retired) = retired {
+                let _ = std::fs::rename(&retired, installed);
+            }
+            return Err(fail(
+                reason,
+                format!("place {}: {err}", installed.display()),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(staged, installed)
+            .map_err(|err| fail(reason, format!("place {}: {err}", installed.display())))
+    }
+}
+
+/// 把已安装的件丢弃（回滚到「换之前本来没有」）：unix 直接删，Windows 只能改名退场。
+fn discard_installed(installed: &Path, reason: &'static str) -> Result<(), UpgradeError> {
+    #[cfg(windows)]
+    {
+        retire_existing(installed, reason).map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        if installed.is_file() {
+            std::fs::remove_file(installed)
+                .map_err(|err| fail(reason, format!("remove {}: {err}", installed.display())))?;
+        }
+        Ok(())
+    }
+}
+
 /// Windows 的换件：**给正在运行的映像改名**，再把新文件放到正式路径。
 ///
 /// 为什么不能像 unix 那样直接覆盖：Windows 不允许改写/删除正在映射的映像
@@ -1000,23 +1047,44 @@ fn install_binaries(
 /// 被改名的旧映像要等旧进程退出后才能删，所以留给下次启动清理。
 #[cfg(windows)]
 fn swap_binary_windows(new_file: &Path, installed: &Path) -> Result<(), UpgradeError> {
-    let retired = retired_path(installed);
-    if installed.is_file() {
-        // 上一轮残留（旧进程已退出）能删就删；删不掉说明还有进程映射它，无害
-        let _ = std::fs::remove_file(&retired);
-        std::fs::rename(installed, &retired).map_err(|err| {
-            fail(
-                "install_failed",
-                format!("retire {}: {err}", installed.display()),
-            )
-        })?;
+    place_binary(new_file, installed, "install_failed")
+}
+
+/// 把现存文件改名退场（Windows）：优先 `<name>.old`；若那份还被旧进程映射着，
+/// 再换一个带序号的名字（仍以 `.old` 结尾，下次启动统一清理）。
+/// 返回实际退场到的路径（本来没有文件时为 `None`）。
+#[cfg(windows)]
+fn retire_existing(
+    installed: &Path,
+    reason: &'static str,
+) -> Result<Option<PathBuf>, UpgradeError> {
+    if !installed.is_file() {
+        return Ok(None);
     }
-    std::fs::rename(new_file, installed).map_err(|err| {
-        fail(
-            "install_failed",
-            format!("place {}: {err}", installed.display()),
-        )
-    })
+    let base = retired_path(installed);
+    // 上一轮残留（旧进程已退出）能删就删；删不掉说明还有进程映射它，换序号名退场。
+    let _ = std::fs::remove_file(&base);
+    if std::fs::rename(installed, &base).is_ok() {
+        return Ok(Some(base));
+    }
+    let name = installed
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default();
+    for attempt in 1..100 {
+        let candidate = installed.with_file_name(format!("{name}.{attempt}.old"));
+        if std::fs::rename(installed, &candidate).is_ok() {
+            return Ok(Some(candidate));
+        }
+    }
+    Err(fail(
+        reason,
+        format!(
+            "retire {}: {}",
+            installed.display(),
+            std::io::Error::last_os_error()
+        ),
+    ))
 }
 
 /// 被换下来的旧映像文件名：`wist-agentd.exe` → `wist-agentd.exe.old`。
@@ -1051,14 +1119,7 @@ fn restore_backups(backups: &[Backup], bin_dir: &Path) -> Result<(), UpgradeErro
             // 换之前这个位置**本来就没有**（例如裸包装的机器升到三件套制品）：
             // 「回到原样」就是把它删掉，而不是去找一份不存在的备份。
             // 留一个没人核对过的新件，比什么都没有更危险。
-            if backup.installed.is_file() {
-                std::fs::remove_file(&backup.installed).map_err(|err| {
-                    fail(
-                        "rollback_failed",
-                        format!("remove {}: {err}", backup.installed.display()),
-                    )
-                })?;
-            }
+            discard_installed(&backup.installed, "rollback_failed")?;
             continue;
         }
         if !backup.backup.is_file() {
@@ -1073,19 +1134,8 @@ fn restore_backups(backups: &[Backup], bin_dir: &Path) -> Result<(), UpgradeErro
             .map(|value| value.to_string_lossy().to_string())
             .unwrap_or_default();
         let new_path = bin_dir.join(format!("{name}.rollback"));
-        let mode_args = vec![
-            "-m".to_string(),
-            "0755".to_string(),
-            backup.backup.display().to_string(),
-            new_path.display().to_string(),
-        ];
-        run_command("install", &mode_args)?;
-        let move_args = vec![
-            "-f".to_string(),
-            new_path.display().to_string(),
-            backup.installed.display().to_string(),
-        ];
-        run_command("mv", &move_args)?;
+        write_executable(&backup.backup, &new_path, "rollback_failed")?;
+        place_binary(&new_path, &backup.installed, "rollback_failed")?;
     }
     Ok(())
 }
@@ -1157,7 +1207,7 @@ fn spawn_heartbeat(state_dir: PathBuf) {
 /// 按平台给默认重启手段（系统级）。
 ///
 /// 只做**重启**（定义不动）：换的是二进制，不是服务定义。
-/// Windows 的重启手段：装了服务就交给 SCM（`sc.exe start`），没装就直接拉二进制。
+/// Windows 的重启手段：装了服务就交给 SCM（停 → 等 STOPPED → 起），没装就直接拉二进制。
 #[cfg(windows)]
 pub fn default_restart_plan() -> RestartPlan {
     let bin = std::env::current_exe().unwrap_or_default();
@@ -1168,6 +1218,32 @@ pub fn default_restart_plan() -> RestartPlan {
 #[cfg(windows)]
 pub fn restart_plan_with_context(bin: &Path, config_dir: &Path) -> RestartPlan {
     crate::service::windows::restart_plan(bin, config_dir)
+}
+
+/// 纯映射：装了服务就交给 SCM 重启（停 → 等 STOPPED → 起）；没装就直接拉起新二进制。
+///
+/// 为什么不一律 `sc.exe start`：手工托管（前台跑、计划任务）的机器上没有服务，
+/// 硬发 start 会让升级停在"换完件但没起来"；而装了服务的机器上直接 `start`
+/// 在旧进程还活着时会返回 1056（`ERROR_SERVICE_ALREADY_RUNNING`），新件永远不运行。
+/// 直接拉二进制还会**绕过 SCM** —— 之后再 stop 就找不到它了。
+pub fn windows_restart_plan(
+    service_installed: bool,
+    service_name: &str,
+    bin: &Path,
+    config_dir: &Path,
+) -> RestartPlan {
+    if service_installed {
+        return RestartPlan::WindowsService {
+            name: service_name.to_string(),
+        };
+    }
+    // 独立托管（手工跑 / 计划任务）：直接拉起**刚换好的**那个二进制，
+    // 并且带上同一份 `--config-dir` —— 不带的话它会去用默认目录，
+    // 看起来"起来了"，实际跑的是另一套配置。
+    RestartPlan::Command {
+        program: bin.display().to_string(),
+        args: vec!["--config-dir".to_string(), config_dir.display().to_string()],
+    }
 }
 
 /// unix 上重启只认服务管理器，与上下文无关。
@@ -1221,7 +1297,24 @@ fn run_restart(plan: &RestartPlan) -> Result<(), UpgradeError> {
     match plan {
         RestartPlan::None => Ok(()),
         RestartPlan::Command { program, args } => run_command(program, args),
+        RestartPlan::WindowsService { name } => restart_windows_service(name),
     }
+}
+
+#[cfg(windows)]
+fn restart_windows_service(name: &str) -> Result<(), UpgradeError> {
+    crate::service::windows::restart_service(name).map_err(|err| {
+        let detail = err.detail().clone().unwrap_or_else(|| err.to_string());
+        fail("command_failed", detail)
+    })
+}
+
+#[cfg(not(windows))]
+fn restart_windows_service(_name: &str) -> Result<(), UpgradeError> {
+    Err(fail(
+        "command_failed",
+        "windows service restart is not available on this platform",
+    ))
 }
 
 /// 解析升级器自己的路径：`WARP_INSIGHT_UPGRADER_BIN` 覆盖 → 与 agentd 同级。
@@ -2892,22 +2985,10 @@ mod tests {
                 }
                 #[cfg(windows)]
                 {
-                    // 装了服务 → `sc.exe start wist-agentd`；没装 → 直接拉 agentd。
+                    // 装了服务 → SCM 「停 → 等 STOPPED → 起」；没装 → 直接拉当前二进制。
                     // 两种都是合法结果，取决于这台机器有没有 `service install` 过。
-                    if program == "sc.exe" {
-                        assert_eq!(
-                            args,
-                            vec![
-                                "start".to_string(),
-                                crate::service::SERVICE_NAME.to_string()
-                            ]
-                        );
-                    } else {
-                        assert!(
-                            program.to_lowercase().contains("wist-agentd"),
-                            "unexpected program: {program}"
-                        );
-                    }
+                    assert!(!program.is_empty(), "program must not be empty");
+                    assert_eq!(args, vec!["--config-dir".to_string(), ".".to_string()]);
                 }
                 #[cfg(all(not(target_os = "macos"), not(windows)))]
                 {
@@ -2926,8 +3007,65 @@ mod tests {
                     );
                 }
             }
+            RestartPlan::WindowsService { name } => {
+                #[cfg(windows)]
+                assert_eq!(name, crate::service::SERVICE_NAME);
+                #[cfg(not(windows))]
+                panic!("non-windows must not plan a windows service restart: {name}");
+            }
             RestartPlan::None => panic!("default plan must be a command"),
         }
+    }
+
+    /// 重启计划为「只执行不等待」之外的所有情况都要有明确结果：
+    /// None 是空操作；命令起不来必须报 `command_failed`（不能静默当成功）。
+    #[test]
+    fn run_restart_reports_a_missing_command() {
+        run_restart(&RestartPlan::None).expect("None must be a no-op");
+        let err = run_restart(&RestartPlan::Command {
+            program: "wist-agentd-test-missing-command".to_string(),
+            args: Vec::new(),
+        })
+        .expect_err("missing command must fail");
+        assert_eq!(err.reason, "command_failed");
+        assert!(
+            err.detail.contains("run wist-agentd-test-missing-command"),
+            "{}",
+            err.detail
+        );
+    }
+
+    /// Windows 装了 SCM 服务时，升级重启必须是「停→等→起」，而不是只 `sc.exe start`：
+    /// 旧进程还运行着时直接 start 会得到 1056（`ERROR_SERVICE_ALREADY_RUNNING`），
+    /// 新版本永远不会真正被启动。
+    #[test]
+    fn windows_restart_plan_uses_scm_restart_for_installed_service() {
+        let bin = Path::new("C:\\wist\\wist-agentd.exe");
+        let config_dir = Path::new("C:\\wist\\conf");
+        assert_eq!(
+            windows_restart_plan(true, "wist-agentd", bin, config_dir),
+            RestartPlan::WindowsService {
+                name: "wist-agentd".to_string()
+            }
+        );
+        // 没装服务（手工 / 计划任务托管）：直接拉起刚换好的二进制，带上同一份配置目录。
+        assert_eq!(
+            windows_restart_plan(false, "wist-agentd", bin, config_dir),
+            RestartPlan::Command {
+                program: bin.display().to_string(),
+                args: vec!["--config-dir".to_string(), config_dir.display().to_string()],
+            }
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn windows_service_restart_plan_is_refused_on_other_platforms() {
+        let err = run_restart(&RestartPlan::WindowsService {
+            name: "wist-agentd".to_string(),
+        })
+        .expect_err("must refuse");
+        assert_eq!(err.reason, "command_failed");
     }
 
     /// 每个平台的升级重启命令都必须落到那个平台的真实命令上：CentOS 6 上写死
@@ -2953,7 +3091,7 @@ mod tests {
                     assert_eq!(got, program, "{platform:?}");
                     assert_eq!(args, expected, "{platform:?}");
                 }
-                RestartPlan::None => panic!("{platform:?} must be a command"),
+                other => panic!("{platform:?} must be a command, got {other:?}"),
             }
         }
 
@@ -2964,7 +3102,7 @@ mod tests {
                 assert!(args.iter().any(|arg| arg == "-k"));
                 assert!(args.iter().any(|arg| arg.starts_with("system/")));
             }
-            RestartPlan::None => panic!("launchd must be a command"),
+            other => panic!("launchd must be a command, got {other:?}"),
         }
     }
 
@@ -3334,6 +3472,21 @@ mod tests {
     /// `existed` 但备份文件不在（备份那一步没成功 / 被占位）：回滚必须报 `rollback_failed`，
     /// 而不是假装放回了旧件 —— 否则机器停在一个没人核对过的状态，却对外声称「已回到原样」。
     #[test]
+    fn restore_backups_reports_a_missing_backup() {
+        let dir = temp_dir("restore-missing-backup");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::write(bin_dir.join(AGENTD_BIN_NAME), "new").expect("write installed");
+        let backup = Backup {
+            installed: bin_dir.join(AGENTD_BIN_NAME),
+            backup: bin_dir.join(format!("{AGENTD_BIN_NAME}.bak-0.1.3")),
+            existed: true,
+        };
+        let err = restore_backups(&[backup], &bin_dir).expect_err("must refuse");
+        assert_eq!(err.reason, "rollback_failed");
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// Windows 换件：先把在跑的映像改名，再把新文件放到正式路径。
     ///
     /// 关键点是**运行中的 exe 不能覆盖、但能改名**——这正是 swap 依赖的那条语义。
@@ -3354,6 +3507,47 @@ mod tests {
         assert!(!staged.exists(), "新件应该被改名走了，不该留副本");
     }
 
+    /// 退场后落位失败不能把正式路径留空：必须把刚退场的原文件改名放回去。
+    #[cfg(windows)]
+    #[test]
+    fn windows_place_failure_restores_the_retired_image() {
+        let dir = temp_dir("win-place-fail");
+        let installed = dir.join("wist-agentd.exe");
+        let missing = dir.join("wist-agentd.exe.new");
+        fs::write(&installed, b"OLD").expect("old image");
+
+        let err = place_binary(&missing, &installed, "install_failed").expect_err("must fail");
+
+        assert_eq!(err.reason, "install_failed");
+        assert_eq!(fs::read(&installed).expect("installed restored"), b"OLD");
+        assert!(
+            !retired_path(&installed).exists(),
+            "退场件应该被放回，而不是留在 .old"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 退场名被占用（旧进程还映射上一份 `.old`）时，换一个带序号的 `.old` 名，
+    /// 不能因为改名失败就把换件/回滚整体卡死。
+    #[cfg(windows)]
+    #[test]
+    fn windows_swap_falls_back_to_a_numbered_retired_name() {
+        let dir = temp_dir("win-swap-collision");
+        let installed = dir.join("wist-agentd.exe");
+        let staged = dir.join("wist-agentd.exe.new");
+        // `.old` 是个目录：删不掉、也不能被 rename 覆盖，模拟被旧进程占着。
+        fs::create_dir_all(retired_path(&installed)).expect("occupied base");
+        fs::write(&installed, b"OLD").expect("old image");
+        fs::write(&staged, b"NEW").expect("new image");
+
+        swap_binary_windows(&staged, &installed).expect("swap");
+
+        assert_eq!(fs::read(&installed).expect("installed"), b"NEW");
+        let fallback = dir.join("wist-agentd.exe.1.old");
+        assert_eq!(fs::read(&fallback).expect("fallback retired"), b"OLD");
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// 旧映像被占用时删不掉是常态，清理只能尽力而为；不能因此报错。
     #[cfg(windows)]
     #[test]
@@ -3361,28 +3555,178 @@ mod tests {
         let dir = temp_dir("win-cleanup");
         fs::create_dir_all(&dir).expect("dir");
         let retired = dir.join("wist-agentd.exe.old");
+        let numbered = dir.join("wist-agentd.exe.1.old");
         let live = dir.join("wist-exec.exe");
         fs::write(&retired, b"OLD").expect("retired");
+        fs::write(&numbered, b"OLD").expect("numbered");
         fs::write(&live, b"LIVE").expect("live");
 
         cleanup_retired_binaries(&dir);
 
         assert!(!retired.exists(), "*.old 应该被清掉");
+        assert!(!numbered.exists(), "带序号的 *.old 也要清掉");
         assert!(live.exists(), "绝不能碰正式文件");
+        let _ = fs::remove_dir_all(dir);
     }
 
-    fn restore_backups_reports_a_missing_backup() {
-        let dir = temp_dir("restore-missing-backup");
+    /// 回滚不得依赖外部 `install` / `mv`（Windows 上没有）：用标准文件操作完成
+    /// 「备份进回滚位置 → 换入正式路径」，备份本身保留。
+    #[test]
+    fn restore_backups_replaces_files_without_external_commands() {
+        let dir = temp_dir("restore-plain");
         let bin_dir = dir.join("bin");
         fs::create_dir_all(&bin_dir).expect("bin dir");
-        fs::write(bin_dir.join(AGENTD_BIN_NAME), "new").expect("write installed");
+        let installed = bin_dir.join(AGENTD_BIN_NAME);
+        fs::write(&installed, b"NEW").expect("write installed");
+        let backup_path = bin_dir.join(format!("{AGENTD_BIN_NAME}.bak-0.1.3"));
+        fs::write(&backup_path, b"OLD").expect("write backup");
         let backup = Backup {
-            installed: bin_dir.join(AGENTD_BIN_NAME),
-            backup: bin_dir.join(format!("{AGENTD_BIN_NAME}.bak-0.1.3")),
+            installed: installed.clone(),
+            backup: backup_path.clone(),
             existed: true,
         };
-        let err = restore_backups(&[backup], &bin_dir).expect_err("must refuse");
-        assert_eq!(err.reason, "rollback_failed");
+
+        restore_backups(&[backup], &bin_dir).expect("rollback");
+
+        assert_eq!(fs::read(&installed).expect("read installed"), b"OLD");
+        assert_eq!(fs::read(&backup_path).expect("read backup"), b"OLD");
+        assert!(
+            !bin_dir.join(format!("{AGENTD_BIN_NAME}.rollback")).exists(),
+            "临时回滚件应该被换走，不该留在目录里"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 正式路径当前不存在（换件中途丢失等）：回滚仍应把备份放回去，而不是报找不到目标。
+    #[test]
+    fn restore_backups_recreates_a_missing_installed_file() {
+        let dir = temp_dir("restore-missing-installed");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        let installed = bin_dir.join(AGENTD_BIN_NAME);
+        let backup_path = bin_dir.join(format!("{AGENTD_BIN_NAME}.bak-0.1.3"));
+        fs::write(&backup_path, b"OLD").expect("write backup");
+        let backup = Backup {
+            installed: installed.clone(),
+            backup: backup_path.clone(),
+            existed: true,
+        };
+
+        restore_backups(&[backup], &bin_dir).expect("rollback");
+
+        assert_eq!(fs::read(&installed).expect("read installed"), b"OLD");
+        assert_eq!(fs::read(&backup_path).expect("read backup"), b"OLD");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 回滚到「换之前本来没有」：删掉新装上的件；这套语义在 Windows 上也要成立。
+    #[test]
+    fn restore_backups_removes_files_that_did_not_exist_before() {
+        let dir = temp_dir("restore-absent");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        let installed = bin_dir.join(EXEC_BIN_NAME);
+        fs::write(&installed, b"NEW").expect("write installed");
+        let backup = Backup {
+            installed: installed.clone(),
+            backup: bin_dir.join(format!("{EXEC_BIN_NAME}.bak-0.1.3")),
+            existed: false,
+        };
+
+        restore_backups(&[backup], &bin_dir).expect("rollback");
+
+        assert!(!installed.exists(), "本来没有的件应该被清掉");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// unix 上回滚恢复出来的件必须是可执行的（否则下一次根本跑不起来）。
+    #[cfg(unix)]
+    #[test]
+    fn restore_backups_marks_restored_files_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("restore-mode");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        let installed = bin_dir.join(AGENTD_BIN_NAME);
+        fs::write(&installed, b"NEW").expect("write installed");
+        let backup_path = bin_dir.join(format!("{AGENTD_BIN_NAME}.bak-0.1.3"));
+        fs::write(&backup_path, b"OLD").expect("write backup");
+        fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let backup = Backup {
+            installed: installed.clone(),
+            backup: backup_path,
+            existed: true,
+        };
+
+        restore_backups(&[backup], &bin_dir).expect("rollback");
+
+        let mode = fs::metadata(&installed)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert!(mode & 0o111 != 0, "restored mode={mode:o}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 装新件也不依赖外部 `install` / `mv`：非脚本的普通文件在任意平台都能装上并回滚。
+    #[test]
+    fn install_binaries_works_for_plain_files_on_every_platform() {
+        let dir = temp_dir("install-plain");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        let installed = bin_dir.join(AGENTD_BIN_NAME);
+        fs::write(&installed, b"OLD").expect("write old");
+        let staged_dir = dir.join("staged");
+        fs::create_dir_all(&staged_dir).expect("staged dir");
+        let new_file = staged_dir.join(AGENTD_BIN_NAME);
+        fs::write(&new_file, b"NEW").expect("write new");
+        let items = vec![StagedBinary {
+            name: AGENTD_BIN_NAME.to_string(),
+            path: new_file,
+        }];
+
+        let backups = install_binaries(&items, &bin_dir, "0.1.3", false).expect("install");
+        assert_eq!(fs::read(&installed).expect("read installed"), b"NEW");
+        assert_eq!(fs::read(&backups[0].backup).expect("read backup"), b"OLD");
+        assert!(!bin_dir.join(format!("{AGENTD_BIN_NAME}.new")).exists());
+
+        restore_backups(&backups, &bin_dir).expect("rollback");
+        assert_eq!(fs::read(&installed).expect("read restored"), b"OLD");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 换到一半失败（普通文件，不依赖脚本）：已经换掉的前一个必须回滚，
+    /// 且不能留下 `.new` 半成品。
+    #[test]
+    fn install_binaries_rolls_back_replaced_plain_files_on_failure() {
+        let dir = temp_dir("install-partial-plain");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        let installed = bin_dir.join(AGENTD_BIN_NAME);
+        fs::write(&installed, b"OLD_AGENTD").expect("write old");
+        let staged_dir = dir.join("staged");
+        fs::create_dir_all(&staged_dir).expect("staged dir");
+        let new_agentd = staged_dir.join(AGENTD_BIN_NAME);
+        fs::write(&new_agentd, b"NEW_AGENTD").expect("write new");
+        let items = vec![
+            StagedBinary {
+                name: AGENTD_BIN_NAME.to_string(),
+                path: new_agentd,
+            },
+            StagedBinary {
+                name: EXEC_BIN_NAME.to_string(),
+                path: staged_dir.join("not-here"),
+            },
+        ];
+
+        let err = install_binaries(&items, &bin_dir, "0.1.3", false).expect_err("must fail");
+
+        assert_eq!(err.reason, "install_failed", "{err:?}");
+        assert!(err.detail.contains("rolled back"), "{}", err.detail);
+        assert_eq!(fs::read(&installed).expect("read restored"), b"OLD_AGENTD");
+        assert!(!bin_dir.join(EXEC_BIN_NAME).exists());
+        assert!(!bin_dir.join(format!("{AGENTD_BIN_NAME}.new")).exists());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -3412,7 +3756,7 @@ mod tests {
         ];
 
         let err = install_binaries(&items, &bin_dir, "0.1.3", false).expect_err("必须失败");
-        assert_eq!(err.reason, "command_failed", "{err:?}");
+        assert_eq!(err.reason, "install_failed", "{err:?}");
         assert!(err.detail.contains("rolled back"), "{}", err.detail);
 
         // 第一个件已经换过，必须回滚；第二个件从没被换上。
@@ -3697,6 +4041,155 @@ mod tests {
         assert_eq!(record.step, "install");
         let installed_text = fs::read_to_string(&installed).expect("read installed");
         assert!(installed_text.contains("0.1.3"), "dry run must not replace");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_rolls_back_binaries_when_restart_fails() {
+        let dir = temp_dir("apply-restart-rollback");
+        let state_dir = dir.join("state");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        let installed = fake_agentd(&bin_dir, "0.1.3");
+        let artifact = dir.join("artifact");
+        fs::create_dir_all(&artifact).expect("artifact dir");
+        let packaged = artifact.join(AGENTD_BIN_NAME);
+        fs::write(&packaged, "#!/bin/sh\necho \"wist-agentd 0.1.4\"\n").expect("write artifact");
+        let bytes = fs::read(&packaged).expect("read artifact");
+
+        let config = config_with_state(&state_dir);
+        let mut request = request(installed.clone());
+        request.package_url = packaged.display().to_string();
+        request.package_sha256 = sha256_hex_bytes(&bytes);
+        let options = UpgradeOptions {
+            dry_run: false,
+            restart: RestartPlan::Command {
+                program: "wist-upgrade-test-no-such-program".to_string(),
+                args: Vec::new(),
+            },
+            ..UpgradeOptions::default()
+        };
+
+        let record = apply(&config, &request, &options).await;
+        assert_eq!(record.status, "rolled_back", "{record:?}");
+        assert!(record.detail.contains("restart_failed"), "{record:?}");
+        assert!(
+            record.detail.contains("restart after rollback failed"),
+            "{record:?}"
+        );
+        let restored = fs::read_to_string(&installed).expect("read restored");
+        assert!(restored.contains("0.1.3"), "{restored}");
+        assert!(
+            bin_dir
+                .join(format!("{AGENTD_BIN_NAME}.bak-0.1.3"))
+                .is_file(),
+            "rollback must keep the backup"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 重启命令成功但新版在等待窗口内从未报告就绪：一样要回滚并保留备份。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_rolls_back_binaries_when_new_version_never_reports_ready() {
+        let dir = temp_dir("apply-not-ready");
+        let state_dir = dir.join("state");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        let installed = fake_agentd(&bin_dir, "0.1.3");
+        let artifact = dir.join("artifact");
+        fs::create_dir_all(&artifact).expect("artifact dir");
+        let packaged = artifact.join(AGENTD_BIN_NAME);
+        fs::write(&packaged, "#!/bin/sh\necho \"wist-agentd 0.1.4\"\n").expect("write artifact");
+        let bytes = fs::read(&packaged).expect("read artifact");
+
+        let config = config_with_state(&state_dir);
+        let mut request = request(installed.clone());
+        request.package_url = packaged.display().to_string();
+        request.package_sha256 = sha256_hex_bytes(&bytes);
+        let options = UpgradeOptions {
+            dry_run: false,
+            ready_wait: Duration::from_millis(50),
+            restart: RestartPlan::Command {
+                program: "true".to_string(),
+                args: Vec::new(),
+            },
+            ..UpgradeOptions::default()
+        };
+
+        let record = apply(&config, &request, &options).await;
+
+        assert_eq!(record.status, "rolled_back", "{record:?}");
+        assert!(record.detail.contains("not_ready"), "{record:?}");
+        assert!(!record.detail.contains("rollback failed"), "{record:?}");
+        assert!(
+            !record.detail.contains("restart after rollback failed"),
+            "{record:?}"
+        );
+        let restored = fs::read_to_string(&installed).expect("read restored");
+        assert!(restored.contains("0.1.3"), "{restored}");
+        assert!(
+            bin_dir
+                .join(format!("{AGENTD_BIN_NAME}.bak-0.1.3"))
+                .is_file(),
+            "rollback must keep the backup"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 回滚本身失败时不能落成 `rolled_back`：记录必须是 `failed`，磁盘状态如实保留（失败时仍是新版）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_marks_failed_when_rollback_cannot_restore_the_backup() {
+        let dir = temp_dir("apply-rollback-fails");
+        let state_dir = dir.join("state");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&state_dir).expect("state dir");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        let installed = fake_agentd(&bin_dir, "0.1.3");
+        let artifact = dir.join("artifact");
+        fs::create_dir_all(&artifact).expect("artifact dir");
+        let packaged = artifact.join(AGENTD_BIN_NAME);
+        fs::write(&packaged, "#!/bin/sh\necho \"wist-agentd 0.1.4\"\n").expect("write artifact");
+        let bytes = fs::read(&packaged).expect("read artifact");
+        let backup = bin_dir.join(format!("{AGENTD_BIN_NAME}.bak-0.1.3"));
+
+        let config = config_with_state(&state_dir);
+        let mut request = request(installed.clone());
+        request.package_url = packaged.display().to_string();
+        request.package_sha256 = sha256_hex_bytes(&bytes);
+        let options = UpgradeOptions {
+            dry_run: false,
+            restart: RestartPlan::Command {
+                program: "sh".to_string(),
+                // 模拟备份在重启后被破坏/丢失：回滚找不到备份 → rollback_failed。
+                args: vec![
+                    "-c".to_string(),
+                    "rm -f \"$1\"; exit 1".to_string(),
+                    "sh".to_string(),
+                    backup.display().to_string(),
+                ],
+            },
+            ..UpgradeOptions::default()
+        };
+
+        let record = apply(&config, &request, &options).await;
+
+        assert_eq!(record.status, "failed", "{record:?}");
+        assert!(record.detail.contains("restart_failed"), "{record:?}");
+        assert!(record.detail.contains("rollback failed"), "{record:?}");
+        assert!(
+            record.detail.contains("restart after rollback failed"),
+            "{record:?}"
+        );
+        let installed_text = fs::read_to_string(&installed).expect("read installed");
+        assert!(
+            installed_text.contains("0.1.4"),
+            "rollback failed, so the new binary must still be on disk: {installed_text}"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

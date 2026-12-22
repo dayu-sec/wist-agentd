@@ -505,8 +505,9 @@ tokio runtime 上（dispatcher 会阻塞它的线程），SCM 的 Stop/Shutdown 
 | 环节 | unix | Windows |
 |---|---|---|
 | 解包 | 进程内 Rust 解 `tar.gz`（`flate2` + `tar`） | 进程内 Rust 解 `zip`（`zip` crate；不依赖系统 `tar`） |
-| 换件 | `install -m 0755` + `mv -f`（unix 允许覆盖运行中的映像） | **不能覆盖**运行中的映像 → 先把旧件改名成 `<name>.old`，再把新件放到正式路径；`.old` 由下次启动清理（`cleanup_retired_binaries`） |
-| 重启 | `systemctl restart` / `initctl restart` / `launchctl kickstart` | 装了服务 → `sc.exe start wist-agentd`；没装 → 直接拉起新二进制 |
+| 换件 | 进程内 `copy` + 设 `0755` + `rename`（unix 允许覆盖运行中的映像） | **不能覆盖**运行中的映像 → 先把旧件改名成 `<name>.old`（被占用时换序号 `.N.old`），再把新件放到正式路径；`.old` 由下次启动清理（`cleanup_retired_binaries`） |
+| 回滚 | 同一套进程内 `copy` + `rename`（不依赖 `install` / `mv`）；备份 `.bak-<版本>` 保留取证 | 同左；当前件可能仍在运行，同样靠改名退场后再换入旧件 |
+| 重启 | `systemctl restart` / `initctl restart` / `launchctl kickstart` | 装了服务 → SCM `ControlService(STOP)` → 等 `SERVICE_STOPPED`（30s 超时）→ `StartServiceW`；没装 → 直接拉起新二进制 |
 | 拉起升级器 | `systemd-run` 瞬态 unit（`setsid` 兜底） | `CreateProcess` + `DETACHED_PROCESS \| CREATE_NO_WINDOW`（服务停止时控制台一关不会把它一起带走） |
 
 另外两处兼容：
@@ -519,14 +520,28 @@ tokio runtime 上（dispatcher 会阻塞它的线程），SCM 的 Stop/Shutdown 
   不再依赖系统 `tar`（2026-12-21 修复：Windows Server 2016 没有内置 tar.exe，旧实现报
   `staging_failed: run tar: program not found`）；
 - `swap_binary_windows`：旧件变 `<name>.old`、新件落到正式路径、`.new` 不残留；
-- `cleanup_retired_binaries` 清 `*.old` 且不碰正式文件；
-- `default_restart_plan()`：装了服务给出 `sc.exe start wist-agentd`，没装给出 agentd 路径；
+  `.old` 被占用时退到 `.N.old` 不卡死；
+- `cleanup_retired_binaries` 清 `*.old`（含带序号）且不碰正式文件；
+- `windows_restart_plan`：装了服务给出 `WindowsService { name }`（SCM 停→等→起），
+  没装给出 agentd 路径（2026-12-22 修复：现场旧实现只 `sc.exe start`，旧进程还活着时
+  得到 1056 `ERROR_SERVICE_ALREADY_RUNNING`；回滚又调 `install` / `mv` 报 program not found，
+  同一原因导致回滚后重启继续 1056）；
+- `restore_backups` / `install_binaries` 全平台不再调用外部 `install` / `mv`：
+  覆盖恢复（备份保留）、恢复可执行位、本来不存在的件被删除、缺失备份报 `rollback_failed`；
 - `cargo test --lib` 全绿。
 
 **未验证 / 未打通的**：
 1. **端到端真升级**（两个版本之间实际换件 + 重启 + 回滚）——需要一份真实旧版制品与一台
-   可写安装目录的机器；
-2. **网关侧还认不出 Windows 制品**：`agent_target_triple()` 只映射 linux/macos，
+   可写安装目录的机器；SCM 的 `ControlService(STOP)` → 等 STOPPED → `StartServiceW`
+   也需在管理员权限的 Windows 真机上验证。
+2. **从旧版升级到含本次修复的版本，第一跳仍由旧版 `wist-upgrader.exe` 执行**：
+   旧版逻辑不会变，仍可能报 1056 / rollback install not found；但换件已先落盘成功，
+   现场失败机器实际盘上已是新件。需手工停止并启动服务（或重新覆盖安装）进入修复版，
+   之后的升级才走新逻辑。
+3. **非服务模式（手工前台跑 / 计划任务）不保证可靠自升级**：当前 fallback 是直接
+   拉起新二进制并等待退出（会阻塞），且不会结束旧 agentd 进程；Windows 自升级应以
+   `service install` 的 SCM 托管模式为准。
+4. **网关侧还认不出 Windows 制品**：`agent_target_triple()` 只映射 linux/macos，
    且网关按 `.tar.gz` 组织制品名 —— 这两处不改，Windows agent 收不到升级工作。
    属网关仓改动，已记在 `wist-gateway/docs/windows-service-handover.md`。
 
