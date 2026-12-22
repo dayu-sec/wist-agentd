@@ -3,6 +3,22 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 新增
+
+- Linux `package` 发现面新增**安全相关共享库白名单采集**（resource `kind = library`）：
+  白名单（代码常量）覆盖 TLS/密码学、SSH、TLS 客户端，以及压缩、XML、认证/目录、图像、
+  SQLite、正则、系统安全库；glibc 一族本期不收。来源取并集：`ldconfig -p`（已安装）与
+  `/proc/<pid>/maps`（运行中加载，记 `library.loaded` / `library.loaded_process_count` /
+  `library.loaded_by`）。版本优先 `dpkg`/`rpm` 归属（复用 `governed::package_index`），
+  无包归属时仅 OpenSSL 家族读二进制内嵌 `OpenSSL x.y.z` 横幅，其余 `version_source = unknown`。
+  已删除仍映射的库不归属；`/proc/maps` 视图不完整时 `library.loaded` 为 `unknown` 而不是
+  `false`；资源 id 与摘要按 realpath 算，不因 `ldconfig` / `/proc/maps` 的 soname 命名差异抖动。
+  摘要带 `library.ldconfig_status` / `library.proc_maps_status` / `library.package_index_status`，
+  读不到时以 `unobserved` 显式表达。`package` 面在 Linux 上仍不采全量包清单。
+  包索引查询抽成共享模块 `src/discovery/package_index.rs`（按 scope 缓存）。
+
 ## [0.76.0-alpha] - 2026-12-21
 
 **Windows 安全审计采集：按内容面拆分的单元 + Event ID 来源过滤。**

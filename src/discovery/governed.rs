@@ -26,6 +26,7 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::package_index;
 use wist_contracts::discovery::{DiscoverySnapshot, GovernedSoftware, SoftwareListener};
 use wist_contracts::fact_summary::EPHEMERAL_PORT_START;
 
@@ -36,11 +37,6 @@ const ANCHOR_ARGV0: &str = "argv0";
 
 /// 一份快照最多报多少条。超了按锚点排序截断并告警（DSNAP 是数据面大包，不能无界）。
 const MAX_UNITS: usize = 256;
-
-/// 包索引的缓存时间。包升级是分钟级以上的慢变量；每帧重扫没有必要。
-const PACKAGE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
-/// 包管理器不可用时的重试时间：短一点，别让一次临时失败把版本锁死半小时。
-const PACKAGE_FAILURE_TTL: Duration = Duration::from_secs(60);
 
 /// 从快照构建治理软件清单。
 pub(crate) fn build(snapshot: &DiscoverySnapshot) -> Vec<GovernedSoftware> {
@@ -512,174 +508,6 @@ fn app_bundle_of(path: &str) -> Option<String> {
     Some(path[..index + 4].to_string())
 }
 
-mod package_index {
-    //! 包名 / 版本索引（Linux）。
-    //!
-    //! dpkg 走两次调用：一次读 `/var/lib/dpkg/status` 拿 package→version，一次
-    //! `dpkg-query -S <候选路径...>` 拿 path→package（**批量**，不是 per-path）。
-    //! rpm 没有等价的批量“路径→包”查询，只能每个候选路径一次 `rpm -qf`；候选集是
-    //! 几十个、30 分钟一次，可以接受（设计文档反对的是 627 次/轮的那种）。
-
-    use super::*;
-
-    struct Cached {
-        map: HashMap<String, (String, String)>,
-        built_at: Instant,
-        ttl: Duration,
-    }
-
-    static CACHE: OnceLock<Mutex<Option<Cached>>> = OnceLock::new();
-
-    /// 缓存的是「扫到的路径 → 包」的映射，按 TTL 整体重建。
-    ///
-    /// 取舍：新启动 / 新装的软件最多 30 分钟内拿不到包名（行仍在，`source = unknown`），
-    /// 而不是每帧重扫一遍 dpkg —— 后者在百级进程的机器上会把采集成本放大到不可接受。
-    pub(super) fn resolve(exes: &[String]) -> HashMap<String, (String, String)> {
-        let cache = CACHE.get_or_init(|| Mutex::new(None));
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = guard.as_ref()
-            && cached.built_at.elapsed() < cached.ttl
-        {
-            return cached.map.clone();
-        }
-
-        let map = resolve_uncached(exes);
-        let ttl = if map.is_empty() {
-            PACKAGE_FAILURE_TTL
-        } else {
-            PACKAGE_CACHE_TTL
-        };
-        *guard = Some(Cached {
-            map: map.clone(),
-            built_at: Instant::now(),
-            ttl,
-        });
-        map
-    }
-
-    fn resolve_uncached(exes: &[String]) -> HashMap<String, (String, String)> {
-        // dpkg / rpm 只在 Linux 存在：macOS 上直接空手回来，不去 spawn 两个不存在的命令。
-        if !cfg!(target_os = "linux") {
-            return HashMap::new();
-        }
-        let mut paths: Vec<&String> = exes.iter().filter(|exe| exe.starts_with('/')).collect();
-        paths.sort();
-        paths.dedup();
-        if paths.is_empty() {
-            return HashMap::new();
-        }
-        if let Some(map) = resolve_dpkg(&paths) {
-            return map;
-        }
-        resolve_rpm(&paths)
-    }
-
-    fn resolve_dpkg(paths: &[&String]) -> Option<HashMap<String, (String, String)>> {
-        let status = std::fs::read_to_string("/var/lib/dpkg/status").ok()?;
-        let versions = parse_dpkg_status(&status);
-        let output = Command::new("dpkg-query")
-            .arg("-S")
-            .args(paths)
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        // dpkg 在但一个都没命中，也是有效结果（说明这些路径不属于任何包）。
-        Some(parse_dpkg_query(&text, &versions))
-    }
-
-    /// 解析 `dpkg-query -S` 的输出。
-    ///
-    /// 形如 `postgresql-16: /usr/lib/postgresql/16/bin/postgres`；多包共享同一路径时是
-    /// `pkg1, pkg2: /path`（取第一个）。包名查不到版本时整行跳过 —— 没有版本的「声称值」
-    /// 只会让中心把一个包当成两个。
-    pub(super) fn parse_dpkg_query(
-        text: &str,
-        versions: &HashMap<String, String>,
-    ) -> HashMap<String, (String, String)> {
-        let mut map = HashMap::new();
-        for line in text.lines() {
-            let Some((packages, rest)) = line.split_once(": ") else {
-                continue;
-            };
-            let Some(path) = rest.split_whitespace().next() else {
-                continue;
-            };
-            let Some(package) = packages.split(',').next().map(str::trim) else {
-                continue;
-            };
-            let Some(version) = versions.get(package) else {
-                continue;
-            };
-            let entry = (package.to_string(), version.clone());
-            map.insert(path.to_string(), entry.clone());
-            if let Some(base) = path.rsplit('/').next() {
-                map.entry(base.to_string()).or_insert(entry);
-            }
-        }
-        map
-    }
-
-    pub(super) fn parse_dpkg_status(text: &str) -> HashMap<String, String> {
-        let mut versions = HashMap::new();
-        let mut package: Option<String> = None;
-        let mut version: Option<String> = None;
-        // 末尾补一个空行，保证最后一个 stanza 也会被收尾。
-        for line in text.lines().chain(std::iter::once("")) {
-            if line.trim().is_empty() {
-                if let (Some(package), Some(version)) = (package.take(), version.take()) {
-                    versions.insert(package, version);
-                }
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("Package: ") {
-                package = Some(rest.trim().to_string());
-            } else if let Some(rest) = line.strip_prefix("Version: ") {
-                version = Some(rest.trim().to_string());
-            }
-        }
-        versions
-    }
-
-    fn resolve_rpm(paths: &[&String]) -> HashMap<String, (String, String)> {
-        let mut map = HashMap::new();
-        for path in paths {
-            let Ok(output) = Command::new("rpm")
-                .args([
-                    "-qf",
-                    "--queryformat",
-                    "%{NAME}\t%{VERSION}-%{RELEASE}",
-                    path,
-                ])
-                .output()
-            else {
-                // spawn 本身失败 = 这台机没有 rpm（macOS / Debian）。后面的路径也不会突然有，
-                // 直接收手；否则每个候选都要白白 ENOENT 一次。
-                break;
-            };
-            if !output.status.success() {
-                // 包在、但这个路径不属于任何包：继续问下一个。
-                continue;
-            }
-            let text = String::from_utf8_lossy(&output.stdout);
-            let mut parts = text.trim().splitn(2, '\t');
-            let (Some(package), Some(version)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            if package.is_empty() || version.is_empty() {
-                continue;
-            }
-            let entry = (package.to_string(), version.to_string());
-            map.insert((*path).clone(), entry.clone());
-            if let Some(base) = path.rsplit('/').next() {
-                map.entry(base.to_string()).or_insert(entry);
-            }
-        }
-        map
-    }
-}
-
 mod bundle_metadata {
     //! macOS `.app` 的包名与版本。
     //!
@@ -692,6 +520,7 @@ mod bundle_metadata {
 
     use std::path::Path;
 
+    use super::super::package_index::{PACKAGE_CACHE_TTL, PACKAGE_FAILURE_TTL};
     use super::*;
 
     const NAME_KEYS: [&str; 2] = ["CFBundleDisplayName", "CFBundleName"];

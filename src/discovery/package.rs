@@ -4,17 +4,28 @@
 //! 办公终端的"资产账单"缺的正是它。本模块只做平台分派与资源成形：
 //!
 //! - Windows → [`super::package_windows`]（Uninstall 注册表三视角 + 系统版本/UBR）；
-//! - macOS / Linux → 暂未实现，**明确返回 `unobserved`**（不是空集）。
+//! - Linux → [`super::library`]（安全相关共享库白名单：`ldconfig -p` 已安装 +
+//!   `/proc/*/maps` 运行中加载；**不采全量包清单**）；
+//! - macOS → 暂未实现，**明确返回 `unobserved`**（不是空集）。
 //!
 //! 刷新间隔 1800s：装软件是低频动作，半小时一次足够，也不至于把办公机的 IO 拖起来。
 
+#[cfg(windows)]
 use std::collections::BTreeMap;
 
-use wist_contracts::discovery::{DiscoveredResource, DiscoveredTarget, DiscoveryOrigin};
+#[cfg(not(target_os = "linux"))]
+use wist_contracts::discovery::DiscoveryOrigin;
+#[cfg(windows)]
+use wist_contracts::discovery::{DiscoveredResource, DiscoveredTarget};
 use wist_shared::time::now_rfc3339;
 
+use super::DiscoveryError;
+use super::DiscoveryProbe;
+use super::DiscoverySourceKind;
+use super::ProbeOutput;
+#[cfg(not(target_os = "linux"))]
+use super::UnobservedSource;
 use super::host::default_host_id;
-use super::{DiscoveryError, DiscoveryProbe, DiscoverySourceKind, ProbeOutput, UnobservedSource};
 
 const PACKAGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1800);
 
@@ -25,6 +36,7 @@ const PACKAGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(180
 /// 发现面是唯一入口）——2026-12-20 提到 **1000**。
 /// **摘要（digest+count）永远完整**，明细按上限截断并标 `truncated`——
 /// 客户看到的是"我知道有 1200 条，这里列了 1000 条"，而不是一份看起来完整、其实被截掉的清单。
+#[cfg(windows)]
 const MAX_PACKAGE_RESOURCES: usize = 1000;
 
 pub(crate) struct PackageDiscoveryProbe;
@@ -47,13 +59,24 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
         let source = self.source();
         let host_id = default_host_id();
 
+        #[cfg(target_os = "linux")]
+        {
+            return Ok(super::library::probe_output(
+                self.name(),
+                source,
+                now,
+                &host_id,
+            ));
+        }
+
         #[cfg(windows)]
         let scan = super::package_windows::collect();
         #[cfg(windows)]
         let entries = scan.entries.clone();
 
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
+            let _ = host_id;
             return Ok(ProbeOutput {
                 probe: self.name().to_string(),
                 source,
@@ -390,8 +413,8 @@ mod tests {
         }
     }
 
-    /// 非 Windows：明确说"没实现"，不冒充"没装软件"。
-    #[cfg(not(windows))]
+    /// 非 Windows / 非 Linux：明确说"没实现"，不冒充"没装软件"。
+    #[cfg(not(any(windows, target_os = "linux")))]
     #[test]
     fn an_unimplemented_face_reports_unobserved_not_empty() {
         let output = PackageDiscoveryProbe
@@ -399,6 +422,56 @@ mod tests {
             .expect("probe must not fail");
         assert!(output.resources.is_empty());
         assert_eq!(output.unobserved[0].subject, "package");
+    }
+
+    /// Linux：`package` 面现在上报安全相关共享库（白名单），不再是一句未实现。
+    /// 环境可能缺 `ldconfig` 或 `/proc` 不可读：那也必须是带原因的 `unobserved`，
+    /// 而不是伪造的空集。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_reports_security_libraries_or_an_explicit_unobserved() {
+        let output = PackageDiscoveryProbe
+            .refresh(std::time::SystemTime::now())
+            .expect("probe must not fail");
+        for source in &output.unobserved {
+            assert_ne!(source.subject, "package", "Linux 不再是未实现面");
+        }
+        let summary = output.resources.iter().find(|resource| {
+            resource
+                .attributes
+                .get("library.summary_kind")
+                .map(String::as_str)
+                == Some("digest")
+        });
+        if output.resources.is_empty() {
+            assert!(
+                !output.unobserved.is_empty(),
+                "没数据就必须说清看不见的原因"
+            );
+        } else {
+            let summary = summary.expect("有资源就必须有摘要");
+            assert_eq!(summary.kind, "library");
+            assert!(summary.attributes.contains_key("library.count"));
+            assert!(summary.attributes.contains_key("library.digest"));
+            assert!(summary.attributes.contains_key("library.ldconfig_status"));
+            assert!(summary.attributes.contains_key("library.proc_maps_status"));
+            assert!(
+                summary
+                    .attributes
+                    .contains_key("library.package_index_status")
+            );
+            for resource in &output.resources {
+                assert_eq!(resource.kind, "library");
+                if resource.attributes.get("library.kind").map(String::as_str) == Some("summary") {
+                    continue;
+                }
+                assert!(resource.attributes.contains_key("library.name"));
+                assert!(resource.attributes.contains_key("library.path"));
+                assert!(resource.attributes.contains_key("library.category"));
+                assert!(resource.attributes.contains_key("library.version_source"));
+                assert!(resource.attributes.contains_key("library.loaded"));
+            }
+        }
     }
 
     /// 性能实测（默认忽略）：完整 package 探针刷新耗时。

@@ -90,6 +90,10 @@ wist-agentd（edge daemon）实现时最重要的设计文档。
 
 - [platform-collection-capabilities.md](./platform-collection-capabilities.md) — **Linux / Windows 采集能力对比（持续维护）**：发现面、指标、文件/事件日志、流记录、调查/执行、权限前提、已知差距与建议；含代码核对入口与更新约定，代码或知识库平台覆盖变化时同步维护。
 
+## 安全相关共享库（Linux）
+
+- [security-shared-library-collection.md](./security-shared-library-collection.md) — **决策记录 + 已实现**：按代码常量白名单采集安全相关共享库（档 1+2），`ldconfig -p`（已安装）+ `/proc/<pid>/maps`（运行中加载）双来源，复用 `package` 发现面（`kind = library`），版本走 `dpkg`/`rpm` + OpenSSL 横幅兜底，含属性/摘要/unobserved 语义、边界与后续演进。
+
 ## 模块对照（src 目录化后）
 
 | 域 | 相关文档 |

@@ -39,8 +39,14 @@ pub(crate) mod av_windows;
 pub mod device;
 #[cfg(windows)]
 mod device_windows;
+/// 安全相关共享库：Linux 在 `package` 面内上报（白名单，`ldconfig -p` + `/proc/*/maps`）。
+/// `test` 下也在非 Linux 编译，让纯解析/渲染单测能在开发机跑。
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod library;
 /// 软件清单面：**装了什么、补到哪个水平**（资产账单的第三块）。
 pub mod package;
+/// 路径 → 包名/版本索引（Linux）：治理软件清单与安全相关共享库共用。
+pub(crate) mod package_index;
 #[cfg(windows)]
 pub(crate) mod package_windows;
 /// 合规事实：磁盘加密（BitLocker）与域/AAD 加入状态。
