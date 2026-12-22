@@ -504,7 +504,7 @@ tokio runtime 上（dispatcher 会阻塞它的线程），SCM 的 Stop/Shutdown 
 
 | 环节 | unix | Windows |
 |---|---|---|
-| 解包 | `tar -xzf`（gzip tar） | `tar -xf`（`PK\x03\x04` 魔数 → zip；Windows 自带 bsdtar 能解） |
+| 解包 | 进程内 Rust 解 `tar.gz`（`flate2` + `tar`） | 进程内 Rust 解 `zip`（`zip` crate；不依赖系统 `tar`） |
 | 换件 | `install -m 0755` + `mv -f`（unix 允许覆盖运行中的映像） | **不能覆盖**运行中的映像 → 先把旧件改名成 `<name>.old`，再把新件放到正式路径；`.old` 由下次启动清理（`cleanup_retired_binaries`） |
 | 重启 | `systemctl restart` / `initctl restart` / `launchctl kickstart` | 装了服务 → `sc.exe start wist-agentd`；没装 → 直接拉起新二进制 |
 | 拉起升级器 | `systemd-run` 瞬态 unit（`setsid` 兜底） | `CreateProcess` + `DETACHED_PROCESS \| CREATE_NO_WINDOW`（服务停止时控制台一关不会把它一起带走） |
@@ -515,7 +515,9 @@ tokio runtime 上（dispatcher 会阻塞它的线程），SCM 的 Stop/Shutdown 
 - `wist-upgrader.exe` 自己也在制品里 —— 换自己同样靠"改名再落位"。
 
 **已验证**（本机）：
-- `stage_package` 解真实 zip（bsdtar 现造）→ 认出 `wist-agentd.exe` + `wist-exec.exe`；
+- `stage_package` 进程内解真实 zip（测试用 `zip::ZipWriter` 现造）→ 认出 `wist-agentd.exe` + `wist-exec.exe`；
+  不再依赖系统 `tar`（2026-12-21 修复：Windows Server 2016 没有内置 tar.exe，旧实现报
+  `staging_failed: run tar: program not found`）；
 - `swap_binary_windows`：旧件变 `<name>.old`、新件落到正式路径、`.new` 不残留；
 - `cleanup_retired_binaries` 清 `*.old` 且不碰正式文件；
 - `default_restart_plan()`：装了服务给出 `sc.exe start wist-agentd`，没装给出 agentd 路径；

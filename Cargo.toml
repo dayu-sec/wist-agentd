@@ -28,9 +28,15 @@ orion-error = { version = "0.9", features = ["derive", "serde_json"] }
 serde = { version = "1.0", features = ["derive"] }
 encoding_rs = "0.8"
 serde_json = "1.0"
-# 升级时校验制品摘要、判版本方向、取包 —— 全在**底座** crate `wist-artifact`（不在发布域）：
-# 被管端只需要「拿下来 / 核摘要 / 判方向」，不该背发布域概念，也不该多出解包依赖（flate2/tar）。
+# 升级时校验制品摘要、判版本方向、取包 —— 全在**底座** crate `wist-artifact`（不在发布域）。
+# 解包另在进程内做（zip / tar.gz，见 `upgrade.rs::stage_package`）：不能依赖系统 tar，
+# Windows Server 2016 没有内置 tar.exe，且服务进程 PATH 可能找不到它（`staging_failed: run tar`）。
 wist-artifact = { version = "0.1" }
+# 自升级解包：zip（Windows 制品）+ tar.gz（Linux/macOS 制品）都在进程内完成，不 spawn 外部工具。
+# `tar` 不启 xattr（避免额外平台依赖）；`flate2` 用纯 Rust 后端（musl 静态产物无 C 依赖）。
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
+tar = { version = "0.4", default-features = false }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 #wist-artifact = { version = "0.1" }
 # 上送 TCP 连接现在跨 tick 存活，需要开 kernel keepalive 才能发现被中间设备
 # 静默弄死的连接（`TelemetrySinkSlot` / `enable_keepalive`）。已在依赖树里

@@ -24,6 +24,7 @@
 //! 「要不要升、升到哪一版」是控制面的事（一次性工作 + 动作目录）。执行体只保证：
 //! 版本只会前进、摘要必须相符、换件是原子的、失败能回到原样。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -642,23 +643,189 @@ fn stage_package(bytes: &[u8], staging_dir: &Path) -> Result<Vec<StagedBinary>, 
             format!("create {}: {err}", unpacked.display()),
         )
     })?;
-    // 用系统的 tar：与 install.sh 同一动作、同一失败面，且不必为此给 agentd 加解包依赖。
-    // `-xf` 让 tar 自己认格式：Windows 自带的是 bsdtar，zip / tar.gz 都能解；
-    // Linux 上的 GNU tar 从 1.15 起读取时也会自动识别压缩。
-    let status = std::process::Command::new("tar")
-        .arg("-xf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(&unpacked)
-        .status()
-        .map_err(|err| fail("staging_failed", format!("run tar: {err}")))?;
-    if !status.success() {
+    // 解包在进程内做，不依赖系统 `tar`：Windows Server 2016 没有内置 tar.exe
+    // （Windows 10 1803 / Server 2019 才加入），服务进程的 PATH 也可能找不到它；
+    // 升级器自己必须能解开制品，不能把这个前提留给客户机。
+    if zipped {
+        extract_zip(&archive, &unpacked)?;
+    } else {
+        extract_tar_gz(&archive, &unpacked)?;
+    }
+    let staged = find_binaries(&unpacked)?;
+    // zip 不保留 Unix 执行位；统补一次（Windows 上是 no-op）。
+    for item in &staged {
+        set_executable(&item.path)?;
+    }
+    Ok(staged)
+}
+
+/// 解包后的总字节上限：防止恶意/损坏的压缩包在解压时把内存或磁盘吃光。
+///
+/// 压缩包本身最多 [`MAX_PACKAGE_BYTES`]（512 MiB），解包后允许 4 倍余量；正常三件套制品
+/// 远小于这个值。
+const MAX_UNPACKED_BYTES: u64 = MAX_PACKAGE_BYTES.saturating_mul(4);
+
+fn add_unpacked_size(total: &mut u64, size: u64) -> Result<(), UpgradeError> {
+    let next = total
+        .checked_add(size)
+        .ok_or_else(|| fail("staging_failed", "unpacked artifact size overflow"))?;
+    if next > MAX_UNPACKED_BYTES {
         return Err(fail(
             "staging_failed",
-            format!("tar -xf exited with {status}"),
+            format!("unpacked artifact exceeds {MAX_UNPACKED_BYTES} bytes"),
         ));
     }
-    find_binaries(&unpacked)
+    *total = next;
+    Ok(())
+}
+
+/// 解开 zip 制品（Windows 制品形态）。
+///
+/// 只写普通文件与目录：符号链接条目跳过（`find_binaries` 同样不允许已知件是 symlink）；
+/// `enclosed_name` 拒绝 `../` 与绝对路径，防止 zip-slip。
+fn extract_zip(archive: &Path, unpacked: &Path) -> Result<(), UpgradeError> {
+    let file = std::fs::File::open(archive).map_err(|err| {
+        fail(
+            "staging_failed",
+            format!("open {}: {err}", archive.display()),
+        )
+    })?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|err| {
+        fail(
+            "staging_failed",
+            format!("open zip {}: {err}", archive.display()),
+        )
+    })?;
+    let mut unpacked_bytes = 0u64;
+    for index in 0..zip.len() {
+        let mut entry = zip
+            .by_index(index)
+            .map_err(|err| fail("staging_failed", format!("read zip entry #{index}: {err}")))?;
+        if entry.is_symlink() {
+            let name = entry.name().to_string();
+            let file_name = Path::new(&name)
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or(&name);
+            if is_known_binary(file_name) {
+                return Err(fail(
+                    "artifact_invalid",
+                    format!("{name} is a symlink in the artifact"),
+                ));
+            }
+            continue;
+        }
+        let Some(relative) = entry.enclosed_name() else {
+            return Err(fail(
+                "staging_failed",
+                format!("zip entry escapes staging directory: {}", entry.name()),
+            ));
+        };
+        let destination = unpacked.join(&relative);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&destination).map_err(|err| {
+                fail(
+                    "staging_failed",
+                    format!("create {}: {err}", destination.display()),
+                )
+            })?;
+            continue;
+        }
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                fail(
+                    "staging_failed",
+                    format!("create {}: {err}", parent.display()),
+                )
+            })?;
+        }
+        let remaining = MAX_UNPACKED_BYTES.saturating_sub(unpacked_bytes);
+        let mut out = std::fs::File::create(&destination).map_err(|err| {
+            fail(
+                "staging_failed",
+                format!("create {}: {err}", destination.display()),
+            )
+        })?;
+        // 不单信头里的 size：按实际写出字节计数（上限 +1 用来发现越界）。
+        let written = std::io::copy(
+            &mut (&mut entry).take(remaining.saturating_add(1)),
+            &mut out,
+        )
+        .map_err(|err| {
+            fail(
+                "staging_failed",
+                format!("extract {}: {err}", destination.display()),
+            )
+        })?;
+        if written > remaining {
+            return Err(fail(
+                "staging_failed",
+                format!("unpacked artifact exceeds {MAX_UNPACKED_BYTES} bytes"),
+            ));
+        }
+        unpacked_bytes += written;
+    }
+    Ok(())
+}
+
+/// 解开 gzip tar 制品（Linux/macOS 制品形态）。
+///
+/// 与 [`extract_zip`] 同样的安全边界：不落符号链接/硬链接，`unpack_in` 拒绝逃逸路径。
+fn extract_tar_gz(archive: &Path, unpacked: &Path) -> Result<(), UpgradeError> {
+    let file = std::fs::File::open(archive).map_err(|err| {
+        fail(
+            "staging_failed",
+            format!("open {}: {err}", archive.display()),
+        )
+    })?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|err| fail("staging_failed", format!("read archive: {err}")))?;
+    let mut unpacked_bytes = 0u64;
+    for entry in entries {
+        let mut entry =
+            entry.map_err(|err| fail("staging_failed", format!("read tar entry: {err}")))?;
+        let entry_type = entry.header().entry_type();
+        let relative = entry
+            .path()
+            .map_err(|err| fail("staging_failed", format!("read tar path: {err}")))?
+            .to_path_buf();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            if relative
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_known_binary)
+            {
+                return Err(fail(
+                    "artifact_invalid",
+                    format!("{} is a symlink in the artifact", relative.display()),
+                ));
+            }
+            continue;
+        }
+        // 只落普通文件与目录；FIFO / 设备 / 稀疏等特殊条目直接跳过。
+        if !(entry_type.is_file() || entry_type.is_dir()) {
+            continue;
+        }
+        add_unpacked_size(&mut unpacked_bytes, entry.size())?;
+        if !entry.unpack_in(unpacked).map_err(|err| {
+            fail(
+                "staging_failed",
+                format!("extract {}: {err}", relative.display()),
+            )
+        })? {
+            return Err(fail(
+                "staging_failed",
+                format!(
+                    "tar entry escapes staging directory: {}",
+                    relative.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 版本号输出形如 `wist-agentd 0.1.3`，也可能只是 `0.1.3`：取最后一个**像版本号**的词。
@@ -2847,6 +3014,43 @@ mod tests {
         assert!(!looks_zipped(b"x"));
     }
 
+    /// Windows 制品是 zip：`stage_package` 进程内解包，不依赖系统 tar
+    /// （Windows Server 2016 没有内置 tar.exe；曾经导致 `staging_failed: run tar`）。
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let file = fs::File::create(path).expect("create zip");
+        let mut writer = zip::ZipWriter::new(file);
+        for (name, bytes) in entries {
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file(*name, options).expect("start zip entry");
+            writer.write_all(bytes).expect("write zip entry");
+        }
+        writer.finish().expect("finish zip");
+    }
+
+    fn write_tar_gz(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Cursor;
+
+        let file = fs::File::create(path).expect("create tar.gz");
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        for (name, bytes) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, *name, &mut Cursor::new(*bytes))
+                .expect("append tar entry");
+        }
+        builder
+            .into_inner()
+            .expect("finish tar")
+            .finish()
+            .expect("finish gzip");
+    }
+
     /// 制品里是 `wist-agentd.exe`，逻辑上是 `wist-agentd`：两处判定都要认。
     #[test]
     fn binary_stem_strips_only_the_exe_suffix() {
@@ -2857,32 +3061,19 @@ mod tests {
         assert_eq!(binary_stem("notes.txt"), "notes.txt");
     }
 
-    /// Windows 制品是 zip：`stage_package` 要走系统 tar（bsdtar 能解 zip）。
-    ///
-    /// zip 用 bsdtar 现造（`tar -a -cf x.zip dir`）：手工拼 zip 结构容易拼错，
-    /// 而这里要验证的是**我方解包路径**，不是 zip 编码器。
-    #[cfg(windows)]
+    /// Windows 制品是 zip：进程内解包（不依赖系统 tar）。
     #[test]
     fn stage_package_unpacks_a_zip_artifact() {
         let dir = temp_dir("stage-zip");
-        let payload = dir.join("payload").join("wist-agentd-0.1.4");
-        fs::create_dir_all(&payload).expect("payload dir");
-        fs::write(payload.join("wist-agentd.exe"), b"fake-agentd").expect("agentd");
-        fs::write(payload.join("wist-exec.exe"), b"fake-exec").expect("exec");
         let archive = dir.join("package.zip");
-        let status = std::process::Command::new("tar")
-            .arg("-a")
-            .arg("-cf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(dir.join("payload"))
-            .arg("wist-agentd-0.1.4")
-            .status();
-        let Ok(status) = status else {
-            eprintln!("skip: 本机没有 tar");
-            return;
-        };
-        assert!(status.success(), "造 zip 失败: {status}");
+        write_zip(
+            &archive,
+            &[
+                ("wist-agentd-0.1.4/wist-agentd.exe", b"fake-agentd"),
+                ("wist-agentd-0.1.4/wist-exec.exe", b"fake-exec"),
+                ("wist-agentd-0.1.4/README.md", b"docs"),
+            ],
+        );
 
         let bytes = fs::read(&archive).expect("read zip");
         assert!(looks_zipped(&bytes), "造出来的不是 zip？");
@@ -2893,6 +3084,93 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// 恶意 zip 里的 `../` 条目必须被拒绝，不能写到 staging 目录之外。
+    #[test]
+    fn stage_package_rejects_zip_path_traversal() {
+        let dir = temp_dir("stage-zip-slip");
+        let archive = dir.join("package.zip");
+        write_zip(
+            &archive,
+            &[
+                ("wist-agentd-0.1.4/wist-agentd.exe", b"fake-agentd"),
+                ("../escape.txt", b"escaped"),
+            ],
+        );
+        let bytes = fs::read(&archive).expect("read zip");
+        let err = stage_package(&bytes, &dir.join("upgrade")).expect_err("must refuse traversal");
+        assert_eq!(err.reason, "staging_failed", "{err:?}");
+        assert!(!dir.join("escape.txt").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// zip 里的已知件如果是符号链接（即便指向目录外）必须拒绝。
+    #[test]
+    fn stage_package_rejects_zip_symlink_for_known_binary() {
+        let dir = temp_dir("stage-zip-symlink");
+        let archive = dir.join("package.zip");
+        {
+            let file = fs::File::create(&archive).expect("create zip");
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .add_symlink(
+                    "wist-agentd-0.1.4/wist-agentd.exe",
+                    "../../outside",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .expect("add symlink");
+            writer.finish().expect("finish zip");
+        }
+        let bytes = fs::read(&archive).expect("read zip");
+        let err = stage_package(&bytes, &dir.join("upgrade")).expect_err("must refuse symlink");
+        assert_eq!(err.reason, "artifact_invalid", "{err:?}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 损坏的 zip 必须是可报告的 staging_failed，而不是 panic 或静默成功。
+    #[test]
+    fn stage_package_rejects_corrupt_zip_archive() {
+        let dir = temp_dir("stage-zip-corrupt");
+        let bytes = b"PK\x03\x04this is not a real zip";
+        let err = stage_package(bytes, &dir.join("upgrade")).expect_err("must refuse corrupt zip");
+        assert_eq!(err.reason, "staging_failed", "{err:?}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 解包后的总大小上限：防止压缩炸弹把磁盘吃光。
+    #[test]
+    fn unpacked_size_limit_rejects_oversized_archives() {
+        let mut total = 0u64;
+        add_unpacked_size(&mut total, 1024).expect("small");
+        assert_eq!(total, 1024);
+        let err = add_unpacked_size(&mut total, MAX_UNPACKED_BYTES).expect_err("must refuse");
+        assert_eq!(err.reason, "staging_failed");
+    }
+
+    /// zip 不保留 Unix 执行位：解包后必须补成可执行（否则自报版本会失败）。
+    #[cfg(unix)]
+    #[test]
+    fn stage_package_marks_zip_extracted_binaries_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("stage-zip-exec");
+        let archive = dir.join("package.zip");
+        write_zip(
+            &archive,
+            &[("wist-agentd-0.1.4/wist-agentd.exe", b"fake-agentd")],
+        );
+        let bytes = fs::read(&archive).expect("read zip");
+        let staged = stage_package(&bytes, &dir.join("upgrade")).expect("stage zip");
+        for item in &staged {
+            let mode = fs::metadata(&item.path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert!(mode & 0o111 != 0, "{} mode={mode:o}", item.name);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn stage_package_treats_a_bare_binary_as_agentd() {
         let dir = temp_dir("stage-bare");
         let staging = dir.join("upgrade");
@@ -2903,25 +3181,18 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn stage_package_unpacks_a_tarball_and_ignores_unknown_files() {
         let dir = temp_dir("stage-tar");
-        let payload = dir.join("payload").join("wist-agentd-0.1.4");
-        fs::create_dir_all(&payload).expect("payload dir");
-        fake_agentd(&payload, "0.1.4");
-        fs::write(payload.join(EXEC_BIN_NAME), "exec").expect("exec");
-        fs::write(payload.join("README.md"), "docs").expect("readme");
         let archive = dir.join("package.tar.gz");
-        let status = std::process::Command::new("tar")
-            .arg("-czf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(dir.join("payload"))
-            .arg("wist-agentd-0.1.4")
-            .status()
-            .expect("tar");
-        assert!(status.success());
+        write_tar_gz(
+            &archive,
+            &[
+                ("wist-agentd-0.1.4/wist-agentd", b"#!/bin/sh\necho agentd\n"),
+                ("wist-agentd-0.1.4/wist-exec", b"exec"),
+                ("wist-agentd-0.1.4/README.md", b"docs"),
+            ],
+        );
 
         let bytes = fs::read(&archive).expect("read archive");
         let staged = stage_package(&bytes, &dir.join("upgrade")).expect("stage");
@@ -2933,19 +3204,8 @@ mod tests {
     #[test]
     fn stage_package_rejects_an_artifact_without_agentd() {
         let dir = temp_dir("stage-missing");
-        let payload = dir.join("payload");
-        fs::create_dir_all(&payload).expect("payload dir");
-        fs::write(payload.join(EXEC_BIN_NAME), "exec").expect("exec");
-        let archive = dir.join("package.tar.gz");
-        let status = std::process::Command::new("tar")
-            .arg("-czf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&payload)
-            .arg(EXEC_BIN_NAME)
-            .status()
-            .expect("tar");
-        assert!(status.success());
+        let archive = dir.join("package.zip");
+        write_zip(&archive, &[("wist-agentd-0.1.4/wist-exec.exe", b"exec")]);
 
         let bytes = fs::read(&archive).expect("read archive");
         let err = stage_package(&bytes, &dir.join("upgrade")).expect_err("must refuse");
