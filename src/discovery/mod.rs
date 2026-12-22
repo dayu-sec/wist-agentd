@@ -42,6 +42,7 @@ mod device_windows;
 /// 安全相关共享库：Linux 在 `package` 面内上报（白名单，`ldconfig -p` + `/proc/*/maps`）。
 /// `test` 下也在非 Linux 编译，让纯解析/渲染单测能在开发机跑。
 #[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod library;
 /// 软件清单面：**装了什么、补到哪个水平**（资产账单的第三块）。
 pub mod package;
