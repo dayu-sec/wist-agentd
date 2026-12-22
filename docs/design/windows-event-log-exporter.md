@@ -291,6 +291,13 @@ Event ID 过滤是**强类型来源参数**（`WorkSpecSource.event_filter`）�
 “Security 空批 → 检查审计策略”的判断，因为空结果可能是白名单过滤造成的。
 过滤造成的记录号跳号不报 `records_rolled_off`；通道清空（`channel_cleared`）仍保留。
 
+`investigate logins` 复用同一条 EvtQuery 下推路径：Security 查询固定包含
+`EventID=4624 or EventID=4625`；给了 `since` 时追加 `TimeCreated[@SystemTime >= ...]`，
+单批最多取回 500 条匹配事件（超出时只返回最新一段，报告的 `limits` 会说明）。
+因此通道里的其它事件不会挤掉登录事件。过滤模式下的空 Security 批不再由采集器判断
+“审计策略没开”；调查侧会按请求的是 4624（成功）还是 4625（失败）单独检查登录审计子类，
+明确未开启时返回 `unknown` 而不是“没有登录”。
+
 ### 14.2 记录体与信封
 
 - 原始记录保留 `record_id` / `event_record_id`、`data` / `event_data` 两套别名；

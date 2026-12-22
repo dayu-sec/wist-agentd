@@ -18,12 +18,15 @@
 //!
 //! 1. **依赖审核策略**：没开"审核登录事件"时，Security 通道里**根本不会产生** 4624/4625 ——
 //!    空结果不等于"没有登录"。读不到（无权限/通道缺失）给 `unknown` + 原因，不给空集。
-//! 2. **按 EventID 过滤是在取回之后做的**：一次 `EvtQuery` 反向取最新 `limit × 5` 条（封顶 500），
-//!    再从里面挑 4624 / 4625。极端混合的通道（大量其它事件）可能让本页条数偏少。
+//! 2. **按 EventID 与时间范围下推查询**：`EvtQuery` 直接查 `EventID=4624 or EventID=4625`
+//!    且 `TimeCreated >= since`（给了 since 时），最多取回一批 `MAX_FETCH` 条匹配事件；
+//!    因此 Security 通道里其它事件再多也不会挤掉登录事件。单批上限与日志保留窗口仍会截断。
 //! 3. 只解析标准字段（`TargetUserName` / `LogonType` / `IpAddress` / `WorkstationName`），
 //!    不解析 4688 的命令行、不做行为判定。
 
 use std::collections::BTreeMap;
+
+use wist_contracts::work::ExporterEventFilter;
 
 use crate::doctor::Status;
 use crate::investigate::{Coverage, Finding, InvestigateRequest, Row};
@@ -32,24 +35,87 @@ use crate::investigate_logins::SourceFilter;
 const SECURITY_CHANNEL: &str = "Security";
 const EVENT_LOGON_SUCCESS: u32 = 4624;
 const EVENT_LOGON_FAILURE: u32 = 4625;
-/// 一次取回的事件数 = `limit × 5`，封顶（`EvtQuery` 单批上限远高于此）。
-const MAX_FETCH: usize = 500;
-
-/// 一次取回多少条事件：`limit × 5`，封顶 500。
-fn fetch_window(limit: usize) -> usize {
-    limit.saturating_mul(5).min(MAX_FETCH)
-}
+/// 一次查询最多取回的匹配事件数。
+const MAX_FETCH: usize = crate::telemetry::eventlog_windows::MAX_BATCH;
 
 /// 一次 Security 事件读取的结果。
 enum SecurityEvents {
-    Events(Vec<crate::telemetry::eventlog::RawEvent>),
-    Unreadable(String),
+    Events {
+        events: Vec<crate::telemetry::eventlog::RawEvent>,
+        /// 可能还有更早匹配事件被单批上限截断（只表示 `events.len() == MAX_FETCH`）。
+        truncated: bool,
+    },
+    Unreadable {
+        tag: String,
+        detail: String,
+    },
 }
 
-fn read_security_events(fetch: usize) -> SecurityEvents {
-    match crate::telemetry::eventlog_windows::collect(SECURITY_CHANNEL, None, fetch) {
-        Ok(batch) => SecurityEvents::Events(batch.events),
-        Err(failure) => SecurityEvents::Unreadable(failure.tag().to_string()),
+fn logon_event_filter() -> ExporterEventFilter {
+    ExporterEventFilter {
+        include_event_ids: vec![EVENT_LOGON_SUCCESS, EVENT_LOGON_FAILURE],
+        exclude_event_ids: Vec::new(),
+    }
+}
+
+/// 只看登录审计这一子类的设置，避免把别的子类关着误报成“登录审计没开”。
+fn logon_audit_unavailable_for(
+    setting: crate::telemetry::audit_policy_windows::AuditSetting,
+    success: bool,
+) -> Option<(String, String)> {
+    use crate::telemetry::audit_policy_windows::AuditSetting;
+
+    let enabled = match (success, setting) {
+        (true, AuditSetting::Success | AuditSetting::SuccessAndFailure) => true,
+        (false, AuditSetting::Failure | AuditSetting::SuccessAndFailure) => true,
+        (_, AuditSetting::Unknown) => return None,
+        _ => false,
+    };
+    if enabled {
+        return None;
+    }
+    Some((
+        "audit_policy_off".to_string(),
+        format!(
+            "Security: 登录审计策略未开启（logon={}，需要{}登录审计）",
+            setting.as_str(),
+            if success { "成功" } else { "失败" }
+        ),
+    ))
+}
+
+fn logon_audit_unavailable(success: bool) -> Option<(String, String)> {
+    logon_audit_unavailable_for(
+        crate::telemetry::audit_policy_windows::cached().logon,
+        success,
+    )
+}
+
+fn read_security_events(since: Option<u64>, success: bool) -> SecurityEvents {
+    match crate::telemetry::eventlog_windows::collect_filtered_since(
+        SECURITY_CHANNEL,
+        None,
+        MAX_FETCH,
+        Some(&logon_event_filter()),
+        since,
+    ) {
+        Ok(batch) => {
+            // EventID 过滤是下推的；空批在登录审计明确关闭时不能当成“没有登录”。
+            if batch.events.is_empty()
+                && let Some((tag, detail)) = logon_audit_unavailable(success)
+            {
+                return SecurityEvents::Unreadable { tag, detail };
+            }
+            let truncated = batch.events.len() >= MAX_FETCH;
+            SecurityEvents::Events {
+                events: batch.events,
+                truncated,
+            }
+        }
+        Err(failure) => SecurityEvents::Unreadable {
+            tag: failure.tag().to_string(),
+            detail: failure.detail(),
+        },
     }
 }
 
@@ -137,6 +203,29 @@ fn event_row(event: &crate::telemetry::eventlog::RawEvent) -> Row {
     Row::new(user_label, when, note)
 }
 
+fn unreadable_finding(id: &'static str, success: bool, tag: String, detail: String) -> Finding {
+    let audit_kind = if success {
+        "Audit logon"
+    } else {
+        "Audit logon failure"
+    };
+    Finding::new(
+        id,
+        Status::Unknown,
+        if success {
+            "登录历史无法判定"
+        } else {
+            "失败登录无法判定"
+        },
+        format!("Security 通道读取失败（{tag}）：{detail}"),
+    )
+    .coverage(Coverage::new(0, 0, 0))
+    .limit(format!("读取失败：{tag} — {detail}"))
+    .limit(format!(
+        "只读 Security 通道；需要审核策略（{audit_kind}）开启"
+    ))
+}
+
 fn select_rows(
     events: &[crate::telemetry::eventlog::RawEvent],
     event_id: u32,
@@ -154,25 +243,23 @@ fn select_rows(
         .collect()
 }
 
-fn recent_finding(
-    limit: usize,
-    since: Option<u64>,
-    source: Option<&SourceFilter>,
-    fetched: usize,
-) -> Finding {
-    match read_security_events(fetched) {
-        SecurityEvents::Unreadable(tag) => Finding::new(
-            "logins.recent",
-            Status::Unknown,
-            "登录历史无法判定",
-            format!("Security 通道不可读（{tag}）：需要管理员/SeSecurityPrivilege，或通道缺失"),
-        )
-        .coverage(Coverage::new(0, 0, 0))
-        .limit("只读 Security 通道；4624 需要审核策略（Audit logon）开启"),
-        SecurityEvents::Events(events) => {
+fn recent_finding(limit: usize, since: Option<u64>, source: Option<&SourceFilter>) -> Finding {
+    match read_security_events(since, true) {
+        SecurityEvents::Unreadable { tag, detail } => {
+            unreadable_finding("logins.recent", true, tag, detail)
+        }
+        SecurityEvents::Events { events, truncated } => {
             let rows = select_rows(&events, EVENT_LOGON_SUCCESS, limit, since, source);
             let total = rows.len();
-            Finding::new(
+            let since_note = since
+                .map(|value| format!("，since={value} 之后"))
+                .unwrap_or_default();
+            let truncated_note = if truncated {
+                format!("；已达到单批上限 {MAX_FETCH} 条，可能还有更早的匹配事件")
+            } else {
+                String::new()
+            };
+            let mut finding = Finding::new(
                 "logins.recent",
                 Status::Ok,
                 if rows.is_empty() {
@@ -181,36 +268,32 @@ fn recent_finding(
                     "最近的登录记录".to_string()
                 },
                 format!(
-                    "共 {total} 条 4624（取自 Security 通道最近 {fetched} 条事件，按 EventID 过滤）"
+                    "共 {total} 条 4624（Security 通道按 EventID/时间下推查询{since_note}；最多取回 {MAX_FETCH} 条匹配事件{truncated_note}）"
                 ),
             )
             .rows(rows)
             .coverage(Coverage::new(total, 0, 0))
-            .limit("只读 Security 通道最近一批事件；更早的需看事件日志归档")
+            .limit("只读 Security 通道；Security 日志自身有保留窗口，更早的记录需看归档")
             .limit("若审核策略没开（Audit logon），4624 根本不会产生——空结果不等于没有登录")
             .limit(format!(
-                "按 EventID 过滤在取回之后做：一次取最近 {fetched} 条，再挑 4624；其它事件很多时本页可能偏少"
-            ))
+                "EventID=4624/4625 在 EvtQuery 中下推过滤；单次最多取回 {MAX_FETCH} 条匹配事件，超出时只返回最新一段"
+            ));
+            if since.is_some() {
+                finding = finding.limit(
+                    "since 以 TimeCreated 下推到 EvtQuery；仍受 Security 日志保留窗口与单批上限影响",
+                );
+            }
+            finding
         }
     }
 }
 
-fn failed_finding(
-    limit: usize,
-    since: Option<u64>,
-    source: Option<&SourceFilter>,
-    fetched: usize,
-) -> Finding {
-    match read_security_events(fetched) {
-        SecurityEvents::Unreadable(tag) => Finding::new(
-            "logins.failed",
-            Status::Unknown,
-            "失败登录无法判定",
-            format!("Security 通道不可读（{tag}）：需要管理员/SeSecurityPrivilege，或通道缺失"),
-        )
-        .coverage(Coverage::new(0, 0, 0))
-        .limit("只读 Security 通道；4625 需要审核策略（Audit logon failure）开启"),
-        SecurityEvents::Events(events) => {
+fn failed_finding(limit: usize, since: Option<u64>, source: Option<&SourceFilter>) -> Finding {
+    match read_security_events(since, false) {
+        SecurityEvents::Unreadable { tag, detail } => {
+            unreadable_finding("logins.failed", false, tag, detail)
+        }
+        SecurityEvents::Events { events, truncated } => {
             let rows = select_rows(&events, EVENT_LOGON_FAILURE, limit, since, source);
             let total = rows.len();
             let mut finding = Finding::new(
@@ -222,17 +305,27 @@ fn failed_finding(
                     format!("最近有 {total} 条失败登录")
                 },
                 format!(
-                    "共 {total} 条 4625（取自 Security 通道最近 {fetched} 条事件，按 EventID 过滤）"
+                    "共 {total} 条 4625（Security 通道按 EventID/时间下推查询；最多取回 {MAX_FETCH} 条匹配事件）"
                 ),
             )
             .rows(rows)
             .coverage(Coverage::new(total, 0, 0))
+            .limit(format!(
+                "EventID=4624/4625 在 EvtQuery 中下推过滤；单次最多取回 {MAX_FETCH} 条匹配事件，超出时只返回最新一段"
+            ))
             .limit("只读 Security 通道最近一批事件；按来源 IP 的聚合留给规则层")
             .limit("若审核策略没开（Audit logon failure），4625 根本不会产生")
             .limit("失败登录的来源 IP 是证据本身；不做封禁动作");
-            finding = finding.limit(format!(
-                "按 EventID 过滤在取回之后做：一次取最近 {fetched} 条，再挑 4625"
-            ));
+            if truncated {
+                finding = finding.limit(format!(
+                    "已达到单批上限 {MAX_FETCH} 条，可能还有更早的匹配事件"
+                ));
+            }
+            if since.is_some() {
+                finding = finding.limit(
+                    "since 以 TimeCreated 下推到 EvtQuery；仍受 Security 日志保留窗口与单批上限影响",
+                );
+            }
             finding
         }
     }
@@ -295,10 +388,9 @@ pub(crate) fn investigate(
         Some(text) => Some(SourceFilter::parse(text)?),
         None => None,
     };
-    let fetched = fetch_window(limit);
     Ok(vec![
-        recent_finding(limit, request.since, source.as_ref(), fetched),
-        failed_finding(limit, request.since, source.as_ref(), fetched),
+        recent_finding(limit, request.since, source.as_ref()),
+        failed_finding(limit, request.since, source.as_ref()),
         sessions_finding(limit),
     ])
 }
@@ -492,12 +584,64 @@ mod extra_tests {
     }
 
     #[test]
-    fn fetch_window_is_five_times_limit_capped_at_500() {
-        assert_eq!(fetch_window(1), 5);
-        assert_eq!(fetch_window(20), 100);
-        assert_eq!(fetch_window(100), 500);
-        assert_eq!(fetch_window(200), 500);
-        assert_eq!(fetch_window(usize::MAX), 500);
+    fn single_query_cap_is_the_eventlog_batch_limit() {
+        assert_eq!(MAX_FETCH, crate::telemetry::eventlog_windows::MAX_BATCH);
+    }
+
+    #[test]
+    fn logon_query_filter_requests_both_logon_event_ids() {
+        let filter = logon_event_filter();
+        assert_eq!(filter.include_event_ids, vec![4624, 4625]);
+        assert!(filter.exclude_event_ids.is_empty());
+    }
+
+    #[test]
+    fn audit_policy_off_is_specific_to_the_requested_logon_outcome() {
+        use crate::telemetry::audit_policy_windows::AuditSetting;
+
+        for (setting, success, expected) in [
+            (AuditSetting::None, true, true),
+            (AuditSetting::None, false, true),
+            (AuditSetting::Success, true, false),
+            (AuditSetting::Success, false, true),
+            (AuditSetting::Failure, true, true),
+            (AuditSetting::Failure, false, false),
+            (AuditSetting::SuccessAndFailure, true, false),
+            (AuditSetting::SuccessAndFailure, false, false),
+            (AuditSetting::Unknown, true, false),
+            (AuditSetting::Unknown, false, false),
+        ] {
+            let unavailable = logon_audit_unavailable_for(setting, success);
+            assert_eq!(
+                unavailable.is_some(),
+                expected,
+                "setting={setting:?} success={success}"
+            );
+            if let Some((tag, detail)) = unavailable {
+                assert_eq!(tag, "audit_policy_off");
+                assert!(detail.contains(setting.as_str()), "{detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_findings_keep_the_failure_tag_and_detail_in_limits() {
+        let finding = unreadable_finding(
+            "logins.recent",
+            true,
+            "channel_missing".to_string(),
+            "Security: 通道不存在".to_string(),
+        );
+        assert_eq!(finding.status, Status::Unknown);
+        assert!(finding.detail.contains("channel_missing"));
+        assert!(
+            finding
+                .limits
+                .iter()
+                .any(|limit| limit.contains("channel_missing") && limit.contains("通道不存在")),
+            "{:?}",
+            finding.limits
+        );
     }
 
     #[test]
@@ -544,6 +688,22 @@ mod extra_tests {
         assert_eq!(rows[1].value, "2026-12-15T01:00:00Z");
         let one = select_rows(&events, 4624, 1, None, None);
         assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn mixed_logon_rows_keep_only_the_requested_event_id() {
+        let events = vec![
+            event(4624, "10.0.0.1", Some("2026-12-15T01:00:00Z")),
+            event(4625, "10.0.0.2", Some("2026-12-15T02:00:00Z")),
+            event(4688, "10.0.0.3", Some("2026-12-15T03:00:00Z")),
+            event(4625, "10.0.0.4", Some("2026-12-15T04:00:00Z")),
+        ];
+        let success = select_rows(&events, 4624, 10, None, None);
+        assert_eq!(success.len(), 1);
+        assert_eq!(success[0].label, "D\\u");
+        let failed = select_rows(&events, 4625, 10, None, None);
+        assert_eq!(failed.len(), 2);
+        assert_eq!(failed[0].value, "2026-12-15T04:00:00Z");
     }
 
     #[test]

@@ -61,7 +61,7 @@ impl EvtFailure {
         }
     }
 
-    fn detail(&self) -> String {
+    pub(crate) fn detail(&self) -> String {
         match self {
             EvtFailure::Permission(msg)
             | EvtFailure::ChannelMissing(msg)
@@ -178,6 +178,40 @@ pub(crate) fn collect_filtered(
     limit: usize,
     event_filter: Option<&ExporterEventFilter>,
 ) -> Result<Batch, EvtFailure> {
+    collect_filtered_impl(channel, after, limit, event_filter, None)
+}
+
+/// 按时间下界（unix 秒，含）查询匹配事件。
+///
+/// `EvtQuery` 的 XPath 里下推 `TimeCreated[@SystemTime >= ...]`；因此 `since`
+/// 不再只是把“最新 N 条”拿回来后在内存里裁掉。仍然受单批 `MAX_BATCH` 限制：
+/// 时间范围内匹配事件超过这个数时只返回最新的一段。
+pub(crate) fn collect_filtered_since(
+    channel: &str,
+    after: Option<u64>,
+    limit: usize,
+    event_filter: Option<&ExporterEventFilter>,
+    since: Option<u64>,
+) -> Result<Batch, EvtFailure> {
+    let since_unix = match since {
+        Some(value) => Some(i64::try_from(value).map_err(|_| {
+            EvtFailure::Other(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("since={value} 超出 Windows 事件时间范围"),
+            ))
+        })?),
+        None => None,
+    };
+    collect_filtered_impl(channel, after, limit, event_filter, since_unix)
+}
+
+fn collect_filtered_impl(
+    channel: &str,
+    after: Option<u64>,
+    limit: usize,
+    event_filter: Option<&ExporterEventFilter>,
+    since_unix: Option<i64>,
+) -> Result<Batch, EvtFailure> {
     let limit = limit.clamp(1, MAX_BATCH);
     // 先问通道开没开：关掉的通道查询只回空集，与"安静"无法区分。
     if !channel_enabled(channel)? {
@@ -185,7 +219,16 @@ pub(crate) fn collect_filtered(
             "{channel}: 通道已禁用（管理员关闭了日志通道）"
         )));
     }
-    let query_text = event_query(after, event_filter);
+    let since_text = match since_unix {
+        Some(unix) => Some(format_windows_event_time(unix).ok_or_else(|| {
+            EvtFailure::Other(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("since={unix} 无法格式化为 Windows 事件时间"),
+            ))
+        })?),
+        None => None,
+    };
+    let query_text = event_query_with_since(after, event_filter, since_text.as_deref());
     let flags = if after.is_some() {
         EvtQueryChannelPath | EvtQueryForwardDirection
     } else {
@@ -287,6 +330,14 @@ fn suppress_filtered_rolloff(
 /// 高噪声的 Security/Sysmon 通道既浪费一次 EvtNext，也无法保证在 500 条窗口里
 /// 很快推进到有内容的记录。
 fn event_query(after: Option<u64>, filter: Option<&ExporterEventFilter>) -> String {
+    event_query_with_since(after, filter, None)
+}
+
+fn event_query_with_since(
+    after: Option<u64>,
+    filter: Option<&ExporterEventFilter>,
+    since: Option<&str>,
+) -> String {
     let mut conditions = Vec::new();
     if let Some(filter) = filter.filter(|filter| !filter.is_empty()) {
         if !filter.include_event_ids.is_empty() {
@@ -311,11 +362,23 @@ fn event_query(after: Option<u64>, filter: Option<&ExporterEventFilter>) -> Stri
     if let Some(record_id) = after {
         conditions.push(format!("(EventRecordID > {record_id})"));
     }
+    if let Some(since) = since {
+        // Windows 事件日志的 XPath 时间比较；时间由 `format_windows_event_time` 生成，
+        // 只含 RFC3339 字符，不存在把外部字符串拼进查询的注入面。
+        conditions.push(format!("(TimeCreated[@SystemTime >= '{since}'])"));
+    }
     if conditions.is_empty() {
         "*".to_string()
     } else {
         format!("*[System[{}]]", conditions.join(" and "))
     }
+}
+
+fn format_windows_event_time(unix: i64) -> Option<String> {
+    time::OffsetDateTime::from_unix_timestamp(unix)
+        .ok()?
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()
 }
 
 unsafe fn evt_query(channel: &str, query: &str, flags: u32) -> Result<EVT_HANDLE, EvtFailure> {
@@ -746,6 +809,19 @@ mod tests {
         );
 
         assert_eq!(event_query(Some(7), None), "*[System[(EventRecordID > 7)]]");
+
+        assert_eq!(
+            event_query_with_since(Some(99), Some(&filter), Some("2026-12-15T00:00:00Z")),
+            "*[System[(EventID=4624 or EventID=4625) and (EventID!=4688) and (EventRecordID > 99) and (TimeCreated[@SystemTime >= '2026-12-15T00:00:00Z'])]]"
+        );
+        assert_eq!(
+            format_windows_event_time(1_797_292_800),
+            Some("2026-12-15T00:00:00Z".to_string())
+        );
+        assert_eq!(
+            event_query_with_since(None, None, Some("2026-12-15T00:00:00Z")),
+            "*[System[(TimeCreated[@SystemTime >= '2026-12-15T00:00:00Z'])]]"
+        );
     }
 
     #[test]
@@ -825,6 +901,44 @@ mod tests {
         assert!(
             batch.events.iter().all(|event| event.event_id != 7001),
             "exclude-only filter leaked an excluded event"
+        );
+    }
+
+    #[test]
+    #[ignore = "需要真实事件日志服务"]
+    fn live_filtered_time_window_smoke() {
+        let filter = ExporterEventFilter {
+            include_event_ids: vec![6005, 6006, 7036, 7045],
+            exclude_event_ids: vec![],
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+
+        // 未来时间下界：XPath 时间条件必须被 EvtQuery 接受，且没有事件能命中。
+        let future = collect_filtered_since("System", None, 20, Some(&filter), Some(now + 3600))
+            .expect("query System with future since");
+        assert!(
+            future.events.is_empty(),
+            "未来 since 不应返回任何事件：{:?}",
+            future.events
+        );
+
+        // 较早的下界应能覆盖日志里已有的匹配事件（同时证明时间条件不会把查询弄坏）。
+        let past = collect_filtered_since(
+            "System",
+            None,
+            20,
+            Some(&filter),
+            Some(now.saturating_sub(365 * 24 * 3600)),
+        )
+        .expect("query System with past since");
+        assert!(
+            past.events
+                .iter()
+                .all(|event| filter.include_event_ids.contains(&event.event_id)),
+            "时间窗查询返回了不在白名单里的事件"
         );
     }
 

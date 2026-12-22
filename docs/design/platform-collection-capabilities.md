@@ -144,7 +144,7 @@
 
 | 能力 | Linux | Windows |
 |---|---|---|
-| 调查 7 题 | 7/7（disk/load/accounts/persistence/exposure/logins/telemetry-health） | 7/7；差异：disk 用固定盘卷枚举、默认扫描系统盘（支持 `--path C:\...`），无 Linux 的「已删除仍打开」一节；load 没有 load average，改用 CPU 使用率/每核占用/PDH 处理器队列与上下文切换，服务按 SCM 映射；exposure 未做 SMB 共享；logins 依赖 Security 4624/4625 + 审计策略 |
+| 调查 7 题 | 7/7（disk/load/accounts/persistence/exposure/logins/telemetry-health） | 7/7；差异：disk 用固定盘卷枚举、默认扫描系统盘（支持 `--path C:\...`），无 Linux 的「已删除仍打开」一节；load 没有 load average，改用 CPU 使用率/每核占用/PDH 处理器队列与上下文切换，服务按 SCM 映射；exposure 未做 SMB 共享；logins 依赖 Security 4624/4625 + 审计策略，EventID 与 `since` 时间窗下推到 EvtQuery（单批最多 500 条） |
 | `extract_fact process` | ✅ | ✅（Windows 用启动时间令牌 + SID） |
 | `watch_flow` | ✅ | ❌ 仅 Linux |
 | 执行面 `exec` | ✅ 有生产 op | ❌ 按决策完全为空：`current_platform()` 返回 `None`，capabilities 为空，网关排活前拒绝 |
@@ -199,3 +199,4 @@
 | 2026-12-22 | agentd `0.76.0-alpha`（工作区） | Linux `package` 面新增安全相关共享库白名单采集（`ldconfig -p` + `/proc/*/maps`，`kind = library`）；补 §2.1 口径与 §8 边界，修正 `package` 行 Linux 列（不再是整体未实现） |
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #72） | Windows `investigate disk` 接入固定盘卷枚举：逐卷文件系统/卷 GUID/SSD-HDD、默认扫描系统盘、Windows 常见目录提示、`--path C:\...` 与网关 params 路径校验；补主机/调查单测 |
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #73） | Windows `investigate load` 明确无 load average，改用 CPU/每核/PDH 队列与上下文切换；SCM 按 PID 映射服务，区分同一 `svchost.exe` 承载的不同服务；补 Windows 单测 |
+| 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #74） | Windows `investigate logins` 将 Security 4624/4625 的 EventID 过滤与 `since` 时间窗下推到 EvtQuery；保留权限/通道/审计策略失败原因；补过滤查询与时间窗测试 |
