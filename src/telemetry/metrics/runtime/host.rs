@@ -683,8 +683,8 @@ mod windows_disks {
         use std::collections::HashSet;
 
         use super::{
-            WindowsVolume, dedupe_volumes, disk_performance, fixed_volumes, list_filesystems,
-            summarize, system_drive,
+            DRIVE_FIXED, GetDriveTypeW, WindowsVolume, dedupe_volumes, disk_performance,
+            fixed_volumes, list_filesystems, summarize, system_drive, wide,
         };
 
         #[test]
@@ -784,6 +784,22 @@ mod windows_disks {
                 !with_drive.is_empty(),
                 "固定盘应能反查到 PhysicalDrive 编号: {volumes:?}"
             );
+        }
+
+        #[test]
+        fn fixed_volume_enumeration_only_returns_fixed_drives() {
+            let volumes = fixed_volumes();
+            assert!(!volumes.is_empty());
+            for volume in &volumes {
+                let root = wide(&volume.mount);
+                // SAFETY: `root` 是 NUL 结尾的驱动器根路径。
+                let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
+                assert_eq!(
+                    drive_type, DRIVE_FIXED,
+                    "{} 不是固定盘，不应进入逐卷指标",
+                    volume.mount
+                );
+            }
         }
 
         #[test]
@@ -2189,39 +2205,92 @@ mod tests {
         let mut facts = Vec::new();
         super::collect_host_filesystem_usage(&disks, &mut facts);
 
-        let usage = facts
+        let usages: Vec<_> = facts
             .iter()
-            .find(|fact| fact.key == "host.filesystem.usage_ratio")
-            .expect("Windows 固定卷应产出 usage_ratio");
+            .filter(|fact| fact.key == "host.filesystem.usage_ratio")
+            .collect();
+        assert!(!usages.is_empty(), "Windows 固定卷应产出 usage_ratio");
+        let infos: Vec<_> = facts
+            .iter()
+            .filter(|fact| fact.key == "host.filesystem.info")
+            .collect();
         assert!(
-            usage
-                .labels
-                .iter()
-                .any(|label| { label.key == "mountpoint" && label.value.contains(':') })
+            !infos.is_empty(),
+            "Windows 固定卷应产出 system_filesystem_info"
         );
-        let info = facts
-            .iter()
-            .find(|fact| fact.key == "host.filesystem.info")
-            .expect("Windows 固定卷应产出 system_filesystem_info");
-        for key in ["mountpoint", "fstype", "device", "disk_kind"] {
+        for usage in &usages {
             assert!(
-                info.labels.iter().any(|label| label.key == key),
-                "info 缺 {key}: {:?}",
-                info.labels
+                usage
+                    .labels
+                    .iter()
+                    .any(|label| { label.key == "mountpoint" && label.value.contains(':') }),
+                "{:?}",
+                usage.labels
             );
         }
-        let disk_kind = info
-            .labels
-            .iter()
-            .find(|label| label.key == "disk_kind")
-            .map(|label| label.value.as_str());
-        assert!(
-            matches!(disk_kind, Some("ssd" | "hdd" | "unknown")),
-            "{disk_kind:?}"
-        );
+        for info in &infos {
+            for key in ["mountpoint", "fstype", "device", "disk_kind"] {
+                assert!(
+                    info.labels.iter().any(|label| label.key == key),
+                    "info 缺 {key}: {:?}",
+                    info.labels
+                );
+            }
+            let disk_kind = info
+                .labels
+                .iter()
+                .find(|label| label.key == "disk_kind")
+                .map(|label| label.value.as_str());
+            assert!(
+                matches!(disk_kind, Some("ssd" | "hdd" | "unknown")),
+                "{disk_kind:?}"
+            );
+        }
         assert!(
             !facts.iter().any(|fact| fact.key.contains("inodes")),
             "Windows 没有 inode 概念，不应伪造 inode 指标"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_role_summary_matches_per_volume_totals() {
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        let mut filesystem_facts = Vec::new();
+        super::collect_host_filesystem_usage(&disks, &mut filesystem_facts);
+        let mut disk_facts = Vec::new();
+        super::collect_host_disk_usage(&disks, &mut disk_facts);
+
+        let per_volume_total: u64 = filesystem_facts
+            .iter()
+            .filter(|fact| fact.key == "host.filesystem.total_bytes")
+            .filter_map(|fact| fact.value.parse::<u64>().ok())
+            .sum();
+        let per_volume_available: u64 = filesystem_facts
+            .iter()
+            .filter(|fact| fact.key == "host.filesystem.available_bytes")
+            .filter_map(|fact| fact.value.parse::<u64>().ok())
+            .sum();
+        let summary_total: u64 = disk_facts
+            .iter()
+            .filter(|fact| fact.key.ends_with(".total_bytes") && fact.key.starts_with("host.disk."))
+            .filter_map(|fact| fact.value.parse::<u64>().ok())
+            .sum();
+        let summary_available: u64 = disk_facts
+            .iter()
+            .filter(|fact| {
+                fact.key.ends_with(".available_bytes") && fact.key.starts_with("host.disk.")
+            })
+            .filter_map(|fact| fact.value.parse::<u64>().ok())
+            .sum();
+
+        assert_eq!(
+            per_volume_total, summary_total,
+            "逐卷总量必须等于 host.disk.system/data 汇总"
+        );
+        assert_eq!(
+            per_volume_available, summary_available,
+            "逐卷可用量必须等于 host.disk.system/data 汇总"
         );
     }
 
