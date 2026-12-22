@@ -44,14 +44,16 @@ Agent 采集资产时缺了一类组件：**涉及安全的动态库**（OpenSSL
 ## 3. 白名单
 
 匹配键是库族前缀（`library_stem` 截到 `.so` 之前，如 `libssl.so.3` → `libssl`）。
-边界规则：前缀后必须是结束、数字、`-` 或 `_`，所以 `libssl` 命中 `libssl.so.3` / `libssl3`，
-但 `libz` 不吃 `libzstd`、`libc` 不吃 `libcurl`。
+边界规则：前缀后只能是结束、`-` 或 `_`；**不**把数字当通配（否则 `libz` 会吃掉图证明器
+`libz3.so`）。带数字后缀的真实名字显式写进白名单（`libpng16` / `libpng12` / `libpcre2-8` /
+`libssl3` / `libssh2` 等）。`libssl` 命中 `libssl.so.3` 但不命中 `libssl3.so`（后者由显式的
+`libssl3` 归类为 crypto，实为 NSS）；`libz` 不命中 `libzstd` / `libz3`，`libc` 不命中 `libcurl`。
 
 ### 档 1｜明确的安全核心库
 
 | 类别 | 库族 |
 |---|---|
-| crypto（TLS/密码学） | `libssl`、`libcrypto`、`libgnutls`、`libgcrypt`、`libmbedtls`、`libmbedcrypto`、`libmbedx509`、`libwolfssl`、`libnss3`、`libnssutil3`、`libsmime3`、`libnspr4`、`libnettle`、`libhogweed`、`libgmp`、`libsodium`、`libp11-kit`、`libtasn1`、`libgpg-error`、`libcryptopp`、`libbotan`、`libtomcrypt` |
+| crypto（TLS/密码学） | `libssl`、`libcrypto`、`libssl3`（NSS）、`libgnutls`、`libgcrypt`、`libmbedtls`、`libmbedcrypto`、`libmbedx509`、`libwolfssl`、`libnss3`、`libnssutil3`、`libsmime3`、`libnspr4`、`libnettle`、`libhogweed`、`libgmp`、`libsodium`、`libp11-kit`、`libtasn1`、`libgpg-error`、`libcryptopp`、`libbotan`、`libtomcrypt` |
 | ssh | `libssh`、`libssh2` |
 | network（TLS 客户端） | `libcurl`、`libnghttp2`、`libnghttp3` |
 
@@ -62,9 +64,9 @@ Agent 采集资产时缺了一类组件：**涉及安全的动态库**（OpenSSL
 | compression | `libz`、`libbz2`、`liblzma`、`libzstd`、`liblz4`、`libbrotlienc`、`libbrotlidec`、`libbrotlicommon`、`libsnappy` |
 | xml | `libxml2`、`libxslt`、`libexpat` |
 | auth | `libkrb5`、`libk5crypto`、`libgssapi_krb5`、`libldap`、`liblber`、`libsasl2`、`libpam`、`libpolkit-gobject-1`、`libcap`、`libaudit`、`libselinux`、`libseccomp` |
-| image | `libpng`、`libjpeg`、`libturbojpeg`、`libtiff`、`libwebp`、`libfreetype` |
+| image | `libpng`、`libpng16`、`libpng12`、`libjpeg`、`libturbojpeg`、`libtiff`、`libwebp`、`libfreetype` |
 | database | `libsqlite3` |
-| regex | `libpcre`、`libpcre2` |
+| regex | `libpcre`、`libpcre2-8`、`libpcre2-16`、`libpcre2-32`、`libpcre2-posix` |
 
 ### 明确不收
 
@@ -149,7 +151,8 @@ ldconfig -p ──parse──▶ (soname, path) ──classify(WHITELIST)──�
 
 1. **包归属**：复用 `governed::package_index`（`resolve_with_status("library", paths)`）。
    - `dpkg`：读 `/var/lib/dpkg/status` 得 package→version，再 `dpkg-query -S <paths...>` 批量
-     反查 path→package；
+     反查 path→package；输出可能带多架构限定符（`libssl3t64:amd64: /usr/lib/...`），解析时
+     剥掉 `:arch` 再查版本；
    - `rpm`：没有批量路径查询，逐路径 `rpm -qf --queryformat '%{NAME}\t%{VERSION}-%{RELEASE}'`；
    - 命中写 `library.package_name` + `library.version`，`version_source = "package"`。
 2. **OpenSSL 家族兜底**：无包归属时，对 `libssl` / `libcrypto` 读文件前 8 MiB 找
@@ -199,9 +202,11 @@ ldconfig -p ──parse──▶ (soname, path) ──classify(WHITELIST)──�
   `(deleted)`、无 pathname 行）、ELF 架构（含大端）、OpenSSL 横幅扫描、digest 稳定性、
   realpath 合并、资源 id 稳定性、loaded 三态（`true`/`false`/`unknown`）、loaded_by 截断、
   恰好上限不截断、无命中零摘要、targets 对应、unobserved 透传与包索引缺失。
-- Linux 探针测试：`discovery::package::tests::linux_reports_security_libraries_or_an_explicit_unobserved`
-  （在 Linux 上跑；本机 macOS 只能 `cargo test --lib` 验证纯函数与 `cfg(test)` 编译，
-  交叉编译需 CI 的 Linux 环境）。
+- Linux 探针测试：`discovery::package::tests::linux_reports_security_libraries_or_an_explicit_unobserved`。
+- **Linux 实机验证（2026-12-22，Ubuntu 24.04.4 / kernel 6.8，`root@10.11.0.14`）**：
+  命中 53 条（`ldconfig_status=ok` / `proc_maps_status=ok` / `package_index_status=ok`），
+  53 条版本全部由 `dpkg` 解析成功（如 `libssl.so.3` → `libssl3t64 3.0.13-0ubuntu3.15`），
+  探针单次刷新耗时约 **480ms**；全量 `cargo test --lib` 在 Linux 上 **2701 passed / 0 failed**。
 - 文档同步：`docs/design/platform-collection-capabilities.md` §2.1/§8、
   `wist-design/doc/design/foundation/software-asset-scope.md` §1.1、
   `wist-design/doc/design/center/models/software-normalization-and-vuln-enrichment.md` §8.3。

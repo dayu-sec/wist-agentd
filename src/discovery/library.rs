@@ -10,8 +10,9 @@
 //!
 //! 全量 `.so` 是噪声；安全治理真正关心的是 CVE 高发、且经常被业务自带一份的库：
 //! TLS/密码学、SSH、压缩、XML、认证/目录、图像解析、SQLite、正则、系统安全（`libcap` 等）。
-//! 白名单是**按库族匹配**的：`libssl` 同时覆盖 `libssl.so.3` / `libssl3`，但
-//! `libz` 不会命中 `libzstd`、`libc` 不会命中 `libcurl`。
+//! 白名单是**按库族匹配**的：前缀后只能跟结束、`-` 或 `_`；带数字后缀的真实名字
+//! （`libpng16` / `libpcre2-8` / `libssl3` 等）显式列入。`libz` 不会命中 `libzstd` / `libz3`，
+//! `libc` 不会命中 `libcurl`。
 //!
 //! 两个来源取并集：
 //!
@@ -70,6 +71,7 @@ const WHITELIST: &[(&str, &[&str])] = &[
             "libnssutil3",
             "libsmime3",
             "libnspr4",
+            "libssl3",
             "libnettle",
             "libhogweed",
             "libgmp",
@@ -121,6 +123,8 @@ const WHITELIST: &[(&str, &[&str])] = &[
         "image",
         &[
             "libpng",
+            "libpng16",
+            "libpng12",
             "libjpeg",
             "libturbojpeg",
             "libtiff",
@@ -128,7 +132,16 @@ const WHITELIST: &[(&str, &[&str])] = &[
             "libfreetype",
         ],
     ),
-    ("regex", &["libpcre", "libpcre2"]),
+    (
+        "regex",
+        &[
+            "libpcre",
+            "libpcre2-8",
+            "libpcre2-16",
+            "libpcre2-32",
+            "libpcre2-posix",
+        ],
+    ),
 ];
 
 /// 一条命中的共享库。
@@ -498,11 +511,22 @@ fn upsert_entry(
     candidate: LibraryEntry,
 ) {
     if let Some(&index) = by_real_path.get(&candidate.real_path) {
-        entries[index].loaded_by.extend(candidate.loaded_by);
+        let existing = &mut entries[index];
+        existing.loaded_by.extend(candidate.loaded_by);
+        // 同一文件常有 `libssl.so`（开发链接名）与 `libssl.so.3`（SONAME）同时存在：
+        // 优先保留带 `.so.` 的版本化名字，同等时取更短的（SONAME 而不是补丁号全名）。
+        if soname_preference(&candidate.soname) > soname_preference(&existing.soname) {
+            existing.soname = candidate.soname;
+            existing.path = candidate.path;
+        }
         return;
     }
     by_real_path.insert(candidate.real_path.clone(), entries.len());
     entries.push(candidate);
+}
+
+fn soname_preference(soname: &str) -> (bool, std::cmp::Reverse<usize>) {
+    (soname.contains(".so."), std::cmp::Reverse(soname.len()))
 }
 
 /// 资源 id 的稳定尾缀：取 realpath 的 sha256 前 12 位，
@@ -715,12 +739,15 @@ fn library_stem(soname: &str) -> Option<String> {
     }
 }
 
-/// 库族边界匹配：`libssl` 命中 `libssl.so.3` / `libssl3`，但 `libz` 不命中 `libzstd`。
+/// 库族边界匹配：只允许 `-` / `_` 作为族内分隔。
+///
+/// 不用“后跟数字”的宽规则：`libz` 会把图证明器 `libz3.so` 也吃进来。
+/// 带数字后缀的真实名字写进白名单（`libpng16` / `libpcre2-8` / `libssh2` / `libssl3`）。
 fn stem_matches(stem: &str, pattern: &str) -> bool {
     stem == pattern
-        || stem.strip_prefix(pattern).is_some_and(|rest| {
-            rest.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '_')
-        })
+        || stem
+            .strip_prefix(pattern)
+            .is_some_and(|rest| rest.starts_with(['-', '_']))
 }
 
 fn is_openssl(soname: &str) -> bool {
@@ -874,6 +901,9 @@ mod tests {
         assert_eq!(classify("libcurl.so.4"), Some("network"));
         assert_eq!(classify("libpcre2-8.so.0"), Some("regex"));
         assert_eq!(classify("libpython3.12.so.1.0"), None);
+        assert_eq!(classify("libz3.so.4"), None);
+        assert_eq!(classify("libpng16.so.16"), Some("image"));
+        assert_eq!(classify("libssl3.so"), Some("crypto"));
         assert_eq!(classify("not-a-library"), None);
     }
 
@@ -903,11 +933,13 @@ mod tests {
         assert_eq!(library_stem(".so.1"), None);
 
         assert!(stem_matches("libssl", "libssl"));
-        assert!(stem_matches("libssl3", "libssl"));
+        assert!(!stem_matches("libssl3", "libssl"));
         assert!(stem_matches("libfoo-bar", "libfoo"));
         assert!(stem_matches("libfoo_impl", "libfoo"));
+        assert!(stem_matches("libpcre2-8", "libpcre2-8"));
         assert!(!stem_matches("libfoobar", "libfoo"));
         assert!(!stem_matches("libzstd", "libz"));
+        assert!(!stem_matches("libz3", "libz"));
         assert!(!stem_matches("libcurl", "libc"));
 
         assert!(is_openssl("libssl.so.3"));
@@ -937,6 +969,28 @@ mod tests {
         upsert_entry(&mut entries, &mut by_real_path, third);
         assert_eq!(entries.len(), 2);
         assert!(!entries[0].loaded_by.contains("python3"));
+    }
+
+    #[test]
+    fn upsert_prefers_versioned_soname_over_dev_symlink_name() {
+        let mut entries = Vec::new();
+        let mut by_real_path = BTreeMap::new();
+        let mut dev = entry("libssl.so", "/lib/libssl.so", None, "unknown");
+        dev.real_path = "/usr/lib/libssl.so.3".to_string();
+        upsert_entry(&mut entries, &mut by_real_path, dev);
+
+        let mut soname = entry("libssl.so.3", "/lib/libssl.so.3", None, "unknown");
+        soname.real_path = "/usr/lib/libssl.so.3".to_string();
+        upsert_entry(&mut entries, &mut by_real_path, soname);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].soname, "libssl.so.3");
+        assert_eq!(entries[0].path, "/lib/libssl.so.3");
+
+        // 同等版本化时保留更短的 SONAME：`libssl.so.3` 优于 `libssl.so.3.0.13`。
+        let mut full = entry("libssl.so.3.0.13", "/lib/libssl.so.3.0.13", None, "unknown");
+        full.real_path = "/usr/lib/libssl.so.3".to_string();
+        upsert_entry(&mut entries, &mut by_real_path, full);
+        assert_eq!(entries[0].soname, "libssl.so.3");
     }
 
     #[test]

@@ -133,6 +133,12 @@ pub(crate) fn parse_dpkg_query(
         let Some(package) = packages.split(',').next().map(str::trim) else {
             continue;
         };
+        // 多架构包在输出里带架构限定符：`libssl3t64:amd64: /usr/lib/...`；
+        // `/var/lib/dpkg/status` 的 Package 字段不带它，不剥就会全部查不到版本。
+        let package = package.split(':').next().unwrap_or(package).trim();
+        if package.is_empty() {
+            continue;
+        }
         let Some(version) = versions.get(package) else {
             continue;
         };
@@ -215,6 +221,35 @@ mod tests {
         assert_eq!(status, "ok");
         #[cfg(not(target_os = "linux"))]
         assert_eq!(status, "unsupported");
+    }
+
+    #[test]
+    fn dpkg_query_strips_architecture_qualifier_and_finds_version() {
+        let mut versions = HashMap::new();
+        versions.insert("libssl3t64".to_string(), "3.0.13-0ubuntu3.6".to_string());
+        let map = parse_dpkg_query(
+            "libssl3t64:amd64: /usr/lib/x86_64-linux-gnu/libssl.so.3\n",
+            &versions,
+        );
+        assert_eq!(
+            map.get("/usr/lib/x86_64-linux-gnu/libssl.so.3"),
+            Some(&("libssl3t64".to_string(), "3.0.13-0ubuntu3.6".to_string()))
+        );
+        assert!(map.contains_key("libssl.so.3"));
+    }
+
+    #[test]
+    fn dpkg_query_handles_comma_list_with_arch_qualifiers() {
+        let mut versions = HashMap::new();
+        versions.insert("python3".to_string(), "3.12.3-1".to_string());
+        let map = parse_dpkg_query(
+            "python3:amd64, python3-minimal:amd64: /usr/bin/python3\n",
+            &versions,
+        );
+        assert_eq!(
+            map.get("/usr/bin/python3"),
+            Some(&("python3".to_string(), "3.12.3-1".to_string()))
+        );
     }
 
     #[test]

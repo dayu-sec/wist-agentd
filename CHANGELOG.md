@@ -19,6 +19,15 @@
   读不到时以 `unobserved` 显式表达。`package` 面在 Linux 上仍不采全量包清单。
   包索引查询抽成共享模块 `src/discovery/package_index.rs`（按 scope 缓存）。
 
+### 修复
+
+- Linux 共享库采集实机验证发现的两处缺陷：
+  - `dpkg-query -S` 对多架构包输出 `libssl3t64:amd64: /path`，原解析没剥架构限定符，
+    导致 Ubuntu 24.04 上包版本全部查不到 → 剥掉 `:arch` 再查版本；
+  - 白名单族边界不再把数字当通配（`libz` 误命中 `libz3.so`），带数字后缀的真实库名
+    显式列入白名单；同一文件在 `ldconfig` 中同时有 `libssl.so` / `libssl.so.3` 时
+    优先保留版本化 SONAME。
+
 ## [0.76.0-alpha] - 2026-12-21
 
 **Windows 安全审计采集：按内容面拆分的单元 + Event ID 来源过滤。**
