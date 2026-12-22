@@ -723,7 +723,7 @@ fn top_dirs_finding(walk: &WalkReport, filesystems: &[FsUsage]) -> Finding {
         .iter()
         .map(|(label, bytes)| {
             let path = if label == ROOT_BUCKET {
-                format!("{}/（根下直接的文件）", walk.root.display())
+                root_bucket_label(&walk.root)
             } else {
                 walk.root.join(label).display().to_string()
             };
@@ -792,6 +792,15 @@ fn top_dirs_finding(walk: &WalkReport, filesystems: &[FsUsage]) -> Finding {
     match incomplete_hint(walk) {
         Some(hint) => finding.hint(hint),
         None => finding,
+    }
+}
+
+fn root_bucket_label(root: &Path) -> String {
+    let root = root.display().to_string();
+    if root.ends_with('/') || root.ends_with('\\') {
+        format!("{root}（根下直接的文件）")
+    } else {
+        format!("{root}/（根下直接的文件）")
     }
 }
 
@@ -2796,6 +2805,31 @@ mod tests {
             format!("占扫描总量 {}", percent(disk_size(&alpha), total))
         );
         assert!(finding.detail.contains("扫描根"), "{}", finding.detail);
+    }
+
+    #[test]
+    fn root_bucket_uses_a_single_separator() {
+        let dir = TempDir::new("root-bucket");
+        write_file(&dir.path().join("root.bin"), 4096);
+        let report = walk(&options(dir.path())).expect("walk");
+        let finding = top_dirs_finding(&report, &[]);
+        let row = finding
+            .rows
+            .iter()
+            .find(|row| row.label.contains("根下直接的文件"))
+            .expect("root bucket row");
+        assert_eq!(row.label, root_bucket_label(dir.path()));
+        assert!(!row.label.contains("//"), "{}", row.label);
+        assert!(!row.label.contains("\\/"), "{}", row.label);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_path_matching_is_case_insensitive() {
+        let filesystems = vec![fs_usage(r"C:\", 100, 50)];
+        let found = filesystem_for_path(Path::new(r"c:\Windows\Temp"), &filesystems)
+            .expect("case-insensitive mount match");
+        assert_eq!(found.mount, r"C:\");
     }
 
     #[test]

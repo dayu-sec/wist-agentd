@@ -261,6 +261,7 @@ fn endpoint_authority(endpoint: &str) -> Option<String> {
 
 #[cfg(windows)]
 mod windows_disks {
+    use std::collections::HashSet;
     use std::mem::size_of_val;
     use std::ptr;
 
@@ -461,7 +462,27 @@ mod windows_disks {
                 .cmp(&left_system)
                 .then_with(|| left.letter.cmp(&right.letter))
         });
+        dedupe_volumes(volumes)
+    }
+
+    /// 同一卷被 `subst`/重复盘符映射时只保留一条：逐卷指标与调查不能重复计数。
+    /// GUID/有效序列号是卷身份；两者都拿不到时才退回盘符，避免把未知卷误合并。
+    fn volume_dedupe_key(volume: &WindowsVolume) -> String {
+        if volume.device.starts_with(r"\\?\Volume{")
+            || (volume.device.starts_with("serial-") && volume.device != "serial-00000000")
+        {
+            volume.device.clone()
+        } else {
+            format!("mount:{}", volume.mount)
+        }
+    }
+
+    fn dedupe_volumes(volumes: Vec<WindowsVolume>) -> Vec<WindowsVolume> {
+        let mut seen = HashSet::new();
         volumes
+            .into_iter()
+            .filter(|volume| seen.insert(volume_dedupe_key(volume)))
+            .collect()
     }
 
     /// 给调查面用：与主机指标共用同一份固定盘枚举与字段口径。
@@ -548,7 +569,9 @@ mod windows_disks {
 
     #[cfg(test)]
     mod tests {
-        use super::{fixed_volumes, list_filesystems, summarize, system_drive};
+        use super::{
+            WindowsVolume, dedupe_volumes, fixed_volumes, list_filesystems, summarize, system_drive,
+        };
 
         #[test]
         fn system_volume_is_split_out_and_the_rest_aggregated() {
@@ -604,6 +627,34 @@ mod windows_disks {
             assert!(
                 filesystems.iter().all(|fs| fs.mount.ends_with('\\')),
                 "Windows 挂载点应是盘符根路径: {filesystems:?}"
+            );
+        }
+
+        #[test]
+        fn duplicate_volume_identity_is_counted_once() {
+            let volume = |letter: char, device: &str| WindowsVolume {
+                letter,
+                mount: format!("{letter}:\\"),
+                device: device.to_string(),
+                file_system: "NTFS".to_string(),
+                disk_kind: "ssd",
+                total_space: 100,
+                available_space: 50,
+            };
+            let volumes = dedupe_volumes(vec![
+                volume('C', r"\\?\Volume{00000000-0000-0000-0000-000000000001}"),
+                volume('D', r"\\?\Volume{00000000-0000-0000-0000-000000000001}"),
+                volume('E', "serial-00000002"),
+                volume('F', "serial-00000000"),
+                volume('G', "serial-00000000"),
+            ]);
+            assert_eq!(
+                volumes
+                    .iter()
+                    .map(|volume| volume.letter)
+                    .collect::<Vec<_>>(),
+                vec!['C', 'E', 'F', 'G'],
+                "同一 GUID/有效序列号只算一次；未知序列号不能误合并"
             );
         }
     }
