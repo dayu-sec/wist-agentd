@@ -158,9 +158,10 @@ pub(crate) struct ProcessSample {
     ///
     /// `None` = 不知道：`exe` 读不到，或本平台没有这个标记（macOS）。
     pub exe_deleted: Option<bool>,
-    /// **服务归属**：Linux 取 cgroup（unit / daemon / docker / k8s），其它平台按可执行名。
+    /// **服务归属**：Linux 取 cgroup（unit / daemon / docker / k8s），Windows 取 SCM 的
+    /// PID 映射，其它情况按可执行名。
     pub service: String,
-    /// 归属来源：`cgroup` / `exe` / `name`。
+    /// 归属来源：`cgroup` / `scm` / `exe` / `name`。
     pub service_source: &'static str,
 }
 
@@ -192,11 +193,25 @@ pub(crate) struct IoSignals {
     pub psi_full: Option<f64>,
 }
 
+/// Windows 可得的 CPU 压力信号（PDH）。
+///
+/// 这些不是 load average 的替代品：队列长度/上下文切换只能说明“CPU 上是否有排队”，
+/// 不能合成一个跨平台可比的 load 数值。取不到就保持 `None`，渲染层明确说不可得。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct CpuPressure {
+    /// `\System\Processor Queue Length`：等待 CPU 的可运行线程数。
+    pub processor_queue_length: Option<f64>,
+    /// `\System\Context Switches/sec`。
+    pub context_switches_per_second: Option<f64>,
+}
+
 /// 一次采样的全部证据。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Snapshot {
     pub logical_cores: usize,
     pub physical_cores: Option<usize>,
+    /// 本平台是否有真实的 load average（Windows 没有该内核口径）。
+    pub loadavg_available: bool,
     pub load1: f64,
     pub load5: f64,
     pub load15: f64,
@@ -213,6 +228,8 @@ pub(crate) struct Snapshot {
     pub service_total: usize,
     /// 归属是不是来自 cgroup（`false` = 只能按可执行名，同一服务的多个文件可能被拆开）。
     pub service_identity_cgroup: bool,
+    /// 归属是不是来自 Windows SCM 进程映射。
+    pub service_identity_scm: bool,
     /// 有 cgroup 精确值的服务数（其余靠进程采样加总）。
     pub services_exact: usize,
     /// `/proc/pressure/cpu` 的 some/full avg10。
@@ -227,6 +244,7 @@ pub(crate) struct Snapshot {
     /// 处于不可中断睡眠（`D`）的进程数。
     pub d_state: usize,
     pub io: IoSignals,
+    pub cpu_pressure: CpuPressure,
     /// 想等的采样窗口（毫秒）。
     pub window_ms: u64,
     /// **真实**经过的时间（毫秒）：机器忙时 `sleep` 会超时，百分比的分母用的是它。
@@ -356,6 +374,7 @@ pub(crate) fn service_attribution_degraded(process_count: usize) -> Option<usize
 fn collect_processes(system: &System, config: Option<&AgentConfig>) -> (Vec<ProcessSample>, usize) {
     let mut processes: Vec<ProcessSample> = Vec::new();
     let mut d_state = 0usize;
+    let scm_services = scm_services_by_pid();
     let mut labels = LabelCache::default();
     for (pid, process) in system.processes() {
         let name = process.name().to_string_lossy().to_string();
@@ -369,7 +388,8 @@ fn collect_processes(system: &System, config: Option<&AgentConfig>) -> (Vec<Proc
         let (exe, exe_deleted) = exe_of(pid.as_u32(), process.exe());
         let exe_path = exe.as_deref().map(std::path::Path::new);
         let agent = is_agent_process(&name, exe_path, config);
-        let (service, service_source, container_id) = labels.get(pid.as_u32(), &name, exe_path);
+        let (service, service_source, container_id) =
+            labels.get(pid.as_u32(), &name, exe_path, &scm_services);
         let start_time = process.start_time();
         processes.push(ProcessSample {
             pid: pid.as_u32(),
@@ -453,6 +473,8 @@ fn sample(request: &InvestigateRequest, config: Option<&AgentConfig>) -> Result<
     let cgroup_before = collect_cgroup_usage(&pids, None);
     // 计时从**基准读完**开始：分母取真实经过的时间，而不是我们想等的 `window`。
     let started = std::time::Instant::now();
+    #[cfg(windows)]
+    let mut pressure_sampler = windows_cpu_pressure::Sampler::start();
 
     std::thread::sleep(window);
 
@@ -462,8 +484,16 @@ fn sample(request: &InvestigateRequest, config: Option<&AgentConfig>) -> Result<
     let stat_after = cpu_times_before();
     let cgroup_after = collect_cgroup_usage(&[], Some(&cgroup_before));
     let elapsed = started.elapsed().max(window);
+    #[cfg(windows)]
+    let cpu_pressure = pressure_sampler
+        .as_mut()
+        .map(|sampler| sampler.finish())
+        .unwrap_or_default();
+    #[cfg(not(windows))]
+    let cpu_pressure = CpuPressure::default();
 
     let load = System::load_average();
+    let loadavg_available = cfg!(not(target_os = "windows"));
     let logical_cores = system.cpus().len();
     let mut cores: Vec<f64> = system
         .cpus()
@@ -485,6 +515,9 @@ fn sample(request: &InvestigateRequest, config: Option<&AgentConfig>) -> Result<
     let service_identity_cgroup = processes
         .iter()
         .any(|process| process.service_source == "cgroup");
+    let service_identity_scm = processes
+        .iter()
+        .any(|process| process.service_source == "scm");
     let (services, service_total, services_exact) =
         build_services(&processes, &exact_cpu, request.top.max(1));
     processes.truncate(request.top.max(1));
@@ -499,6 +532,7 @@ fn sample(request: &InvestigateRequest, config: Option<&AgentConfig>) -> Result<
     Ok(Snapshot {
         logical_cores,
         physical_cores: System::physical_core_count(),
+        loadavg_available,
         load1: load.one,
         load5: load.five,
         load15: load.fifteen,
@@ -509,6 +543,7 @@ fn sample(request: &InvestigateRequest, config: Option<&AgentConfig>) -> Result<
         services,
         service_total,
         service_identity_cgroup,
+        service_identity_scm,
         services_exact,
         psi_cpu: read_psi_cpu(),
         process_total,
@@ -525,6 +560,7 @@ fn sample(request: &InvestigateRequest, config: Option<&AgentConfig>) -> Result<
             psi_some: psi.map(|value| value.0),
             psi_full: psi.map(|value| value.1),
         },
+        cpu_pressure,
         window_ms: window.as_millis() as u64,
         elapsed_ms: elapsed.as_millis() as u64,
         agent_cpu,
@@ -574,20 +610,60 @@ fn is_agent_process(
 // 服务归属（pid → 服务）：cgroup 优先，退化为可执行名
 // ---------------------------------------------------------------------------
 
+type ScmServiceMap = std::collections::HashMap<u32, Vec<String>>;
+
+/// 一次采样只读一次 SCM：`pid -> 服务名`。读取失败就退回按可执行名归属，
+/// 并在 `service_source` 上如实体现为 `exe`（不会假装成 SCM）。
+fn scm_services_by_pid() -> ScmServiceMap {
+    #[cfg(target_os = "windows")]
+    {
+        match crate::discovery::service_windows::running_services_by_pid() {
+            Ok(map) => return map,
+            Err(err) => {
+                log::warn!("event=LoadScmServiceMapFailed detail=\"{err}\"");
+            }
+        }
+    }
+    ScmServiceMap::new()
+}
+
+/// 一个 PID 可能承载多个 SCM 服务（典型是 `svchost.exe`）：把它们合并成一行，
+/// 同时把服务名写进标签，避免所有 svchost 都归到同一个 `svchost.exe`。
+fn scm_service_label(process_name: &str, services: &[String]) -> String {
+    let mut names = services.to_vec();
+    names.sort();
+    names.dedup();
+    match names.as_slice() {
+        [] => process_name.to_string(),
+        [one] => one.clone(),
+        many => format!("{process_name} [{}]", many.join(" + ")),
+    }
+}
+
 /// 一个 pid 的服务归属。
 ///
 /// Linux 上取 cgroup：`systemd` unit、`docker-<id>.scope`、`kubepods…/pod<uid>` ——
 /// 这才是“服务”的**权威身份**（进程名会重名，容器里的 `java` 更是到处都有）。
-/// 其它平台拿不到这个口径，只能按可执行名聚合，渲染层会**明说**这个局限。
+/// Windows 上优先取 SCM 的 `pid -> services` 映射（同一 `svchost.exe` 下的服务可区分）；
+/// 其它平台/映射缺失时才按可执行名聚合，渲染层会**明说**这个局限。
 fn service_of(
     pid: u32,
     name: &str,
     exe: Option<&std::path::Path>,
+    scm_services: &ScmServiceMap,
 ) -> (String, &'static str, Option<String>) {
     #[cfg(target_os = "linux")]
     if let Some(found) = cgroup_service_of(pid, name, exe) {
         return found;
     }
+    #[cfg(target_os = "windows")]
+    if let Some(services) = scm_services
+        .get(&pid)
+        .filter(|services| !services.is_empty())
+    {
+        return (scm_service_label(name, services), "scm", None);
+    }
+    let _ = scm_services;
     let _ = pid;
     let (label, source) = exe_service(name, exe);
     (label, source, None)
@@ -654,13 +730,14 @@ impl LabelCache {
         pid: u32,
         name: &str,
         exe: Option<&std::path::Path>,
+        scm_services: &ScmServiceMap,
     ) -> (String, &'static str, Option<String>) {
         if let Some(hit) = self.labels.get(&pid) {
             return hit.clone();
         }
         let value = if self.reads < CGROUP_PID_LIMIT {
             self.reads += 1;
-            service_of(pid, name, exe)
+            service_of(pid, name, exe, scm_services)
         } else {
             let (label, source) = exe_service(name, exe);
             (label, source, None)
@@ -942,6 +1019,19 @@ fn classify_memory(percent: f64) -> Status {
     }
 }
 
+/// CPU 使用率的判定：整机忙，或任意单核打满，都算异常。
+fn cpu_status(snapshot: &Snapshot) -> Status {
+    let mut status = classify_percent(snapshot.global_cpu);
+    if snapshot
+        .cores
+        .iter()
+        .any(|usage| *usage >= CPU_FAIL_PERCENT)
+    {
+        status = status.max(Status::Warn);
+    }
+    status
+}
+
 // ---------------------------------------------------------------------------
 // 八节
 // ---------------------------------------------------------------------------
@@ -949,19 +1039,61 @@ fn classify_memory(percent: f64) -> Status {
 /// 负载本身：**每核负载**才是判据，绝对数字只用于对账。
 fn summary_finding(snapshot: &Snapshot) -> Finding {
     let per_core = snapshot.per_core_load();
-    let status = classify_load(per_core);
+    let status = if snapshot.loadavg_available {
+        classify_load(per_core)
+    } else {
+        // Windows 没有 load average；绝不能拿 sysinfo 返回的 0 判成「负载正常」。
+        cpu_status(snapshot)
+    };
 
     let mut rows = Vec::new();
-    for (label, value) in [
-        ("1 分钟负载", snapshot.load1),
-        ("5 分钟负载", snapshot.load5),
-        ("15 分钟负载", snapshot.load15),
-    ] {
+    if snapshot.loadavg_available {
+        for (label, value) in [
+            ("1 分钟负载", snapshot.load1),
+            ("5 分钟负载", snapshot.load5),
+            ("15 分钟负载", snapshot.load15),
+        ] {
+            rows.push(Row::new(
+                label,
+                format!("{value:.2}"),
+                format!("每核 {:.2}", value / snapshot.logical_cores.max(1) as f64),
+            ));
+        }
+    } else {
         rows.push(Row::new(
-            label,
-            format!("{value:.2}"),
-            format!("每核 {:.2}", value / snapshot.logical_cores.max(1) as f64),
+            "load average",
+            "不适用",
+            "Windows 没有 load average 内核口径；改用 CPU 使用率/每核占用/处理器队列",
         ));
+        rows.push(Row::new(
+            "CPU 使用率",
+            format!("{:.1}% 忙", snapshot.global_cpu),
+            format!("{} 个逻辑核；每核明细见 load.cpu", snapshot.logical_cores),
+        ));
+        rows.push(match snapshot.cpu_pressure.processor_queue_length {
+            Some(queue) => Row::new(
+                "处理器队列长度",
+                format!("{queue:.1}"),
+                "等待 CPU 的可运行线程数（Windows PDH）",
+            ),
+            None => Row::new(
+                "处理器队列长度",
+                "取不到",
+                "Windows PDH 查询失败或计数器不可用",
+            ),
+        });
+        rows.push(match snapshot.cpu_pressure.context_switches_per_second {
+            Some(context_switches) => Row::new(
+                "上下文切换/秒",
+                format!("{context_switches:.0}"),
+                "采样窗口内平均（Windows PDH）",
+            ),
+            None => Row::new(
+                "上下文切换/秒",
+                "取不到",
+                "Windows PDH 查询失败或计数器不可用",
+            ),
+        });
     }
     if let (Some(runnable), Some(total)) = (snapshot.io.runnable, snapshot.io.total_tasks) {
         rows.push(Row::new(
@@ -987,39 +1119,65 @@ fn summary_finding(snapshot: &Snapshot) -> Finding {
         }
         _ => format!("{} 个逻辑核", snapshot.logical_cores),
     };
-    let trend = if snapshot.load1 > snapshot.load15 {
-        "在涨"
-    } else if snapshot.load1 < snapshot.load15 {
-        "在落"
+    let detail = if snapshot.loadavg_available {
+        let trend = if snapshot.load1 > snapshot.load15 {
+            "在涨"
+        } else if snapshot.load1 < snapshot.load15 {
+            "在落"
+        } else {
+            "持平"
+        };
+        format!(
+            "{cores_note}；1 分钟负载 {:.2}（每核 {per_core:.2}，{trend}）；CPU {:.1}% 忙",
+            snapshot.load1, snapshot.global_cpu
+        )
     } else {
-        "持平"
+        format!(
+            "{cores_note}；Windows 无 load average（不适用，改用 CPU 使用率/每核占用/处理器队列）；CPU {:.1}% 忙",
+            snapshot.global_cpu
+        )
     };
-    let detail = format!(
-        "{cores_note}；1 分钟负载 {:.2}（每核 {per_core:.2}，{trend}）；CPU {:.1}% 忙",
-        snapshot.load1, snapshot.global_cpu
-    );
 
-    let title = match status {
-        Status::Ok => "负载正常",
-        Status::Warn => "负载偏高",
-        Status::Fail => "负载远超核数",
-        // `load` 自己不产生“无法判定”（它读的都是本地可得的数）；题目无关的模型里
-        // 必须有这一臂，否则加 `Status::Unknown` 时这里就不是穷举了。
-        Status::Unknown => "无法判定",
+    let title = if snapshot.loadavg_available {
+        match status {
+            Status::Ok => "负载正常",
+            Status::Warn => "负载偏高",
+            Status::Fail => "负载远超核数",
+            // `load` 自己不产生“无法判定”（它读的都是本地可得的数）；题目无关的模型里
+            // 必须有这一臂，否则加 `Status::Unknown` 时这里就不是穷举了。
+            Status::Unknown => "无法判定",
+        }
+    } else {
+        match status {
+            Status::Ok => "CPU 有余量（无 load average）",
+            Status::Warn => "CPU 偏忙（无 load average）",
+            Status::Fail => "CPU 基本打满（无 load average）",
+            Status::Unknown => "无法判定",
+        }
     };
     let mut finding = Finding::new("load.summary", status, title, detail).rows(rows);
 
     if status != Status::Ok {
         let mut hint = String::new();
-        if snapshot.global_cpu >= CPU_WARN_PERCENT {
+        let cpu_busy = snapshot.global_cpu >= CPU_WARN_PERCENT
+            || snapshot
+                .cores
+                .iter()
+                .any(|usage| *usage >= CPU_FAIL_PERCENT);
+        if cpu_busy {
             hint.push_str(
                 "CPU 确实在忙：先看「按服务聚合」点名**哪个服务**（多 worker 服务单看进程会被摊薄），\
                  再用「最吃 CPU 的进程」定位到 pid，最后才谈扩容/限流/改并发",
             );
-        } else {
+        } else if snapshot.loadavg_available {
             hint.push_str(
                 "**CPU 不忙而负载高**：几乎一定是进程卡在磁盘/网络存储上（不可中断睡眠）。\
                  先看「IO 等待与不可中断睡眠」，再用 `wist-agentd investigate disk` 找是谁在写",
+            );
+        } else {
+            hint.push_str(
+                "Windows 没有 load average：请结合 CPU 使用率、每核占用与处理器队列判断饱和，\
+                 不要用 sysinfo 的 0 负载当“空闲”证据",
             );
         }
         if let Some((some, _)) = snapshot.psi_cpu
@@ -1029,7 +1187,10 @@ fn summary_finding(snapshot: &Snapshot) -> Finding {
                 "\nCPU 压力 some avg10 = {some:.1}%：有任务在**排队等 CPU**，光看平均利用率会低估饱和程度",
             ));
         }
-        if snapshot.per_core_load() >= 1.0 && snapshot.d_state >= D_STATE_WARN {
+        if snapshot.loadavg_available
+            && snapshot.per_core_load() >= 1.0
+            && snapshot.d_state >= D_STATE_WARN
+        {
             hint.push_str(&format!(
                 "\n当前有 {} 个进程处于 D 状态：它们不吃 CPU，但会把负载顶上去",
                 snapshot.d_state
@@ -1048,11 +1209,7 @@ fn cpu_finding(snapshot: &Snapshot) -> Finding {
         .iter()
         .filter(|usage| **usage >= CPU_FAIL_PERCENT)
         .count();
-    let status = classify_percent(snapshot.global_cpu).max(if saturated > 0 {
-        Status::Warn
-    } else {
-        Status::Ok
-    });
+    let status = cpu_status(snapshot);
     let busy_count = snapshot
         .cores
         .iter()
@@ -1132,12 +1289,18 @@ fn cpu_finding(snapshot: &Snapshot) -> Finding {
 /// 与磁盘题“最大的文件不是根因，目录才是”是同一条道理。
 fn services_finding(snapshot: &Snapshot) -> Finding {
     if snapshot.services.is_empty() {
+        let hint = if cfg!(target_os = "windows") {
+            "以管理员身份重跑（`wist-agentd investigate load`），或 `Get-Service` / \
+             `Get-CimInstance Win32_Service` 交叉核对"
+        } else {
+            "以 root 重跑（`sudo wist-agentd investigate load`），或 `systemd-cgtop` / `docker stats` 交叉核对"
+        };
         return Finding::warn(
             "load.top_services",
             "没读到可归因的服务",
             "既拿不到进程列表，也拿不到 cgroup 用量 —— “谁在吃”这一栏是空的，不能当成没人吃",
         )
-        .hint("以 root 重跑（`sudo wist-agentd investigate load`），或 `systemd-cgtop` / `docker stats` 交叉核对");
+        .hint(hint);
     }
 
     let capacity = snapshot.logical_cores.max(1) as f64 * 100.0;
@@ -1189,11 +1352,15 @@ fn services_finding(snapshot: &Snapshot) -> Finding {
     } else if snapshot.service_identity_cgroup {
         // 归属拿到了、用量没拿到：这跟“没有 cgroup”是两件事，不能说成同一句。
         "cgroup 归属可用，但读不到累计用量（权限/内核不支持）—— CPU 是进程采样加总".to_string()
+    } else if snapshot.service_identity_scm {
+        "Windows SCM 服务归属可用—— CPU 是进程采样加总".to_string()
     } else {
         "按进程采样加总（无 cgroup 口径：非 Linux）".to_string()
     };
     let identity = if snapshot.service_identity_cgroup {
         ""
+    } else if snapshot.service_identity_scm {
+        "；同一 `svchost.exe` 承载多个服务时，相关服务会合并显示"
     } else {
         "；**按可执行名聚合**（同一服务的多个可执行文件可能被拆开）"
     };
@@ -1220,9 +1387,15 @@ fn services_finding(snapshot: &Snapshot) -> Finding {
             top.label,
             top.cpu,
             top.cpu / 100.0,
-            service_next_command(&top.label)
+            service_next_command(&top.label, top.source)
         )];
-        if top.source != "cgroup" {
+        if top.source == "scm" {
+            hints.push(
+                "Windows 按 SCM 服务归属；同一 `svchost.exe` 承载多个服务时，CPU 无法在服务间精确拆分，\
+                 相关服务会合并显示"
+                    .to_string(),
+            );
+        } else if top.source != "cgroup" {
             hints.push(
                 "本平台只能按可执行名聚合：同一个服务的多个可执行文件可能被拆开\
                  （例如 Firefox 的 plugin-container / GPU Helper 各自成行），这里的合计是**下界**"
@@ -1235,7 +1408,15 @@ fn services_finding(snapshot: &Snapshot) -> Finding {
 }
 
 /// 针对服务类型给下一条命令（“知道是谁”之后要能马上确认）。
-fn service_next_command(label: &str) -> String {
+fn service_next_command(label: &str, source: &str) -> String {
+    if source == "scm" {
+        if label.contains('[') {
+            return "任务管理器/`Get-CimInstance Win32_Service` 按 PID 确认该组服务（同一 `svchost.exe` 承载多个服务）".to_string();
+        }
+        return format!(
+            "`Get-Service -Name '{label}'` 与 `Get-CimInstance Win32_Service -Filter \"Name='{label}'\"`"
+        );
+    }
     if let Some(id) = label.strip_prefix("docker:") {
         return format!(
             "`docker stats --no-stream`（容器 ID 前缀 {id}），再看 `docker logs --tail 100 {id}`"
@@ -1411,6 +1592,12 @@ fn io_finding(snapshot: &Snapshot) -> Finding {
             format!("{some:.1}% / {full:.1}%"),
             "有任务在等 IO 的时间占比（PSI）",
         ));
+    } else {
+        rows.push(Row::new(
+            "io 压力 some / full（avg10）",
+            "取不到",
+            "本平台没有 PSI 口径（Linux 才有）",
+        ));
     }
     rows.push(Row::new(
         "不可中断睡眠（D 状态）进程",
@@ -1425,20 +1612,27 @@ fn io_finding(snapshot: &Snapshot) -> Finding {
             "本平台的状态映射可能不全：0 个 ≠ 没有".to_string()
         },
     ));
-    if snapshot.d_state >= D_STATE_WARN && snapshot.load1 > snapshot.logical_cores as f64 {
+    if snapshot.d_state >= D_STATE_WARN
+        && (!snapshot.loadavg_available || snapshot.load1 > snapshot.logical_cores as f64)
+    {
         status = status.max(Status::Warn);
     }
 
-    let detail = format!(
-        "iowait {}；D 状态 {} 个；1 分钟负载 {:.2}（{} 核）",
-        match snapshot.io.iowait_percent {
-            Some(value) => format!("{value:.1}%"),
-            None => "不可得".to_string(),
-        },
-        snapshot.d_state,
-        snapshot.load1,
-        snapshot.logical_cores
-    );
+    let iowait = match snapshot.io.iowait_percent {
+        Some(value) => format!("{value:.1}%"),
+        None => "不可得".to_string(),
+    };
+    let detail = if snapshot.loadavg_available {
+        format!(
+            "iowait {iowait}；D 状态 {} 个；1 分钟负载 {:.2}（{} 核）",
+            snapshot.d_state, snapshot.load1, snapshot.logical_cores
+        )
+    } else {
+        format!(
+            "iowait {iowait}；D 状态 {} 个；Windows 无 load average（不适用）",
+            snapshot.d_state
+        )
+    };
 
     let title = match status {
         Status::Ok => "没有明显的 IO 阻塞",
@@ -1451,9 +1645,15 @@ fn io_finding(snapshot: &Snapshot) -> Finding {
              再看容器层/数据库 WAL/日志轮转这几处常见的写入源",
         );
         if snapshot.d_state > 0 {
-            hint.push_str(
-                "\nD 状态进程杀不掉：**不要 kill -9**（它连信号都不处理），先确认挂的是哪块盘/哪个挂载点",
-            );
+            if cfg!(target_os = "windows") {
+                hint.push_str(
+                    "\nWindows 的 D 状态映射来自 sysinfo 的可能是一部分状态；先确认挂起进程等待的是哪块盘",
+                );
+            } else {
+                hint.push_str(
+                    "\nD 状态进程杀不掉：**不要 kill -9**（它连信号都不处理），先确认挂的是哪块盘/哪个挂载点",
+                );
+            }
         }
         finding = finding.hint(hint);
     }
@@ -1530,7 +1730,7 @@ fn agent_processes_finding(snapshot: &Snapshot, have_config: bool) -> Finding {
 
 fn sample_finding(snapshot: &Snapshot, request: &InvestigateRequest) -> Finding {
     let detail = format!(
-        "cores={} physical={} window={}ms elapsed={}ms procs={} services={} exact={} top={} iowait={} psi_io={} psi_cpu={} d_state={} platform={}",
+        "cores={} physical={} window={}ms elapsed={}ms procs={} services={} exact={} top={} loadavg={} iowait={} psi_io={} psi_cpu={} queue={} ctx_switches={} d_state={} platform={}",
         snapshot.logical_cores,
         snapshot
             .physical_cores
@@ -1542,6 +1742,11 @@ fn sample_finding(snapshot: &Snapshot, request: &InvestigateRequest) -> Finding 
         snapshot.service_total,
         snapshot.services_exact,
         request.top,
+        if snapshot.loadavg_available {
+            "yes"
+        } else {
+            "no"
+        },
         if snapshot.io.iowait_percent.is_some() {
             "yes"
         } else {
@@ -1553,6 +1758,16 @@ fn sample_finding(snapshot: &Snapshot, request: &InvestigateRequest) -> Finding 
             "no"
         },
         if snapshot.psi_cpu.is_some() {
+            "yes"
+        } else {
+            "no"
+        },
+        if snapshot.cpu_pressure.processor_queue_length.is_some() {
+            "yes"
+        } else {
+            "no"
+        },
+        if snapshot.cpu_pressure.context_switches_per_second.is_some() {
             "yes"
         } else {
             "no"
@@ -1586,6 +1801,11 @@ fn sample_finding(snapshot: &Snapshot, request: &InvestigateRequest) -> Finding 
              必要时结合 `investigate disk`（是不是某块盘/某个挂载点在卡）",
             std::env::consts::OS
         ));
+    }
+    if !snapshot.loadavg_available {
+        hints.push(
+            "本平台没有 load average（Windows 无该内核口径）：以 CPU 使用率、每核占用、处理器队列/上下文切换为判据，不能把 0 当空闲".to_string(),
+        );
     }
     if hints.is_empty() {
         finding
@@ -1724,6 +1944,98 @@ fn parse_psi(text: &str) -> Option<(f64, f64)> {
     Some((some?, full?))
 }
 
+/// Windows PDH 的两次采样：处理器队列长度（瞬时）与上下文切换/秒（速率）。
+///
+/// 不引入外部 PowerShell/wmic；PDH 是 Windows 自带性能计数器 API。任一计数器
+/// 添加或读取失败都返回 `None`，绝不拿 0 冒充“没有排队”。
+#[cfg(target_os = "windows")]
+mod windows_cpu_pressure {
+    use std::ptr;
+
+    use windows_sys::Win32::System::Performance::{
+        PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
+        PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
+        PdhOpenQueryW,
+    };
+
+    use super::CpuPressure;
+
+    pub(super) struct Sampler {
+        query: PDH_HQUERY,
+        queue: Option<PDH_HCOUNTER>,
+        context_switches: Option<PDH_HCOUNTER>,
+    }
+
+    impl Sampler {
+        pub(super) fn start() -> Option<Self> {
+            let mut query: PDH_HQUERY = ptr::null_mut();
+            // SAFETY: `query` 是可写 out 参数；数据源为空表示本机实时计数器。
+            let status = unsafe { PdhOpenQueryW(ptr::null(), 0, &mut query) };
+            if status != 0 || query.is_null() {
+                return None;
+            }
+            let queue = add_counter(query, r"\System\Processor Queue Length");
+            let context_switches = add_counter(query, r"\System\Context Switches/sec");
+            if queue.is_none() && context_switches.is_none() {
+                // SAFETY: `query` 由上面成功打开。
+                unsafe { PdhCloseQuery(query) };
+                return None;
+            }
+            // SAFETY: 查询句柄有效；第一次 collect 建立计数器基线。
+            if unsafe { PdhCollectQueryData(query) } != 0 {
+                // SAFETY: 同上。
+                unsafe { PdhCloseQuery(query) };
+                return None;
+            }
+            Some(Self {
+                query,
+                queue,
+                context_switches,
+            })
+        }
+
+        pub(super) fn finish(&mut self) -> CpuPressure {
+            // SAFETY: 句柄有效；采样窗口期间可能发生的计数器变化由第二次 collect 计算。
+            if unsafe { PdhCollectQueryData(self.query) } != 0 {
+                return CpuPressure::default();
+            }
+            CpuPressure {
+                processor_queue_length: self.queue.and_then(read_counter),
+                context_switches_per_second: self.context_switches.and_then(read_counter),
+            }
+        }
+    }
+
+    impl Drop for Sampler {
+        fn drop(&mut self) {
+            // SAFETY: 只在成功打开查询后构造本结构，且只关闭一次。
+            unsafe { PdhCloseQuery(self.query) };
+        }
+    }
+
+    fn add_counter(query: PDH_HQUERY, path: &str) -> Option<PDH_HCOUNTER> {
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut counter: PDH_HCOUNTER = ptr::null_mut();
+        // SAFETY: 查询句柄有效，计数器路径是 NUL 结尾的宽字符串，`counter` 可写。
+        let status = unsafe { PdhAddEnglishCounterW(query, wide.as_ptr(), 0, &mut counter) };
+        (status == 0 && !counter.is_null()).then_some(counter)
+    }
+
+    fn read_counter(counter: PDH_HCOUNTER) -> Option<f64> {
+        let mut value = PDH_FMT_COUNTERVALUE::default();
+        // SAFETY: `counter` 是已添加的 PDH 计数器；`value` 是配对的可写 out 参数。
+        let status = unsafe {
+            PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, ptr::null_mut(), &mut value)
+        };
+        if status != 0 || value.CStatus != PDH_CSTATUS_VALID_DATA {
+            return None;
+        }
+        // SAFETY: `PDH_FMT_DOUBLE` 保证读取的是联合体里的 `doubleValue`。
+        let value = unsafe { value.Anonymous.doubleValue };
+        value.is_finite().then_some(value)
+    }
+}
+
 /// 秒 → `3h12m` / `45m` / `12s`。
 fn duration_text(seconds: u64) -> String {
     let hours = seconds / 3600;
@@ -1745,6 +2057,7 @@ mod tests {
         Snapshot {
             logical_cores: 8,
             physical_cores: Some(8),
+            loadavg_available: true,
             load1: 2.0,
             load5: 2.0,
             load15: 2.0,
@@ -1755,6 +2068,7 @@ mod tests {
             services: Vec::new(),
             service_total: 0,
             service_identity_cgroup: false,
+            service_identity_scm: false,
             services_exact: 0,
             psi_cpu: None,
             process_total: 120,
@@ -1765,6 +2079,7 @@ mod tests {
             swap_used: 0,
             d_state: 0,
             io: IoSignals::default(),
+            cpu_pressure: CpuPressure::default(),
             window_ms: 300,
             elapsed_ms: 300,
             agent_cpu: 1.0,
@@ -1809,6 +2124,93 @@ mod tests {
         let mut fail = base();
         fail.load1 = 20.0; // 2.5/核
         assert_eq!(summary_finding(&fail).status, Status::Fail);
+    }
+
+    #[test]
+    fn windows_summary_does_not_report_a_fake_zero_load() {
+        let mut snapshot = base();
+        snapshot.loadavg_available = false;
+        snapshot.load1 = 0.0;
+        snapshot.load5 = 0.0;
+        snapshot.load15 = 0.0;
+        snapshot.global_cpu = 97.0;
+        snapshot.cores = vec![97.0; 8];
+        snapshot.cpu_pressure = CpuPressure {
+            processor_queue_length: Some(12.0),
+            context_switches_per_second: Some(42_000.0),
+        };
+
+        let finding = summary_finding(&snapshot);
+
+        assert_eq!(finding.status, Status::Fail);
+        assert!(
+            finding.detail.contains("Windows 无 load average"),
+            "{}",
+            finding.detail
+        );
+        assert!(
+            finding
+                .rows
+                .iter()
+                .all(|row| !row.label.contains("分钟负载")),
+            "Windows 不能展示 0 作为 load average：{:?}",
+            finding.rows
+        );
+        let load = finding
+            .rows
+            .iter()
+            .find(|row| row.label == "load average")
+            .expect("load average row");
+        assert_eq!(load.value, "不适用");
+        let queue = finding
+            .rows
+            .iter()
+            .find(|row| row.label == "处理器队列长度")
+            .expect("queue row");
+        assert!(queue.value.contains("12.0"), "{}", queue.value);
+        let context_switches = finding
+            .rows
+            .iter()
+            .find(|row| row.label == "上下文切换/秒")
+            .expect("context switches row");
+        assert!(
+            context_switches.value.contains("42000"),
+            "{}",
+            context_switches.value
+        );
+    }
+
+    #[test]
+    fn windows_summary_states_unavailable_pressure_instead_of_zero() {
+        let mut snapshot = base();
+        snapshot.loadavg_available = false;
+        snapshot.load1 = 0.0;
+        snapshot.load5 = 0.0;
+        snapshot.load15 = 0.0;
+        snapshot.global_cpu = 20.0;
+        snapshot.cores = vec![20.0; 8];
+        snapshot.cpu_pressure = CpuPressure::default();
+
+        let finding = summary_finding(&snapshot);
+
+        assert_eq!(finding.status, Status::Ok);
+        assert!(
+            finding
+                .rows
+                .iter()
+                .all(|row| !row.label.contains("分钟负载")),
+            "{:?}",
+            finding.rows
+        );
+        assert!(
+            finding
+                .rows
+                .iter()
+                .filter(|row| row.label == "处理器队列长度" || row.label == "上下文切换/秒")
+                .all(|row| row.value == "取不到"),
+            "{:?}",
+            finding.rows
+        );
     }
 
     #[test]
@@ -2027,6 +2429,56 @@ mod tests {
     }
 
     #[test]
+    fn the_sample_section_declares_loadavg_and_windows_pressure_availability() {
+        let mut snapshot = base();
+        snapshot.loadavg_available = false;
+        snapshot.cpu_pressure = CpuPressure {
+            processor_queue_length: Some(3.0),
+            context_switches_per_second: Some(1000.0),
+        };
+        let finding = sample_finding(&snapshot, &InvestigateRequest::default());
+        assert!(finding.detail.contains("loadavg=no"), "{}", finding.detail);
+        assert!(finding.detail.contains("queue=yes"), "{}", finding.detail);
+        assert!(
+            finding.detail.contains("ctx_switches=yes"),
+            "{}",
+            finding.detail
+        );
+        let hint = finding.hint.expect("hint");
+        assert!(hint.contains("没有 load average"), "{hint}");
+    }
+
+    #[test]
+    fn windows_io_section_does_not_reuse_fake_load() {
+        let mut snapshot = base();
+        snapshot.loadavg_available = false;
+        snapshot.load1 = 0.0;
+        snapshot.io.iowait_percent = None;
+        snapshot.io.psi_some = None;
+        snapshot.io.psi_full = None;
+        let finding = io_finding(&snapshot);
+        assert!(
+            !finding.detail.contains("1 分钟负载"),
+            "Windows 不应展示虚假的 0 负载：{}",
+            finding.detail
+        );
+        assert!(
+            finding.detail.contains("Windows 无 load average"),
+            "{}",
+            finding.detail
+        );
+        assert!(
+            finding
+                .rows
+                .iter()
+                .filter(|row| row.label.starts_with("iowait") || row.label.starts_with("io 压力"))
+                .all(|row| row.value == "取不到"),
+            "{:?}",
+            finding.rows
+        );
+    }
+
+    #[test]
     fn proc_stat_is_parsed_into_time_buckets() {
         let text = "cpu  100 10 50 800 40 5 5 0 0 0\ncpu0 1 2 3 4 5\n";
         let times = parse_proc_stat(text).expect("parse");
@@ -2200,12 +2652,53 @@ mod tests {
     }
 
     #[test]
+    fn scm_service_labels_preserve_shared_process_service_names() {
+        let one = scm_service_label("svchost.exe", &["AudioSrv".to_string()]);
+        assert_eq!(one, "AudioSrv");
+        let many = scm_service_label(
+            "svchost.exe",
+            &["AudioSrv".to_string(), "Browser".to_string()],
+        );
+        assert!(many.contains("svchost.exe"), "{many}");
+        assert!(many.contains("AudioSrv"), "{many}");
+        assert!(many.contains("Browser"), "{many}");
+    }
+
+    #[test]
+    fn services_finding_reports_scm_identity_without_claiming_exe_grouping() {
+        let mut snapshot = base();
+        snapshot.services = vec![ServiceGroup {
+            label: "AudioSrv + Browser".to_string(),
+            source: "scm",
+            processes: 1,
+            cpu: 150.0,
+            cpu_exact: false,
+            rss: 1 << 20,
+        }];
+        snapshot.service_total = 1;
+        snapshot.service_identity_scm = true;
+        let finding = services_finding(&snapshot);
+        assert!(finding.detail.contains("SCM"), "{}", finding.detail);
+        assert!(
+            !finding.detail.contains("按可执行名聚合"),
+            "SCM 归属不应声称按 exe 聚合：{}",
+            finding.detail
+        );
+        let hint = finding.hint.expect("hint");
+        assert!(hint.contains("svchost.exe"), "{hint}");
+    }
+
+    #[test]
     fn each_service_kind_gets_its_own_next_command() {
-        assert!(service_next_command("docker:3f2a1b4c5d6e").contains("docker stats"));
-        assert!(service_next_command("container:abc123def456").contains("crictl"));
-        assert!(service_next_command("k8s:pod/3f2a1b4c5d6e").contains("kubectl top pod"));
-        assert!(service_next_command("nginx.service").contains("systemctl status nginx"));
-        assert!(service_next_command("gunicorn").contains("ps -eo"));
+        assert!(service_next_command("docker:3f2a1b4c5d6e", "exe").contains("docker stats"));
+        assert!(service_next_command("container:abc123def456", "exe").contains("crictl"));
+        assert!(service_next_command("k8s:pod/3f2a1b4c5d6e", "exe").contains("kubectl top pod"));
+        assert!(service_next_command("nginx.service", "exe").contains("systemctl status nginx"));
+        assert!(service_next_command("gunicorn", "exe").contains("ps -eo"));
+        assert!(service_next_command("Spooler", "scm").contains("Get-Service"));
+        assert!(
+            service_next_command("svchost.exe [AudioSrv + Browser]", "scm").contains("svchost")
+        );
     }
 
     #[test]
@@ -2386,9 +2879,10 @@ mod tests {
 
     #[test]
     fn the_label_cache_reads_each_pid_at_most_once() {
+        let scm_services = ScmServiceMap::new();
         let mut cache = LabelCache::default();
-        let first = cache.get(42, "nginx", None);
-        let second = cache.get(42, "nginx", None);
+        let first = cache.get(42, "nginx", None, &scm_services);
+        let second = cache.get(42, "nginx", None, &scm_services);
         assert_eq!(first, second);
         assert_eq!(cache.reads, 1, "同一个 pid 不该重复读 /proc");
     }
@@ -2399,7 +2893,8 @@ mod tests {
             labels: std::collections::HashMap::new(),
             reads: CGROUP_PID_LIMIT,
         };
-        let (label, source, container_id) = cache.get(7, "nginx", None);
+        let scm_services = ScmServiceMap::new();
+        let (label, source, container_id) = cache.get(7, "nginx", None, &scm_services);
         assert_eq!(label, "nginx");
         assert_eq!(source, "name", "超预算后必须退回 comm，不能继续读 /proc");
         assert_eq!(container_id, None);
@@ -2533,6 +3028,44 @@ mod tests {
                 .expect("load topic")
                 .topic,
             "load"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn scm_service_map_distinguishes_services_sharing_svchost() {
+        let svchost = Some(std::path::Path::new(r"C:\Windows\System32\svchost.exe"));
+        let services = ScmServiceMap::from([
+            (100, vec!["AudioSrv".to_string(), "Browser".to_string()]),
+            (200, vec!["Spooler".to_string()]),
+        ]);
+
+        let (first, first_source, _) = service_of(100, "svchost.exe", svchost, &services);
+        let (second, second_source, _) = service_of(200, "svchost.exe", svchost, &services);
+        let (fallback, fallback_source, _) = service_of(300, "svchost.exe", svchost, &services);
+
+        assert_eq!(first_source, "scm");
+        assert_eq!(second_source, "scm");
+        assert_eq!(fallback_source, "exe");
+        assert!(
+            first.contains("AudioSrv") && first.contains("Browser"),
+            "{first}"
+        );
+        assert!(second.contains("Spooler"), "{second}");
+        assert_ne!(first, second, "不同 svchost 进程的服务组必须可区分");
+        assert_eq!(fallback, "svchost.exe");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_pdh_cpu_pressure_returns_queue_or_context_switches() {
+        let mut sampler = windows_cpu_pressure::Sampler::start().expect("PDH counters available");
+        std::thread::sleep(Duration::from_millis(250));
+        let pressure = sampler.finish();
+        assert!(
+            pressure.processor_queue_length.is_some()
+                || pressure.context_switches_per_second.is_some(),
+            "PDH 至少应给出队列长度或上下文切换：{pressure:?}"
         );
     }
 

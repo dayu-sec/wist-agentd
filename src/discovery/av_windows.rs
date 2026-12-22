@@ -275,6 +275,7 @@ mod tests {
             name: name.to_string(),
             display_name: name.to_string(),
             state,
+            process_id: None,
             start_type,
             executable_path: None,
             account: None,

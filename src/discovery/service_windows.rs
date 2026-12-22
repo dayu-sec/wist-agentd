@@ -9,6 +9,7 @@
 //! 注意：这些调用需要 `SC_MANAGER_ENUMERATE_SERVICE`；**普通用户通常也够**
 //! （枚举服务不需要管理员），但读某些服务的配置会失败——那一条就只给能读到的字段。
 
+use std::collections::HashMap;
 use std::io;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA};
@@ -25,6 +26,11 @@ pub(crate) struct ServiceRow {
     pub display_name: String,
     /// `running` / `stopped` / `start_pending` / …（稳定小写标识，不随语言变）。
     pub state: &'static str,
+    /// 当前承载这个服务的进程 PID；服务已停止 / 读取不到时为 `None`。
+    ///
+    /// 多个服务可以共用一个 `svchost.exe` 进程（同一 PID）；调用方要按这个字段
+    /// 反向建立 `pid -> services`，不能只看可执行文件名。
+    pub process_id: Option<u32>,
     /// `boot` / `system` / `auto` / `demand` / `disabled`。
     pub start_type: Option<&'static str>,
     pub executable_path: Option<String>,
@@ -92,17 +98,39 @@ unsafe fn enumerate(
         }
         let display_name = wide_to_string(row.lpDisplayName);
         let state = state_name(row.ServiceStatusProcess.dwCurrentState);
+        let process_id = (row.ServiceStatusProcess.dwProcessId != 0)
+            .then_some(row.ServiceStatusProcess.dwProcessId);
         let (start_type, executable_path, account) = query_config(scm, &name);
         services.push(ServiceRow {
             name,
             display_name,
             state,
+            process_id,
             start_type,
             executable_path,
             account,
         });
     }
     Ok(services)
+}
+
+/// 运行中的 SCM 服务按 PID 分组（一个 `svchost.exe` 可以承载多个服务）。
+///
+/// 只保留有进程的服务；同一 PID 下的服务名排序去重，便于 `investigate load` 稳定渲染。
+pub(crate) fn running_services_by_pid() -> io::Result<HashMap<u32, Vec<String>>> {
+    let services = list_services()?;
+    let mut by_pid: HashMap<u32, Vec<String>> = HashMap::new();
+    for service in services {
+        let Some(pid) = service.process_id.filter(|pid| *pid != 0) else {
+            continue;
+        };
+        by_pid.entry(pid).or_default().push(service.name);
+    }
+    for names in by_pid.values_mut() {
+        names.sort();
+        names.dedup();
+    }
+    Ok(by_pid)
 }
 
 unsafe fn query_config(
@@ -294,6 +322,24 @@ mod tests {
                 service.start_type,
                 service.executable_path
             );
+        }
+    }
+
+    #[test]
+    fn running_services_are_mapped_to_their_process_ids() {
+        let services = list_services().expect("枚举服务");
+        assert!(
+            services
+                .iter()
+                .any(|service| service.state == "running" && service.process_id.is_some()),
+            "运行中的服务应带有 PID"
+        );
+        let by_pid = running_services_by_pid().expect("按 PID 映射服务");
+        assert!(!by_pid.is_empty(), "至少应有一个带 PID 的运行服务");
+        for (pid, names) in &by_pid {
+            assert!(*pid != 0, "PID 0 不应进入进程映射");
+            assert!(!names.is_empty());
+            assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
         }
     }
 }
