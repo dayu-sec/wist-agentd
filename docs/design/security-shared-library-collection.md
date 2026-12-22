@@ -2,7 +2,7 @@
 
 > 状态：**决策记录 + 已实现**（2026-12-22）。
 > 实现：`src/discovery/library.rs`、`src/discovery/package.rs`（Linux 分支）、
-> `src/discovery/governed.rs`（共享 `package_index`）。
+> `src/discovery/package_index.rs`（与 `governed.rs` 共用的包索引）。
 > 平台能力总览：[`platform-collection-capabilities.md`](./platform-collection-capabilities.md) §2.1。
 
 ## 1. 要解决的问题
@@ -149,7 +149,7 @@ ldconfig -p ──parse──▶ (soname, path) ──classify(WHITELIST)──�
 
 ## 6. 版本口径与「unknown ≠ empty」
 
-1. **包归属**：复用 `governed::package_index`（`resolve_with_status("library", paths)`）。
+1. **包归属**：共享 `discovery::package_index`（`resolve_with_status("library", paths)`）。
    - `dpkg`：读 `/var/lib/dpkg/status` 得 package→version，再 `dpkg-query -S <paths...>` 批量
      反查 path→package；输出可能带多架构限定符（`libssl3t64:amd64: /usr/lib/...`），解析时
      剥掉 `:arch` 再查版本；

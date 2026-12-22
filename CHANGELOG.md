@@ -11,7 +11,7 @@
   白名单（代码常量）覆盖 TLS/密码学、SSH、TLS 客户端，以及压缩、XML、认证/目录、图像、
   SQLite、正则、系统安全库；glibc 一族本期不收。来源取并集：`ldconfig -p`（已安装）与
   `/proc/<pid>/maps`（运行中加载，记 `library.loaded` / `library.loaded_process_count` /
-  `library.loaded_by`）。版本优先 `dpkg`/`rpm` 归属（复用 `governed::package_index`），
+  `library.loaded_by`）。版本优先 `dpkg`/`rpm` 归属（共享 `package_index`），
   无包归属时仅 OpenSSL 家族读二进制内嵌 `OpenSSL x.y.z` 横幅，其余 `version_source = unknown`。
   已删除仍映射的库不归属；`/proc/maps` 视图不完整时 `library.loaded` 为 `unknown` 而不是
   `false`；资源 id 与摘要按 realpath 算，不因 `ldconfig` / `/proc/maps` 的 soname 命名差异抖动。
