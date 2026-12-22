@@ -86,6 +86,10 @@ wist-agentd（edge daemon）实现时最重要的设计文档。
 不能返回空集或假装成功——`service print` 的拒绝文案、`audit_policy_off` 与 `no_content`
 的分家、`plan_review` 在排队前拒掉平台跑不了的 op，都是这条纪律的具体化。
 
+## 平台采集能力对比（Linux / Windows，持续维护）
+
+- [platform-collection-capabilities.md](./platform-collection-capabilities.md) — **Linux / Windows 采集能力对比（持续维护）**：发现面、指标、文件/事件日志、流记录、调查/执行、权限前提、已知差距与建议；含代码核对入口与更新约定，代码或知识库平台覆盖变化时同步维护。
+
 ## 模块对照（src 目录化后）
 
 | 域 | 相关文档 |

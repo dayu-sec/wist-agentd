@@ -1,0 +1,199 @@
+# 平台采集能力对比（Linux / Windows，持续维护）
+
+> 文档状态：**运行态能力总览（持续维护）**。
+> 用途：一眼看清 `wist-agentd` 在 **Linux** 与 **Windows** 上分别采得到什么、缺什么、差异在哪里，供
+> 范围评审、补齐排期、发布说明与现场排查引用。
+> 规范性定义不在这里维护：指标名称/单位见 [`metrics-inventory.md`](./metrics-inventory.md) 与
+> `wist-metrics::METRIC_SPECS`；采集状态口径见 [`collection-status.md`](./collection-status.md)；Windows
+> 范围与决策见 [`windows-server-v1-scope.md`](./windows-server-v1-scope.md)、
+> [`windows-exec-v1-decision.md`](./windows-exec-v1-decision.md)、
+> [`windows-sysmon-flow-design.md`](./windows-sysmon-flow-design.md)。
+>
+> **最近核对基线（2026-12-21）**：`wist-agentd` `0.76.0-alpha`（`e4ef7fb`）；本地
+> `wist-knowledge` `0.25.0-alpha`（`catalog_version = 44`），远端 `alpha` 已到 `0.26.0-alpha`
+> （`0d735f7`，含按内容面拆分的 Windows 事件日志新单元，本地尚未跟版）。
+
+## 维护约定
+
+本页是**平台差异的运行态结论**，会随代码和知识库漂移。以下变更必须同批更新本页：
+
+| 变更类型 | 先改哪里（实现/来源） | 本页要改什么 |
+|---|---|---|
+| 新增/下线发现探针、改变某平台探针实现 | `src/runtime/daemon.rs::discovery_probes`、`src/discovery/` | 「发现面」表 + 结论摘要 |
+| 新增指标 fact / provider / 平台分支 | `src/telemetry/metrics/runtime*`、`src/sys_proc.rs`、`src/telemetry/metrics/*` | 「指标采集」表 |
+| 新增/调整导出器、事件日志通道或过滤语义 | `src/telemetry/exporters.rs`、`src/telemetry/eventlog*.rs` | 「日志采集」表 |
+| 新增流来源、面或记录 schema | `src/telemetry/flows/`、`src/runtime/daemon_flows.rs`、`src/watch_flow.rs` | 「流记录与流量」表 |
+| 调整调查题、事实抽取或执行面能力 | `src/investigate*.rs`、`src/extract_fact.rs`、`src/exec/opcode/mod.rs` | 「调查/执行/自检」表 |
+| 知识库单元/包平台覆盖变化 | `wist-knowledge/catalog.toml`、`packs.toml` | 「知识库单元」相关行 + 核对基线 |
+| 某平台权限/前置条件变化 | `docs/usage/*`、`src/service/`、`src/doctor.rs` | 「权限与前置条件」表 |
+
+每次改动后在文末「变更记录」追加一行；表格内结论请优先引用**代码路径**而不是旧设计稿（部分历史
+设计稿早于当前实现，结论已漂移）。
+
+### 核对入口
+
+| 能力 | 代码/数据入口 |
+|---|---|
+| 发现面注册 | `src/runtime/daemon.rs`（`discovery_probes()`）；各面在 `src/discovery/*.rs` |
+| 主机指标 | `src/telemetry/metrics/runtime/host.rs`、`src/telemetry/metrics/cpu.rs` |
+| 进程 / 容器指标 | `src/sys_proc.rs`、`src/telemetry/metrics/runtime/process.rs`、`runtime/container.rs` |
+| 主机流 / Sysmon 流 | `src/telemetry/flows/`、`src/runtime/daemon_flows.rs`、`src/watch_flow.rs` |
+| 文件日志 / 编码 / 身份 | `src/telemetry/logs/files/`（`decoding.rs`、`fs_ident.rs`、`discovery/`） |
+| 事件日志 / 导出器 | `src/telemetry/exporters.rs`、`src/telemetry/eventlog.rs`、`eventlog_windows.rs` |
+| 调查 / 事实抽取 / 执行面 | `src/investigate*.rs`、`src/extract_fact.rs`、`src/exec/opcode/mod.rs` |
+| 知识库平台覆盖 | `wist-knowledge/catalog.toml`、`packs.toml`（以部署版本为准） |
+
+## 1. 结论摘要
+
+| 维度 | Linux | Windows |
+|---|---|---|
+| 定位 | 全能力采集：指标最深、日志/流最全、执行面可用 | Server v1 形态：资产/发现面齐全 + 原生事件日志 + 基础主机指标 + 可选 Sysmon flow |
+| 发现面 | 容器、systemd/cgroup 归属、endpoint 强；`package` 仅安全相关共享库白名单（`ldconfig -p` + `/proc/*/maps`），全量包清单未实现；服务/会话/自启动/外设显式 `unobserved` | 服务/会话/自启动/外设/软件/补丁五面为 Windows 独有实现；缺容器（不适用） |
+| 指标 | 逐核全 mode CPU、逐挂载点文件系统、块设备 I/O / IOPS、eBPF 流量、进程/容器/DB/MQ 指标 | 逐核 `user/system/idle` CPU、内存、卷容量、uptime；**无 load average、无块设备 I/O、无逐挂载点文件系统、无流量指标、无进程/容器/DB 指标** |
+| 日志 | 文件日志 + journald/audit/dmesg/smartctl 等预置单元 | 文件日志（显式路径为主）+ 进程内 EvtApi 事件日志（System/Application/Security/Sysmon/附加通道） |
+| 流 | eBPF `host_flow/v2` / `nic_flow/v2`（含 packets/bytes） + `InternalFlow` + `watch_flow` | Sysmon Event ID 3 → `wist.sysmon_flow/v1` 连接事件（无 bytes/packets，依赖 Sysmon）；无 `watch_flow` |
+| 调查 / 执行 | 7/7 调查题；执行面有生产 op | 7/7 调查题（局部边界）；执行面按决策为空（不下发） |
+| 权限模型 | root / CAP_BPF / 文件 ACL | LocalSystem / `SeSecurityPrivilege` / `SeDebugPrivilege` / `SeBackupPrivilege`；Security 依赖审计策略，Sysmon 需客户自行安装 |
+
+## 2. 发现面（Discovery）
+
+| 面 | Linux | Windows | 说明 |
+|---|---|---|---|
+| host | ✅ | ✅ | Windows 额外有 SMBIOS UUID/序列号/厂商/机型、`MachineGuid`、BitLocker、域/租户加入、AV 健康、审计策略体检、Sysmon 基线 |
+| network | ✅ | ✅ | Linux 走 procfs/route；Windows 走 `GetAdaptersAddresses`（接口 GUID 为稳定键） |
+| process | ✅ | ✅ | Linux 有 cgroup/container id/systemd unit/JVM main+jar；Windows 有 SID、exe、命令行、ppid、启动时间 |
+| service | ⚠️ 无独立探针 | ✅ SCM | Linux 服务归属挂在 `process.service_unit`（systemd 单元） |
+| session | ❌ 显式 `unobserved` | ✅ WTS | Windows 可列控制台/RDP 会话 |
+| autostart | ❌ 显式 `unobserved` | ✅ | 注册表 Run / 计划任务 / 服务 |
+| device | ❌ 显式 `unobserved` | ✅ | USBSTOR + SetupAPI |
+| endpoint | ✅ | ✅ | Linux 跨网络命名空间读 `/proc/<pid>/net/*` + socket inode 反查；Windows `GetExtendedTcpTable` + UDP 表，带 PID/进程身份与 `shared_socket` |
+| package | ⚠️ 仅安全相关共享库白名单（`kind = library`） | ✅ | Windows 采 Uninstall 注册表（含 WOW6432Node）+ Appx + 热修复；明细上限 1000，摘要完整。Linux 侧的 `package` 面当前不采全量包清单，只采安全相关共享库（见 §2.1） |
+| container | ✅ | —（不注册探针） | 仅 Linux；Windows 不适用 |
+
+> 纪律：未实现的面返回 `unobserved` 并带原因，不返回空集伪装「没有」。
+
+### 2.1 安全相关共享库（Linux，`package` 面内 `kind = library`）
+
+实现：`src/discovery/library.rs`（Linux 分支由 `PackageDiscoveryProbe` 调用，不新开
+`DISCOVERY_ASPECTS` 闭集）。完整决策与字段说明见
+[`security-shared-library-collection.md`](./security-shared-library-collection.md)。
+
+| 项 | 口径 |
+|---|---|
+| 采集范围 | 代码常量白名单（`WHITELIST`，按库族前缀匹配）：档 1 TLS/密码学（OpenSSL `libssl`/`libcrypto`、GnuTLS、mbedTLS、wolfSSL、NSS、Nettle、GnuPG 等）、SSH（`libssh`/`libssh2`）、TLS 客户端（`libcurl`/`libnghttp2`/`libnghttp3`）；档 2 压缩（zlib/zstd/lzma/bzip2/lz4/brotli/snappy）、XML（libxml2/libxslt/expat）、认证/目录（krb5/ldap/sasl2/pam/polkit/cap/audit/selinux/seccomp）、图像（png/jpeg/tiff/webp/freetype）、内嵌库（sqlite3/pcre/pcre2）。**glibc 一族本期不收**；白名单外库不采 |
+| 两个来源 | ① `ldconfig -p`：动态链接器缓存（已安装、可加载）；② `/proc/<pid>/maps`：运行中进程实际映射的库（能捞到不在缓存里的私有路径副本）。同一文件按 realpath 合并 |
+| 条目属性 | `library.name`（soname）/ `library.path` / `library.real_path` / `library.category` / `library.arch`（ELF 头）/ `library.size_bytes` / `library.package_name` / `library.version` / `library.version_source` / `library.loaded` / `library.loaded_process_count` / `library.loaded_by`（最多 8 个进程名，余量看 count） |
+| 版本 | 优先 `dpkg`/`rpm` 归属（复用 `governed::package_index`，`version_source = package`）；无包归属时仅 OpenSSL 家族（`libssl`/`libcrypto`）读二进制内嵌 `OpenSSL x.y.z` 横幅（`embedded_banner`）；其余 `unknown`，**不猜** |
+| 摘要 / 上限 | 明细上限 256；摘要资源 `kind = library` + `library.kind = summary`，带 `library.count` / `digest` / `truncated` 与 `library.ldconfig_status` / `library.proc_maps_status` / `library.package_index_status` |
+| 失败语义 | `ldconfig` 不可用 → `unobserved`（`subject = library`），不产摘要；`/proc` 部分读不了（非 root / 进程已退出）→ `proc_maps_status = partial`，`unobserved`（`subject = library.proc_maps`）；`dpkg`/`rpm` 都缺 → `package_index_status = missing_tool`，条目保留但 `version_source = unknown` |
+| 已知边界 | 枚举不到 `ldconfig` 缓存外的静态安装私有副本（只有运行中加载才能被 `/proc` 看到）；容器内进程的库路径是容器命名空间视角；macOS dylib / Windows DLL 未覆盖；`package` 面在 Linux 仍不产全量已装包清单 |
+
+## 3. 指标采集
+
+| 指标域 | Linux | Windows |
+|---|---|---|
+| CPU | 逐核逐 mode（`user`/`nice`/`system`/`idle`/`iowait`/`irq`/`softirq`/`steal`）、整机 usage ratio、1/5/15m load average | 逐核 `user`/`system`/`idle`（`NtQuerySystemInformation(SystemProcessorPerformanceInformation)`）、整机 usage ratio；**不产出 load average** |
+| 内存 / swap / uptime | ✅ | ✅（内存/启动时长走 `sysinfo`；swap 总量为 0 时不上报） |
+| 磁盘容量 | `system`/`data` 角色汇总 + 逐挂载点 filesystem/inode/`disk_kind`/`device` | 仅固定盘符按 `system`/`data` 角色汇总（`GetDiskFreeSpaceExW`）；**无逐挂载点 filesystem/inode/`disk_kind`** |
+| 块设备 I/O | `/proc/diskstats` 累计字节/操作数/`io_ticks` + 60s 窗口 IOPS | ❌ 无（`collect_disk_io` 在 Windows 为空实现） |
+| 网络流量指标 | eBPF 流采集的 `host.net.internet_*` / `host.net.interface_*` | ❌ 无（Sysmon flow 不产出流量字节/包数） |
+| 进程指标 | ✅ 一轮 `/proc` 表 | ❌ `sys_proc` 在 Windows 返回不支持；provider 只有 `host_metrics` 产出实际数据 |
+| 容器指标 | ✅ 容器运行时 + cgroup | ❌ 不适用 |
+| 数据库 / 消息队列指标 | PostgreSQL / MySQL / Doris / Kafka（Linux/macOS，需凭据） | ❌ 暂无 |
+| 关键进程指标 | ✅（Linux） | ❌ 无 `/proc` 进程表与命令行匹配链路 |
+
+## 4. 日志采集
+
+### 4.1 文件日志
+
+| 能力 | 两平台情况 |
+|---|---|
+| 增量读 / checkpoint / 轮转 / 多行 / glob 与显式路径 | 共用同一套跨平台文件采集链路 |
+| 文件身份 | Linux `(dev, ino)`；Windows `(卷序列号, 文件索引)`，通过 `GetFileInformationByHandle` 取 |
+| 编码 | 支持 UTF-8 / UTF-16LE / UTF-16BE / GBK，CRLF 归一为 LF |
+| 预置基线单元 | Linux 有 auth/sudo/audit/软件变更/服务生命周期/崩溃/重启/内核/存储/数据库/容器/Suricata 等大量单元；Windows 无同等文件日志基线，主要靠显式配置/自定义日志源 |
+| 日志路径自动发现 | 主要由 Linux `/proc` 反推进程日志路径（`discovery/log_source`）；Windows v1 明确不做日志目录自发现 |
+
+### 4.2 系统 / 事件日志
+
+| 项目 | Linux | Windows |
+|---|---|---|
+| 来源 | `journalctl-unit` / `journalctl-shutdown` / `journalctl-kernel`、`dmesg`、`ausearch`、`smartctl`、`last-reboot`、`nft-ruleset`、`iptables-save` 等外部导出器 | 进程内 EvtApi：`win-evtx-system`、`win-evtx-application`、`win-evtx-channel:<通道>`（Security、Sysmon、PowerShell/Operational 等），不依赖外部命令 |
+| 游标 | journald 字符串游标 / 文件偏移 | `EventRecordID` 数值游标；识别通道清空与环形日志覆盖造成的缺口 |
+| 失败归因 | `missing_tool` / `permission` / `run_failed` 等 | `permission` / `audit_policy_off` / `channel_missing` / `channel_disabled` / `run_failed` 独立闭集 |
+| Event ID 过滤 | 依赖导出器/文件内容筛选 | `WorkSpec` 的 `event_filter`（include/exclude Event ID）下推到 `EvtQuery`（0.76.0）；过滤跳号不误报 `rolled_off` |
+| 记录体 | journald JSON / 文本行 | `wist.windows_event/v1`：`record_schema`、`provider`、`provider_guid`、`event_id`、`event_data`/`data`、`data_raw`、`computer`（WEC 归属）、`truncated`；`data_raw` 8KB、单字段 32KB 截断；`host_ip` 在记录/信封上 |
+| 限制 / 前提 | 依赖发行版 journald/auditd 配置与工具存在 | Security 需 `SeSecurityPrivilege` + 审计策略；Sysmon 通道需客户自行安装 Sysmon；WEC 归属解析已实现，真实 WEC 链路仍待实机验收 |
+
+### 4.3 知识库侧内容单元
+
+- 当前本地 `wist-knowledge 0.25.0-alpha`（catalog 44）：`windows-base` = `windows-host-metrics` + `windows-evtlog-system` / `application` / `security` / `sysmon`；`windows-flow` = `windows-sysmon-flow`。
+- 远端 `0.26.0-alpha`（catalog 45，待跟版）按内容面拆分：`windows-evtlog-logon`、`windows-evtlog-identity-audit`、`windows-evtlog-service`、`windows-evtlog-powershell`（以及手工 spec 的 `windows-evtlog-rdp` / `windows-evtlog-process`），旧全量 `windows-evtlog-system/application/security` 带 `max_agentd_version = "0.75.0"`。
+
+## 5. 流记录与流量
+
+| 能力 | Linux | Windows |
+|---|---|---|
+| 主机流记录 | eBPF `HostFlow`/`InterfaceFlow` → `wist.host_flow/v2` / `wist.nic_flow/v2`：五元组、`packets`/`bytes`/`wire_bytes`、`truncated`/`dropped`、发起方证据 | Sysmon Event ID 3 → `wist.sysmon_flow/v1`：一条连接一条记录，TCP/UDP、local/remote、进程 image/user；**无 `ifname`、无 `packets`/`bytes`、不聚合** |
+| 流量字节指标 | `system_network_internet_*` / `system_network_interface_*` | ❌ 无 |
+| 限时观测 / 内网关注 | `InternalFlow`、`watch_flow` | ❌ `watch_flow.capabilities().supported = false` |
+| 前提 | Linux + 构建期编入 BPF（clang）+ 内核/权限支持 | 需安装并启用 Sysmon；Feature 包 `windows-flow` 不在 `windows-base` 基线；通道不可用报 `channel_missing` 等原因 |
+| 流量检测（Suricata EVE） | ✅ `linux-suricata-eve` | ❌ 无 |
+
+## 6. 调查 / 事实抽取 / 执行面 / 自检
+
+| 能力 | Linux | Windows |
+|---|---|---|
+| 调查 7 题 | 7/7（disk/load/accounts/persistence/exposure/logins/telemetry-health） | 7/7；差异：disk 无 Linux 的「已删除仍打开」一节，exposure 未做 SMB 共享，logins 依赖 Security 4624/4625 + 审计策略 |
+| `extract_fact process` | ✅ | ✅（Windows 用启动时间令牌 + SID） |
+| `watch_flow` | ✅ | ❌ 仅 Linux |
+| 执行面 `exec` | ✅ 有生产 op | ❌ 按决策完全为空：`current_platform()` 返回 `None`，capabilities 为空，网关排活前拒绝 |
+| 自检 `self_check` | ✅ | ✅；Windows 额外有 `windows.powershell` / `windows.package.appx` / `windows.package.hotfix` / `windows.bitlocker` / `windows.sysmon` |
+| 服务托管 / 安装 | systemd / upstart（macOS launchd） | SCM 服务（LocalSystem）、MSI / zip / 网关 `install.ps1` |
+
+## 7. 权限与前置条件
+
+| 项 | Linux | Windows |
+|---|---|---|
+| 运行身份 | root（部分能力需要）/ 普通用户可采部分 | LocalSystem（SCM 服务，session 0） |
+| 关键特权 | root、CAP_BPF（流采集） | `SeSecurityPrivilege`（Security 通道）、`SeDebugPrivilege`（命令行）、`SeBackupPrivilege`（跨用户日志） |
+| 客户侧前提 | auditd/rsyslog、内核配置、eBPF 支持、外部工具（journalctl/smartctl/audit 等） | 审计策略、Sysmon 安装、出站防火墙、代理可达、代码签名 |
+| 权限/前提缺失的表达 | `permission` / `missing_tool` / `unsupported` 等闭集原因 | `permission` / `audit_policy_off` / `channel_missing` / `channel_disabled` / `protected_process` / `sharing_violation` 等闭集原因 |
+
+## 8. 已知差距与建议优先级
+
+### Windows 相比 Linux 的短板
+
+1. **主机指标深度**：缺块设备 I/O、逐挂载点 filesystem/inode/`disk_kind`、网络流量计数。
+2. **流与流量**：只有 Sysmon 连接事件，无字节/包数；无 `watch_flow` / `InternalFlow` / eBPF 级流记录。
+3. **进程 / 容器 / 数据库 / 消息队列指标**：Windows 实际只有 `host_metrics` provider 产出数据；进程表指标、容器指标、DB/MQ 指标均未实现。
+4. **日志自动发现与预置基线**：无 Linux 同等的预置 FileGlob 基线单元，也不做日志目录自发现。
+5. **执行面**：按决策为空；如要做需单独立项并更新范围文档。
+6. **事件日志内容跟版**：0.76.0 已支持 `event_filter` 与记录 schema，但按内容面拆分的新单元在 `wist-knowledge 0.26.0-alpha`，需跟版并在实机验证。
+
+### Windows 相比 Linux 的优势
+
+- 服务、会话、自启动、外设、软件/补丁发现面更完整；
+- 事件日志原生 EvtApi 路径更可控（无外部工具依赖、游标/缺口/审计政策/WEC 归属/Event ID 下推过滤）；
+- 合规与安全基线事实更丰富（BitLocker、域/租户加入、AV、Sysmon 基线、审计策略体检）；
+- Windows 安装（MSI / zip / `install.ps1`）与服务托管链路已具备。
+
+### 建议
+
+1. 先把 `wist-knowledge 0.26.0-alpha` 跟版并验证 Windows 事件日志新单元。
+2. 若 Windows 需要更完整的运维看板：优先补主机指标（块设备 I/O、逐卷/挂载点容量与介质类型、网络接口计数），再评估 ETW/WFP 流量方案（成本与 EDR/Sysmon 共存风险较高）。
+3. Windows 进程指标需补齐 `sys_proc::snapshot` 的 Windows 分支（`GetProcessTimes` / `NtQuerySystemInformation`）；否则关键进程/容器指标链路保持空缺。
+4. 同步检查历史设计稿（`windows-support-assessment.md` 等）中的过期结论，避免与当前实现对照时产生误读。
+
+### 共享库与软件面的边界
+
+- Linux 的 `package` 面当前只采**白名单内安全相关共享库**（§2.1）；全量已装包清单仍未实现。
+- 白名单放 `src/discovery/library.rs` 代码常量：改名单要发 agent 版本；后续若需要热更新再迁 `wist-knowledge`。
+- macOS dylib（系统库在 dyld shared cache 中无独立文件）与 Windows DLL 的同类白名单尚未做。
+
+## 9. 变更记录
+
+| 日期 | 核对基线（agentd / knowledge） | 变更摘要 |
+|---|---|---|
+| 2026-12-21 | agentd `0.76.0-alpha`（`e4ef7fb`）/ knowledge 本地 `0.25.0-alpha`（catalog 44，远端 `0.26.0-alpha` 未跟版） | 首版：新增 Linux/Windows 采集能力对比与维护约定（发现面、指标、日志、流、调查/执行、权限、差距与建议） |
+| 2026-12-22 | agentd `0.76.0-alpha`（工作区） | Linux `package` 面新增安全相关共享库白名单采集（`ldconfig -p` + `/proc/*/maps`，`kind = library`）；补 §2.1 口径与 §8 边界，修正 `package` 行 Linux 列（不再是整体未实现） |
