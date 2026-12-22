@@ -281,7 +281,7 @@ fn collect_filtered_impl(
 
     // Security 空批：先分清"这轮没有"和"永远不会有"。
     // 只在这几类审计**明确关着**时才下结论；读不出来（无权限）一律不下结论。
-    if events.is_empty() && channel.eq_ignore_ascii_case("Security") && event_filter.is_none() {
+    if events.is_empty() && should_check_security_audit_policy(channel, event_filter) {
         let baseline = crate::telemetry::audit_policy_windows::cached();
         if baseline.any_explicitly_off() {
             return Err(EvtFailure::AuditPolicyOff(format!(
@@ -302,6 +302,16 @@ fn collect_filtered_impl(
         gap: step.gap,
         next: step.next,
     })
+}
+
+/// 只有不过滤的 Security 空批才由采集器替用户判断“审计策略没开”。
+/// 过滤后的空批可能只是白名单没有命中；具体调查（如 `investigate logins`）会按
+/// 自己需要的审计子类另行检查，不能在这里统一报 `audit_policy_off`。
+fn should_check_security_audit_policy(
+    channel: &str,
+    event_filter: Option<&ExporterEventFilter>,
+) -> bool {
+    channel.eq_ignore_ascii_case("Security") && event_filter.is_none()
 }
 
 /// 带 Event ID 过滤时，记录号之间本来就可能因为被过滤的事件而跳号；
@@ -851,6 +861,20 @@ mod tests {
             suppress_filtered_rolloff(rolled.clone(), false).gap,
             rolled.gap
         );
+    }
+
+    #[test]
+    fn filtered_security_does_not_trigger_the_audit_policy_off_branch() {
+        let filter = ExporterEventFilter {
+            include_event_ids: vec![4624, 4625],
+            exclude_event_ids: vec![],
+        };
+        assert!(!should_check_security_audit_policy(
+            "Security",
+            Some(&filter)
+        ));
+        assert!(should_check_security_audit_policy("Security", None));
+        assert!(!should_check_security_audit_policy("System", None));
     }
 
     #[test]

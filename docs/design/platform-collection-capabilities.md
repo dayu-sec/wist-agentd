@@ -9,9 +9,9 @@
 > [`windows-exec-v1-decision.md`](./windows-exec-v1-decision.md)、
 > [`windows-sysmon-flow-design.md`](./windows-sysmon-flow-design.md)。
 >
-> **最近核对基线（2026-12-21）**：`wist-agentd` `0.76.0-alpha`（`e4ef7fb`）；本地
-> `wist-knowledge` `0.25.0-alpha`（`catalog_version = 44`），远端 `alpha` 已到 `0.26.0-alpha`
-> （`0d735f7`，含按内容面拆分的 Windows 事件日志新单元，本地尚未跟版）。
+> **最近核对基线（2026-12-22）**：`wist-agentd` `0.77.1-alpha`（工作区含 #72–#77 修复）；
+> `wist-knowledge` `0.26.0-alpha`（`0d735f7`，`catalog_version = 45`）已发布并安装到本地
+> WSL 验收网关；按内容面拆分的 Windows 事件日志新单元已生效。
 
 ## 维护约定
 
@@ -127,8 +127,11 @@
 
 ### 4.3 知识库侧内容单元
 
-- 当前本地 `wist-knowledge 0.25.0-alpha`（catalog 44）：`windows-base` = `windows-host-metrics` + `windows-evtlog-system` / `application` / `security` / `sysmon`；`windows-flow` = `windows-sysmon-flow`。
-- 远端 `0.26.0-alpha`（catalog 45，待跟版）按内容面拆分：`windows-evtlog-logon`、`windows-evtlog-identity-audit`、`windows-evtlog-service`、`windows-evtlog-powershell`（以及手工 spec 的 `windows-evtlog-rdp` / `windows-evtlog-process`），旧全量 `windows-evtlog-system/application/security` 带 `max_agentd_version = "0.75.0"`。
+- 当前 `wist-knowledge 0.26.0-alpha`（catalog 45，已安装到本地 WSL 验收网关）按内容面拆分：
+  `windows-evtlog-logon`、`windows-evtlog-identity-audit`、`windows-evtlog-service`、`windows-evtlog-powershell`
+  为 active（`min_agentd_version = "0.76.0"`）；`windows-evtlog-rdp` / `windows-evtlog-process` 为 draft
+  （仍要求手写 spec）；旧全量 `windows-evtlog-system/application/security` 带 `max_agentd_version = "0.75.0"`。
+  gateway 侧版本闸门测试已核对：0.75 旧 agent 仍拿全量单元，0.76 新 agent 拿过滤单元且不会同时拿到旧全量。
 
 ## 5. 流记录与流量
 
@@ -169,7 +172,7 @@
 3. **进程 / 容器 / 数据库 / 消息队列指标**：Windows 实际只有 `host_metrics` provider 产出数据；进程表指标、容器指标、DB/MQ 指标均未实现。
 4. **日志自动发现与预置基线**：无 Linux 同等的预置 FileGlob 基线单元，也不做日志目录自发现。
 5. **执行面**：按决策为空；如要做需单独立项并更新范围文档。
-6. **事件日志内容跟版**：0.76.0 已支持 `event_filter` 与记录 schema，但按内容面拆分的新单元在 `wist-knowledge 0.26.0-alpha`，需跟版并在实机验证。
+6. **事件日志内容跟版**：0.76.0 已支持 `event_filter` 与记录 schema；`wist-knowledge 0.26.0-alpha` 已跟版并安装到 WSL 验收网关。System / PowerShell / RDP 通道的真实查询测试通过；Security / Sysmon 需要管理员权限，Windows Server 2016 中英文实机仍待验收。
 
 ### Windows 相比 Linux 的优势
 
@@ -180,7 +183,7 @@
 
 ### 建议
 
-1. 先把 `wist-knowledge 0.26.0-alpha` 跟版并验证 Windows 事件日志新单元。
+1. `wist-knowledge 0.26.0-alpha` 已跟版并安装到 WSL 验收网关；下一步在管理员权限、Server 2016 实机上触发四个 P0 单元并核对上报字段。
 2. 若 Windows 需要更完整的运维看板：优先补主机指标（块设备 I/O、逐卷/挂载点容量与介质类型、网络接口计数），再评估 ETW/WFP 流量方案（成本与 EDR/Sysmon 共存风险较高）。
 3. Windows 进程指标需补齐 `sys_proc::snapshot` 的 Windows 分支（`GetProcessTimes` / `NtQuerySystemInformation`）；否则关键进程/容器指标链路保持空缺。
 4. 同步检查历史设计稿（`windows-support-assessment.md` 等）中的过期结论，避免与当前实现对照时产生误读。
@@ -202,3 +205,4 @@
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #74） | Windows `investigate logins` 将 Security 4624/4625 的 EventID 过滤与 `since` 时间窗下推到 EvtQuery；保留权限/通道/审计策略失败原因；补过滤查询与时间窗测试 |
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #75） | Windows 主机指标接入整盘 `IOCTL_DISK_PERFORMANCE`：读写字节/操作数/读写耗时与 60s IOPS；按物理盘去重，网络盘/光驱不混入；同步指标口径文档 |
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #76） | 确认 Windows 逐固定卷文件系统指标已由固定盘枚举提供：容量、`system_filesystem_info`（fstype/卷 GUID/disk_kind）、无 inode；补 Windows 事实/标签测试与指标文档 |
+| 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #77） | 确认 knowledge 0.26.0-alpha 已跟版并安装到验收网关；核对 gateway 0.75/0.76 版本闸门、Windows 单元内容与过滤空批分支；真实事件日志 live 测试通过（System/PowerShell/RDP；Security 需管理员），补文档与验收边界 |

@@ -318,3 +318,19 @@ WPL/OML 侧需要的原始字段：
 `event_type` 应按 `(family, event_id)` 映射；`parsed` 从 `event_data` 提取
 用户/进程/服务/脚本/PowerShell 字段；未知 Event ID 或缺失字段不编造值。
 数据平面字段清单与规则需要 `warp-parse` 仓同步。
+
+### 14.4 验收状态（2026-12-22）
+
+- **知识库跟版**：`wist-knowledge 0.26.0-alpha`（`0d735f7`，catalog 45）已发布，并已安装激活到
+  本地 WSL 验收网关；`windows-evtlog-logon/identity-audit/service/powershell` 为 active
+  （`min_agentd_version = "0.76.0"`），`windows-evtlog-rdp/process` 为 draft 且需手写 spec；
+  旧的 `windows-evtlog-system/application/security` 带 `max_agentd_version = "0.75.0"`。
+  网关版本闸门测试已核对 0.75/0.76 两条路径。
+- **已跑通的真实通道测试**：Windows 本机 `System`/`Application` 查询、EventID 下推过滤、
+  时间窗 `since`、过滤跳号/清空、PowerShell 4104（非管理员可读）、RDP 通道及
+  Security 的 `permission` 分类；记录体 schema / `event_data` / 32KB 截断 / `host_ip`
+  由单元测试覆盖。
+- **仍未完成**：管理员或 `LocalSystem` 下四个 P0 安全单元的端到端正例（本机当前只有
+  非管理员权限，Security 返回 `permission`；不能把“读到 permission”当成“采集成功”）、
+  Sysmon 实机、Windows Server 2016/2019/2022/2025 中英文矩阵，以及数据平面
+  `event_type` / `parsed`（上游 `warp-parse`）。
