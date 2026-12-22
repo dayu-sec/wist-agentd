@@ -86,6 +86,10 @@ impl DiscoveryProbe for HostDiscoveryProbe {
             for (key, value) in super::av_windows::collect_attributes() {
                 attributes.insert(key, value);
             }
+            // 安全合规事实：Secure Boot / TPM / Defender / Update / Firewall。
+            for (key, value) in super::compliance_windows::collect_attributes() {
+                attributes.insert(key, value);
+            }
             // Sysmon 安全基线：Windows 网络流依赖它（Event ID 3），没装就是"基线未满足"，
             // 不是"这台机器很干净"。检测失败写 host.sysmon.unobserved，不写 installed=false。
             for (key, value) in super::sysmon_windows::collect_attributes() {

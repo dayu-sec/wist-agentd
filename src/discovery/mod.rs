@@ -35,6 +35,9 @@ pub(crate) mod autostart_windows;
 /// 安全软件（AV/EDR）健康事实：`host.av.*`。定位见 docs/design/windows-av-coexistence.md。
 #[cfg(windows)]
 pub(crate) mod av_windows;
+/// 安全合规事实：Secure Boot / TPM / Defender / Windows Update / 防火墙。
+#[cfg(windows)]
+pub(crate) mod compliance_windows;
 /// 外设/可移动存储面：**数据是怎么出去的**（事件账单的第一现场）。
 pub mod device;
 #[cfg(windows)]

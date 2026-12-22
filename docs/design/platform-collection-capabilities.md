@@ -9,7 +9,7 @@
 > [`windows-exec-v1-decision.md`](./windows-exec-v1-decision.md)、
 > [`windows-sysmon-flow-design.md`](./windows-sysmon-flow-design.md)。
 >
-> **最近核对基线（2026-12-22）**：`wist-agentd` `0.77.1-alpha`（工作区含 #72–#83 修复）；
+> **最近核对基线（2026-12-22）**：`wist-agentd` `0.77.1-alpha`（工作区含 #72–#86 修复）；
 > `wist-knowledge` `0.26.0-alpha`（`0d735f7`，`catalog_version = 45`）已发布并安装到本地
 > WSL 验收网关；按内容面拆分的 Windows 事件日志新单元已生效。
 
@@ -59,7 +59,7 @@
 
 | 面 | Linux | Windows | 说明 |
 |---|---|---|---|
-| host | ✅ | ✅ | Windows 额外有 SMBIOS UUID/序列号/厂商/机型、`MachineGuid`、BitLocker、域/租户加入、AV 健康、审计策略体检、Sysmon 基线 |
+| host | ✅ | ✅ | Windows 额外有 SMBIOS UUID/序列号/厂商/机型、`MachineGuid`、BitLocker、域/租户加入、AV 健康、审计策略体检、Sysmon 基线，以及 Secure Boot / TPM / Defender 合规 / Windows Update / 防火墙事实 |
 | network | ✅ | ✅ | Linux 走 procfs/route；Windows 走 `GetAdaptersAddresses`（接口 GUID 为稳定键） |
 | process | ✅ | ✅ | Linux 有 cgroup/container id/systemd unit/JVM main+jar；Windows 有 SID、exe、命令行、ppid、启动时间 |
 | service | ⚠️ 无独立探针 | ✅ SCM | Linux 服务归属挂在 `process.service_unit`（systemd 单元） |
@@ -71,6 +71,19 @@
 | container | ✅ | —（不注册探针） | 仅 Linux；Windows 不适用 |
 
 > 纪律：未实现的面返回 `unobserved` 并带原因，不返回空集伪装「没有」。
+
+Windows `host` 上的安全合规事实（只加发现快照属性键，不改 contracts）：
+
+- `host.secure_boot.{enabled,firmware,unobserved}`：注册表 `UEFISecureBootEnabled` + `GetFirmwareType`；
+- `host.tpm.{present,version,enabled,activated,owned,unobserved}`：WMI `Win32_Tpm`（需要管理员；非管理员返回 `permission`）；
+- `host.av.microsoft_defender.{realtime_protection,tamper_protection,quick_scan_age_days,full_scan_age_days,exclusion_paths,exclusion_processes,exclusions_truncated,exclusions_unobserved,unobserved}`：
+  `Get-MpComputerStatus` / `Get-MpPreference`；排除项只保留路径/进程字符串（JSON 数组，最多 64 条），不读文件内容；
+- `host.update.{pending_reboot,last_hotfix,last_installed,unobserved}`：`Get-HotFix` + CBS/Windows Update 待重启键；
+- `host.firewall.{domain,private,public}.{enabled,unobserved}`：三段 `EnableFirewall` 注册表值。
+
+PowerShell/WMI 结果按 `win_cmd` 的 1h 成功 / 5min 失败缓存；读不到写对应 `unobserved`，不把未知写成 `off`；发现 tick 不直接起长期外部进程。
+
+实机记录（2026-12-22，Windows 11 中文，非管理员）：Secure Boot `enabled=true` / `firmware=uefi`、三段防火墙均 `enabled`、Update `pending_reboot=true` + 最近热修复、Defender `realtime=off` / `tamper=on`；TPM 与 Defender 排除项因非管理员分别返回 `permission`。管理员下 TPM 读到存在且版本 `2.0`、Defender 排除项可读（本机为空数组）。
 
 ### 2.1 安全相关共享库（Linux，`package` 面内 `kind = library`）
 
@@ -167,22 +180,25 @@
 | 客户侧前提 | auditd/rsyslog、内核配置、eBPF 支持、外部工具（journalctl/smartctl/audit 等） | 审计策略、Sysmon 安装、出站防火墙、代理可达、代码签名 |
 | 权限/前提缺失的表达 | `permission` / `missing_tool` / `unsupported` 等闭集原因 | `permission` / `audit_policy_off` / `channel_missing` / `channel_disabled` / `protected_process` / `sharing_violation` 等闭集原因 |
 
+- Secure Boot / 防火墙 / Update 通常普通用户可读；TPM（WMI）与 Defender 排除项需要管理员（服务以 LocalSystem 运行时满足）；失败原因分别写在对应 `host.*.unobserved` / `exclusions_unobserved`。
+
 ## 8. 已知差距与建议优先级
 
 ### Windows 相比 Linux 的短板
 
-1. **主机指标深度**：缺 inode、网络流量计数（逐卷容量/文件系统/设备/`disk_kind` 与整盘块设备 I/O 已补；Windows `io_time` 与 Linux `io_ticks` 不是同一口径）。
+1. **主机指标深度**：缺 inode；无 eBPF 的 `internet_*` / `interface_*` 流指标（逐卷容量/文件系统/设备/`disk_kind`、整盘块设备 I/O、NIC 累计计数已补；Windows `io_time` 与 Linux `io_ticks` 不是同一口径）。
 2. **流与流量**：只有 Sysmon 连接事件，无字节/包数；无 `watch_flow` / `InternalFlow` / eBPF 级流记录。
 3. **进程 / 容器 / 数据库 / 消息队列指标**：Windows 实际只有 `host_metrics` provider 产出数据；进程表指标、容器指标、DB/MQ 指标均未实现。
 4. **日志自动发现与预置基线**：无 Linux 同等的预置 FileGlob 基线单元，也不做日志目录自发现。
 5. **执行面**：按决策为空；如要做需单独立项并更新范围文档。
 6. **事件日志内容跟版**：0.76.0 已支持 `event_filter` 与记录 schema；`wist-knowledge 0.26.0-alpha` 已跟版并安装到 WSL 验收网关。System / PowerShell / RDP 通道的真实查询测试通过；Security / Sysmon 需要管理员权限，Windows Server 2016 中英文实机仍待验收。
+7. **合规事实边界**：Secure Boot 只报 UEFI 是否启用，不校验启动链签名；Windows Update 只报最近热修复 / 待重启，不查询在线待装更新；Defender 排除项与 TPM 需要管理员；第三方 AV 的 WSC/策略基线仍属后续。
 
 ### Windows 相比 Linux 的优势
 
 - 服务、会话、自启动、外设、软件/补丁发现面更完整；
 - 事件日志原生 EvtApi 路径更可控（无外部工具依赖、游标/缺口/审计政策/WEC 归属/Event ID 下推过滤）；
-- 合规与安全基线事实更丰富（BitLocker、域/租户加入、AV、Sysmon 基线、审计策略体检）；
+- 合规与安全基线事实更丰富（BitLocker、域/租户加入、AV/Defender 实时保护与排除项、Secure Boot、TPM、Update/防火墙、Sysmon 基线、审计策略体检）；
 - Windows 安装（MSI / zip / `install.ps1`）与服务托管链路已具备。
 
 ### 建议
@@ -212,3 +228,4 @@
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #77） | 确认 knowledge 0.26.0-alpha 已跟版并安装到验收网关；核对 gateway 0.75/0.76 版本闸门、Windows 单元内容与过滤空批分支；真实事件日志 live 测试通过（System/PowerShell/RDP；Security 需管理员），补文档与验收边界 |
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #79） | Windows 主机指标新增 NIC 累计计数（收/发字节、包、错误、丢弃）：`GetIfTable2` 按接口 GUID 输出独立 `system_network_nic_*` 族，过滤 loopback/隧道/PPP/虚拟/未上线接口；同步 metrics spec、指标清单与数据规范 |
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #83） | Sysmon ID 1/22 选型为现有 `windows-evtlog-sysmon` 日志路径（`wist.windows_event/v1`）：不新增 schema/unit/source kind，不重复读通道；补 Sysmon 事件样例、过滤与记录体测试，实机管理员读取 50 条（ID1=42、ID22=8），更新文档 |
+| 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #86） | Windows 主机发现新增 Secure Boot / TPM / Defender 实时与排除项 / Update / 防火墙合规事实；失败带 unobserved 原因，PowerShell/WMI 结果缓存；补纯映射、缓存与真机管理员验证 |

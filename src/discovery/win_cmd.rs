@@ -128,4 +128,56 @@ mod tests {
             .expect("not timed out");
         assert!(output.contains("hello"), "{output}");
     }
+
+    #[test]
+    fn cached_result_reuses_success_and_failure_within_ttl() {
+        let success_cache = Mutex::new(None);
+        let mut success_calls = 0;
+        for _ in 0..2 {
+            let value = cached_result(&success_cache, || {
+                success_calls += 1;
+                Ok("stable".to_string())
+            });
+            assert_eq!(value, Ok("stable".to_string()));
+        }
+        assert_eq!(success_calls, 1, "成功结果在 TTL 内只能真正执行一次");
+
+        let failure_cache = Mutex::new(None);
+        let mut failure_calls = 0;
+        for _ in 0..2 {
+            let value = cached_result(&failure_cache, || {
+                failure_calls += 1;
+                Err::<String, _>("permission".to_string())
+            });
+            assert_eq!(value, Err("permission".to_string()));
+        }
+        assert_eq!(failure_calls, 1, "失败结果在短 TTL 内也应被缓存");
+    }
+
+    #[test]
+    fn cached_result_refetches_after_ttl_expiry() {
+        let stale_success = Mutex::new(Some((
+            Instant::now() - TTL_OK - Duration::from_secs(1),
+            Ok::<String, String>("old".to_string()),
+        )));
+        let mut calls = 0;
+        let value = cached_result(&stale_success, || {
+            calls += 1;
+            Ok("fresh".to_string())
+        });
+        assert_eq!(value, Ok("fresh".to_string()));
+        assert_eq!(calls, 1);
+
+        let stale_failure = Mutex::new(Some((
+            Instant::now() - TTL_FAILED - Duration::from_secs(1),
+            Err::<String, String>("old-failure".to_string()),
+        )));
+        let mut calls = 0;
+        let value = cached_result(&stale_failure, || {
+            calls += 1;
+            Err("new-failure".to_string())
+        });
+        assert_eq!(value, Err("new-failure".to_string()));
+        assert_eq!(calls, 1);
+    }
 }

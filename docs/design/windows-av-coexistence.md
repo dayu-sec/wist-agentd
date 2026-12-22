@@ -22,9 +22,9 @@
 | # | 守护什么 | 数据来源（厂商中立） | 验收标准 |
 |---|---|---|---|
 | G1 | **杀软还活着** | AV 的**服务**状态/启动类型（SCM）+ 进程存在性 | 服务停止或被禁用 → 15 分钟内出现在主机视图，带 `stopped`/`disabled` 明确取值 |
-| G2 | **实时保护没被关** | 厂商注册的状态（Defender 走注册表；第三方走 WSC/WMI 或厂商日志） | 关闭状态可读则给出 `off`；读不到写 `unknown`，**绝不猜成 on** |
+| G2 | **实时保护没被关** | 厂商注册的状态（Defender 走 `Get-MpComputerStatus`；第三方走 WSC/WMI 或厂商日志） | 关闭状态可读则给出 `off`；读不到写 `unknown`，**绝不猜成 on** |
 | G3 | **特征库没过期** | AV 产品状态 / 签名版本与时间 | 超过阈值（默认 7 天）标 `stale`，并带上实际天数 |
-| G4 | **排除项/策略没被篡改** | AV 配置与基线比对（ESET 走其策略导出或日志；Defender 走注册表） | 相对基线新增的排除项逐条列出（攻击者常用"把盘符加排除"） |
+| G4 | **排除项/策略没被篡改** | AV 配置与基线比对（ESET 走其策略导出或日志；Defender 走 `Get-MpPreference`） | 相对基线新增的排除项逐条列出（攻击者常用"把盘符加排除"） |
 
 这四条合起来回答一个客户必问的问题：**"你怎么知道杀软真的在保护我？"**
 
@@ -50,7 +50,7 @@
 | 阶段 | 内容 | 产出 | 估工 |
 |---|---|---|---|
 | **P0**（本次开始） | G1 + G3 的通用实现：已知 AV 服务的状态/启动类型 + Defender 状态与签名库年龄，作为 `host.av.*` 属性进主机视图 | 本文 + `discovery/av_windows.rs` | 6–8 人日 |
-| P1 | G2/G4：WSC/WMI 读第三方 AV 状态；ESET 策略/排除项基线比对 | 新数据源 + 基线存储 | 8–12 人日 |
+| P1（部分完成） | G2/G4：Defender 实时/篡改保护与排除项已进 `host.av.*`；第三方 AV 的 WSC/WMI、ESET 策略/排除项基线比对仍待做 | 新数据源 + 基线存储 | 8–12 人日 |
 | P2 | ESET 事件源接入 + 双源交叉（报了但还在跑 / 可疑但没报） | 关联规则 + 提级事件 | 8–12 人日 |
 | P3 | 处置闭环（可选）：网关下发 kill/stop，依赖 exec 能力位与审计 | 处置动作 + 审计 | 8–12 人日 |
 
@@ -59,6 +59,19 @@
 - **不新增契约面**：`DISCOVERY_ASPECTS` 是闭集，加 `av` 要连带网关与知识库改动（`service` 那次就是三仓联动）。
 - `host.av.*` 作为**主机属性**已经能进主机视图与快照，客户立刻能看；等 G2/G4 的数据形态稳定（多产品、多状态、基线差异），再决定是否升格为独立面。
 - 取值必须是**稳定 token**（`running`/`stopped`/`disabled`/`missing`、`on`/`off`/`unknown`、天数整数），不随语言变。
+
+### 2026-12-22：Defender 合规事实已落地
+
+- `host.av.microsoft_defender.realtime_protection` / `.tamper_protection`（`on`/`off`）、
+  `.quick_scan_age_days` / `.full_scan_age_days` 来自 `Get-MpComputerStatus`；无扫描记录
+  （`0xFFFFFFFF`）不产出天数。
+- `.exclusion_paths` / `.exclusion_processes` 来自 `Get-MpPreference`，只保留路径/进程字符串
+  （JSON 数组，最多 64 条，超出标 `exclusions_truncated=true`），**不读文件内容**。
+- 非管理员时 Windows 模块会返回 `"N/A: Must be an administrator..."`，采集端把它识别为
+  `host.av.microsoft_defender.exclusions_unobserved = permission`，不会当成真实排除项上报。
+  管理员下（或 LocalSystem 服务）才能看到真正的排除列表。
+- 状态读取失败写 `host.av.microsoft_defender.unobserved`，不退回 `off`；成功/失败结果按
+  `win_cmd` 的 1h / 5min 缓存。
 
 ## 7. 验收（本机可做）
 
