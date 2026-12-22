@@ -1396,11 +1396,19 @@ fn services_finding(snapshot: &Snapshot) -> Finding {
                     .to_string(),
             );
         } else if top.source != "cgroup" {
-            hints.push(
-                "本平台只能按可执行名聚合：同一个服务的多个可执行文件可能被拆开\
-                 （例如 Firefox 的 plugin-container / GPU Helper 各自成行），这里的合计是**下界**"
-                    .to_string(),
-            );
+            if snapshot.service_identity_scm {
+                hints.push(
+                    "该进程未命中 Windows SCM 服务映射，已退回按可执行名聚合；\
+                     同一服务的多个可执行文件可能被拆开"
+                        .to_string(),
+                );
+            } else {
+                hints.push(
+                    "本平台只能按可执行名聚合：同一个服务的多个可执行文件可能被拆开\
+                     （例如 Firefox 的 plugin-container / GPU Helper 各自成行），这里的合计是**下界**"
+                        .to_string(),
+                );
+            }
         }
         finding = finding.hint(hints.join("\n"));
     }
@@ -2214,6 +2222,24 @@ mod tests {
     }
 
     #[test]
+    fn windows_summary_uses_per_core_saturation_when_loadavg_is_unavailable() {
+        let mut snapshot = base();
+        snapshot.loadavg_available = false;
+        snapshot.load1 = 0.0;
+        snapshot.global_cpu = 20.0;
+        snapshot.cores = vec![100.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+        let finding = summary_finding(&snapshot);
+
+        assert_eq!(finding.status, Status::Warn);
+        assert!(
+            finding.title.contains("CPU 偏忙"),
+            "Windows 没有 load average 时必须按 CPU/单核饱和判定：{}",
+            finding.title
+        );
+    }
+
+    #[test]
     fn a_busy_cpu_points_at_processes_not_io() {
         let mut busy = base();
         busy.load1 = 20.0;
@@ -2689,6 +2715,28 @@ mod tests {
     }
 
     #[test]
+    fn an_unmapped_service_under_scm_falls_back_honestly() {
+        let mut snapshot = base();
+        snapshot.services = vec![ServiceGroup {
+            label: "firefox.exe".to_string(),
+            source: "exe",
+            processes: 1,
+            cpu: 150.0,
+            cpu_exact: false,
+            rss: 1 << 20,
+        }];
+        snapshot.service_total = 1;
+        snapshot.service_identity_scm = true;
+        let finding = services_finding(&snapshot);
+        let hint = finding.hint.expect("hint");
+        assert!(
+            hint.contains("未命中 Windows SCM") && hint.contains("按可执行名聚合"),
+            "{hint}"
+        );
+        assert!(!hint.contains("本平台只能按可执行名聚合"), "{hint}");
+    }
+
+    #[test]
     fn each_service_kind_gets_its_own_next_command() {
         assert!(service_next_command("docker:3f2a1b4c5d6e", "exe").contains("docker stats"));
         assert!(service_next_command("container:abc123def456", "exe").contains("crictl"));
@@ -3054,6 +3102,22 @@ mod tests {
         assert!(second.contains("Spooler"), "{second}");
         assert_ne!(first, second, "不同 svchost 进程的服务组必须可区分");
         assert_eq!(fallback, "svchost.exe");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn live_scm_map_is_wired_into_load_attribution() {
+        let services = scm_services_by_pid();
+        let (pid, names) = services
+            .iter()
+            .next()
+            .expect("本机至少应有一个运行服务带 PID");
+        let (label, source, _) = service_of(*pid, "svchost.exe", None, &services);
+        assert_eq!(source, "scm");
+        assert!(
+            names.iter().any(|name| label.contains(name)),
+            "服务标签应包含 SCM 服务名：label={label:?} names={names:?}"
+        );
     }
 
     #[cfg(target_os = "windows")]

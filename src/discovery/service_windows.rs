@@ -48,7 +48,7 @@ pub(crate) fn list_services() -> io::Result<Vec<ServiceRow>> {
         if scm.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let result = enumerate(scm);
+        let result = enumerate(scm, true);
         CloseHandle(scm);
         result
     }
@@ -56,6 +56,7 @@ pub(crate) fn list_services() -> io::Result<Vec<ServiceRow>> {
 
 unsafe fn enumerate(
     scm: windows_sys::Win32::System::Services::SC_HANDLE,
+    include_config: bool,
 ) -> io::Result<Vec<ServiceRow>> {
     let mut needed: u32 = 0;
     let mut returned: u32 = 0;
@@ -100,7 +101,12 @@ unsafe fn enumerate(
         let state = state_name(row.ServiceStatusProcess.dwCurrentState);
         let process_id = (row.ServiceStatusProcess.dwProcessId != 0)
             .then_some(row.ServiceStatusProcess.dwProcessId);
-        let (start_type, executable_path, account) = query_config(scm, &name);
+        // `investigate load` 只需要 PID/服务名；不要为它逐个读 `QueryServiceConfig`。
+        let (start_type, executable_path, account) = if include_config {
+            query_config(scm, &name)
+        } else {
+            (None, None, None)
+        };
         services.push(ServiceRow {
             name,
             display_name,
@@ -118,7 +124,19 @@ unsafe fn enumerate(
 ///
 /// 只保留有进程的服务；同一 PID 下的服务名排序去重，便于 `investigate load` 稳定渲染。
 pub(crate) fn running_services_by_pid() -> io::Result<HashMap<u32, Vec<String>>> {
-    let services = list_services()?;
+    let services = unsafe {
+        let scm = OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            SC_MANAGER_ENUMERATE_SERVICE,
+        );
+        if scm.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let result = enumerate(scm, false);
+        CloseHandle(scm);
+        result?
+    };
     let mut by_pid: HashMap<u32, Vec<String>> = HashMap::new();
     for service in services {
         let Some(pid) = service.process_id.filter(|pid| *pid != 0) else {
