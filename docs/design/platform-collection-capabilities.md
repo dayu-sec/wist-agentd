@@ -9,7 +9,7 @@
 > [`windows-exec-v1-decision.md`](./windows-exec-v1-decision.md)、
 > [`windows-sysmon-flow-design.md`](./windows-sysmon-flow-design.md)。
 >
-> **最近核对基线（2026-12-22）**：`wist-agentd` `0.77.1-alpha`（工作区含 #72–#86 修复）；
+> **最近核对基线（2026-12-23）**：`wist-agentd` `0.77.1-alpha`（工作区 HEAD `f714455`，含 #72–#86 及 #86 缓存/排除项修正）；
 > `wist-knowledge` `0.26.0-alpha`（`0d735f7`，`catalog_version = 45`）已发布并安装到本地
 > WSL 验收网关；按内容面拆分的 Windows 事件日志新单元已生效。
 
@@ -49,7 +49,7 @@
 |---|---|---|
 | 定位 | 全能力采集：指标最深、日志/流最全、执行面可用 | Server v1 形态：资产/发现面齐全 + 原生事件日志 + 基础主机指标 + 可选 Sysmon flow |
 | 发现面 | 容器、systemd/cgroup 归属、endpoint 强；`package` 仅安全相关共享库白名单（`ldconfig -p` + `/proc/*/maps`），全量包清单未实现；服务/会话/自启动/外设显式 `unobserved` | 服务/会话/自启动/外设/软件/补丁五面为 Windows 独有实现；缺容器（不适用） |
-| 指标 | 逐核全 mode CPU、逐挂载点文件系统、块设备 I/O / IOPS、eBPF 流量、进程/容器/DB/MQ 指标 | 逐核 `user/system/idle` CPU、内存、逐固定卷容量/文件系统/设备/介质、整盘块设备 I/O / IOPS、uptime；**无 load average、无 inode、无流量指标、无进程/容器/DB 指标** |
+| 指标 | 逐核全 mode CPU、逐挂载点文件系统、块设备 I/O / IOPS、eBPF 流量、进程/容器/DB/MQ 指标 | 逐核 `user/system/idle` CPU、内存、逐固定卷容量/文件系统/设备/介质、整盘块设备 I/O / IOPS、网卡累计计数（`system_network_nic_*`）、uptime；**无 load average、无 inode、无 eBPF `internet_*` / `interface_*` 流指标、无进程/容器/DB/MQ 指标** |
 | 日志 | 文件日志 + journald/audit/dmesg/smartctl 等预置单元 | 文件日志（显式路径为主）+ 进程内 EvtApi 事件日志（System/Application/Security/Sysmon/附加通道） |
 | 流 | eBPF `host_flow/v2` / `nic_flow/v2`（含 packets/bytes） + `InternalFlow` + `watch_flow` | Sysmon Event ID 3 → `wist.sysmon_flow/v1` 连接事件（无 bytes/packets，依赖 Sysmon）；无 `watch_flow` |
 | 调查 / 执行 | 7/7 调查题；执行面有生产 op | 7/7 调查题（局部边界）；执行面按决策为空（不下发） |
@@ -78,10 +78,14 @@ Windows `host` 上的安全合规事实（只加发现快照属性键，不改 c
 - `host.tpm.{present,version,enabled,activated,owned,unobserved}`：WMI `Win32_Tpm`（需要管理员；非管理员返回 `permission`）；
 - `host.av.microsoft_defender.{realtime_protection,tamper_protection,quick_scan_age_days,full_scan_age_days,exclusion_paths,exclusion_processes,exclusions_truncated,exclusions_unobserved,unobserved}`：
   `Get-MpComputerStatus` / `Get-MpPreference`；排除项只保留路径/进程字符串（JSON 数组，最多 64 条），不读文件内容；
+  非管理员时模块把权限提示当作排除项字符串返回，命中 `administrator` / `管理员` / `N/A:` / `权限` 标记时
+  识别为 `exclusions_unobserved = permission`，不写进真实排除项；
 - `host.update.{pending_reboot,last_hotfix,last_installed,unobserved}`：`Get-HotFix` + CBS/Windows Update 待重启键；
-- `host.firewall.{domain,private,public}.{enabled,unobserved}`：三段 `EnableFirewall` 注册表值。
+- `host.firewall.{domain,private,public}.{enabled,unobserved}`：三段 `EnableFirewall` 注册表值；每个 profile 单独读，
+  读失败只把该 profile 写成 `unobserved`（`permission` / `unavailable`），不影响其余 profile。
 
-PowerShell/WMI 结果按 `win_cmd` 的 1h 成功 / 5min 失败缓存；读不到写对应 `unobserved`，不把未知写成 `off`；发现 tick 不直接起长期外部进程。
+各合规事实分别缓存：成功 1h；结果里出现任一 `*unobserved` 时按 5min 短 TTL 重试（不把权限失败缓存成 1h）；
+PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`，不把未知写成 `off`；发现 tick 不直接起长期外部进程。
 
 实机记录（2026-12-22，Windows 11 中文，非管理员）：Secure Boot `enabled=true` / `firmware=uefi`、三段防火墙均 `enabled`、Update `pending_reboot=true` + 最近热修复、Defender `realtime=off` / `tamper=on`；TPM 与 Defender 排除项因非管理员分别返回 `permission`。管理员下 TPM 读到存在且版本 `2.0`、Defender 排除项可读（本机为空数组）。
 
@@ -109,7 +113,7 @@ PowerShell/WMI 结果按 `win_cmd` 的 1h 成功 / 5min 失败缓存；读不到
 | 内存 / swap / uptime | ✅ | ✅（内存/启动时长走 `sysinfo`；swap 总量为 0 时不上报） |
 | 磁盘容量 | `system`/`data` 角色汇总 + 逐挂载点 filesystem/inode/`disk_kind`/`device` | 固定盘符按 `system`/`data` 角色汇总，另有逐卷 filesystem/`device`（卷 GUID）/`disk_kind`（`GetDiskFreeSpaceExW` + `GetVolumeInformationW` + `IOCTL_STORAGE_QUERY_PROPERTY`）；**无 inode** |
 | 块设备 I/O | `/proc/diskstats` 累计字节/操作数/`io_ticks` + 60s 窗口 IOPS | 固定整盘 `PhysicalDriveN`：`IOCTL_DISK_PERFORMANCE` 的累计字节/操作数 + 60s 窗口 IOPS；`io_time` 取 `ReadTime+WriteTime`（100ns→秒），不是 Linux `io_ticks` 的直接等价；分区/网络盘/光驱/可移动盘不计 |
-| 网络流量指标 | eBPF 流采集的 `host.net.internet_*` / `host.net.interface_*` | 网卡累计计数 `system_network_nic_*`（`GetIfTable2`：字节/包/错误/丢弃，按接口 GUID，过滤 loopback/虚拟/未上线）；**无** `internet_*` / `interface_*` 流口径；Sysmon flow 不产出流量字节/包数 |
+| 网络流量指标 | eBPF 流采集的 `host.net.internet_*` / `host.net.interface_*` | 网卡累计计数 `system_network_nic_*`（`GetIfTable2`：收/发字节、包、错误、丢弃共 8 项；`device` 为小写接口 GUID，零 GUID 回退别名；只保留上线硬件接口，排除 NDIS 过滤 / loopback / 隧道 / PPP / 虚拟接口）；**无** `internet_*` / `interface_*` 流口径；Sysmon flow 不产出流量字节/包数 |
 | 进程指标 | ✅ 一轮 `/proc` 表 | ❌ `sys_proc` 在 Windows 返回不支持；provider 只有 `host_metrics` 产出实际数据 |
 | 容器指标 | ✅ 容器运行时 + cgroup | ❌ 不适用 |
 | 数据库 / 消息队列指标 | PostgreSQL / MySQL / Doris / Kafka（Linux/macOS，需凭据） | ❌ 暂无 |
@@ -141,6 +145,9 @@ PowerShell/WMI 结果按 `win_cmd` 的 1h 成功 / 5min 失败缓存；读不到
 - **Sysmon 内容面**：`windows-evtlog-sysmon` 仍全量透传 `wist.windows_event/v1`；ID 1（ProcessCreate）/
   ID 22（DnsQuery）走该日志单元，不新增 flow schema 或平行知识单元。手写 spec 可用 `event_filter`
   按 `[1, 22]` 过滤；与 `windows-sysmon-flow` 的 ID 3 是不同采集面，不跨源去重。
+- **过滤后空批语义**：带 `event_filter` 的 Security 空批可能只是白名单未命中，采集器不在这里推断
+  `audit_policy_off`；只有无过滤的 Security 空批才结合审计策略体检给出该原因。`investigate logins`
+  自己按所需审计子类另行检查。
 
 ### 4.3 知识库侧内容单元
 
@@ -169,7 +176,10 @@ PowerShell/WMI 结果按 `win_cmd` 的 1h 成功 / 5min 失败缓存；读不到
 | `watch_flow` | ✅ | ❌ 仅 Linux |
 | 执行面 `exec` | ✅ 有生产 op | ❌ 按决策完全为空：`current_platform()` 返回 `None`，capabilities 为空，网关排活前拒绝 |
 | 自检 `self_check` | ✅ | ✅；Windows 额外有 `windows.powershell` / `windows.package.appx` / `windows.package.hotfix` / `windows.bitlocker` / `windows.sysmon` |
-| 服务托管 / 安装 | systemd / upstart（macOS launchd） | SCM 服务（LocalSystem）、MSI / zip / 网关 `install.ps1` |
+| 服务托管 / 安装 / 自升级 | systemd / upstart（macOS launchd）；`wist-upgrader` 进程内解 `tar.gz` + 服务管理器 restart；回滚用标准文件操作 | SCM 服务（LocalSystem）、MSI / zip / 网关 `install.ps1`；`wist-upgrader` 进程内解 `zip`、换件先把运行中映像改名为 `.old`（占用时 `.N.old`）、SCM 停→等 `SERVICE_STOPPED`→起；回滚用标准文件操作，不依赖 `install` / `mv` |
+
+> Windows 自升级以 SCM 服务托管为前提：非服务模式（手工前台 / 计划任务）当前不保证可靠自升级
+> （不会结束旧 agentd 进程，且 fallback 启动会等待子进程退出）。
 
 ## 7. 权限与前置条件
 
@@ -204,9 +214,11 @@ PowerShell/WMI 结果按 `win_cmd` 的 1h 成功 / 5min 失败缓存；读不到
 ### 建议
 
 1. `wist-knowledge 0.26.0-alpha` 已跟版并安装到 WSL 验收网关；下一步在管理员权限、Server 2016 实机上触发四个 P0 单元并核对上报字段。
-2. 若 Windows 需要更完整的运维看板：优先补主机指标（块设备 I/O、逐卷/挂载点容量与介质类型、网络接口计数），再评估 ETW/WFP 流量方案（成本与 EDR/Sysmon 共存风险较高）。
+2. 主机指标的基础盘（逐卷容量/文件系统/介质、整盘块设备 I/O/IOPS、NIC 累计计数）已补齐；
+   剩余差距主要在进程/容器/DB/MQ 指标与 inode（Windows 无 inode）。
 3. Windows 进程指标需补齐 `sys_proc::snapshot` 的 Windows 分支（`GetProcessTimes` / `NtQuerySystemInformation`）；否则关键进程/容器指标链路保持空缺。
-4. 同步检查历史设计稿（`windows-support-assessment.md` 等）中的过期结论，避免与当前实现对照时产生误读。
+4. 若还需字节/包数级流量看板，再评估 ETW/WFP 方案（成本与 EDR/Sysmon 共存风险较高）。
+5. 同步检查历史设计稿（`windows-support-assessment.md` 等）中的过期结论，避免与当前实现对照时产生误读。
 
 ### 共享库与软件面的边界
 
@@ -229,3 +241,5 @@ PowerShell/WMI 结果按 `win_cmd` 的 1h 成功 / 5min 失败缓存；读不到
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #79） | Windows 主机指标新增 NIC 累计计数（收/发字节、包、错误、丢弃）：`GetIfTable2` 按接口 GUID 输出独立 `system_network_nic_*` 族，过滤 loopback/隧道/PPP/虚拟/未上线接口；同步 metrics spec、指标清单与数据规范 |
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #83） | Sysmon ID 1/22 选型为现有 `windows-evtlog-sysmon` 日志路径（`wist.windows_event/v1`）：不新增 schema/unit/source kind，不重复读通道；补 Sysmon 事件样例、过滤与记录体测试，实机管理员读取 50 条（ID1=42、ID22=8），更新文档 |
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #86） | Windows 主机发现新增 Secure Boot / TPM / Defender 实时与排除项 / Update / 防火墙合规事实；失败带 unobserved 原因，PowerShell/WMI 结果缓存；补纯映射、缓存与真机管理员验证 |
+| 2026-12-23 | agentd `0.77.1-alpha`（`f714455`） | 合规事实缓存按结果降级（任一 `unobserved` 5min、成功 1h）；Defender 非管理员伪排除项标记在 Rust 侧识别为 `exclusions_unobserved = permission`；补 truncation / partial firewall / 失败 TTL 测试；同步 §2 口径 |
+| 2026-12-23 | agentd `0.77.1-alpha`（`92766c2`） | Windows 自升级修复：服务模式重启改为 SCM 停→等 `SERVICE_STOPPED`→起（修复 1056）；回滚/安装不再依赖 `install` / `mv`；补 §6 自升级口径与非服务模式限制 |
