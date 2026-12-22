@@ -1016,7 +1016,7 @@ fn apply_investigate_option(
     match flag {
         "--path" => {
             // 只认绝对路径：相对路径取决于进程 cwd，同一台机器换一种启动方式就翻面。
-            if !text.starts_with('/') {
+            if !crate::investigate::is_absolute_path_text(text) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("--path needs an absolute directory, got `{text}`"),
@@ -2269,7 +2269,7 @@ fn usage_message() -> &'static str {
         "  --no-wait            Only queue the request; print where it was written and exit.\n",
         "\n",
         "Investigate options (topic `disk`: which files are big, and how big):\n",
-        "  --path <dir>         Scan this absolute directory instead of the tightest filesystem.\n",
+        "  --path <dir>         Scan this absolute directory instead of the default scan root.\n",
         "  --top <n>            List the N biggest files / directories (default 10, max 50).\n",
         "  --min-size <size>    Only list files at least this big (e.g. 8MiB; default 0).\n",
         "  --depth <n>          Descend at most N levels (default 16, max 64).\n",

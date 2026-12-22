@@ -261,13 +261,223 @@ fn endpoint_authority(endpoint: &str) -> Option<String> {
 
 #[cfg(windows)]
 mod windows_disks {
+    use std::mem::size_of_val;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+        GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
     };
 
     use super::{StringKeyValue, push_disk_capacity_facts, push_fact_if_absent};
 
     const DRIVE_FIXED: u32 = 3;
+
+    /// 一个固定盘卷的元数据与容量快照。
+    ///
+    /// 同一份枚举同时供主机指标（`host.filesystem.*`）与 `investigate disk` 使用；
+    /// 两边不能再各自维护一套「Windows 有哪些卷」的判断。
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct WindowsVolume {
+        pub letter: char,
+        pub mount: String,
+        pub device: String,
+        pub file_system: String,
+        pub disk_kind: &'static str,
+        pub total_space: u64,
+        pub available_space: u64,
+    }
+
+    fn system_drive() -> String {
+        std::env::var("SystemDrive")
+            .ok()
+            .map(|value| value.trim_end_matches('\\').to_ascii_uppercase())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "C:".to_string())
+    }
+
+    fn system_mount() -> String {
+        format!("{}\\", system_drive())
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn wide_to_string(buffer: &[u16]) -> String {
+        let end = buffer
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(buffer.len());
+        String::from_utf16_lossy(&buffer[..end])
+    }
+
+    fn volume_information(root: &[u16]) -> (String, String) {
+        let mut serial: u32 = 0;
+        let mut file_system_buffer = [0u16; 261];
+        // SAFETY: `root` 是 NUL 结尾的卷根路径；文件系统缓冲区在栈上且长度匹配。
+        let ok = unsafe {
+            GetVolumeInformationW(
+                root.as_ptr(),
+                ptr::null_mut(),
+                0,
+                &mut serial,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                file_system_buffer.as_mut_ptr(),
+                file_system_buffer.len() as u32,
+            )
+        };
+        let file_system = if ok != 0 {
+            wide_to_string(&file_system_buffer)
+        } else {
+            String::new()
+        };
+
+        let mut volume_name_buffer = [0u16; 1024];
+        // SAFETY: 输入是 NUL 结尾的驱动器根路径，输出缓冲区由本函数独占且长度正确。
+        let ok = unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                root.as_ptr(),
+                volume_name_buffer.as_mut_ptr(),
+                volume_name_buffer.len() as u32,
+            )
+        };
+        let device = if ok != 0 {
+            wide_to_string(&volume_name_buffer)
+                .trim_end_matches('\\')
+                .to_string()
+        } else {
+            format!("serial-{serial:08X}")
+        };
+        (device, file_system)
+    }
+
+    /// 通过 `IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceSeekPenaltyProperty)` 判断介质。
+    /// 打不开卷或查询失败就返回 `unknown`，不凭盘符/名称猜。
+    fn disk_kind(letter: char) -> &'static str {
+        let device = wide(&format!("\\\\.\\{letter}:"));
+        // SAFETY: 设备路径以 NUL 结尾；安全属性/模板句柄允许为空。
+        let handle = unsafe {
+            CreateFileW(
+                device.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return "unknown";
+        }
+
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut descriptor = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let mut returned: u32 = 0;
+        // SAFETY: 两个指针分别指向栈上的只读查询和可写的描述符缓冲区。
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                &query as *const _ as *const _,
+                size_of_val(&query) as u32,
+                &mut descriptor as *mut _ as *mut _,
+                size_of_val(&descriptor) as u32,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        // SAFETY: `handle` 是 `CreateFileW` 返回的有效句柄，且只在此处关闭一次。
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 {
+            return "unknown";
+        }
+        if descriptor.IncursSeekPenalty {
+            "hdd"
+        } else {
+            "ssd"
+        }
+    }
+
+    /// 枚举所有**固定盘**的卷级信息（系统盘排在最前）。
+    pub(super) fn fixed_volumes() -> Vec<WindowsVolume> {
+        // SAFETY: 无参数的位掩码查询。
+        let mask = unsafe { GetLogicalDrives() };
+        if mask == 0 {
+            return Vec::new();
+        }
+
+        let mut volumes = Vec::new();
+        for index in 0..26u32 {
+            if mask & (1 << index) == 0 {
+                continue;
+            }
+            let letter = (b'A' + index as u8) as char;
+            let root = format!("{letter}:\\");
+            let wide_root = wide(&root);
+            // SAFETY: `wide_root` 是以 NUL 结尾的驱动器根路径。
+            let drive_type = unsafe { GetDriveTypeW(wide_root.as_ptr()) };
+            if drive_type != DRIVE_FIXED {
+                continue;
+            }
+            let Some((total, available)) = free_space(&wide_root) else {
+                continue;
+            };
+            if total == 0 {
+                continue;
+            }
+            let (device, file_system) = volume_information(&wide_root);
+            volumes.push(WindowsVolume {
+                letter,
+                mount: root,
+                device,
+                file_system,
+                disk_kind: disk_kind(letter),
+                total_space: total,
+                available_space: available,
+            });
+        }
+
+        let system_mount = system_mount();
+        volumes.sort_by(|left, right| {
+            let left_system = left.mount.eq_ignore_ascii_case(&system_mount);
+            let right_system = right.mount.eq_ignore_ascii_case(&system_mount);
+            right_system
+                .cmp(&left_system)
+                .then_with(|| left.letter.cmp(&right.letter))
+        });
+        volumes
+    }
+
+    /// 给调查面用：与主机指标共用同一份固定盘枚举与字段口径。
+    pub(super) fn list_filesystems() -> Vec<super::LocalFilesystem> {
+        fixed_volumes()
+            .into_iter()
+            .map(|volume| super::LocalFilesystem {
+                mount: volume.mount,
+                device: volume.device,
+                file_system: volume.file_system,
+                disk_kind: volume.disk_kind,
+                total_space: volume.total_space,
+                available_space: volume.available_space,
+            })
+            .collect()
+    }
 
     /// 枚举逻辑驱动器并回报容量。
     ///
@@ -276,40 +486,12 @@ mod windows_disks {
     /// * 光驱 / RAM 盘同理跳过；
     /// * 可移动盘（U 盘）不纳入主机容量——它随时插拔，会把 `data` 的容量和告警搅成噪声。
     pub(super) fn collect(facts: &mut Vec<StringKeyValue>) {
-        // SAFETY: 无参数的位掩码查询。
-        let mask = unsafe { GetLogicalDrives() };
-        if mask == 0 {
-            return;
-        }
-        let system_drive = std::env::var("SystemDrive")
-            .ok()
-            .map(|value| value.trim_end_matches('\\').to_ascii_uppercase())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "C:".to_string());
+        let volumes: Vec<(char, u64, u64)> = fixed_volumes()
+            .iter()
+            .map(|volume| (volume.letter, volume.total_space, volume.available_space))
+            .collect();
 
-        let mut volumes: Vec<(char, u64, u64)> = Vec::new();
-        for index in 0..26u32 {
-            if mask & (1 << index) == 0 {
-                continue;
-            }
-            let letter = (b'A' + index as u8) as char;
-            let root = format!("{letter}:\\");
-            let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
-            // SAFETY: `wide` 是以 NUL 结尾的驱动器根路径。
-            let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
-            if drive_type != DRIVE_FIXED {
-                continue;
-            }
-            let Some((total, available)) = free_space(&wide) else {
-                continue;
-            };
-            if total == 0 {
-                continue;
-            }
-            volumes.push((letter, total, available));
-        }
-
-        let summary = summarize(&volumes, &system_drive);
+        let summary = summarize(&volumes, &system_drive());
         if let Some((total, available)) = summary.system {
             push_disk_capacity_facts(facts, "system", total, available);
         }
@@ -366,7 +548,7 @@ mod windows_disks {
 
     #[cfg(test)]
     mod tests {
-        use super::summarize;
+        use super::{fixed_volumes, list_filesystems, summarize, system_drive};
 
         #[test]
         fn system_volume_is_split_out_and_the_rest_aggregated() {
@@ -397,6 +579,32 @@ mod windows_disks {
         #[test]
         fn empty_inventory_reports_nothing() {
             assert_eq!(summarize(&[], "C:"), super::VolumeSummary::default());
+        }
+
+        #[test]
+        fn fixed_volumes_include_the_system_drive_with_identity() {
+            let volumes = fixed_volumes();
+            assert!(!volumes.is_empty(), "Windows 至少应枚举到固定盘");
+            let system_mount = format!("{}\\", system_drive());
+            let system = volumes
+                .iter()
+                .find(|volume| volume.mount.eq_ignore_ascii_case(&system_mount))
+                .unwrap_or_else(|| panic!("缺少系统盘 {system_mount}: {volumes:?}"));
+            assert!(!system.file_system.is_empty(), "应能读到文件系统类型");
+            assert!(!system.device.is_empty(), "应能读到卷 GUID 或序列号");
+            assert!(matches!(system.disk_kind, "ssd" | "hdd" | "unknown"));
+            assert!(system.total_space > 0);
+            assert!(system.available_space <= system.total_space);
+        }
+
+        #[test]
+        fn list_filesystems_exposes_fixed_volumes_to_investigation() {
+            let filesystems = list_filesystems();
+            assert!(!filesystems.is_empty());
+            assert!(
+                filesystems.iter().all(|fs| fs.mount.ends_with('\\')),
+                "Windows 挂载点应是盘符根路径: {filesystems:?}"
+            );
         }
     }
 }
@@ -656,46 +864,51 @@ pub(crate) struct LocalFilesystem {
 /// 顺序是刻意的：**规范挂载点优先**（Linux `/`、macOS 的 Data 卷），其余按系统给出的顺序补齐。
 /// 同一设备被 bind mount / btrfs 子卷挂到多处时只保留第一条 —— 逐条上报会把容量重复计数。
 pub(crate) fn local_filesystems(disks: &Disks) -> Vec<LocalFilesystem> {
-    if !(cfg!(target_os = "linux") || cfg!(target_os = "macos")) {
-        return Vec::new();
+    #[cfg(windows)]
+    {
+        let _ = disks;
+        return windows_disks::list_filesystems();
     }
-    let preferred: &[&str] = if cfg!(target_os = "macos") {
-        &["/System/Volumes/Data", "/"]
-    } else {
-        &["/"]
-    };
-
-    let mut seen = HashSet::new();
-    let mut filesystems = Vec::new();
-    for mount in preferred {
-        let Some(disk) = disks
-            .list()
-            .iter()
-            .find(|disk| disk.mount_point() == Path::new(mount))
-        else {
-            continue;
+    #[cfg(not(windows))]
+    {
+        let preferred: &[&str] = if cfg!(target_os = "macos") {
+            &["/System/Volumes/Data", "/"]
+        } else {
+            &["/"]
         };
-        if !is_local_filesystem_mount(disk) {
-            continue;
+
+        let mut seen = HashSet::new();
+        let mut filesystems = Vec::new();
+        for mount in preferred {
+            let Some(disk) = disks
+                .list()
+                .iter()
+                .find(|disk| disk.mount_point() == Path::new(mount))
+            else {
+                continue;
+            };
+            if !is_local_filesystem_mount(disk) {
+                continue;
+            }
+            let device = disk.name().to_string_lossy().to_string();
+            if !seen.insert(filesystem_dedupe_key(&device, mount)) {
+                continue;
+            }
+            filesystems.push(local_filesystem(disk));
         }
-        let device = disk.name().to_string_lossy().to_string();
-        if !seen.insert(filesystem_dedupe_key(&device, mount)) {
-            continue;
+        for disk in disks.list() {
+            if !is_local_filesystem_mount(disk) {
+                continue;
+            }
+            let device = disk.name().to_string_lossy().to_string();
+            let mount = disk.mount_point().to_string_lossy();
+            if !seen.insert(filesystem_dedupe_key(&device, &mount)) {
+                continue;
+            }
+            filesystems.push(local_filesystem(disk));
         }
-        filesystems.push(local_filesystem(disk));
+        filesystems
     }
-    for disk in disks.list() {
-        if !is_local_filesystem_mount(disk) {
-            continue;
-        }
-        let device = disk.name().to_string_lossy().to_string();
-        let mount = disk.mount_point().to_string_lossy();
-        if !seen.insert(filesystem_dedupe_key(&device, &mount)) {
-            continue;
-        }
-        filesystems.push(local_filesystem(disk));
-    }
-    filesystems
 }
 
 pub(super) fn local_filesystem(disk: &sysinfo::Disk) -> LocalFilesystem {

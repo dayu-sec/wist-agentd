@@ -1398,6 +1398,19 @@ fn parse_command_rejects_invalid_investigate_arguments() {
     }
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn parse_command_accepts_windows_absolute_investigate_path() {
+    let command = parse_command(["investigate", "disk", "--path", r"C:\Windows\Temp"])
+        .expect("windows absolute path");
+    match command.command {
+        super::Command::Investigate { request, .. } => {
+            assert_eq!(request.path, Some(PathBuf::from(r"C:\Windows\Temp")));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn refresh_facts_queues_a_request_under_the_configured_state_dir() {

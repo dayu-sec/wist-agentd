@@ -473,25 +473,6 @@ fn scm_error(what: &str, err: io::Error) -> crate::error::AgentdError {
         .with_detail(format!("{what}: {err}"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stop_errors_for_already_stopped_or_not_controllable_are_tolerated() {
-        for code in [
-            ERROR_INVALID_SERVICE_CONTROL as i32,
-            ERROR_SERVICE_CANNOT_ACCEPT_CTRL as i32,
-            ERROR_SERVICE_NOT_ACTIVE as i32,
-        ] {
-            assert!(is_tolerated_stop_error(&io::Error::from_raw_os_error(code)));
-        }
-        assert!(!is_tolerated_stop_error(&io::Error::from_raw_os_error(
-            ERROR_SERVICE_DOES_NOT_EXIST as i32
-        )));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 服务模式（由 SCM 拉起）
 // ---------------------------------------------------------------------------
@@ -617,6 +598,20 @@ unsafe fn report_status(handle: SC_HANDLE, state: u32, exit_code: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_errors_for_already_stopped_or_not_controllable_are_tolerated() {
+        for code in [
+            ERROR_INVALID_SERVICE_CONTROL as i32,
+            ERROR_SERVICE_CANNOT_ACCEPT_CTRL as i32,
+            ERROR_SERVICE_NOT_ACTIVE as i32,
+        ] {
+            assert!(is_tolerated_stop_error(&io::Error::from_raw_os_error(code)));
+        }
+        assert!(!is_tolerated_stop_error(&io::Error::from_raw_os_error(
+            ERROR_SERVICE_DOES_NOT_EXIST as i32
+        )));
+    }
 
     #[test]
     fn the_image_path_quotes_both_paths() {

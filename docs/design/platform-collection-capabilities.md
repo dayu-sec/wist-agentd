@@ -49,7 +49,7 @@
 |---|---|---|
 | 定位 | 全能力采集：指标最深、日志/流最全、执行面可用 | Server v1 形态：资产/发现面齐全 + 原生事件日志 + 基础主机指标 + 可选 Sysmon flow |
 | 发现面 | 容器、systemd/cgroup 归属、endpoint 强；`package` 仅安全相关共享库白名单（`ldconfig -p` + `/proc/*/maps`），全量包清单未实现；服务/会话/自启动/外设显式 `unobserved` | 服务/会话/自启动/外设/软件/补丁五面为 Windows 独有实现；缺容器（不适用） |
-| 指标 | 逐核全 mode CPU、逐挂载点文件系统、块设备 I/O / IOPS、eBPF 流量、进程/容器/DB/MQ 指标 | 逐核 `user/system/idle` CPU、内存、卷容量、uptime；**无 load average、无块设备 I/O、无逐挂载点文件系统、无流量指标、无进程/容器/DB 指标** |
+| 指标 | 逐核全 mode CPU、逐挂载点文件系统、块设备 I/O / IOPS、eBPF 流量、进程/容器/DB/MQ 指标 | 逐核 `user/system/idle` CPU、内存、逐固定卷容量/文件系统/设备/介质、uptime；**无 load average、无块设备 I/O、无 inode、无流量指标、无进程/容器/DB 指标** |
 | 日志 | 文件日志 + journald/audit/dmesg/smartctl 等预置单元 | 文件日志（显式路径为主）+ 进程内 EvtApi 事件日志（System/Application/Security/Sysmon/附加通道） |
 | 流 | eBPF `host_flow/v2` / `nic_flow/v2`（含 packets/bytes） + `InternalFlow` + `watch_flow` | Sysmon Event ID 3 → `wist.sysmon_flow/v1` 连接事件（无 bytes/packets，依赖 Sysmon）；无 `watch_flow` |
 | 调查 / 执行 | 7/7 调查题；执行面有生产 op | 7/7 调查题（局部边界）；执行面按决策为空（不下发） |
@@ -94,7 +94,7 @@
 |---|---|---|
 | CPU | 逐核逐 mode（`user`/`nice`/`system`/`idle`/`iowait`/`irq`/`softirq`/`steal`）、整机 usage ratio、1/5/15m load average | 逐核 `user`/`system`/`idle`（`NtQuerySystemInformation(SystemProcessorPerformanceInformation)`）、整机 usage ratio；**不产出 load average** |
 | 内存 / swap / uptime | ✅ | ✅（内存/启动时长走 `sysinfo`；swap 总量为 0 时不上报） |
-| 磁盘容量 | `system`/`data` 角色汇总 + 逐挂载点 filesystem/inode/`disk_kind`/`device` | 仅固定盘符按 `system`/`data` 角色汇总（`GetDiskFreeSpaceExW`）；**无逐挂载点 filesystem/inode/`disk_kind`** |
+| 磁盘容量 | `system`/`data` 角色汇总 + 逐挂载点 filesystem/inode/`disk_kind`/`device` | 固定盘符按 `system`/`data` 角色汇总，另有逐卷 filesystem/`device`（卷 GUID）/`disk_kind`（`GetDiskFreeSpaceExW` + `GetVolumeInformationW` + `IOCTL_STORAGE_QUERY_PROPERTY`）；**无 inode** |
 | 块设备 I/O | `/proc/diskstats` 累计字节/操作数/`io_ticks` + 60s 窗口 IOPS | ❌ 无（`collect_disk_io` 在 Windows 为空实现） |
 | 网络流量指标 | eBPF 流采集的 `host.net.internet_*` / `host.net.interface_*` | ❌ 无（Sysmon flow 不产出流量字节/包数） |
 | 进程指标 | ✅ 一轮 `/proc` 表 | ❌ `sys_proc` 在 Windows 返回不支持；provider 只有 `host_metrics` 产出实际数据 |
@@ -144,7 +144,7 @@
 
 | 能力 | Linux | Windows |
 |---|---|---|
-| 调查 7 题 | 7/7（disk/load/accounts/persistence/exposure/logins/telemetry-health） | 7/7；差异：disk 无 Linux 的「已删除仍打开」一节，exposure 未做 SMB 共享，logins 依赖 Security 4624/4625 + 审计策略 |
+| 调查 7 题 | 7/7（disk/load/accounts/persistence/exposure/logins/telemetry-health） | 7/7；差异：disk 用固定盘卷枚举、默认扫描系统盘（支持 `--path C:\...`），无 Linux 的「已删除仍打开」一节；exposure 未做 SMB 共享；logins 依赖 Security 4624/4625 + 审计策略 |
 | `extract_fact process` | ✅ | ✅（Windows 用启动时间令牌 + SID） |
 | `watch_flow` | ✅ | ❌ 仅 Linux |
 | 执行面 `exec` | ✅ 有生产 op | ❌ 按决策完全为空：`current_platform()` 返回 `None`，capabilities 为空，网关排活前拒绝 |
@@ -164,7 +164,7 @@
 
 ### Windows 相比 Linux 的短板
 
-1. **主机指标深度**：缺块设备 I/O、逐挂载点 filesystem/inode/`disk_kind`、网络流量计数。
+1. **主机指标深度**：缺块设备 I/O、inode、网络流量计数（逐卷容量/文件系统/设备/`disk_kind` 已补）。
 2. **流与流量**：只有 Sysmon 连接事件，无字节/包数；无 `watch_flow` / `InternalFlow` / eBPF 级流记录。
 3. **进程 / 容器 / 数据库 / 消息队列指标**：Windows 实际只有 `host_metrics` provider 产出数据；进程表指标、容器指标、DB/MQ 指标均未实现。
 4. **日志自动发现与预置基线**：无 Linux 同等的预置 FileGlob 基线单元，也不做日志目录自发现。
@@ -197,3 +197,4 @@
 |---|---|---|
 | 2026-12-21 | agentd `0.76.0-alpha`（`e4ef7fb`）/ knowledge 本地 `0.25.0-alpha`（catalog 44，远端 `0.26.0-alpha` 未跟版） | 首版：新增 Linux/Windows 采集能力对比与维护约定（发现面、指标、日志、流、调查/执行、权限、差距与建议） |
 | 2026-12-22 | agentd `0.76.0-alpha`（工作区） | Linux `package` 面新增安全相关共享库白名单采集（`ldconfig -p` + `/proc/*/maps`，`kind = library`）；补 §2.1 口径与 §8 边界，修正 `package` 行 Linux 列（不再是整体未实现） |
+| 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #72） | Windows `investigate disk` 接入固定盘卷枚举：逐卷文件系统/卷 GUID/SSD-HDD、默认扫描系统盘、Windows 常见目录提示、`--path C:\...` 与网关 params 路径校验；补主机/调查单测 |

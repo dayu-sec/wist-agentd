@@ -146,6 +146,14 @@ pub struct InvestigateRequest {
     pub source: Option<String>,
 }
 
+/// 调查的扫描路径是否绝对：Unix 的 `/...` 与 Windows 的 `C:\...`/UNC 都算。
+///
+/// Unix 测试/调用方仍可能传 `/var`（Windows 上是当前盘根路径），保留 `/` 开头兼容；
+/// Windows 盘符路径由 `Path::is_absolute` 判定。
+pub(crate) fn is_absolute_path_text(text: &str) -> bool {
+    text.starts_with('/') || Path::new(text).is_absolute()
+}
+
 impl Default for InvestigateRequest {
     fn default() -> Self {
         Self {
@@ -215,7 +223,7 @@ impl InvestigateRequest {
         if let Some(path) = object.get("path").and_then(serde_json::Value::as_str) {
             let path = path.trim();
             // 只认绝对路径：相对路径取决于进程 cwd，同一台机器换一种启动方式就翻面。
-            if path.starts_with('/') {
+            if is_absolute_path_text(path) {
                 request.path = Some(PathBuf::from(path));
             }
         }
@@ -1223,6 +1231,17 @@ mod tests {
         assert_eq!(request.max_seconds, 2);
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn params_accept_windows_absolute_paths() {
+        let request = InvestigateRequest::from_params(
+            r#"{"topic":"disk","path":"C:\\Windows\\Temp","top":2}"#,
+        )
+        .expect("params");
+        assert_eq!(request.path, Some(PathBuf::from(r"C:\Windows\Temp")));
+        assert_eq!(request.top, 2);
+    }
+
     #[test]
     fn params_ignore_relative_paths_and_clamp_ranges() {
         let request = InvestigateRequest::from_params(
@@ -1892,5 +1911,16 @@ mod windows_topic_gate_tests {
             );
             assert!(topic_supported_here(topic), "{topic} 应在本平台受支持");
         }
+    }
+
+    /// Windows 的 disk 调查现在有固定盘卷枚举实现；能力表不能再只声明、执行时报空。
+    #[test]
+    fn windows_advertises_disk() {
+        let surfaces = capabilities().surfaces;
+        assert!(
+            surfaces.iter().any(|surface| surface == TOPIC_DISK),
+            "能力表缺 {TOPIC_DISK}: {surfaces:?}"
+        );
+        assert!(topic_supported_here(TOPIC_DISK));
     }
 }

@@ -83,8 +83,27 @@ const USUAL_SUSPECTS: &[&str] = &[
     "/var/cache 与 /tmp —— 包缓存与临时文件",
     "/home/*/.cache —— 用户级缓存",
 ];
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+const USUAL_SUSPECTS: &[&str] = &[
+    r"C:\Windows\Temp —— Windows 临时文件",
+    r"C:\Windows\Logs —— Windows 组件/更新日志（CBS、DISM）",
+    r"C:\Windows\SoftwareDistribution\Download —— Windows Update 下载缓存",
+    r"%LOCALAPPDATA%\Temp —— 用户临时文件（每个用户一份）",
+    r"C:\ProgramData —— 程序共享数据与缓存",
+    r"C:\inetpub\logs\LogFiles —— IIS 日志（若运行 IIS）",
+];
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 const USUAL_SUSPECTS: &[&str] = &["临时目录、日志目录与应用缓存"];
+
+#[cfg(target_os = "windows")]
+const PRIVILEGE_LABEL: &str = "管理员权限";
+#[cfg(not(target_os = "windows"))]
+const PRIVILEGE_LABEL: &str = "root";
+
+#[cfg(target_os = "windows")]
+const ADMIN_RERUN: &str = "以管理员身份运行 `wist-agentd investigate disk`";
+#[cfg(not(target_os = "windows"))]
+const ADMIN_RERUN: &str = "`sudo wist-agentd investigate disk`";
 
 /// 子目录要占父级多少百分比才继续往下钻（经典 `du` 下钻的“还在集中”判据）。
 const HOT_PATH_DOMINANCE: u64 = 60;
@@ -155,10 +174,11 @@ pub(crate) fn investigate(
     Ok(findings)
 }
 
-/// 扫描根：显式给了就用它；否则用**最紧张**的那个文件系统的挂载点。
+/// 扫描根：显式给了就用它；否则 Windows 用系统盘，其它平台用**最紧张**的文件系统。
 ///
-/// 为什么是「最紧张」而不是 `/`：盘满的现场常常是数据盘（`/data`、`/var/lib/docker` 单独挂）
-/// 先报警，扫 `/` 只会在系统盘上浪费时间并给出一张无关的表。
+/// 为什么 Unix 用「最紧张」而不是 `/`：盘满的现场常常是数据盘（`/data`、`/var/lib/docker`
+/// 单独挂）先报警，扫 `/` 只会在系统盘上浪费时间并给出一张无关的表。Windows 的盘符
+/// 语义里 `system`（系统盘）是调查的稳定入口，用户通常先想确认 `C:\`，因此默认落在系统盘。
 fn resolve_scan_root(requested: Option<&Path>, filesystems: &[FsUsage]) -> Result<PathBuf, String> {
     if let Some(path) = requested {
         let meta = fs::metadata(path)
@@ -168,12 +188,42 @@ fn resolve_scan_root(requested: Option<&Path>, filesystems: &[FsUsage]) -> Resul
         }
         return Ok(path.to_path_buf());
     }
-    let mount = filesystems
+    #[cfg(target_os = "windows")]
+    let system_drive = std::env::var("SystemDrive").ok();
+    #[cfg(not(target_os = "windows"))]
+    let system_drive: Option<String> = None;
+    Ok(preferred_scan_root(filesystems, system_drive.as_deref()))
+}
+
+/// 选择默认扫描根：有系统盘信息时优先系统盘；未知时回落到最紧张的卷。
+fn preferred_scan_root(filesystems: &[FsUsage], system_drive: Option<&str>) -> PathBuf {
+    if let Some(drive) = system_drive {
+        let drive = drive.trim().trim_end_matches('\\');
+        if !drive.is_empty() {
+            let mount = format!("{drive}\\");
+            if let Some(filesystem) = filesystems
+                .iter()
+                .find(|filesystem| filesystem.mount.eq_ignore_ascii_case(&mount))
+            {
+                return PathBuf::from(&filesystem.mount);
+            }
+        }
+    }
+    filesystems
         .iter()
         .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
         .map(|fs| fs.mount.clone())
-        .unwrap_or_else(|| "/".to_string());
-    Ok(PathBuf::from(mount))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            #[cfg(target_os = "windows")]
+            {
+                PathBuf::from(r"C:\")
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                PathBuf::from("/")
+            }
+        })
 }
 
 fn filesystem_finding(filesystems: &[FsUsage]) -> Finding {
@@ -293,7 +343,7 @@ fn largest_dirs_finding(walk: &WalkReport) -> Finding {
         let (title, why) = if walk.unreadable > 0 {
             (
                 "没有可列出的目录（读不了）",
-                "需要 root：`sudo wist-agentd investigate disk`".to_string(),
+                format!("需要 {PRIVILEGE_LABEL}：{ADMIN_RERUN}"),
             )
         } else {
             (
@@ -360,7 +410,14 @@ fn largest_dirs_finding(walk: &WalkReport) -> Finding {
 /// 把一级目录写成相对扫描根的名字（`/Users` 而不是 `/System/Volumes/Data/Users`）。
 fn relative_label(walk: &WalkReport, path: &Path) -> String {
     path.strip_prefix(&walk.root)
-        .map(|relative| format!("/{}", relative.display()))
+        .map(|relative| {
+            let text = relative.display().to_string();
+            if cfg!(target_os = "windows") {
+                text
+            } else {
+                format!("/{text}")
+            }
+        })
         .unwrap_or_else(|_| path.display().to_string())
 }
 
@@ -403,7 +460,7 @@ fn unreadable_caveat(walk: &WalkReport) -> String {
         return String::new();
     }
     format!(
-        "；**{} 个一级目录读不了**（{}）—— 它们一个字节也没计入，需 root",
+        "；**{} 个一级目录读不了**（{}）—— 它们一个字节也没计入，需 {PRIVILEGE_LABEL}",
         walk.unreadable_dirs.len(),
         join_labels(walk, &walk.unreadable_dirs)
     )
@@ -449,7 +506,14 @@ fn hot_path_hint(walk: &WalkReport) -> Option<String> {
         let parent_bytes = walk.hot_path[index - 1].1.max(1);
         let label = path
             .strip_prefix(&walk.root)
-            .map(|relative| format!("/{}", relative.display()))
+            .map(|relative| {
+                let text = relative.display().to_string();
+                if cfg!(target_os = "windows") {
+                    text
+                } else {
+                    format!("/{text}")
+                }
+            })
             .unwrap_or_else(|_| path.display().to_string());
         chain.push_str(&format!(
             " → {}（{}，占父级 {} / 占总量 {}）",
@@ -550,23 +614,31 @@ fn unattributed_finding(walk: &WalkReport, filesystems: &[FsUsage]) -> Finding {
         None
     } else {
         Some(format!(
-            "{} 个一级目录整条读不了（{}）：那一块体量没算进来，以 root 重跑才能看见",
+            "{} 个一级目录整条读不了（{}）：那一块体量没算进来，以 {PRIVILEGE_LABEL} 重跑才能看见",
             walk.unreadable_dirs.len(),
             join_labels(walk, &walk.unreadable_dirs)
         ))
     };
 
     if significant && !walk.truncated {
-        let mut hints = vec![
+        let gap_reasons = if cfg!(target_os = "windows") {
+            "差量常见的来源：其它卷/挂载点、卷影副本或文件系统快照、\
+             **已删除但仍被打开**的文件（重启/重开对应进程才释放）"
+        } else {
             "差量常见的四个来源：其它挂载点（数据盘、容器卷）、文件系统快照/副本、\
              ext4 保留块（默认 5%，`tune2fs -m`）、**已删除但仍被打开**的文件（重启/重开对应进程才释放）"
-                .to_string(),
-        ];
+        };
+        let mut hints = vec![gap_reasons.to_string()];
         if deleted_files == 0 {
-            hints.push(
-                "本机没扫到“已删除仍打开”的文件（需 root 才扫得全）；仍建议 `lsof +L1` 交叉核对"
-                    .to_string(),
-            );
+            hints.push(if cfg!(target_os = "windows") {
+                "本机没扫到“已删除仍打开”的文件；Windows 可结合资源监视器/句柄工具交叉核对"
+                    .to_string()
+            } else {
+                format!(
+                    "本机没扫到“已删除仍打开”的文件（需 {PRIVILEGE_LABEL} 才扫得全）；\
+                     仍建议 `lsof +L1` 交叉核对"
+                )
+            });
         }
         if let Some(hint) = unreadable_hint {
             hints.push(hint);
@@ -674,7 +746,7 @@ fn top_dirs_finding(walk: &WalkReport, filesystems: &[FsUsage]) -> Finding {
             rows.push(Row::new(
                 path.display().to_string(),
                 "—",
-                "**读不了**（需要 root），这里不是 0",
+                format!("**读不了**（需要 {PRIVILEGE_LABEL}），这里不是 0"),
             ));
         }
     }
@@ -703,7 +775,7 @@ fn top_dirs_finding(walk: &WalkReport, filesystems: &[FsUsage]) -> Finding {
         let (title, why) = if walk.unreadable > 0 {
             (
                 "扫描根读不了（权限）",
-                "没有权限读扫描根，也就没有一级目录可列（需要 root）".to_string(),
+                format!("没有权限读扫描根，也就没有一级目录可列（需要 {PRIVILEGE_LABEL}）"),
             )
         } else {
             (
@@ -814,7 +886,7 @@ fn agent_dirs_finding(config: &AgentConfig, scan_root: &Path, walk: &WalkReport)
         truncated_any |= truncated;
         unreadable_any |= !measured;
         let note = if !measured {
-            format!("部分目录读不了（{unreadable} 处，需 root）")
+            format!("部分目录读不了（{unreadable} 处，需 {PRIVILEGE_LABEL}）")
         } else if truncated {
             "至少这么多（遍历未完成）".to_string()
         } else {
@@ -855,7 +927,9 @@ fn agent_dirs_finding(config: &AgentConfig, scan_root: &Path, walk: &WalkReport)
         caveats.push_str("；有目录遍历未完成，实际可能更多");
     }
     if unreadable_any {
-        caveats.push_str("；有目录读不全，合计是下界（以 root 重跑才能看全）");
+        caveats.push_str(&format!(
+            "；有目录读不全，合计是下界（以 {PRIVILEGE_LABEL} 重跑才能看全）"
+        ));
     }
     let detail = format!(
         "agent 自己合计 {}（日志/状态/数据/运行）{caveats}",
@@ -922,13 +996,13 @@ fn scan_finding(walk: &WalkReport, request: &InvestigateRequest) -> Finding {
     }
     if !walk.unreadable_dirs.is_empty() {
         hints.push(format!(
-            "整目录读不了（需 root，当前完全没计入）：{}",
+            "整目录读不了（需 {PRIVILEGE_LABEL}，当前完全没计入）：{}",
             join_labels(walk, &walk.unreadable_dirs)
         ));
     }
     if walk.unreadable > 0 {
         let mut hint = format!(
-            "有 {} 个目录/文件读不了：结果只是「能读到的部分」，以 root 重跑（`sudo wist-agentd investigate disk`）才能看全",
+            "有 {} 个目录/文件读不了：结果只是「能读到的部分」，以 {PRIVILEGE_LABEL} 重跑（{ADMIN_RERUN}）才能看全",
             walk.unreadable
         );
         for sample in &walk.unreadable_samples {
@@ -2081,6 +2155,20 @@ mod tests {
     }
 
     #[test]
+    fn preferred_root_uses_the_system_drive_when_available() {
+        let filesystems = vec![fs_usage(r"D:\", 100, 3), fs_usage(r"C:\", 100, 80)];
+        assert_eq!(
+            preferred_scan_root(&filesystems, Some("C:")),
+            PathBuf::from(r"C:\")
+        );
+        // 系统盘不在卷表里时，仍回落到最紧张的卷，而不是硬猜一个不存在的盘符。
+        assert_eq!(
+            preferred_scan_root(&filesystems, Some("E:")),
+            PathBuf::from(r"D:\")
+        );
+    }
+
+    #[test]
     fn an_explicit_scan_root_wins_and_must_be_a_directory() {
         let dir = TempDir::new("explicit");
         let filesystems = vec![fs_usage("/", 100, 0)];
@@ -2114,6 +2202,58 @@ mod tests {
         assert_eq!(finding.rows[0].label, "/logs");
         assert!(finding.detail.contains("/logs"), "{}", finding.detail);
         assert!(finding.hint.is_some());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_system_drive_is_the_default_scan_root() {
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+        let system_mount = format!("{}\\", system.trim_end_matches('\\'));
+        let filesystems = vec![fs_usage(r"D:\", 100, 5), fs_usage(&system_mount, 100, 90)];
+        assert_eq!(
+            resolve_scan_root(None, &filesystems).expect("default root"),
+            PathBuf::from(&system_mount)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_usual_suspects_name_windows_paths() {
+        let suspects = USUAL_SUSPECTS.join("\n");
+        for path in [
+            r"C:\Windows\Temp",
+            r"C:\Windows\Logs",
+            r"C:\Windows\SoftwareDistribution\Download",
+            r"%LOCALAPPDATA%\Temp",
+            r"C:\ProgramData",
+            r"C:\inetpub\logs\LogFiles",
+        ] {
+            assert!(
+                suspects.contains(path),
+                "缺少常见磁盘占用目录 {path}: {suspects}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_filesystem_rendering_uses_drive_mounts() {
+        let mut filesystem = fs_usage(r"C:\", 100, 2);
+        filesystem.file_system = "NTFS".to_string();
+        filesystem.device = r"\\?\Volume{00000000-0000-0000-0000-000000000000}".to_string();
+        let finding = filesystem_finding(&[filesystem]);
+        assert_eq!(finding.rows.len(), 1);
+        assert_eq!(finding.rows[0].label, r"C:\");
+        assert!(
+            finding.rows[0].note.contains("NTFS"),
+            "{}",
+            finding.rows[0].note
+        );
+        assert!(
+            finding.rows[0].note.contains("Volume{"),
+            "{}",
+            finding.rows[0].note
+        );
     }
 
     /// 每行必须说清「这块盘是什么」：设备名与介质类型，否则“/data 满了”
