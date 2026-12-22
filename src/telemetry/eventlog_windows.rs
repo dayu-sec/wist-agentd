@@ -600,6 +600,65 @@ mod tests {
         assert!(event.data_raw.is_some(), "原始片段要留着");
     }
 
+    const SYSMON_PROCESS_CREATE: &str = r#"<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-Sysmon" Guid="{5770385F-C22A-43E0-BF4C-06F5698FFBD9}"/><EventID>1</EventID><Version>5</Version><Level>4</Level><TimeCreated SystemTime="2026-12-22T08:00:00.0000000Z"/><EventRecordID>1001</EventRecordID><Channel>Microsoft-Windows-Sysmon/Operational</Channel><Computer>WIN01.corp.example</Computer><Security UserID="S-1-5-18"/></System><EventData><Data Name="RuleName">-</Data><Data Name="UtcTime">2026-12-22 08:00:00.000</Data><Data Name="ProcessGuid">{12345678-1234-1234-1234-1234567890AB}</Data><Data Name="ProcessId">1234</Data><Data Name="Image">C:\Windows\System32\cmd.exe</Data><Data Name="CommandLine">cmd /c whoami</Data><Data Name="User">NT AUTHORITY\SYSTEM</Data><Data Name="Hashes">SHA256=abc</Data><Data Name="ParentImage">C:\Windows\explorer.exe</Data><Data Name="ParentProcessId">5678</Data><Data Name="ParentCommandLine">explorer.exe</Data></EventData></Event>"#;
+
+    const SYSMON_DNS_QUERY: &str = r#"<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-Sysmon" Guid="{5770385F-C22A-43E0-BF4C-06F5698FFBD9}"/><EventID>22</EventID><Version>5</Version><Level>4</Level><TimeCreated SystemTime="2026-12-22T08:00:01.0000000Z"/><EventRecordID>1002</EventRecordID><Channel>Microsoft-Windows-Sysmon/Operational</Channel><Computer>WIN01.corp.example</Computer><Security UserID="S-1-5-18"/></System><EventData><Data Name="RuleName">-</Data><Data Name="UtcTime">2026-12-22 08:00:01.000</Data><Data Name="ProcessGuid">{12345678-1234-1234-1234-1234567890AB}</Data><Data Name="ProcessId">1234</Data><Data Name="Image">C:\Windows\System32\cmd.exe</Data><Data Name="QueryName">example.com</Data><Data Name="QueryStatus">0</Data><Data Name="QueryResults">type: 1 example.com;::ffff:93.184.216.34;</Data><Data Name="User">NT AUTHORITY\SYSTEM</Data><Data Name="Protocol">UDP</Data><Data Name="IsTransparent">false</Data></EventData></Event>"#;
+
+    #[test]
+    fn sysmon_process_create_is_a_valid_windows_event_record() {
+        let event = parse_event_xml(
+            SYSMON_PROCESS_CREATE,
+            "Microsoft-Windows-Sysmon/Operational",
+        )
+        .expect("parse Sysmon ID 1");
+        assert_eq!(event.event_id, 1);
+        assert_eq!(event.channel, "Microsoft-Windows-Sysmon/Operational");
+        assert_eq!(event.provider, "Microsoft-Windows-Sysmon");
+        assert_eq!(
+            event.data_fields.get("CommandLine").map(String::as_str),
+            Some("cmd /c whoami")
+        );
+        assert_eq!(
+            event.data_fields.get("ParentImage").map(String::as_str),
+            Some(r"C:\Windows\explorer.exe")
+        );
+        assert_eq!(event.data_parse_error, None);
+
+        let body: serde_json::Value =
+            serde_json::from_str(&crate::telemetry::eventlog::record_json(&event)).expect("json");
+        assert_eq!(body["record_schema"], "wist.windows_event/v1");
+        assert_eq!(body["event_id"], 1);
+        assert_eq!(body["event_record_id"], 1001);
+        assert_eq!(body["event_data"]["Image"], r"C:\Windows\System32\cmd.exe");
+        assert_eq!(body["data"]["CommandLine"], "cmd /c whoami");
+    }
+
+    #[test]
+    fn sysmon_dns_query_is_a_valid_windows_event_record() {
+        let event = parse_event_xml(SYSMON_DNS_QUERY, "Microsoft-Windows-Sysmon/Operational")
+            .expect("parse Sysmon ID 22");
+        assert_eq!(event.event_id, 22);
+        assert_eq!(event.channel, "Microsoft-Windows-Sysmon/Operational");
+        assert_eq!(event.provider, "Microsoft-Windows-Sysmon");
+        assert_eq!(
+            event.data_fields.get("QueryName").map(String::as_str),
+            Some("example.com")
+        );
+        assert_eq!(
+            event.data_fields.get("Protocol").map(String::as_str),
+            Some("UDP")
+        );
+        assert_eq!(event.data_parse_error, None);
+
+        let body: serde_json::Value =
+            serde_json::from_str(&crate::telemetry::eventlog::record_json(&event)).expect("json");
+        assert_eq!(body["record_schema"], "wist.windows_event/v1");
+        assert_eq!(body["event_id"], 22);
+        assert_eq!(body["event_record_id"], 1002);
+        assert_eq!(body["event_data"]["QueryName"], "example.com");
+        assert_eq!(body["data"]["QueryStatus"], "0");
+    }
+
     /// 端到端：走 exporter 的真实运行路径（游标 → 渲染 → `cursor_from_output` 取回）。
     ///
     /// 这条测的是**接线**：`run_with_cursor_fallback` 必须在进程内分支里返回 ndjson，
@@ -832,6 +891,16 @@ mod tests {
             event_query_with_since(None, None, Some("2026-12-15T00:00:00Z")),
             "*[System[(TimeCreated[@SystemTime >= '2026-12-15T00:00:00Z'])]]"
         );
+
+        let sysmon_dns_process = ExporterEventFilter {
+            include_event_ids: vec![1, 22],
+            exclude_event_ids: vec![],
+        };
+        assert_eq!(
+            event_query(None, Some(&sysmon_dns_process)),
+            "*[System[(EventID=1 or EventID=22)]]",
+            "Sysmon 进程/DNS 日志单元应把 Event ID 过滤下推到 EvtQuery"
+        );
     }
 
     #[test]
@@ -1009,6 +1078,59 @@ mod tests {
                 Err(EvtFailure::ChannelMissing(_)) if !readable_without_elevation => {}
                 Err(err) => panic!("{channel}: unexpected eventlog failure: {err:?}"),
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "需要管理员/真实 Sysmon 通道"]
+    fn live_sysmon_process_and_dns_filtered_smoke() {
+        let filter = ExporterEventFilter {
+            include_event_ids: vec![1, 22],
+            exclude_event_ids: vec![],
+        };
+        match collect_filtered(
+            "Microsoft-Windows-Sysmon/Operational",
+            None,
+            50,
+            Some(&filter),
+        ) {
+            Ok(batch) => {
+                let id1 = batch
+                    .events
+                    .iter()
+                    .filter(|event| event.event_id == 1)
+                    .count();
+                let id22 = batch
+                    .events
+                    .iter()
+                    .filter(|event| event.event_id == 22)
+                    .count();
+                println!(
+                    "live Sysmon ID 1/22: {} events (id1={id1}, id22={id22})",
+                    batch.events.len()
+                );
+                assert!(
+                    batch
+                        .events
+                        .iter()
+                        .all(|event| filter.include_event_ids.contains(&event.event_id)),
+                    "Sysmon 过滤查询返回了白名单外的事件"
+                );
+                for event in &batch.events {
+                    assert!(
+                        !event.data_fields.is_empty(),
+                        "Sysmon 事件应带 EventData 键值"
+                    );
+                    let body: serde_json::Value =
+                        serde_json::from_str(&crate::telemetry::eventlog::record_json(event))
+                            .expect("Sysmon 事件应能渲染为 JSON 记录");
+                    assert_eq!(body["record_schema"], "wist.windows_event/v1");
+                }
+            }
+            Err(EvtFailure::Permission(_)) => {
+                eprintln!("Sysmon 通道需要管理员权限；非管理员下跳过正例");
+            }
+            Err(err) => panic!("Sysmon 过滤查询失败: {err:?}"),
         }
     }
 

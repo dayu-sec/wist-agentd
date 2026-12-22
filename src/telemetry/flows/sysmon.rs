@@ -410,6 +410,11 @@ mod tests {
         let mut event = network_event();
         event.event_id = 1;
         assert!(record_from_event(&event, &ctx()).is_none());
+        event.event_id = 22;
+        assert!(
+            record_from_event(&event, &ctx()).is_none(),
+            "Sysmon ID 1/22 走 windows-evtlog-sysmon 日志记录，不产出网络流记录"
+        );
     }
 
     #[test]

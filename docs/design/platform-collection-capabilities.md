@@ -9,7 +9,7 @@
 > [`windows-exec-v1-decision.md`](./windows-exec-v1-decision.md)、
 > [`windows-sysmon-flow-design.md`](./windows-sysmon-flow-design.md)。
 >
-> **最近核对基线（2026-12-22）**：`wist-agentd` `0.77.1-alpha`（工作区含 #72–#79 修复）；
+> **最近核对基线（2026-12-22）**：`wist-agentd` `0.77.1-alpha`（工作区含 #72–#83 修复）；
 > `wist-knowledge` `0.26.0-alpha`（`0d735f7`，`catalog_version = 45`）已发布并安装到本地
 > WSL 验收网关；按内容面拆分的 Windows 事件日志新单元已生效。
 
@@ -125,6 +125,10 @@
 | 记录体 | journald JSON / 文本行 | `wist.windows_event/v1`：`record_schema`、`provider`、`provider_guid`、`event_id`、`event_data`/`data`、`data_raw`、`computer`（WEC 归属）、`truncated`；`data_raw` 8KB、单字段 32KB 截断；`host_ip` 在记录/信封上 |
 | 限制 / 前提 | 依赖发行版 journald/auditd 配置与工具存在 | Security 需 `SeSecurityPrivilege` + 审计策略；Sysmon 通道需客户自行安装 Sysmon；WEC 归属解析已实现，真实 WEC 链路仍待实机验收 |
 
+- **Sysmon 内容面**：`windows-evtlog-sysmon` 仍全量透传 `wist.windows_event/v1`；ID 1（ProcessCreate）/
+  ID 22（DnsQuery）走该日志单元，不新增 flow schema 或平行知识单元。手写 spec 可用 `event_filter`
+  按 `[1, 22]` 过滤；与 `windows-sysmon-flow` 的 ID 3 是不同采集面，不跨源去重。
+
 ### 4.3 知识库侧内容单元
 
 - 当前 `wist-knowledge 0.26.0-alpha`（catalog 45，已安装到本地 WSL 验收网关）按内容面拆分：
@@ -207,3 +211,4 @@
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #76） | 确认 Windows 逐固定卷文件系统指标已由固定盘枚举提供：容量、`system_filesystem_info`（fstype/卷 GUID/disk_kind）、无 inode；补 Windows 事实/标签测试与指标文档 |
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #77） | 确认 knowledge 0.26.0-alpha 已跟版并安装到验收网关；核对 gateway 0.75/0.76 版本闸门、Windows 单元内容与过滤空批分支；真实事件日志 live 测试通过（System/PowerShell/RDP；Security 需管理员），补文档与验收边界 |
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #79） | Windows 主机指标新增 NIC 累计计数（收/发字节、包、错误、丢弃）：`GetIfTable2` 按接口 GUID 输出独立 `system_network_nic_*` 族，过滤 loopback/隧道/PPP/虚拟/未上线接口；同步 metrics spec、指标清单与数据规范 |
+| 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #83） | Sysmon ID 1/22 选型为现有 `windows-evtlog-sysmon` 日志路径（`wist.windows_event/v1`）：不新增 schema/unit/source kind，不重复读通道；补 Sysmon 事件样例、过滤与记录体测试，实机管理员读取 50 条（ID1=42、ID22=8），更新文档 |

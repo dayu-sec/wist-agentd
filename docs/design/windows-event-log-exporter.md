@@ -332,5 +332,23 @@ WPL/OML 侧需要的原始字段：
   由单元测试覆盖。
 - **仍未完成**：管理员或 `LocalSystem` 下四个 P0 安全单元的端到端正例（本机当前只有
   非管理员权限，Security 返回 `permission`；不能把“读到 permission”当成“采集成功”）、
-  Sysmon 实机、Windows Server 2016/2019/2022/2025 中英文矩阵，以及数据平面
+  Windows Server 2016/2019/2022/2025 中英文矩阵，以及数据平面
   `event_type` / `parsed`（上游 `warp-parse`）。
+
+## 15. 2026-12-22：Sysmon ID 1 / 22 选型（日志路径）
+
+- **结论**：Sysmon ID 1（ProcessCreate）/ ID 22（DnsQuery）继续由现有
+  `windows-evtlog-sysmon` 日志单元采集，使用 `wist.windows_event/v1` 通用记录形状；
+  不新增 contracts schema / source kind、knowledge unit 或 gateway 规则。
+- **记录形状**：`event_data` / `data` 保留 Sysmon 的 `Image`、`CommandLine`、`ParentImage`、
+  `ParentProcessId`、`Hashes`、`User`、`QueryName`、`QueryResults`、`Protocol` 等字段；
+  缺失字段省略，`data_raw` / 单字段仍沿用既有 8KB / 32KB 上限，不额外解析 payload。
+- **重复与游标**：不新增平行单元，避免同一 `Microsoft-Windows-Sysmon/Operational` 通道多读；
+  沿用 `EventRecordID` 游标与 `event_filter`（手写 spec 可按需 include `[1, 22]`）。
+- **跨仓**：contracts / knowledge / gateway / 数据面无新增版本要求；`windows-evtlog-sysmon`
+  已在 `wist-knowledge 0.26.0-alpha` 的 `windows-base` 中 active。上游 `event_type` / `parsed`
+  仍由 `warp-parse` 负责。
+- **实机记录（2026-12-22）**：Windows 11 本机管理员下读取
+  `Microsoft-Windows-Sysmon/Operational` 的过滤 `[1, 22]` 返回 50 条事件
+  （ID 1 = 42、ID 22 = 8）；每条都解析出 `event_data` 并渲染为 `wist.windows_event/v1`
+  JSON 记录，未新增 schema。

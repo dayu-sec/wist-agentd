@@ -130,7 +130,8 @@ HTTP/共享）后核对条数/字段/去重；没装 Sysmon 的机器上采集�
 
 - 不抓包、不读应用层 payload；不自建 ETW 会话（决策 B 不立项）。
 - 不把 Sysmon 安装/配置打进我们的包（第三方分发；基线只做检测，已实现）。
-- 不做 ID 1 / ID 22（后续）；不做 WatchFlow（仅 Linux）；不做 Windows 的 `watch_flow` 通道。
+- 不在本 flow schema 中做 ID 1 / ID 22；它们的采集选型见 §9（走现有日志单元）。
+  不做 WatchFlow（仅 Linux）；不做 Windows 的 `watch_flow` 通道。
 - **没有流量字节/包数**：`sysmon_flow` 不能回答「用了多少带宽」；那是 HostFlow/指标面的问题。
 
 ## 8. 实现对照（2026-12-20）
@@ -173,9 +174,34 @@ metrics 0.32.0 → gateway 0.92.0-alpha → knowledge 0.24.0 → agentd 0.74.0-a
 - EvtApi 查询**没有**事件 ID 过滤参数：ID 3 是在取回后过滤的；通道很忙时可能要多拍/多扫（后续可给 `collect` 加 XPath 过滤）。
 - 游标是「至少一次」：崩溃/重传可能重复（下游按键去重）；队列溢出的丢弃沿用既有 flow 计数（可见）。
 - 每个 Sysmon 单元一条独立游标、各读一遍通道；同机多个 Sysmon 单元会重复产记录（与多个 Exporter 运行同性质）。
-- 未做：`windows.sysmon.flow` 自检项、`state/flows/status.json` 的 Sysmon 面、聚合、ID 22/1、`watch_flow`（仍仅 Linux）。
+- 未做：`windows.sysmon.flow` 自检项、`state/flows/status.json` 的 Sysmon 面、聚合、`watch_flow`（仍仅 Linux）。
+  ID 1 / ID 22 不产出 flow 记录，走日志单元（§9）。
 - 真机验证：本机（2026-12-20）已安装 Sysmon 15.31（`Sysmon64.exe -accepteula -i`，配置 4.90 启用
   `NetworkConnect` / `ProcessCreate` / `DnsQuery`）；`windows.sysmon` 基线满足（服务 Sysmon64 运行、
   驱动 SysmonDrv 存在、通道启用）；两条 `#[ignore]` 真机测试在管理员下通过（真实 Event ID 3 映射过
   `validate()`、游标重启不重发）；注：非管理员读通道报 `Permission`（需要 SeSecurityPrivilege）。
   数据面入库/查询按 schema 另行对齐。
+
+## 9. 2026-12-22：ID 1 / ID 22 选型结论（日志路径）
+
+**结论：走日志记录路径，不新增流记录 schema，也不新增知识库单元。**
+
+- Sysmon ID 1（ProcessCreate）/ ID 22（DnsQuery）由现有 `windows-evtlog-sysmon`
+  （`PrivilegeExecution`，通道 `Microsoft-Windows-Sysmon/Operational`）作为普通 Windows 事件日志
+  采集，记录体是已有的 `wist.windows_event/v1`：`event_data` / `data` 保留 Sysmon 字段
+  （`Image`、`CommandLine`、`ParentImage`、`QueryName`、`QueryResults`、`User` 等），
+  缺失字段不编造。
+- **不新增** contracts 记录形状 / source kind、knowledge unit / family / `min_agentd_version`、
+  gateway 规则或数据面入库表：现有全量 Sysmon 日志单元已覆盖 ID 1 / 22，新增平行单元只会
+  让同一通道多读一遍并放大噪声。若后续要做进程/DNS 关联查询，再按本设计约束评估独立 schema。
+- **游标 / 过滤**：沿用 `windows-evtlog-sysmon` 的 `EventRecordID` 游标与现有 EvtApi；
+  手写/自定义 spec 可继续用 `event_filter` 的 include/exclude 下推到 `EvtQuery`
+  （例如 include `[1, 22]`），不会改变记录 schema。
+- **与现有进程发现面的关系**：发现面的进程/连接清单是资产快照；Sysmon ID 1/22 日志是带命令行、
+  哈希、用户、DNS 结果的事件证据。两者不互相替代，也不跨源去重。
+- **边界**：不解析/展开额外 payload，也不把 ID 1 / 22 伪装成 `wist.sysmon_flow/v1`；
+  `event_type` / `parsed` 仍由上游数据平面生成，agentd 不越权生成。
+- **实机验证（2026-12-22）**：Windows 11 本机管理员下对
+  `Microsoft-Windows-Sysmon/Operational` 做 `event_filter` include `[1, 22]`，
+  返回 50 条（ID 1=42、ID 22=8），全部解析为 `wist.windows_event/v1` 记录，
+  字段缺失时省略、不做 payload 展开。
