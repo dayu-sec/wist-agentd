@@ -3,6 +3,30 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.78.0-alpha] - 2026-12-23
+
+**Windows 主机指标、安全合规发现与调查能力补齐。**
+
+### 新增
+
+- Windows 主机指标新增整盘块设备 I/O 与 60s 窗口 IOPS（固定 `PhysicalDriveN`，排除分区/网络盘/光驱/可移动盘），
+  并补齐逐固定卷容量/文件系统/设备/介质指标（不伪造 inode）。
+- Windows 主机指标新增网卡累计计数 `system_network_nic_*`（收/发字节、包、错误、丢弃），按接口 GUID 标识，
+  过滤回环/隧道/PPP/NDIS 过滤/虚拟与未上线接口。
+- Windows 主机发现新增安全合规事实：Secure Boot、TPM、Defender 实时保护与排除项、Windows Update/待重启、
+  防火墙三 profile；读取失败以 `unobserved` 返回原因，缓存按成功 1h / 含 `unobserved` 5min 降级，
+  Defender 非管理员提示不会误报为真实排除项。
+- Windows 事件日志复用 `windows-evtlog-sysmon` 采集 Sysmon ID 1/22（支持 `event_filter`），不新增平行单元。
+
+### 修复
+
+- Windows `investigate disk` 支持固定盘卷枚举、默认系统盘、`--path C:\...` 与 Windows 常见目录提示，并去重卷标识。
+- Windows `investigate load` 明确不适用 load average，改用 CPU 使用率/每核占用/PDH 处理器队列与上下文切换，
+  并按 SCM 映射服务（共享 `svchost` 按服务聚合）；iowait/PSI 不再伪造 0。
+- Windows `investigate logins` 将 Event ID 4624/4625 与时间窗下推到事件日志查询（单批最多 500 条），
+  保留权限/通道/审计策略失败原因。
+- 带 `event_filter` 的 Security 空批不再误报 `audit_policy_off`（可能只是过滤未命中）。
+
 ## [0.77.1-alpha] - 2026-12-22
 
 **修复 Windows 远程升级失败（重启报 1056、回滚找不到命令、回滚后重启再次失败）。**
