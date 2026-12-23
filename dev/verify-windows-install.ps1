@@ -1,11 +1,11 @@
-﻿#!/usr/bin/env pwsh
+#!/usr/bin/env pwsh
 # 安装验收：装完（zip 或 MSI）之后跑这一条，逐项给 PASS/FAIL。
 #
 # 为什么需要：安装"看起来成功了"和"真的在采"是两件事。这个脚本把两件事分开验：
 #   - 文件/哈希：我们装的是不是我们打的那份制品；
 #   - 服务：SCM 里在不在、是不是 auto、跑在什么身份下；
 #   - ACL：私钥目录有没有对本地用户开放（安全项，非提权也能查）；
-#   - 自检：diagnose 的四项采集通道；
+#   - 自检：diagnose 的全部 windows.* 检查项；
 #   - 采集：发现面是否真的动了（resource 数 / 上报状态）。
 #
 # 用法（**管理员 PowerShell**）：
@@ -135,7 +135,7 @@ if ($aclDenied) {
     Add-Result "acl.state_dir" "WARN" "state 目录不存在（服务还没跑过？）：$stateDir"
 }
 
-# ---------------------------------------------------------------- 自检四项
+# ---------------------------------------------------------------- Windows 自检
 if (Test-Path $agentd) {
     $json = & $agentd diagnose --offline --json --config-dir $ConfigDir 2>&1
     try {

@@ -175,7 +175,7 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 | `extract_fact process` | ✅ | ✅（Windows 用启动时间令牌 + SID） |
 | `watch_flow` | ✅ | ❌ 仅 Linux |
 | 执行面 `exec` | ✅ 有生产 op | ❌ 按决策完全为空：`current_platform()` 返回 `None`，capabilities 为空，网关排活前拒绝 |
-| 自检 `self_check` | ✅ | ✅；Windows 额外有 `windows.powershell` / `windows.package.appx` / `windows.package.hotfix` / `windows.bitlocker` / `windows.sysmon` |
+| 自检 `self_check` | ✅ | ✅；Windows 额外有 `windows.powershell` / `windows.package.appx` / `windows.package.hotfix` / `windows.bitlocker` / `windows.sysmon` / `windows.eventlog` / `windows.audit` / `windows.service` / `windows.proxy` |
 | 服务托管 / 安装 / 自升级 | systemd / upstart（macOS launchd）；`wist-upgrader` 进程内解 `tar.gz` + 服务管理器 restart；回滚用标准文件操作 | SCM 服务（LocalSystem）、MSI / zip / 网关 `install.ps1`；`wist-upgrader` 进程内解 `zip`、换件先把运行中映像改名为 `.old`（占用时 `.N.old`）、SCM 停→等 `SERVICE_STOPPED`→起；回滚用标准文件操作，不依赖 `install` / `mv` |
 
 > Windows 自升级以 SCM 服务托管为前提：非服务模式（手工前台 / 计划任务）当前不保证可靠自升级
@@ -246,3 +246,4 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 | 2026-12-23 | agentd `0.78.0-alpha`（含 #78） | Windows 进程指标：`sys_proc::snapshot` 用 sysinfo 快照（`process_probe_mode=sysinfo`），打通 `process_metrics` facts 与 `exe:`/`port:` 关键进程签名（`cmdline:` 明确不支持）；受保护进程 unreadable 不伪造，补 Windows 单测与真机验证 |
 | 2026-12-23 | agentd `0.78.0-alpha`（含 #82） | Windows 发现面增强：`GetAdaptersAddresses` 补 DNS 服务器/DHCPv4/接口类型；服务补 `service.pid` 与账户 SID/解析状态（well-known SID + LookupAccountNameW，仅缓存成功结果）；WTS 会话补客户端 IP 与 UTC 登录时间，并同步 `investigate logins` 会话备注；补 Windows 真机/解码测试 |
 | 2026-12-23 | agentd `0.78.0-alpha`（含 #81） | Windows 文件日志路径边界：UNC/`\\?\` 不再被 glob 拆分折成单斜杠，扩展前缀的 `?` 不再当通配符；Windows glob 大小写不敏感；agentd 本地 FileGlob 折算接受盘符/UNC/扩展绝对路径（`wist-contracts 0.24.1` 仍只认 Unix 路径，网关需跟版）；新增常见日志源候选模板文档（未入 knowledge） |
+| 2026-12-23 | agentd `0.78.0-alpha`（含 #87） | Windows `diagnose` 新增 `windows.eventlog`（System/Application/Security 可按 EventID/时间过滤只读查询，区分 permission/channel_disabled/channel_missing/run_failed）、`windows.audit`（部分未知不报 Ok）、`windows.service`（SCM 注册/状态/启动类型/PID/路径）、`windows.proxy`（显式/WinINET-HKCU 来源、PAC、代理脱敏、读取失败不伪装未启用；出口看 uplink）；补 Windows 测试与部署指南自检表 |

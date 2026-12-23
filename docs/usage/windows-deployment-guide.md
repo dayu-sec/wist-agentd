@@ -242,7 +242,7 @@ wist-agentd diagnose             # 人读
 wist-agentd diagnose --json      # 机器读（可喂给 Intune 汇总）
 ```
 
-Windows 上会多出四项，专门回答"**通道通不通**"，而不是"有没有数据"：
+Windows 上会多出这些检查，专门回答"**通道通不通、前提是否满足**"，而不是"有没有数据"：
 
 | 检查项 | 绿 = | 黄/红 = 说明什么 |
 |---|---|---|
@@ -250,13 +250,21 @@ Windows 上会多出四项，专门回答"**通道通不通**"，而不是"有�
 | `windows.package.appx` | 读到 N 条商店应用 | 黄 `permission`：非 SYSTEM 只能看当前用户；**不等于没有商店应用** |
 | `windows.package.hotfix` | 读到 N 条 KB | 黄 `permission` / 红 `no_kb_entries`：WMI 查询被挡，证据缺失；**补丁水平仍以 build+UBR 为准** |
 | `windows.bitlocker` | 读到 N 个卷 | 黄 `permission`：非 SYSTEM 读不到，**不代表没加密** |
+| `windows.sysmon` | Sysmon 服务、驱动、通道基线满足 | 未安装/未启用只报 Warn：网络流和部分要求 Sysmon 的单元会为空 |
+| `windows.eventlog` | System/Application/Security 均可查询且已启用 | 红：System/Application 不可读；Security 权限不足/禁用为 Warn，detail 给出 `permission` / `channel_disabled` / `channel_missing` 等原因 |
+| `windows.audit` | 登录/进程创建/账号管理子类都读到且非 none | `unknown` = 读不到（需管理员，不能当作已开启）；`none` = 明确未开启（Warn） |
+| `windows.service` | `wist-agentd` 已注册、running 且自动启动 | 未安装/未运行/启动类型不对为 Warn，detail 给 state、start_type、PID、path；SCM 枚举失败为 Fail |
+| `windows.proxy` | 显式环境变量/WinINET-HKCU 代理来源与 PAC 配置可读 | 只展示脱敏后的 host/path；不输出 userinfo、query token；HKCU 读取失败为 Warn 而不是当作未启用；出口连通性看 `uplink` |
 
-为什么单独做这一组：这三项走的是 WMI/CIM（`Get-AppxPackage` / `Get-HotFix` / `Get-BitLockerVolume`），
+为什么单独做这一组：前几项走的是 WMI/CIM/PowerShell（`Get-AppxPackage` / `Get-HotFix` / `Get-BitLockerVolume`），
 在没有 WMI 访问权的进程里会"优雅降级"成空——空与没有在页面上无法区分。自检把"通道坏没坏"
 变成一等结论。
 
-**验收标准（服务身份）**：以 SYSTEM 跑一次 `diagnose`，这四项应当全绿；
-若 `windows.powershell` 绿而其余三项黄，说明是 WMI 权限问题，不是采集代码问题。
+**验收标准（服务身份）**：以 SYSTEM 跑一次 `diagnose`，至少
+`windows.powershell` / `windows.package.appx` / `windows.package.hotfix` / `windows.bitlocker` /
+`windows.service` 应通过；`windows.eventlog` 的 Security、`windows.audit` 取决于审计策略，
+`windows.sysmon` 取决于是否安装 Sysmon，按 detail 的原因动作。若 `windows.powershell` 绿而
+Appx/KB/BitLocker 黄，说明是 WMI 权限问题，不是采集代码问题。
 
 ## 7.6 软件清单（明细上限 1000 条）
 
@@ -301,7 +309,7 @@ pwsh dev\verify-windows-install.ps1 -InstallDir "C:\Wist\wist-agentd-0.62.2-x86_
 | `files.signature` | 未签名只报 WARN（企业环境需注意） |
 | `service.*` | 服务在不在、是否 Running、`StartMode=Auto`、`StartName=LocalSystem` |
 | `acl.state_dir` | 私钥目录有没有对 `Users/Authenticated Users/Everyone` 开放；**连目录都读不到 = PASS**（那正是加固目标） |
-| `diagnose.windows.*` | 四项采集通道（PowerShell / Appx / KB / BitLocker） |
+| `diagnose.windows.*` | 所有 Windows 自检项（PowerShell / Appx / KB / BitLocker / Sysmon / 事件日志 / 审计 / 服务 / 代理） |
 | `collect.discovery` | `resources.json` 是否在 30 分钟内更新过（发现面真的在跑） |
 
 `ConfigDir` 默认从服务 `ImagePath` 里的 `--config-dir` 推导——装在别的路径也能验。

@@ -122,9 +122,7 @@ pub(crate) struct Check {
 impl Check {
     /// 任意状态的一项检查。
     ///
-    /// 只用于测试构造：生产路径的检查来自 [`checks_after_config`]（`ok/warn/fail` 够用），
-    /// 而测试需要造 `Unknown` —— `Status` 的四个值都该能在用例里出现。
-    #[cfg(test)]
+    /// 已知状态的自定义检查（例如按多个探针聚合得到 `Unknown`/`Warn`）。
     pub(crate) fn new(
         id: &'static str,
         status: Status,
@@ -2512,6 +2510,401 @@ fn one_line(value: &str) -> String {
 /// 为什么要有这一组：PowerShell 采集失败时（无权限 / 被策略禁 / 管道拿不到输出），
 /// 三个采集器都会"优雅降级"，页面上只剩空——**空与没有无法区分**。这条检查把
 /// "通道坏没坏"变成一等结论，现场跑一次 `diagnose` 就有答案。
+/// 单个事件日志通道的只读探针 → 稳定状态 token。
+#[cfg(windows)]
+fn windows_channel_probe(channel: &str) -> &'static str {
+    use crate::telemetry::eventlog_windows::{channel_enabled, collect, collect_filtered};
+    match channel_enabled(channel) {
+        Ok(false) => return "channel_disabled",
+        Err(err) => return err.tag(),
+        Ok(true) => {}
+    }
+    // Security 用目标 EventID 过滤查询，避免空通道触发审计策略子进程或把
+    // 普通「没有新登录」误报为 audit_policy_off；这里只验证当前进程可查询。
+    let result = if channel.eq_ignore_ascii_case("Security") {
+        let filter = wist_contracts::work::ExporterEventFilter {
+            include_event_ids: vec![4624, 4625],
+            exclude_event_ids: Vec::new(),
+        };
+        collect_filtered(channel, None, 1, Some(&filter))
+    } else {
+        collect(channel, None, 1)
+    };
+    match result {
+        Ok(_) => "ok",
+        Err(err) => err.tag(),
+    }
+}
+
+#[cfg(windows)]
+fn windows_eventlog_check() -> Check {
+    let mut summary = Vec::new();
+    let mut tags = Vec::new();
+    let mut core_failed = false;
+    for channel in ["System", "Application", "Security"] {
+        let token = windows_channel_probe(channel);
+        if channel != "Security" && token != "ok" {
+            core_failed = true;
+        }
+        if token != "ok" {
+            tags.push(token);
+        }
+        summary.push(format!("{channel}={token}"));
+    }
+    let detail = summary.join("；");
+    let status = if core_failed {
+        Status::Fail
+    } else if tags.is_empty() {
+        Status::Ok
+    } else {
+        Status::Warn
+    };
+    let mut hint_parts = Vec::new();
+    if tags.contains(&"permission") {
+        hint_parts
+            .push("permission 表示当前进程权限不足：以管理员/SYSTEM 身份运行后复查 Security 通道");
+    }
+    if tags.contains(&"channel_disabled") {
+        hint_parts.push("channel_disabled 表示通道被管理员关闭：在事件查看器/策略中启用对应通道");
+    }
+    if tags.contains(&"channel_missing") {
+        hint_parts
+            .push("channel_missing 表示通道不存在：确认 Windows Event Log 服务与角色/组件安装");
+    }
+    if tags.contains(&"run_failed") {
+        hint_parts
+            .push("run_failed 表示查询调用失败：查看系统事件日志与 Windows Event Log 服务状态");
+    }
+    let title = match status {
+        Status::Ok => "Windows 事件日志通道可读",
+        Status::Warn => "部分事件日志通道需要处理（权限/禁用/缺失）",
+        Status::Fail => "核心事件日志通道不可读",
+        Status::Unknown => "事件日志通道状态未知",
+    };
+    let check = Check::new("windows.eventlog", status, title, detail);
+    if hint_parts.is_empty() {
+        check
+    } else {
+        check.hint(hint_parts.join("\n"))
+    }
+}
+
+#[cfg(windows)]
+fn windows_audit_check() -> Check {
+    audit_check_from_baseline(crate::telemetry::audit_policy_windows::cached())
+}
+
+#[cfg(windows)]
+fn audit_check_from_baseline(
+    baseline: crate::telemetry::audit_policy_windows::AuditBaseline,
+) -> Check {
+    use crate::telemetry::audit_policy_windows::AuditSetting;
+
+    let fields = [
+        ("logon", baseline.logon),
+        ("process_creation", baseline.process_creation),
+        ("account_management", baseline.account_management),
+    ];
+    let detail = fields
+        .iter()
+        .map(|(name, setting)| format!("{name}={}", setting.as_str()))
+        .collect::<Vec<_>>()
+        .join("；");
+    let all_unknown = fields
+        .iter()
+        .all(|(_, setting)| *setting == AuditSetting::Unknown);
+    let any_off = fields
+        .iter()
+        .any(|(_, setting)| matches!(setting, AuditSetting::None));
+    let any_unknown = fields
+        .iter()
+        .any(|(_, setting)| *setting == AuditSetting::Unknown);
+    if all_unknown {
+        return Check::new(
+            "windows.audit",
+            Status::Unknown,
+            "审计策略读不到（需管理员权限，不等于未开启）",
+            detail,
+        )
+        .hint("以管理员/SYSTEM 身份运行 `auditpol /get /category:* /r`，或在提权会话中重新执行 diagnose");
+    }
+    if any_off {
+        return Check::new(
+            "windows.audit",
+            Status::Warn,
+            "审计策略未覆盖全部关键子类",
+            detail,
+        )
+        .hint("none 表示该子类完全不记录：按安全基线启用登录/进程创建/账号管理的成功与失败审核");
+    }
+    if any_unknown {
+        return Check::new(
+            "windows.audit",
+            Status::Unknown,
+            "部分关键审计策略读不到（不能当作已开启）",
+            detail,
+        )
+        .hint("以管理员/SYSTEM 身份重新执行 diagnose，确认未知子类的审计设置");
+    }
+    Check::new("windows.audit", Status::Ok, "关键审计策略已开启", detail)
+}
+
+#[cfg(windows)]
+fn windows_service_check() -> Check {
+    match crate::discovery::service_windows::list_services() {
+        Err(err) => Check::fail(
+            "windows.service",
+            "SCM 服务枚举失败",
+            format!("无法枚举 Windows 服务：{err}"),
+        )
+        .hint("确认服务控制管理器可用，且当前账户有枚举服务权限"),
+        Ok(services) => match services
+            .iter()
+            .find(|service| service.name == crate::service::windows::SERVICE_NAME)
+        {
+            None => Check::warn(
+                "windows.service",
+                "Wist Agent 未注册为 Windows 服务",
+                "SCM 中没有 wist-agentd（可能正以交互模式运行，或尚未执行 service install）",
+            )
+            .hint("以管理员身份运行 `wist-agentd service install` 注册并启动服务"),
+            Some(service) => {
+                let detail = format!(
+                    "name={} state={} start_type={} pid={} path={}",
+                    service.name,
+                    service.state,
+                    service.start_type.unwrap_or("unreadable"),
+                    service
+                        .process_id
+                        .map(|pid| pid.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    service.executable_path.as_deref().unwrap_or("unreadable")
+                );
+                if service.state == "running" && service.start_type == Some("auto") {
+                    Check::ok("windows.service", "Wist Agent 服务运行中且自动启动", detail)
+                } else {
+                    Check::warn(
+                        "windows.service",
+                        "Wist Agent 服务已注册，但状态/启动类型需要关注",
+                        detail,
+                    )
+                    .hint("执行 `wist-agentd service status`，必要时 `service install --force` 或启动服务")
+                }
+            }
+        },
+    }
+}
+
+/// 显示代理配置时只保留 scheme/host 或配置来源，不把凭据/查询串写进报告。
+#[cfg(windows)]
+fn sanitize_proxy_url(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return "(empty)".to_string();
+    }
+    let raw = raw.split(['?', '#']).next().unwrap_or(raw);
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        let rest = rest.trim_end_matches('/');
+        let (authority, path) = match rest.split_once('/') {
+            Some((authority, path)) => (authority, format!("/{path}")),
+            None => (rest, String::new()),
+        };
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        let prefix = if authority.contains('@') {
+            "<redacted>@"
+        } else {
+            ""
+        };
+        return format!("{scheme}://{prefix}{host}{path}");
+    }
+    if let Some((_, host)) = raw.rsplit_once('@') {
+        return format!("<redacted>@{host}");
+    }
+    raw.to_string()
+}
+
+#[cfg(windows)]
+fn sanitize_proxy_config(raw: &str) -> String {
+    raw.split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            if let Some((name, value)) = part.split_once('=')
+                && !name.contains(':')
+            {
+                return format!("{name}={}", sanitize_proxy_url(value));
+            }
+            sanitize_proxy_url(part)
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+#[cfg(windows)]
+fn read_hkcu_internet_setting_string(name: &str) -> Result<Option<String>, u32> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let value: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buffer = [0u16; 1024];
+    let mut size = (buffer.len() * 2) as u32;
+    // SAFETY: 输出缓冲区在栈上且大小以字节数准确传入。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != 0 {
+        if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
+        return Err(status);
+    }
+    let len = (size as usize / 2).min(buffer.len());
+    let end = buffer[..len]
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(len);
+    let text = String::from_utf16_lossy(&buffer[..end]);
+    Ok((!text.trim().is_empty()).then_some(text))
+}
+
+#[cfg(windows)]
+fn read_hkcu_internet_setting_dword(name: &str) -> Result<Option<u32>, u32> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let value: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut data: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: 输出指针指向本栈上的 u32，size 与之匹配。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    if status == 0 {
+        Ok(Some(data))
+    } else if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+        Ok(None)
+    } else {
+        Err(status)
+    }
+}
+
+#[cfg(windows)]
+fn windows_proxy_check() -> Check {
+    let mut detail = Vec::new();
+    let env_value = |upper: &str, lower: &str| {
+        std::env::var(upper)
+            .ok()
+            .or_else(|| std::env::var(lower).ok())
+            .filter(|value| !value.trim().is_empty())
+    };
+    let mut env_parts = Vec::new();
+    for (label, upper, lower) in [
+        ("HTTPS_PROXY", "HTTPS_PROXY", "https_proxy"),
+        ("HTTP_PROXY", "HTTP_PROXY", "http_proxy"),
+        ("ALL_PROXY", "ALL_PROXY", "all_proxy"),
+    ] {
+        if let Some(value) = env_value(upper, lower) {
+            env_parts.push(format!("{label}={}", sanitize_proxy_url(&value)));
+        }
+    }
+    if env_parts.is_empty() {
+        detail.push("显式环境变量代理：未设置".to_string());
+    } else {
+        detail.push(format!("显式环境变量代理：{}", env_parts.join("；")));
+    }
+
+    let proxy_enable = read_hkcu_internet_setting_dword("ProxyEnable");
+    let proxy_server = read_hkcu_internet_setting_string("ProxyServer");
+    let mut wininet_unreadable = false;
+    match (&proxy_enable, &proxy_server) {
+        (Ok(enable), Ok(server)) => {
+            let enabled = enable.unwrap_or(0) != 0;
+            let server_note = match (enabled, server) {
+                (true, Some(server)) => {
+                    format!("；ProxyServer={}", sanitize_proxy_config(server))
+                }
+                (true, None) => "；ProxyServer 未配置".to_string(),
+                (false, Some(server)) => format!(
+                    "（已保存 ProxyServer={}，当前未启用）",
+                    sanitize_proxy_config(server)
+                ),
+                (false, None) => String::new(),
+            };
+            detail.push(format!(
+                "WinINET/HKCU：ProxyEnable={}{server_note}",
+                u8::from(enabled)
+            ));
+        }
+        (Err(code), _) => {
+            wininet_unreadable = true;
+            detail.push(format!(
+                "WinINET/HKCU：ProxyEnable 读取失败（Win32 {code}），不能判定代理是否启用"
+            ));
+        }
+        (_, Err(code)) => {
+            wininet_unreadable = true;
+            detail.push(format!(
+                "WinINET/HKCU：ProxyServer 读取失败（Win32 {code}），不能判定已保存的代理"
+            ));
+        }
+    }
+    match read_hkcu_internet_setting_string("AutoConfigURL") {
+        Ok(Some(_)) => {
+            detail.push("WinINET/HKCU：PAC AutoConfigURL 已配置（值不输出）".to_string())
+        }
+        Ok(None) => detail.push("WinINET/HKCU：PAC AutoConfigURL 未配置".to_string()),
+        Err(code) => {
+            wininet_unreadable = true;
+            detail.push(format!(
+                "WinINET/HKCU：PAC AutoConfigURL 读取失败（Win32 {code}）"
+            ));
+        }
+    }
+    detail.push(
+        "WinHTTP 使用独立配置（不由 WinINET/HKCU 自动继承）；TLS 根证书使用 Windows 系统证书库，显式 tls_ca_file 时以配置为准"
+            .to_string(),
+    );
+    detail.push("出口连通性见 uplink 检查".to_string());
+    if wininet_unreadable {
+        Check::warn(
+            "windows.proxy",
+            "部分代理配置读不到（不能当作未启用）",
+            detail.join("；"),
+        )
+        .hint("检查当前用户对 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings 的读取权限")
+    } else {
+        Check::ok(
+            "windows.proxy",
+            "代理与 TLS 配置来源可读",
+            detail.join("；"),
+        )
+    }
+}
+
 #[cfg(windows)]
 fn windows_collector_checks() -> Vec<Check> {
     use crate::discovery::package_windows::{ScanStatus, collect as collect_packages};
@@ -2641,6 +3034,11 @@ fn windows_collector_checks() -> Vec<Check> {
         ),
     });
 
+    checks.push(windows_eventlog_check());
+    checks.push(windows_audit_check());
+    checks.push(windows_service_check());
+    checks.push(windows_proxy_check());
+
     checks
 }
 
@@ -2681,6 +3079,10 @@ mod windows_collector_tests {
             "windows.package.appx",
             "windows.package.hotfix",
             "windows.bitlocker",
+            "windows.eventlog",
+            "windows.audit",
+            "windows.service",
+            "windows.proxy",
         ] {
             assert!(
                 ids.iter().any(|id| *id == expected),
@@ -2701,6 +3103,58 @@ mod windows_collector_tests {
             ps.title,
             ps.detail
         );
+    }
+
+    #[test]
+    fn proxy_diagnostics_redact_credentials_and_query_strings() {
+        let sanitized = sanitize_proxy_url("http://user:secret@proxy.example:8080/path?token=abc");
+        assert!(!sanitized.contains("secret"), "{sanitized}");
+        assert!(!sanitized.contains("token"), "{sanitized}");
+        assert!(!sanitized.contains("user"), "{sanitized}");
+        assert!(sanitized.contains("proxy.example:8080"), "{sanitized}");
+
+        let config =
+            sanitize_proxy_config("http=user:secret@proxy:8080;https=user:secret@proxy:8443");
+        assert!(!config.contains("secret"), "{config}");
+        assert!(config.contains("http=<redacted>@proxy:8080"), "{config}");
+        assert!(config.contains("https="), "{config}");
+    }
+
+    #[test]
+    fn windows_audit_and_proxy_checks_have_explanatory_detail() {
+        let audit = windows_audit_check();
+        assert_eq!(audit.id, "windows.audit");
+        assert!(!audit.detail.trim().is_empty());
+        let proxy = windows_proxy_check();
+        assert_eq!(proxy.id, "windows.proxy");
+        assert!(!proxy.detail.trim().is_empty());
+        assert!(proxy.detail.contains("TLS"), "{}", proxy.detail);
+    }
+
+    #[test]
+    fn audit_check_does_not_call_partial_unknown_policies_enabled() {
+        use crate::telemetry::audit_policy_windows::{AuditBaseline, AuditSetting};
+        let partial = audit_check_from_baseline(AuditBaseline {
+            logon: AuditSetting::SuccessAndFailure,
+            process_creation: AuditSetting::Unknown,
+            account_management: AuditSetting::SuccessAndFailure,
+        });
+        assert_eq!(partial.status, Status::Unknown, "{}", partial.detail);
+        assert!(partial.title.contains("读不到"), "{}", partial.title);
+
+        let all_known = audit_check_from_baseline(AuditBaseline {
+            logon: AuditSetting::SuccessAndFailure,
+            process_creation: AuditSetting::Success,
+            account_management: AuditSetting::SuccessAndFailure,
+        });
+        assert_eq!(all_known.status, Status::Ok, "{}", all_known.detail);
+
+        let disabled = audit_check_from_baseline(AuditBaseline {
+            logon: AuditSetting::SuccessAndFailure,
+            process_creation: AuditSetting::None,
+            account_management: AuditSetting::Unknown,
+        });
+        assert_eq!(disabled.status, Status::Warn, "{}", disabled.detail);
     }
 }
 
