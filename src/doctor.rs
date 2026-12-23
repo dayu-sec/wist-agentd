@@ -2585,7 +2585,32 @@ fn windows_eventlog_check() -> Check {
 
 #[cfg(windows)]
 fn windows_audit_check() -> Check {
-    audit_check_from_baseline(crate::telemetry::audit_policy_windows::cached())
+    match crate::telemetry::audit_policy_windows::snapshot() {
+        Ok(baseline) => audit_check_from_baseline(baseline),
+        Err(err) => audit_check_from_error(&err),
+    }
+}
+
+#[cfg(windows)]
+fn audit_check_from_error(err: &crate::telemetry::audit_policy_windows::AuditProbeError) -> Check {
+    use crate::telemetry::audit_policy_windows::AuditProbeError;
+
+    let detail = match err {
+        AuditProbeError::PrivilegeNotHeld => {
+            "auditpol 返回 1314 (ERROR_PRIVILEGE_NOT_HELD)：当前进程没有 SeSecurityPrivilege"
+                .to_string()
+        }
+        AuditProbeError::Unavailable(detail) => detail.clone(),
+    };
+    Check::new(
+        "windows.audit",
+        Status::Unknown,
+        "审计策略探测失败（不能当作未开启）",
+        format!("{}: {detail}", err.as_str()),
+    )
+    .hint(
+        "在提权/SYSTEM 终端运行 `auditpol /get /category:* /r`；若返回 1314，检查管理员 token 的 SeSecurityPrivilege 是否启用，或改用 SYSTEM 身份复核",
+    )
 }
 
 #[cfg(windows)]
@@ -3149,6 +3174,31 @@ mod windows_collector_tests {
             account_management: AuditSetting::Unknown,
         });
         assert_eq!(disabled.status, Status::Warn, "{}", disabled.detail);
+    }
+
+    #[test]
+    fn audit_probe_failures_keep_their_reason_and_are_never_reported_as_enabled() {
+        use crate::telemetry::audit_policy_windows::AuditProbeError;
+
+        let denied = audit_check_from_error(&AuditProbeError::PrivilegeNotHeld);
+        assert_eq!(denied.status, Status::Unknown);
+        assert!(denied.detail.contains("1314"), "{}", denied.detail);
+        assert!(
+            denied.detail.contains("privilege_not_held"),
+            "{}",
+            denied.detail
+        );
+        assert!(!denied.title.contains("已开启"), "{}", denied.title);
+
+        let unavailable = audit_check_from_error(&AuditProbeError::Unavailable(
+            "auditpol 退出码 Some(2)：access denied".to_string(),
+        ));
+        assert_eq!(unavailable.status, Status::Unknown);
+        assert!(
+            unavailable.detail.contains("access denied"),
+            "{}",
+            unavailable.detail
+        );
     }
 }
 

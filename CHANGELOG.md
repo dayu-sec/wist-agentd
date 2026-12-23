@@ -45,6 +45,8 @@
   `unknown`）；枚举返回 0 行记成 process table unavailable，不冒充“进程不存在”。
 - DNS 发现保留 IPv6 link-local 的 scope id（`fe80::1%12`）；仅对当前用户 HKCU/环境的代理诊断
   明确作用域与 PAC 限制；`auditpol` 走固定 System32 路径，部分未知审计基线只缓存 5 分钟。
+- `windows.audit` 自检改用新鲜 `auditpol` 探测并显示失败原因（如返回 1314 的
+  `privilege_not_held`），不再在管理员已经提权时仍只给“请以管理员运行”的模糊提示。
 - `.lnk` ANSI 字段按系统默认代码页解码（中文 CP936 不再乱码），网络 LinkInfo 不冒充本地目标，
   CommonPathSuffix 按规范字面追加；持久化 working_dir 有长度上限；启动文件夹/IFEO 读取受权限
   限制的边界写入 limits；`windows.service` 自检不再解析所有服务账户 SID。
