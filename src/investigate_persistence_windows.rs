@@ -70,6 +70,11 @@ fn overview_finding(entries: &[AutostartEntry], total: usize) -> Finding {
             note = note.chars().take(90).collect::<String>() + "…";
         }
         if let Some(workdir) = &entry.shortcut_working_dir {
+            let workdir = if workdir.chars().count() > 160 {
+                workdir.chars().take(160).collect::<String>() + "…"
+            } else {
+                workdir.clone()
+            };
             note.push_str(&format!("；workdir={workdir}"));
         }
         if let Some(reason) = entry.shortcut_unobserved {
@@ -100,6 +105,9 @@ fn overview_finding(entries: &[AutostartEntry], total: usize) -> Finding {
         "启动文件夹的 .lnk 只读解析本地目标/参数/工作目录；网络快捷方式或损坏链接标记 shortcut_unobserved",
     );
     finding = finding.limit("IFEO 只列带 Debugger 值的映像选项；没有 Debugger 的配置不算自启动");
+    finding = finding.limit(
+        "启动文件夹/IFEO 的注册表与快捷方式读取受当前权限约束；读取失败不伪造条目，也不保证能枚举所有被 ACL 隐藏的键",
+    );
     if hidden > 0 {
         finding = finding.limit(format!(
             "只列了前 {DEFAULT_TOP} 条，另有 {hidden} 条未展示（用 `--top` 调大）"
@@ -325,6 +333,22 @@ mod tests {
                 r"C:\Windows\System32\svchost.exe -k netsvcs"
             )),
             None
+        );
+    }
+
+    #[test]
+    fn overview_bounds_untrusted_shortcut_working_directory() {
+        let mut item = entry(
+            "startup_folder",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\x.lnk",
+        );
+        item.shortcut_working_dir = Some("W".repeat(100_000));
+        let finding = overview_finding(&[item], 1);
+        assert_eq!(finding.rows.len(), 1);
+        assert!(
+            finding.rows[0].note.chars().count() < 400,
+            "working_dir must be bounded with the rest of the row: {} chars",
+            finding.rows[0].note.chars().count()
         );
     }
 

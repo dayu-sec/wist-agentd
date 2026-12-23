@@ -368,7 +368,8 @@ fn sessions_finding(limit: usize) -> Finding {
             .rows(rows)
             .coverage(Coverage::new(total, 0, 0))
             .limit("与 discovery 的 `session` 方向同一份 WTS 数据；只列本机交互/服务会话")
-            .limit("`since` / `source` 不作用于当前会话：那是此刻的清单，不是历史事件");
+            .limit("`since` / `source` 不作用于当前会话：那是此刻的清单，不是历史事件")
+            .limit("client_ip 来自 WTSClientAddress，是客户端自报值（可被 NAT/网关改写，也可能缺失），不能作为认证或真实来源归因");
             if hidden > 0 {
                 finding = finding.limit(format!("另有 {hidden} 个会话未展示（用 `--limit` 调大）"));
             }

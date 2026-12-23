@@ -7,7 +7,7 @@
 
 ### 新增
 
-- Windows 进程指标：`sys_proc::snapshot()` 使用 sysinfo 一轮进程表（pid/state/RSS/累计 CPU/start_time/exe），
+- Windows 进程指标：`sys_proc::snapshot()` 使用 sysinfo 一轮进程表（pid/RSS/累计 CPU/start_time/exe；sysinfo 的 Windows 状态不可靠，`process.state` 明示 `unknown`），
   `process_probe_mode=sysinfo`，打通 `ProcessMetricsProvider` 的 `process_*` facts 与关键进程
   `exe:`/`port:` 签名；受保护进程/读不到的句柄记 unreadable，不伪造 0；`cmdline:` 明确不支持。
   身份令牌与 discovery 同源（秒级 `start_time`），补 Windows 真机单测与平台/关键进程文档。
@@ -26,13 +26,30 @@
 - `diagnose` 新增 Windows 自检：`windows.eventlog`（System/Application/Security 可读与启用状态）、
   `windows.audit`（关键审计子类，部分 unknown 不报 Ok）、`windows.service`（SCM 注册/运行/启动类型/PID/路径）、
   `windows.proxy`（显式与 WinINET/HKCU 配置来源、PAC、脱敏 token/userinfo，读取失败为 Warn 不伪装未启用）。
-- `investigate exposure` 新增 `exposure.smb_shares`（`NetShareEnum` level 2；共享名/路径/类型/权限位/使用数，
-  只读不读共享内容，失败不伪装无共享）；`investigate persistence` 解析启动文件夹 `.lnk`
-  的目标/参数/工作目录，并新增 IFEO `Debugger` 持久化来源；防火墙规则明细与 WMI 永久事件订阅仍未做。
+- `investigate exposure` 新增 `exposure.smb_shares`（`NetShareEnum` level 2；共享名/路径/类型/使用数，
+  只读不读共享内容，失败不伪装无共享；Windows 不支持 share-level security，不把 `shi2_permissions` 当有效权限）；
+  `investigate persistence` 解析启动文件夹 `.lnk` 的目标/参数/工作目录，并新增 IFEO `Debugger` 持久化来源；
+  防火墙规则明细与 WMI 永久事件订阅仍未做。
 - 新增 Windows 管理员验收脚本 `dev/verify-windows-lifecycle.ps1`（SCM install/start/stop/uninstall、
   5s/30s/60s 失败重启的三轮 crash 探测）与 `docs/usage/windows-acceptance-record.md` 验收模板；
   发布清单明确当前非管理员 Windows 11 仅完成脚本/文档准备，SCM、真实自升级、Server 矩阵、代理/签名
   实机验收仍未执行，issue #89 不关闭。
+
+### 审查修复
+
+- Windows 文件日志：修复驱动器根 glob（`C:\*.log` / `\\?\C:\*.log`）被当成 drive-relative
+  路径扫描当前目录的问题；运行时目标形态检查与 diagnose 日志检查改用同一 Windows 判定/固定前缀
+  拆分；显式目标统一 `/` → `\`；Windows 硬黑名单补 SAM/SYSTEM/SECURITY 配置、NTDS、
+  Credential Manager/DPAPI/Crypto 与大小写不敏感目录；`\\?\unc\...` 小写扩展 UNC 可接受。
+- Windows 进程指标：`process.state` 不再伪造 `running`（sysinfo 的 Windows 状态恒 Run，改为
+  `unknown`）；枚举返回 0 行记成 process table unavailable，不冒充“进程不存在”。
+- DNS 发现保留 IPv6 link-local 的 scope id（`fe80::1%12`）；仅对当前用户 HKCU/环境的代理诊断
+  明确作用域与 PAC 限制；`auditpol` 走固定 System32 路径，部分未知审计基线只缓存 5 分钟。
+- `.lnk` ANSI 字段按系统默认代码页解码（中文 CP936 不再乱码），网络 LinkInfo 不冒充本地目标，
+  CommonPathSuffix 按规范字面追加；持久化 working_dir 有长度上限；启动文件夹/IFEO 读取受权限
+  限制的边界写入 limits；`windows.service` 自检不再解析所有服务账户 SID。
+- 管理员验收脚本：清理不依赖 install 成功标志、兼容 Windows PowerShell 5.1 原生命令 stderr、
+  校验精确 ImagePath 与失败动作顺序、断言重启不会早于配置延迟、uninstall 后确认服务消失。
 
 ## [0.78.0-alpha] - 2026-12-23
 

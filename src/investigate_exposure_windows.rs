@@ -123,8 +123,6 @@ struct SmbShare {
     special: bool,
     current_uses: u32,
     max_uses: Option<u32>,
-    /// `shi2_permissions`（访问权限位：`ACCESS_READ` / `ACCESS_WRITE` / `ACCESS_CREATE`）。
-    permissions: [bool; 3],
 }
 
 fn share_kind(share_type: u32) -> &'static str {
@@ -157,18 +155,6 @@ fn smb_shares_finding(limit: usize) -> Finding {
                     if share.special {
                         note.push_str(" special=true");
                     }
-                    let readable = [
-                        ("read", share.permissions[0]),
-                        ("write", share.permissions[1]),
-                        ("create", share.permissions[2]),
-                    ]
-                    .iter()
-                    .filter(|(_, enabled)| *enabled)
-                    .map(|(name, _)| *name)
-                    .collect::<Vec<_>>();
-                    if !readable.is_empty() {
-                        note.push_str(&format!(" permissions={}", readable.join(",")));
-                    }
                     if !share.remark.is_empty() {
                         note.push_str(&format!(" remark={}", truncate_chars(&share.remark, 120)));
                     }
@@ -189,7 +175,7 @@ fn smb_shares_finding(limit: usize) -> Finding {
             .rows(rows)
             .coverage(Coverage::new(total, 0, 0))
             .limit("通过 NetShareEnum(level=2) 只读枚举本机共享；不读取共享目录中的文件内容")
-            .limit("权限字段是 LAN Manager 共享级权限位；NTFS ACL 与每个用户的访问需另行核对")
+            .limit("Windows 不支持 share-level security，shi2_permissions 不表示有效读写权限；实际访问由共享权限与 NTFS ACL 决定（本检查未采集）")
             .limit("拒绝访问通常表示当前账户无权枚举 SMB 共享（不是“没有共享”）");
             if hidden > 0 {
                 finding = finding.limit(format!("另有 {hidden} 个共享未展示（用 `--top` 调大）"));
@@ -269,11 +255,6 @@ fn enumerate_smb_shares() -> std::io::Result<Vec<SmbShare>> {
                     special: (share_type & 0x8000_0000) != 0,
                     current_uses: entry.shi2_current_uses,
                     max_uses: (entry.shi2_max_uses != u32::MAX).then_some(entry.shi2_max_uses),
-                    permissions: [
-                        entry.shi2_permissions & 1 != 0,
-                        entry.shi2_permissions & 2 != 0,
-                        entry.shi2_permissions & 4 != 0,
-                    ],
                 });
             }
             // SAFETY: buffer 由 NetShareEnum 分配。

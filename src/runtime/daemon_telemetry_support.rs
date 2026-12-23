@@ -265,11 +265,15 @@ pub(super) fn missing_input_failure(input: &LogFileInputSection) -> TelemetryFai
 ///   （去改成显式绝对路径 / 单层 glob）——两句话把人引向不同的下一步。
 pub(super) fn unsupported_target(input: &LogFileInputSection) -> Option<TelemetryFailure> {
     let target = input.path.as_str();
-    let shape_ok = target.starts_with('/')
-        && !target.contains('~')
-        // `**` 没实现：先扫固定前缀目录、`*` 不跨目录。放在这里拒，是为了报「形态不支持」
-        // 而不是让文件族处理器每轮抛一次 InvalidInput（那会被当成目录不可读）。
-        && !target.contains("**");
+    // `**` 没实现：先扫固定前缀目录、`*` 不跨目录。放在这里拒，是为了报「形态不支持」
+    // 而不是让文件族处理器每轮抛一次 InvalidInput（那会被当成目录不可读）。
+    let shape_ok = if cfg!(windows)
+        && crate::telemetry::logs::files::glob_match::is_windows_file_target(target)
+    {
+        true
+    } else {
+        target.starts_with('/') && !target.contains('~') && !target.contains("**")
+    };
     if shape_ok {
         return None;
     }
@@ -724,6 +728,38 @@ mod tests {
             let mut ok = input();
             ok.path = target.to_string();
             assert!(unsupported_target(&ok).is_none(), "{target}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_absolute_file_targets_are_not_shape_failures() {
+        for target in [
+            r"C:\inetpub\logs\LogFiles\W3SVC1\*.log",
+            r"C:\logs\app.log",
+            r"\\fileserver\share\logs\*.log",
+            r"\\?\C:\very\long\logs\*.log",
+            r"\\?\UNC\fileserver\share\logs\*.log",
+        ] {
+            let mut entry = input();
+            entry.path = target.to_string();
+            assert!(
+                unsupported_target(&entry).is_none(),
+                "{target} should reach the file reader"
+            );
+        }
+        for target in [
+            r"C:\logs\**\*.log",
+            r"C:logs\*.log",
+            r"\\.\C:\logs\*.log",
+            r"\\server\*.log",
+        ] {
+            let mut entry = input();
+            entry.path = target.to_string();
+            assert!(
+                unsupported_target(&entry).is_some(),
+                "{target} should remain an unsupported target shape"
+            );
         }
     }
 

@@ -229,7 +229,10 @@ mod imp {
             .with_memory()
             .with_cpu()
             .with_exe(UpdateKind::OnlyIfNotSet);
-        system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        let refreshed = system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        if mark_windows_refresh_failure(&mut table, refreshed) {
+            return table;
+        }
 
         for (pid, process) in system.processes() {
             let pid = pid.as_u32();
@@ -258,7 +261,9 @@ mod imp {
                 pid,
                 ProcRow {
                     pid,
-                    state: windows_state_char(process.status()),
+                    // sysinfo 的 Windows 后端始终把 status 置为 Run，并不反映挂起/空闲，
+                    // 不能据此伪造 "running"；本快照对本平台明确报 unknown。
+                    state: '?',
                     rss_bytes: process.memory(),
                     cpu_seconds: process.accumulated_cpu_time() as f64 / 1000.0,
                     // 与发现面一致：Windows 发现用 start_time 秒做身份令牌。
@@ -273,20 +278,15 @@ mod imp {
     }
 }
 
-/// Windows 的进程状态映射（纯函数，任何平台单测都能验证）。
+/// 枚举本身失败时不能留成「空表 = 进程都不存在」：上层要区分
+/// process table unavailable 与 process not found。
 #[cfg(any(windows, test))]
-fn windows_state_char(status: sysinfo::ProcessStatus) -> char {
-    use sysinfo::ProcessStatus as P;
-    match status {
-        P::Run => 'R',
-        P::Sleep => 'S',
-        P::Idle => 'I',
-        P::Stop | P::Suspended => 'T',
-        P::Zombie => 'Z',
-        P::Dead => 'X',
-        P::UninterruptibleDiskSleep => 'D',
-        P::Tracing => 't',
-        _ => '?',
+fn mark_windows_refresh_failure(table: &mut ProcSnapshot, refreshed: usize) -> bool {
+    if refreshed == 0 {
+        table.error = Some("process enumeration returned no rows".to_string());
+        true
+    } else {
+        false
     }
 }
 
@@ -442,16 +442,18 @@ mod tests {
         assert_eq!(table.unreadable_reason(5), None);
     }
 
-    #[cfg(any(windows, test))]
     #[test]
-    fn windows_process_states_map_to_the_canonical_letters() {
-        use sysinfo::ProcessStatus as P;
-        assert_eq!(windows_state_char(P::Run), 'R');
-        assert_eq!(windows_state_char(P::Sleep), 'S');
-        assert_eq!(windows_state_char(P::Idle), 'I');
-        assert_eq!(windows_state_char(P::Stop), 'T');
-        assert_eq!(windows_state_char(P::UninterruptibleDiskSleep), 'D');
-        assert_eq!(windows_state_char(P::Unknown(123)), '?');
+    fn an_empty_process_enumeration_is_an_error_not_a_successful_empty_table() {
+        let mut table = ProcSnapshot::default();
+        assert!(mark_windows_refresh_failure(&mut table, 0));
+        assert_eq!(
+            table.error(),
+            Some("process enumeration returned no rows"),
+            "empty enumeration must keep the unavailable reason"
+        );
+        let mut table = ProcSnapshot::default();
+        assert!(!mark_windows_refresh_failure(&mut table, 3));
+        assert!(table.error().is_none());
     }
 
     #[test]

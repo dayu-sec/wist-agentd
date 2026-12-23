@@ -53,7 +53,7 @@ pub(crate) fn list_services() -> io::Result<Vec<ServiceRow>> {
         if scm.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let result = enumerate(scm, true);
+        let result = enumerate(scm, true, true);
         CloseHandle(scm);
         result
     }
@@ -62,6 +62,7 @@ pub(crate) fn list_services() -> io::Result<Vec<ServiceRow>> {
 unsafe fn enumerate(
     scm: windows_sys::Win32::System::Services::SC_HANDLE,
     include_config: bool,
+    resolve_account_sid: bool,
 ) -> io::Result<Vec<ServiceRow>> {
     let mut needed: u32 = 0;
     let mut returned: u32 = 0;
@@ -109,7 +110,7 @@ unsafe fn enumerate(
         // `investigate load` 只需要 PID/服务名；不要为它逐个读 `QueryServiceConfig`。
         let (start_type, executable_path, account, account_sid, account_sid_status) =
             if include_config {
-                query_config(scm, &name)
+                query_config(scm, &name, resolve_account_sid)
             } else {
                 (None, None, None, None, None)
             };
@@ -128,6 +129,24 @@ unsafe fn enumerate(
     Ok(services)
 }
 
+/// 供 diagnose 使用的轻量服务清单：读取状态/启动类型/路径，但不解析账户 SID，
+/// 避免逐个服务触发网络域控查询；调用方只关心单个服务的健康时也不要走全量 SID 路径。
+pub(crate) fn list_services_without_sid() -> io::Result<Vec<ServiceRow>> {
+    unsafe {
+        let scm = OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            SC_MANAGER_ENUMERATE_SERVICE,
+        );
+        if scm.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let result = enumerate(scm, true, false);
+        CloseHandle(scm);
+        result
+    }
+}
+
 /// 运行中的 SCM 服务按 PID 分组（一个 `svchost.exe` 可以承载多个服务）。
 ///
 /// 只保留有进程的服务；同一 PID 下的服务名排序去重，便于 `investigate load` 稳定渲染。
@@ -141,7 +160,7 @@ pub(crate) fn running_services_by_pid() -> io::Result<HashMap<u32, Vec<String>>>
         if scm.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let result = enumerate(scm, false);
+        let result = enumerate(scm, false, false);
         CloseHandle(scm);
         result?
     };
@@ -162,6 +181,7 @@ pub(crate) fn running_services_by_pid() -> io::Result<HashMap<u32, Vec<String>>>
 unsafe fn query_config(
     scm: windows_sys::Win32::System::Services::SC_HANDLE,
     name: &str,
+    resolve_account_sid: bool,
 ) -> (
     Option<&'static str>,
     Option<String>,
@@ -208,7 +228,8 @@ unsafe fn query_config(
         (!raw.is_empty()).then_some(raw)
     };
     CloseHandle(service);
-    let (account_sid, account_sid_status) = match account.as_deref() {
+    let (account_sid, account_sid_status) = match account.as_deref().filter(|_| resolve_account_sid)
+    {
         Some(account_name) => match cached_account_name_to_sid(account_name) {
             Ok(sid) => (Some(sid), Some("ok")),
             Err(reason) => (None, Some(reason)),
@@ -521,6 +542,18 @@ mod tests {
                 service.executable_path
             );
         }
+    }
+
+    #[test]
+    fn lightweight_service_listing_does_not_resolve_account_sids() {
+        let services = list_services_without_sid().expect("轻量枚举服务");
+        assert!(!services.is_empty());
+        assert!(
+            services.iter().all(
+                |service| service.account_sid.is_none() && service.account_sid_status.is_none()
+            ),
+            "diagnose 的轻量枚举不应触发账户 SID 查询"
+        );
     }
 
     #[test]

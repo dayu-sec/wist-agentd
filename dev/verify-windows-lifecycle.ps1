@@ -21,7 +21,9 @@ param(
     [switch]$KeepInstalled
 )
 
-$ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 在 Stop 下会把原生命令的 stderr 当作 terminating error；
+# 本脚本自己的 throw 仍会终止，原生命令则靠 $LASTEXITCODE / 状态查询判断并在 finally 清理。
+$ErrorActionPreference = 'Continue'
 $serviceName = 'wist-agentd'
 $script:installed = $false
 $rows = [System.Collections.Generic.List[object]]::new()
@@ -61,6 +63,7 @@ if (Get-AgentdService) {
     throw "service '$serviceName' already exists; use a clean/revertible acceptance machine or remove it first."
 }
 $AgentdPath = (Resolve-Path -LiteralPath $AgentdPath).Path
+$ConfigDir = (Resolve-Path -LiteralPath $ConfigDir).Path
 
 try {
     & $AgentdPath service print *> $null
@@ -77,14 +80,15 @@ try {
 
     if ($svc.StartMode -ne 'Auto') { throw "expected StartMode=Auto, got $($svc.StartMode)" }
     if ($svc.StartName -ne 'LocalSystem') { throw "expected StartName=LocalSystem, got $($svc.StartName)" }
-    if ($svc.PathName -notlike "*$([IO.Path]::GetFileName($AgentdPath))*") {
-        throw "service PathName does not reference $AgentdPath : $($svc.PathName)"
+    $expectedPathName = '"' + $AgentdPath + '" --service --config-dir "' + $ConfigDir + '"'
+    if (-not [string]::Equals($svc.PathName.Trim(), $expectedPathName, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "service PathName is not the tested artifact/config: expected [$expectedPathName], got [$($svc.PathName)]"
     }
     Add-Row 'service definition' 'PASS' ("Auto / {0} / {1}" -f $svc.StartName, $svc.PathName)
 
     $failureText = ((& sc.exe qfailure $serviceName) -join "`n")
-    foreach ($delay in @('5000', '30000', '60000')) {
-        if ($failureText -notmatch $delay) { throw "failure policy does not contain restart delay $delay" }
+    if ($failureText -notmatch '(?s)5000.*30000.*60000') {
+        throw 'failure policy does not contain the ordered restart delays 5000, 30000, 60000'
     }
     Add-Row 'failure policy registered' 'PASS' 'restart/5000, restart/30000, restart/60000'
 
@@ -115,21 +119,37 @@ try {
             if (-not $svc -or $svc.State -ne 'Running' -or -not $svc.ProcessId -or $svc.ProcessId -eq $before) {
                 throw "service did not auto-restart after crash configured for ${configuredSeconds}s"
             }
+            $observed = $watch.Elapsed.TotalSeconds
+            # SCM 的 restart delay 不能只看“最后起来了”：如果后一次失败策略没有生效、
+            # 每次都立刻拉起，单靠超时循环也会误判通过。允许 1s 调度/计时误差。
+            if ($observed -lt ($configuredSeconds - 1)) {
+                throw "service restarted too early for ${configuredSeconds}s policy (observed $([math]::Round($observed, 1))s)"
+            }
             Add-Row "restart after crash (configured ${configuredSeconds}s)" 'PASS' (
-                "new pid={0}, observed={1:n1}s" -f $svc.ProcessId, $watch.Elapsed.TotalSeconds
+                "new pid={0}, observed={1:n1}s" -f $svc.ProcessId, $observed
             )
         }
     }
 }
 finally {
-    if ($script:installed -and -not $KeepInstalled) {
+    # 不依赖 installed 标志：即使 install 在启动阶段失败（或 stderr 被写进管道），
+    # 只要 SCM 里存在同名服务就必须尝试清理。
+    if (-not $KeepInstalled -and (Get-AgentdService)) {
         & $AgentdPath service uninstall 2>&1 | ForEach-Object { Write-Host $_ }
-        if ($LASTEXITCODE -ne 0) {
-            Add-Row 'service uninstall' 'WARN' ("exit=$LASTEXITCODE; trying sc.exe delete")
-            & sc.exe delete $serviceName | Out-Host
-        } else {
-            Add-Row 'service uninstall' 'PASS'
+        $uninstallExit = $LASTEXITCODE
+        if ($uninstallExit -ne 0) {
+            Add-Row 'service uninstall' 'WARN' ("exit=$uninstallExit; trying sc.exe delete")
+            & sc.exe delete $serviceName 2>&1 | ForEach-Object { Write-Host $_ }
         }
+        $deadline = (Get-Date).AddSeconds(30)
+        while ((Get-AgentdService) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 500
+        }
+        if (Get-AgentdService) {
+            Add-Row 'service uninstall' 'FAIL' 'service is still present after uninstall/sc delete'
+            throw "service $serviceName is still present after cleanup"
+        }
+        Add-Row 'service uninstall' 'PASS' 'service absent from SCM'
     }
 }
 

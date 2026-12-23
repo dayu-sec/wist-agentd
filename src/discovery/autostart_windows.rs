@@ -154,14 +154,14 @@ fn startup_folders() -> Vec<AutostartEntry> {
             {
                 match read_lnk_details(&path) {
                     Ok(details) => {
-                        let mut command = details.target.clone().unwrap_or_default();
-                        if let Some(args) = &details.arguments {
-                            if !command.is_empty() {
+                        // 只有目标解析成功才用「目标 + 参数」替换原始 .lnk 路径；
+                        // 目标缺失时保留 .lnk 路径，不能只剩参数而掩盖 unresolved。
+                        if let Some(target) = &details.target {
+                            let mut command = target.clone();
+                            if let Some(args) = &details.arguments {
                                 command.push(' ');
+                                command.push_str(args);
                             }
-                            command.push_str(args);
-                        }
-                        if !command.is_empty() {
                             entry.command = truncate_command(&command);
                         }
                         entry.shortcut_target = details.target;
@@ -388,10 +388,37 @@ fn lnk_u32(data: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes))
 }
 
+/// `.lnk` 的 ANSI 字段按系统默认代码页（MS-SHLLINK），不是 UTF-8。
+/// 在中文 Windows（CP936）上必须用 `MultiByteToWideChar(CP_ACP)`，否则合法的
+/// GBK 目标/参数/工作目录会被解成 U+FFFD。转换失败返回 None，由上层标 unobserved。
+fn ansi_bytes_to_string(bytes: &[u8]) -> Option<String> {
+    use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
+
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let length = i32::try_from(bytes.len()).ok()?;
+    // SAFETY: bytes 指针/长度有效；第一次查询所需 UTF-16 单元数不写输出。
+    let needed =
+        unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), length, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: wide 容量由 API 第一次调用给出，输入仍为同一有效字节切片。
+    let written = unsafe {
+        MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), length, wide.as_mut_ptr(), needed)
+    };
+    if written <= 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&wide[..written as usize]))
+}
+
 fn lnk_c_string(data: &[u8], offset: usize) -> Option<String> {
     let tail = data.get(offset..)?;
     let end = tail.iter().position(|byte| *byte == 0)?;
-    let text = String::from_utf8_lossy(&tail[..end]).trim().to_string();
+    let text = ansi_bytes_to_string(&tail[..end])?.trim().to_string();
     (!text.is_empty()).then_some(text)
 }
 
@@ -417,18 +444,12 @@ fn append_link_info_suffix(base: String, suffix: Option<String>) -> String {
     let Some(suffix) = suffix else {
         return base;
     };
-    let suffix = suffix.trim_start_matches(['\\', '/']).trim();
-    // LinkInfo 规范要求把 CommonPathSuffix 追加到 LocalBasePath 后面，不能靠
-    // `ends_with` 猜测“已经拼过了”：例如 base=`C:\apps\app` + suffix=`app`
-    // 的规范结果就是 `C:\apps\app\app`，去重会把它错误地截成 base。
     if suffix.is_empty() {
         return base;
     }
-    if base.ends_with(['\\', '/']) {
-        format!("{base}{suffix}")
-    } else {
-        format!("{base}\\{suffix}")
-    }
+    // MS-SHLLINK：CommonPathSuffix 是追加到 LocalBasePath 的字符串，不做路径
+    // 规范化、不去重、不补分隔符。证据层保留文件写明的字面拼接结果。
+    format!("{base}{suffix}")
 }
 
 fn read_lnk_optional_string(
@@ -456,9 +477,8 @@ fn read_lnk_optional_string(
             .get(*offset..offset.checked_add(count).ok_or("invalid_shell_link")?)
             .ok_or("invalid_shell_link")?;
         *offset += count;
-        Ok(String::from_utf8_lossy(slice)
-            .trim_end_matches('\0')
-            .to_string())
+        let decoded = ansi_bytes_to_string(slice).ok_or("invalid_shell_link")?;
+        Ok(decoded.trim_end_matches('\0').to_string())
     }
 }
 
@@ -528,6 +548,7 @@ fn parse_lnk_bytes(data: &[u8]) -> Result<LnkDetails, &'static str> {
     }
 
     let mut link_info_target = None;
+    let mut has_network_link_info = false;
     if flags & 0x2 != 0 {
         let info_size = lnk_u32(data, offset).ok_or("invalid_shell_link")? as usize;
         if info_size < 4 {
@@ -535,6 +556,7 @@ fn parse_lnk_bytes(data: &[u8]) -> Result<LnkDetails, &'static str> {
         }
         let end = offset.checked_add(info_size).ok_or("invalid_shell_link")?;
         let block = data.get(offset..end).ok_or("invalid_shell_link")?;
+        has_network_link_info = lnk_u32(block, 8).is_some_and(|info_flags| info_flags & 0x2 != 0);
         link_info_target = parse_lnk_link_info_target(block);
         offset = end;
     }
@@ -560,6 +582,9 @@ fn parse_lnk_bytes(data: &[u8]) -> Result<LnkDetails, &'static str> {
             .filter(|path| !path.contains('\u{FFFD}'))
             .or(Some(info)),
         Some(info) => Some(info),
+        // 规范允许 LinkInfo 只带 CommonNetworkRelativeLink（bit 2）；我们没有解析网络路径，
+        // 不能把 relative_path 冒充为已解析的本地目标。留 None -> target_unresolved。
+        None if has_network_link_info => None,
         None => relative_path,
     };
     Ok(LnkDetails {
@@ -861,17 +886,24 @@ mod tests {
     #[test]
     fn link_info_common_path_suffix_is_always_appended() {
         assert_eq!(
+            append_link_info_suffix(r"C:\apps\".to_string(), Some("app.exe".to_string())),
+            r"C:\apps\app.exe"
+        );
+        // 字面拼接：不替文件补 `\`，也不去重。
+        assert_eq!(
             append_link_info_suffix(r"C:\apps\app".to_string(), Some("app".to_string())),
-            r"C:\apps\app\app"
+            r"C:\apps\appapp"
         );
         assert_eq!(
-            append_link_info_suffix("C:\\logs\\".to_string(), Some(r"\app.exe".to_string())),
+            append_link_info_suffix("C:\\logs\\".to_string(), Some("app.exe".to_string())),
             r"C:\logs\app.exe"
         );
     }
 
     #[test]
-    fn mojibake_ansi_link_info_falls_back_to_relative_path() {
+    fn ansi_link_info_is_decoded_with_the_system_code_page() {
+        use windows_sys::Win32::Globalization::GetACP;
+
         let mut data = vec![0u8; 0x4c];
         data[..4].copy_from_slice(&0x4cu32.to_le_bytes());
         data[4..20].copy_from_slice(&LNK_CLSID);
@@ -892,8 +924,43 @@ mod tests {
         data.extend_from_slice(&(relative.len() as u16).to_le_bytes());
         data.extend_from_slice(relative.as_bytes());
 
-        let details = parse_lnk_bytes(&data).expect("lnk with relative fallback");
-        assert_eq!(details.target.as_deref(), Some(relative));
+        let details = parse_lnk_bytes(&data).expect("lnk with ANSI LinkInfo");
+        let acp = unsafe { GetACP() };
+        if acp == 936 {
+            // `C:\测\app.exe` 的 GBK 字节是 B2 E2；能读成中文而不是 U+FFFD。
+            assert_eq!(details.target.as_deref(), Some(r"C:\测\app.exe"));
+        } else {
+            // 其它代码页下同一字节序列含义不同；至少不能退化为 UTF-8 的替换字符。
+            assert!(
+                details
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| !target.contains('\u{FFFD}')),
+                "ACP {acp}: {:?}",
+                details.target
+            );
+        }
+    }
+
+    #[test]
+    fn network_link_info_is_not_promoted_to_a_local_relative_target() {
+        let mut data = vec![0u8; 0x4c];
+        data[..4].copy_from_slice(&0x4cu32.to_le_bytes());
+        data[4..20].copy_from_slice(&LNK_CLSID);
+        data[20..24].copy_from_slice(&(0x2u32 | 0x8).to_le_bytes());
+
+        let header = 0x1cusize;
+        let mut info = vec![0u8; header];
+        info[0..4].copy_from_slice(&(header as u32).to_le_bytes());
+        info[4..8].copy_from_slice(&(header as u32).to_le_bytes());
+        info[8..12].copy_from_slice(&0x2u32.to_le_bytes()); // CommonNetworkRelativeLinkAndPathSuffix
+        data.extend_from_slice(&info);
+        let relative = r"..\app.exe";
+        data.extend_from_slice(&(relative.len() as u16).to_le_bytes());
+        data.extend_from_slice(relative.as_bytes());
+
+        let details = parse_lnk_bytes(&data).expect("valid link with network LinkInfo");
+        assert_eq!(details.target, None, "{details:?}");
     }
 
     /// 真机·回归：枚举遇到**非字符串值**要跳过它，但**不能跳过后面的值**。
@@ -990,7 +1057,8 @@ mod tests {
                     "registry_runonce",
                     "startup_folder",
                     "service",
-                    "scheduled_task"
+                    "scheduled_task",
+                    "ifeo"
                 ]
                 .contains(&entry.source),
                 "{entry:?} 来源不是稳定 token"

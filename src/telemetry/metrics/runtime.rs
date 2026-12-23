@@ -1735,10 +1735,9 @@ mod tests {
             "current process RSS should be positive"
         );
         assert!(fact("process.cpu.seconds").is_some());
-        assert!(matches!(
-            fact("process.state"),
-            Some("running" | "sleeping" | "idle" | "stopped" | "unknown")
-        ));
+        // sysinfo 在 Windows 不提供真实进程状态（恒 Run），本实现必须明确报 unknown，
+        // 不能把每个进程都伪造成 running。
+        assert_eq!(fact("process.state"), Some("unknown"));
         let comm = fact("process.executable.name").expect("executable name");
         let current = std::env::current_exe().expect("current exe");
         let expected_name = current.file_name().expect("exe filename").to_string_lossy();

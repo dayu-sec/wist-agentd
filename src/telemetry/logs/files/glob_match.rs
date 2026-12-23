@@ -130,13 +130,23 @@ pub(super) fn sensitive_path_reason(path: &Path) -> Option<&'static str> {
     for component in path.components() {
         if let std::path::Component::Normal(name) = component {
             let name = name.to_string_lossy();
-            if DENIED_SEGMENTS.iter().any(|denied| *denied == name) {
+            if DENIED_SEGMENTS.iter().any(|denied| {
+                if cfg!(windows) {
+                    denied.eq_ignore_ascii_case(&name)
+                } else {
+                    *denied == name
+                }
+            }) {
                 return Some("凭据目录");
             }
         }
     }
 
     let text = path.to_string_lossy();
+    #[cfg(windows)]
+    if let Some(reason) = windows_sensitive_path_reason(&text) {
+        return Some(reason);
+    }
     for prefix in ["/proc", "/sys", "/dev", "/run/secrets"] {
         if is_at_or_under(&text, prefix) {
             return Some("伪文件系统 / 密钥挂载");
@@ -186,6 +196,31 @@ pub(super) fn sensitive_path_reason(path: &Path) -> Option<&'static str> {
         if name.ends_with(extension) {
             return Some("私钥 / 证书材料");
         }
+    }
+    None
+}
+
+/// Windows 本地凭据/系统秘密根目录。全部按小写、`/` 归一后做片段匹配，
+/// 覆盖 `\\?\` 前缀、大小写混写和任意盘符（Windows 安装在 D: 同样要拦）。
+#[cfg(windows)]
+fn windows_sensitive_path_reason(text: &str) -> Option<&'static str> {
+    let normalized = text.replace('\\', "/").to_ascii_lowercase();
+    let normalized = normalized.strip_prefix("//?/").unwrap_or(&normalized);
+    for fragment in [
+        "/windows/system32/config",
+        "/windows/ntds",
+        "/microsoft/credentials",
+        "/microsoft/protect",
+        "/microsoft/crypto",
+    ] {
+        let with_separator = format!("{fragment}/");
+        if normalized.ends_with(fragment) || normalized.contains(&with_separator) {
+            return Some("Windows 系统秘密 / 注册表 / 凭据材料");
+        }
+    }
+    let name = normalized.rsplit('/').next().unwrap_or_default();
+    if matches!(name, "ntuser.dat" | "usrclass.dat") {
+        return Some("Windows 注册表配置单元");
     }
     None
 }
@@ -537,7 +572,7 @@ fn list_contains(list: &[String], value: &str) -> bool {
 }
 
 /// 目标里有没有 glob 元字符。
-pub(super) fn has_glob(target: &str) -> bool {
+pub(crate) fn has_glob(target: &str) -> bool {
     let normalized = target.replace('\\', "/");
     // `\\?\...` / `\\.\...` 的 `?` / `.` 是设备前缀，不是通配符。只有 Windows
     // 扩展长度路径要跳过这两个字节；普通 `\` 分隔符路径同样先归一化。
@@ -564,7 +599,9 @@ pub fn is_windows_file_target(target: &str) -> bool {
     let invalid_name = |name: &str| name.is_empty() || has_glob(name);
 
     if let Some(rest) = normalized.strip_prefix("//?/") {
-        if let Some(rest) = rest.strip_prefix("UNC/") {
+        let lower = rest.to_ascii_lowercase();
+        if lower.starts_with("unc/") {
+            let rest = &rest[4..];
             let mut parts = rest.split('/');
             let server = parts.next().unwrap_or_default();
             let share = parts.next().unwrap_or_default();
@@ -591,6 +628,17 @@ pub fn is_windows_file_target(target: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Windows 目标路径的持久化形态：`/` → `\`（不改变 UNC / 扩展前缀）。
+/// 用于输入折算，避免同一文件的 `C:/logs/app.log` 与 `C:\logs\app.log`
+/// 成为两个 checkpoint / source_path 键。
+pub fn normalize_windows_file_target(target: &str) -> String {
+    if cfg!(windows) {
+        target.replace('/', "\\")
+    } else {
+        target.to_string()
+    }
 }
 
 /// 目录目标下探的**最大深度**（子目录层数）。
@@ -882,12 +930,24 @@ fn split_pattern(pattern: &str) -> (PathBuf, Vec<String>) {
         // UNC/扩展长度前缀的一部分，绝不能像 Unix 的 `//` 一样折成一个斜杠。
         // 去掉空组件后再以 `//` 还原：`//?/C:/logs` → `\\?\C:\logs`，
         // `//server/share/logs` → `\\server\share\logs`。
-        native_path(&format!("//{prefix}"))
+        // 只有 `C:` / `\\?\C:` 的固定前缀是驱动器相对的：`C:` 不是 `C:\`，
+        // 必须补回根分隔符，否则 `C:\*.log` 会扫描 agent 当前目录。
+        let rooted_prefix = if prefix.ends_with(':') {
+            format!("{prefix}/")
+        } else {
+            prefix.to_string()
+        };
+        native_path(&format!("//{rooted_prefix}"))
     } else if normalized.starts_with('/') {
         native_path(&format!("/{prefix}"))
     } else if has_drive_prefix {
         // 盘符前缀（`D:/logs`）：PathBuf 在 Windows 上按盘符处理。
-        native_path(&prefix)
+        let rooted_prefix = if prefix.ends_with(':') {
+            format!("{prefix}/")
+        } else {
+            prefix.to_string()
+        };
+        native_path(&rooted_prefix)
     } else if prefix.is_empty() {
         PathBuf::from(if cfg!(windows) { "\\" } else { "/" })
     } else {
@@ -901,6 +961,14 @@ fn split_pattern(pattern: &str) -> (PathBuf, Vec<String>) {
             .map(|component| (*component).to_string())
             .collect(),
     )
+}
+
+/// glob 的固定前缀目录（与文件族实际扫描使用同一套 `split_pattern` 口径）。
+///
+/// 诊断用它决定 `read_dir` 哪个目录；不能在诊断侧另写一个只找 `/` 的实现，
+/// 否则 Windows 的 `C:\logs\sub\*.log` 会被当成根目录而报错。
+pub(crate) fn glob_base_dir(target: &str) -> PathBuf {
+    split_pattern(target).0
 }
 
 /// 逐层展开剩余组件；`out` 到上限即停（上限只数**留下的**）。
@@ -1186,6 +1254,42 @@ mod tests {
             assert!(
                 sensitive_path_reason(Path::new(path)).is_none(),
                 "{path} 不应命中硬黑名单"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sensitive_system_and_credential_roots_are_denied_case_insensitively() {
+        for path in [
+            r"C:\Windows\System32\config\SAM",
+            r"C:\Windows\System32\config\SYSTEM",
+            r"C:\Windows\System32\config\SECURITY",
+            r"d:\windows\system32\config\RegBack\sam",
+            r"\\?\C:\Windows\NTDS\NTDS.dit",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Credentials\abc",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Protect\S-1-5-21",
+            r"D:\Users\alice\AppData\Local\Microsoft\Credentials\abc",
+            r"C:\ProgramData\Microsoft\Crypto\RSA\MachineKeys\key",
+            r"C:\Users\alice\.KUBE\config",
+            r"C:\Users\alice\.SSH\config",
+            r"\\?\C:\Users\alice\ntuser.dat",
+        ] {
+            assert!(
+                sensitive_path_reason(Path::new(path)).is_some(),
+                "{path} 应当命中 Windows 硬黑名单"
+            );
+        }
+        for path in [
+            r"C:\logs\app.log",
+            r"C:\Users\alice\Documents\SAM.log",
+            r"C:\ProgramData\Contoso\credentials.log",
+            r"C:\ProgramData\Contoso\Microsoft\Credentials.log",
+            r"D:\backup\app\config.log",
+        ] {
+            assert!(
+                sensitive_path_reason(Path::new(path)).is_none(),
+                "{path} 不应被误伤"
             );
         }
     }
@@ -2108,6 +2212,25 @@ mod tests {
             assert_eq!(base, PathBuf::from(r"\\?\UNC\fileserver\share\logs"));
             assert_eq!(rest, vec!["*.log".to_string()]);
 
+            // 驱动器根 glob：`C:` 是 drive-relative，必须还原成 `C:\` / `\\?\C:\`。
+            let (base, rest) = split_pattern(r"C:\*.log");
+            assert_eq!(base, PathBuf::from(r"C:\"));
+            assert!(base.is_absolute(), "{base:?}");
+            assert_eq!(rest, vec!["*.log".to_string()]);
+
+            let (base, rest) = split_pattern(r"\\?\C:\*.log");
+            assert_eq!(base, PathBuf::from(r"\\?\C:\"));
+            assert_eq!(rest, vec!["*.log".to_string()]);
+
+            assert_eq!(
+                super::glob_base_dir(r"C:\logs\sub\*.log"),
+                PathBuf::from(r"C:\logs\sub")
+            );
+            assert_eq!(
+                super::glob_base_dir(r"\\?\C:\logs\*.log"),
+                PathBuf::from(r"\\?\C:\logs")
+            );
+
             // `\\?\` 的前缀 `?` 不是通配符：显式长文件路径不能进文件族分支。
             assert!(!has_glob(r"\\?\C:\very\long\logs\app.log"));
             assert!(has_glob(r"\\?\C:\very\long\logs\*.log"));
@@ -2124,6 +2247,7 @@ mod tests {
             r"\\fileserver\share\logs\*.log",
             r"\\?\C:\very\long\logs\*.log",
             r"\\?\UNC\fileserver\share\logs\*.log",
+            r"\\?\unc\fileserver\share\logs\*.log",
             r"C:\",
             r"\\server\share",
         ] {
@@ -2149,6 +2273,19 @@ mod tests {
                 "{target} 不应该被判为可执行目标"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_targets_are_normalized_to_backslashes() {
+        assert_eq!(
+            normalize_windows_file_target(r"C:/logs/sub/*.log"),
+            r"C:\logs\sub\*.log"
+        );
+        assert_eq!(
+            normalize_windows_file_target("//?/C:/very/long/app.log"),
+            r"\\?\C:\very\long\app.log"
+        );
     }
 
     #[cfg(windows)]

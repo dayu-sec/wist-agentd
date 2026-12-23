@@ -1901,12 +1901,18 @@ async fn log_input_targets(config: &AgentConfig) -> Vec<(String, String)> {
 /// 单个目标能不能读（`Err` = 给人看的原因）。
 async fn check_log_target(target: &str) -> Result<(), LogTargetIssue> {
     // 形态先过一道：`**` / `~` / 相对路径在运行时会被报成“不可执行”，这里提前说同一句话。
-    if !wist_contracts::work::is_executable_source("FileGlob", target) {
+    let shape_ok = if cfg!(windows) {
+        crate::telemetry::logs::files::glob_match::is_windows_file_target(target)
+            || wist_contracts::work::is_executable_source("FileGlob", target)
+    } else {
+        wist_contracts::work::is_executable_source("FileGlob", target)
+    };
+    if !shape_ok {
         return Err(LogTargetIssue::Problem(
             "目标形态不支持（要绝对路径；`**` 与 `~` 都不支持）".to_string(),
         ));
     }
-    if wist_contracts::work::has_glob_meta(target) {
+    if crate::telemetry::logs::files::glob_match::has_glob(target) {
         let base = glob_base_dir(target);
         return match tokio::fs::read_dir(&base).await {
             Ok(_) => Ok(()),
@@ -1946,14 +1952,7 @@ async fn check_log_target(target: &str) -> Result<(), LogTargetIssue> {
 /// `/opt/suricata/logs/eve-*.json` → `/opt/suricata/logs`；
 /// `/var/log/*/*.log` → `/var/log`；`/*.log` → `/`。
 fn glob_base_dir(target: &str) -> PathBuf {
-    let prefix = match target.find(['*', '?', '[']) {
-        Some(index) => &target[..index],
-        None => target,
-    };
-    match prefix.rfind('/') {
-        Some(index) if index > 0 => PathBuf::from(&prefix[..index]),
-        _ => PathBuf::from("/"),
-    }
+    crate::telemetry::logs::files::glob_match::glob_base_dir(target)
 }
 
 /// 本地工作视图（`state/work.json`）：手里有多少活、是不是还没派活。
@@ -2651,7 +2650,7 @@ fn audit_check_from_baseline(
 
 #[cfg(windows)]
 fn windows_service_check() -> Check {
-    match crate::discovery::service_windows::list_services() {
+    match crate::discovery::service_windows::list_services_without_sid() {
         Err(err) => Check::fail(
             "windows.service",
             "SCM 服务枚举失败",
@@ -2885,7 +2884,7 @@ fn windows_proxy_check() -> Check {
         }
     }
     detail.push(
-        "WinHTTP 使用独立配置（不由 WinINET/HKCU 自动继承）；TLS 根证书使用 Windows 系统证书库，显式 tls_ca_file 时以配置为准"
+        "作用域：当前调用者进程环境变量与当前用户 HKCU（以 SYSTEM 运行服务时不是同一个 HKCU）；PAC 只报告已配置，是否被 HTTP 客户端实际采用取决于该客户端；WinHTTP 不继承 WinINET/HKCU；TLS 根证书使用 Windows 系统证书库或显式 tls_ca_file"
             .to_string(),
     );
     detail.push("出口连通性见 uplink 检查".to_string());
@@ -3791,6 +3790,39 @@ mod tests {
         let empty = log_inputs_check(&config, None).await;
         assert_eq!(empty.status, Status::Ok, "{empty:?}");
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_log_targets_use_the_windows_base_dir_and_shape() {
+        let root =
+            std::env::temp_dir().join(format!("doctor-windows-log-targets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs).expect("logs dir");
+        std::fs::write(logs.join("app.log"), "line\n").expect("log file");
+
+        let glob = format!("{}\\*.log", logs.display());
+        assert_eq!(glob_base_dir(&glob), logs);
+        assert!(matches!(check_log_target(&glob).await, Ok(())));
+
+        let explicit = logs.join("app.log").to_string_lossy().replace('\\', "/");
+        assert!(matches!(check_log_target(&explicit).await, Ok(())));
+
+        let verbatim = format!(r"\\?\{}", glob);
+        assert!(matches!(check_log_target(&verbatim).await, Ok(())));
+
+        let missing = format!("{}\\missing\\*.log", root.display());
+        assert!(matches!(
+            check_log_target(&missing).await,
+            Err(LogTargetIssue::Absent(_))
+        ));
+        let recursive = format!("{}\\**\\*.log", logs.display());
+        assert!(matches!(
+            check_log_target(&recursive).await,
+            Err(LogTargetIssue::Problem(_))
+        ));
         let _ = std::fs::remove_dir_all(root);
     }
 

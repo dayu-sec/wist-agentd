@@ -218,8 +218,17 @@ pub fn parse_report(report: &str) -> Result<AuditBaseline, String> {
 
 /// 跑一次体检。**失败不猜**：调用方据此把结论标成未知。
 pub fn snapshot() -> Result<AuditBaseline, AuditProbeError> {
-    let output = std::process::Command::new("auditpol")
+    use std::os::windows::process::CommandExt;
+
+    // 不走 PATH：管理员从可写目录运行 diagnose 时，裸 `auditpol` 可能先命中
+    // 当前目录里的恶意同名程序。auditpol 是 in-box 工具，固定在 System32。
+    let system_root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let program = system_root.join("System32").join("auditpol.exe");
+    let output = std::process::Command::new(program)
         .args(["/get", "/category:*", "/r"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
         .map_err(|err| AuditProbeError::Unavailable(format!("无法运行 auditpol：{err}")))?;
     if !output.status.success() {
@@ -263,21 +272,31 @@ fn decode_console(bytes: &[u8]) -> String {
 ///
 /// 为什么缓存：体检要起一个进程，而 exporter 每 60s 就可能需要它来判"为什么是空的"。
 /// 审计策略不是分钟级变化的东西，一小时一次足够，且不会让 tick 变慢。
+fn cache_ttl_for(baseline: &AuditBaseline) -> Duration {
+    const TTL_OK: Duration = Duration::from_secs(3600);
+    const TTL_FAILED: Duration = Duration::from_secs(300);
+    if [
+        baseline.logon,
+        baseline.process_creation,
+        baseline.account_management,
+    ]
+    .iter()
+    .any(|setting| *setting == AuditSetting::Unknown)
+    {
+        TTL_FAILED
+    } else {
+        TTL_OK
+    }
+}
+
 pub fn cached() -> AuditBaseline {
     static CACHE: Mutex<Option<(Instant, AuditBaseline)>> = Mutex::new(None);
     // 成功缓存 1 小时；**失败只缓存 5 分钟**——提权/改策略后要能较快自愈，
     // 而不是把"读不到"钉死一小时。
-    const TTL_OK: Duration = Duration::from_secs(3600);
-    const TTL_FAILED: Duration = Duration::from_secs(300);
-
     if let Ok(guard) = CACHE.lock()
         && let Some((at, baseline)) = guard.as_ref()
     {
-        let ttl = if *baseline == AuditBaseline::unknown() {
-            TTL_FAILED
-        } else {
-            TTL_OK
-        };
+        let ttl = cache_ttl_for(baseline);
         if at.elapsed() < ttl {
             return *baseline;
         }
@@ -325,6 +344,24 @@ mod tests {
         assert_eq!(facts[0].1, "none");
         assert_eq!(facts[1].1, "success_and_failure");
         assert_eq!(facts[2].1, "unknown");
+    }
+
+    #[test]
+    fn partial_unknown_baseline_uses_the_short_cache_not_hourly() {
+        let partial = AuditBaseline {
+            logon: AuditSetting::SuccessAndFailure,
+            process_creation: AuditSetting::Unknown,
+            account_management: AuditSetting::SuccessAndFailure,
+        };
+        assert_eq!(cache_ttl_for(&partial), Duration::from_secs(300));
+        assert_eq!(
+            cache_ttl_for(&AuditBaseline {
+                logon: AuditSetting::Success,
+                process_creation: AuditSetting::Success,
+                account_management: AuditSetting::Success,
+            }),
+            Duration::from_secs(3600)
+        );
     }
 
     const REPORT: &str = "\u{feff}Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value\r\n\

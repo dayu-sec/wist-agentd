@@ -838,7 +838,17 @@ impl AppliedWorkGrant {
                                 safe_token(&unit.unit_id),
                                 suffix
                             ),
-                            path: source.target.clone(),
+                            path: if cfg!(windows)
+                                && crate::telemetry::logs::files::glob_match::is_windows_file_target(
+                                    &source.target,
+                                )
+                            {
+                                crate::telemetry::logs::files::glob_match::normalize_windows_file_target(
+                                    &source.target,
+                                )
+                            } else {
+                                source.target.clone()
+                            },
                             // 授权采集不重放历史：平台派活时若从文件头读，一台机器上
                             // 几百 MB 的历史日志会在派活瞬间灌进数据面。要回放历史是
                             // **运维的一次性动作**，不该由"授权"顺带触发。
@@ -3484,7 +3494,7 @@ mod tests {
         // 契约 0.24.1 只认 Unix 前导 `/`；agentd 本地折算对 Windows 绝对路径补一层
         // 同口径的判定，至少覆盖盘符、UNC 与扩展长度前缀。递归 `**` 仍然拒绝。
         let spec_text = r#"{"units":[
-          {"unit_id":"windows-iis-log","capability":"collect_logs","rule_ref":"r","requires_privilege":"none","sources":[{"kind":"FileGlob","target":"C:\\inetpub\\logs\\LogFiles\\W3SVC1\\*.log","multiline":"none"}]},
+          {"unit_id":"windows-iis-log","capability":"collect_logs","rule_ref":"r","requires_privilege":"none","sources":[{"kind":"FileGlob","target":"C:/inetpub/logs/LogFiles/W3SVC1/*.log","multiline":"none"}]},
           {"unit_id":"windows-unc-log","capability":"collect_logs","rule_ref":"r","requires_privilege":"none","sources":[{"kind":"FileGlob","target":"\\\\fileserver\\share\\logs\\*.log","multiline":"none"}]},
           {"unit_id":"windows-long-log","capability":"collect_logs","rule_ref":"r","requires_privilege":"none","sources":[{"kind":"FileGlob","target":"\\\\?\\C:\\very\\long\\logs\\*.log","multiline":"none"}]},
           {"unit_id":"windows-recursive-log","capability":"collect_logs","rule_ref":"r","requires_privilege":"none","sources":[{"kind":"FileGlob","target":"C:\\logs\\**\\*.log","multiline":"none"}]}
