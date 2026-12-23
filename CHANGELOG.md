@@ -29,6 +29,10 @@
 - `investigate exposure` 新增 `exposure.smb_shares`（`NetShareEnum` level 2；共享名/路径/类型/权限位/使用数，
   只读不读共享内容，失败不伪装无共享）；`investigate persistence` 解析启动文件夹 `.lnk`
   的目标/参数/工作目录，并新增 IFEO `Debugger` 持久化来源；防火墙规则明细与 WMI 永久事件订阅仍未做。
+- 新增 Windows 管理员验收脚本 `dev/verify-windows-lifecycle.ps1`（SCM install/start/stop/uninstall、
+  5s/30s/60s 失败重启的三轮 crash 探测）与 `docs/usage/windows-acceptance-record.md` 验收模板；
+  发布清单明确当前非管理员 Windows 11 仅完成脚本/文档准备，SCM、真实自升级、Server 矩阵、代理/签名
+  实机验收仍未执行，issue #89 不关闭。
 
 ## [0.78.0-alpha] - 2026-12-23
 
