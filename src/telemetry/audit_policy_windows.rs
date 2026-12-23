@@ -282,7 +282,46 @@ fn decode_console(bytes: &[u8]) -> String {
             .collect();
         return String::from_utf16_lossy(&units);
     }
-    String::from_utf8_lossy(bytes).into_owned()
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    // auditpol 的输出使用控制台代码页（中文系统是 GBK/OEM 936），不是 UTF-8。
+    // 之前用 from_utf8_lossy 会把中文变 U+FFFD，并可能吞掉紧邻的 CSV 分隔/GUID 字段。
+    use windows_sys::Win32::Globalization::{CP_ACP, CP_OEMCP, MultiByteToWideChar};
+
+    let decode = |code_page: u32| -> Option<String> {
+        let length = i32::try_from(bytes.len()).ok()?;
+        // SAFETY: bytes 指针/长度有效；第一次查询所需 UTF-16 单元数。
+        let needed = unsafe {
+            MultiByteToWideChar(
+                code_page,
+                0,
+                bytes.as_ptr(),
+                length,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if needed <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; needed as usize];
+        // SAFETY: wide 缓冲区容量由 API 第一次调用给出。
+        let written = unsafe {
+            MultiByteToWideChar(
+                code_page,
+                0,
+                bytes.as_ptr(),
+                length,
+                wide.as_mut_ptr(),
+                needed,
+            )
+        };
+        (written > 0).then(|| String::from_utf16_lossy(&wide[..written as usize]))
+    };
+    decode(CP_OEMCP)
+        .or_else(|| decode(CP_ACP))
+        .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// 最近一次体检结果（1 小时缓存）。
@@ -488,6 +527,47 @@ mod tests {
         // UTF-8 的中文不能被误判成 UTF-16。
         let utf8 = text.as_bytes().to_vec();
         assert_eq!(decode_console(&utf8), text);
+    }
+
+    #[test]
+    fn chinese_oem_console_output_is_decoded_not_replaced() {
+        use windows_sys::Win32::Globalization::{GetOEMCP, WideCharToMultiByte};
+
+        let text = "计算机名,策略目标,子类别,子类别 GUID,包含设置,排除设置,设置值\r\n\
+,System,登录,{0CCE9215-69AE-11D9-BED3-505054503030},成功,,1\r\n";
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let code_page = unsafe { GetOEMCP() };
+        let needed = unsafe {
+            WideCharToMultiByte(
+                code_page,
+                0,
+                units.as_ptr(),
+                units.len() as i32,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(needed > 0);
+        let mut bytes = vec![0u8; needed as usize];
+        let written = unsafe {
+            WideCharToMultiByte(
+                code_page,
+                0,
+                units.as_ptr(),
+                units.len() as i32,
+                bytes.as_mut_ptr(),
+                needed,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(written, needed);
+        let decoded = decode_console(&bytes);
+        assert_eq!(decoded, text, "OEM code page {code_page}");
+        assert!(!decoded.contains('\u{FFFD}'));
+        assert!(parse_report(&decoded).is_ok());
     }
 
     /// 真机：非提权进程必须得到「无权限」，而不是「没开审计」。
