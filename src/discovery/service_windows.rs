@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA};
 use windows_sys::Win32::System::Services::{
@@ -36,6 +37,10 @@ pub(crate) struct ServiceRow {
     pub executable_path: Option<String>,
     /// 服务账户（`LocalSystem` / `NT AUTHORITY\\NetworkService` / 域账号…）。
     pub account: Option<String>,
+    /// 服务账户解析出的 SID（`S-1-...`）；解析失败为 None，原因见 `account_sid_status`。
+    pub account_sid: Option<String>,
+    /// `ok` / `denied` / `failed`；没拿到服务账户配置时为 None（不是解析失败）。
+    pub account_sid_status: Option<&'static str>,
 }
 
 pub(crate) fn list_services() -> io::Result<Vec<ServiceRow>> {
@@ -102,11 +107,12 @@ unsafe fn enumerate(
         let process_id = (row.ServiceStatusProcess.dwProcessId != 0)
             .then_some(row.ServiceStatusProcess.dwProcessId);
         // `investigate load` 只需要 PID/服务名；不要为它逐个读 `QueryServiceConfig`。
-        let (start_type, executable_path, account) = if include_config {
-            query_config(scm, &name)
-        } else {
-            (None, None, None)
-        };
+        let (start_type, executable_path, account, account_sid, account_sid_status) =
+            if include_config {
+                query_config(scm, &name)
+            } else {
+                (None, None, None, None, None)
+            };
         services.push(ServiceRow {
             name,
             display_name,
@@ -115,6 +121,8 @@ unsafe fn enumerate(
             start_type,
             executable_path,
             account,
+            account_sid,
+            account_sid_status,
         });
     }
     Ok(services)
@@ -154,12 +162,18 @@ pub(crate) fn running_services_by_pid() -> io::Result<HashMap<u32, Vec<String>>>
 unsafe fn query_config(
     scm: windows_sys::Win32::System::Services::SC_HANDLE,
     name: &str,
-) -> (Option<&'static str>, Option<String>, Option<String>) {
+) -> (
+    Option<&'static str>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<&'static str>,
+) {
     let name_w = to_wide(name);
     let service = OpenServiceW(scm, name_w.as_ptr(), SERVICE_QUERY_CONFIG);
     if service.is_null() {
         // 读不到配置（权限/已删除）不影响"这个服务存在"这个事实。
-        return (None, None, None);
+        return (None, None, None, None, None);
     }
     let mut needed: u32 = 0;
     // 同上：QUERY_SERVICE_CONFIGW 里的字符串指针要求 8 字节对齐。
@@ -178,7 +192,7 @@ unsafe fn query_config(
         if err.raw_os_error() != Some(122) || needed == 0 {
             // 122 = ERROR_INSUFFICIENT_BUFFER；其它错误就放弃这条服务的配置。
             CloseHandle(service);
-            return (None, None, None);
+            return (None, None, None, None, None);
         }
         buffer.resize((needed as usize).div_ceil(8), 0);
     };
@@ -194,7 +208,130 @@ unsafe fn query_config(
         (!raw.is_empty()).then_some(raw)
     };
     CloseHandle(service);
-    (start_type, executable_path, account)
+    let (account_sid, account_sid_status) = match account.as_deref() {
+        Some(account_name) => match cached_account_name_to_sid(account_name) {
+            Ok(sid) => (Some(sid), Some("ok")),
+            Err(reason) => (None, Some(reason)),
+        },
+        None => (None, None),
+    };
+    (
+        start_type,
+        executable_path,
+        account,
+        account_sid,
+        account_sid_status,
+    )
+}
+
+type SidLookup = Result<String, &'static str>;
+static ACCOUNT_SID_CACHE: OnceLock<Mutex<HashMap<String, SidLookup>>> = OnceLock::new();
+
+/// 缓存**成功**的 `账户名 → SID` 查询；失败不永久缓存，避免开机早期域控不可达或
+/// 临时拒绝访问后一直缺失到进程重启。`list_services()` 被 load/autostart/av/sysmon/
+/// diagnose 多次调用时，已解析成功的域账户不需要每次重复走网络查询。
+fn cached_account_name_to_sid(account: &str) -> SidLookup {
+    let key = account.trim().to_ascii_lowercase();
+    let cache = ACCOUNT_SID_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return hit.clone();
+    }
+    let result = account_name_to_sid(account);
+    if result.is_ok()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.insert(key, result.clone());
+    }
+    result
+}
+
+/// 服务账户名 → SID（`LookupAccountNameW`）。
+///
+/// 失败分成 `denied`（访问被拒）与 `failed`（无此映射、找不到等），由调用方原样上报，
+/// 不把账户解析失败写成“服务没有账户”。
+fn account_name_to_sid(account: &str) -> Result<String, &'static str> {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{LookupAccountNameW, SID_NAME_USE};
+
+    // SCM 配置里 LocalSystem / NetworkService 等用的是服务账户别名，
+    // LookupAccountNameW 不保证认识这些别名；它们是 Windows 文档固定的 well-known SID。
+    let lower = account.trim().to_ascii_lowercase();
+    let bare = lower.strip_prefix("nt authority\\").unwrap_or(&lower);
+    let well_known = match bare {
+        "localsystem" | "system" => Some("S-1-5-18"),
+        "localservice" | "local service" => Some("S-1-5-19"),
+        "networkservice" | "network service" => Some("S-1-5-20"),
+        _ => None,
+    };
+    if let Some(sid) = well_known {
+        return Ok(sid.to_string());
+    }
+
+    let account_w = to_wide(account);
+    let mut sid_size: u32 = 0;
+    let mut domain_size: u32 = 0;
+    let mut sid_type: SID_NAME_USE = 0;
+    // SAFETY: 第一次调用只问所需长度；空指针 + 0 长度是 Win32 约定的探测方式。
+    let _ = unsafe {
+        LookupAccountNameW(
+            std::ptr::null(),
+            account_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut sid_size,
+            std::ptr::null_mut(),
+            &mut domain_size,
+            &mut sid_type,
+        )
+    };
+    let err = io::Error::last_os_error();
+    if sid_size == 0 || (err.raw_os_error() != Some(122) && err.raw_os_error() != Some(1332)) {
+        // 1332 = ERROR_NONE_MAPPED：账户名不存在；122 = ERROR_INSUFFICIENT_BUFFER（正常）。
+        return Err(if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            "denied"
+        } else {
+            "failed"
+        });
+    }
+
+    // SID 需要 DWORD 对齐；用 u32 缓冲再按字节传给 API。
+    let mut sid_buffer: Vec<u32> = vec![0; (sid_size as usize).div_ceil(4)];
+    let mut domain_buffer: Vec<u16> = vec![0; domain_size.max(1) as usize];
+    let mut sid_size2 = (sid_buffer.len() * 4) as u32;
+    let mut domain_size2 = domain_buffer.len() as u32;
+    // SAFETY: 两个输出缓冲区的容量已按第一次查询的长度分配。
+    let ok = unsafe {
+        LookupAccountNameW(
+            std::ptr::null(),
+            account_w.as_ptr(),
+            sid_buffer.as_mut_ptr().cast(),
+            &mut sid_size2,
+            domain_buffer.as_mut_ptr(),
+            &mut domain_size2,
+            &mut sid_type,
+        )
+    };
+    if ok == 0 {
+        let err = io::Error::last_os_error();
+        return Err(if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            "denied"
+        } else {
+            "failed"
+        });
+    }
+
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    // SAFETY: sid_buffer 中是有效 SID；ConvertSidToStringSidW 分配的输出由 LocalFree 释放。
+    let ok = unsafe { ConvertSidToStringSidW(sid_buffer.as_mut_ptr().cast(), &mut raw) };
+    if ok == 0 {
+        return Err("failed");
+    }
+    let text = unsafe { wide_to_string(raw) };
+    // SAFETY: raw 由 ConvertSidToStringSidW 通过 LocalAlloc 分配。
+    unsafe { LocalFree(raw.cast()) };
+    (!text.is_empty()).then_some(text).ok_or("failed")
 }
 
 fn state_name(state: u32) -> &'static str {
@@ -296,6 +433,19 @@ mod tests {
         assert_eq!(start_type_name(99), None);
     }
 
+    #[test]
+    fn well_known_service_accounts_resolve_to_their_documented_sids() {
+        assert_eq!(
+            account_name_to_sid("LocalSystem").as_deref(),
+            Ok("S-1-5-18")
+        );
+        assert_eq!(
+            account_name_to_sid(r"NT AUTHORITY\NetworkService").as_deref(),
+            Ok("S-1-5-20")
+        );
+        assert!(account_name_to_sid("definitely-not-a-real-account-xyz").is_err());
+    }
+
     /// 真机：本机一定有服务（Windows 上 100+ 是常态，但沙箱里可能只有几个）。
     #[test]
     fn live_services_are_enumerable() {
@@ -304,6 +454,36 @@ mod tests {
         // 至少有一条能读到配置（权限允许时）。
         let with_config = services.iter().filter(|s| s.start_type.is_some()).count();
         assert!(with_config > 0, "服务配置一条都读不到：{services:?}");
+        let with_sid = services
+            .iter()
+            .filter(|service| service.account_sid_status == Some("ok"))
+            .count();
+        assert!(with_sid > 0, "至少应有一个服务账户能解析出 SID");
+        for service in &services {
+            if let Some(status) = service.account_sid_status {
+                assert!(
+                    ["ok", "denied", "failed"].contains(&status),
+                    "{}: 未知账户 SID 状态 {status}",
+                    service.name
+                );
+                if status == "ok" {
+                    assert!(
+                        service
+                            .account_sid
+                            .as_deref()
+                            .is_some_and(|sid| sid.starts_with("S-1-")),
+                        "{}: ok 必须有形如 S-1- 的 SID",
+                        service.name
+                    );
+                } else {
+                    assert!(
+                        service.account_sid.is_none(),
+                        "{}: 解析失败时不能带 SID",
+                        service.name
+                    );
+                }
+            }
+        }
         // 每一行的形态都要稳：名字非空、状态是稳定 token（页面按它着色）。
         for service in &services {
             assert!(!service.name.trim().is_empty(), "服务名不能为空");

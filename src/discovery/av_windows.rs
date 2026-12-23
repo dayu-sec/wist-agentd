@@ -279,6 +279,8 @@ mod tests {
             start_type,
             executable_path: None,
             account: None,
+            account_sid: None,
+            account_sid_status: None,
         }
     }
 

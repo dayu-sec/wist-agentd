@@ -66,6 +66,15 @@ impl DiscoveryProbe for ServiceDiscoveryProbe {
             if let Some(account) = service.account {
                 attributes.insert("service.account".to_string(), account);
             }
+            if let Some(pid) = service.process_id {
+                attributes.insert("service.pid".to_string(), pid.to_string());
+            }
+            if let Some(sid) = &service.account_sid {
+                attributes.insert("service.account.sid".to_string(), sid.clone());
+            }
+            if let Some(status) = service.account_sid_status {
+                attributes.insert("service.account.sid_status".to_string(), status.to_string());
+            }
 
             let mut execution_hints = BTreeMap::new();
             execution_hints.insert("service.name".to_string(), service.name.clone());
@@ -134,6 +143,35 @@ mod tests {
             .expect("refresh");
         assert!(!output.resources.is_empty(), "Windows 上不可能没有服务");
         assert_eq!(output.resources.len(), output.targets.len());
+        let mut saw_pid = false;
+        let mut saw_sid_status = false;
+        for resource in &output.resources {
+            if let Some(pid) = resource.attributes.get("service.pid") {
+                assert!(
+                    pid.parse::<u32>().is_ok(),
+                    "service.pid must be a PID: {pid}"
+                );
+                saw_pid = true;
+            }
+            if let Some(status) = resource.attributes.get("service.account.sid_status") {
+                saw_sid_status = true;
+                assert!(
+                    ["ok", "denied", "failed"].contains(&status.as_str()),
+                    "unknown service.account.sid_status: {status}"
+                );
+                let sid = resource.attributes.get("service.account.sid");
+                if status == "ok" {
+                    assert!(
+                        sid.is_some_and(|sid| sid.starts_with("S-1-")),
+                        "ok SID status must carry an S-1-... SID"
+                    );
+                } else {
+                    assert!(sid.is_none(), "failed SID lookup must not carry a SID");
+                }
+            }
+        }
+        assert!(saw_pid, "运行中的服务应输出 service.pid");
+        assert!(saw_sid_status, "服务探针应输出账户 SID 解析状态");
         for resource in output.resources.iter().take(3) {
             assert_eq!(resource.kind, "service");
             assert!(resource.resource_id.contains(":service:"));

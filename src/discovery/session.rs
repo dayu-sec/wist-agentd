@@ -133,6 +133,14 @@ fn attributes_for(row: &SessionRow) -> BTreeMap<String, String> {
     if let Some(client) = &row.client_name {
         attributes.insert("session.client".to_string(), client.clone());
     }
+    if let Some(address) = &row.client_address {
+        attributes.insert("session.client.address".to_string(), address.clone());
+        // 兼容更短的读取键；两个值同源，避免不同消费方重新解析。
+        attributes.insert("session.client_ip".to_string(), address.clone());
+    }
+    if let Some(logon_time) = &row.logon_time {
+        attributes.insert("session.logon_time".to_string(), logon_time.clone());
+    }
     attributes
 }
 
@@ -146,6 +154,10 @@ pub(crate) struct SessionRow {
     pub domain: Option<String>,
     pub station: Option<String>,
     pub client_name: Option<String>,
+    /// 客户端 IP（`WTS_CLIENT_ADDRESS`：IPv4 `Address[2..6]` / IPv6 `Address[0..16]`）。
+    pub client_address: Option<String>,
+    /// 登录时间（WTSINFOEX 的 FILETIME → UTC RFC3339）。
+    pub logon_time: Option<String>,
 }
 
 impl SessionRow {
@@ -192,6 +204,8 @@ mod tests {
             domain: Some("CORP".to_string()),
             station: Some("Console".to_string()),
             client_name: None,
+            client_address: None,
+            logon_time: None,
         }
     }
 
@@ -223,6 +237,19 @@ mod tests {
         let mut session = row(3, "active");
         session.client_name = Some("LAPTOP-42".to_string());
         assert_eq!(attributes_for(&session)["session.client"], "LAPTOP-42");
+    }
+
+    #[test]
+    fn windows_session_details_are_additive_attributes() {
+        let mut session = row(3, "active");
+        session.client_address = Some("10.0.0.5".to_string());
+        session.logon_time = Some("2026-12-21T07:30:12Z".to_string());
+        let attributes = attributes_for(&session);
+        assert_eq!(attributes["session.client.address"], "10.0.0.5");
+        assert_eq!(attributes["session.client_ip"], "10.0.0.5");
+        assert_eq!(attributes["session.logon_time"], "2026-12-21T07:30:12Z");
+        // Existing consumers keep their old keys.
+        assert_eq!(attributes["session.user"], "CORP\\alice");
     }
 
     #[test]

@@ -60,10 +60,10 @@
 | 面 | Linux | Windows | 说明 |
 |---|---|---|---|
 | host | ✅ | ✅ | Windows 额外有 SMBIOS UUID/序列号/厂商/机型、`MachineGuid`、BitLocker、域/租户加入、AV 健康、审计策略体检、Sysmon 基线，以及 Secure Boot / TPM / Defender 合规 / Windows Update / 防火墙事实 |
-| network | ✅ | ✅ | Linux 走 procfs/route；Windows 走 `GetAdaptersAddresses`（接口 GUID 为稳定键） |
+| network | ✅ | ✅ | Linux 走 procfs/route；Windows 走 `GetAdaptersAddresses`（接口 GUID 为稳定键），补 `net.if.dns.servers` / `net.if.dhcp.server` / `net.if.type`（DHCP/DNS 读不到则不输出，不伪造） |
 | process | ✅ | ✅ | Linux 有 cgroup/container id/systemd unit/JVM main+jar；Windows 有 SID、exe、命令行、ppid、启动时间 |
-| service | ⚠️ 无独立探针 | ✅ SCM | Linux 服务归属挂在 `process.service_unit`（systemd 单元） |
-| session | ❌ 显式 `unobserved` | ✅ WTS | Windows 可列控制台/RDP 会话 |
+| service | ⚠️ 无独立探针 | ✅ SCM | Linux 服务归属挂在 `process.service_unit`（systemd 单元）；Windows 输出 `service.pid`、`service.account.sid`（成功）/`service.account.sid_status`（`ok`/`denied`/`failed`），并按 PID→services 聚合（共享 `svchost` 不覆盖） |
+| session | ❌ 显式 `unobserved` | ✅ WTS | Windows 可列控制台/RDP 会话，含客户端名、`session.client.address`（同义 `session.client_ip`）、`session.logon_time`（WTSINFOEX FILETIME → UTC RFC3339）；解析失败省略 |
 | autostart | ❌ 显式 `unobserved` | ✅ | 注册表 Run / 计划任务 / 服务 |
 | device | ❌ 显式 `unobserved` | ✅ | USBSTOR + SetupAPI |
 | endpoint | ✅ | ✅ | Linux 跨网络命名空间读 `/proc/<pid>/net/*` + socket inode 反查；Windows `GetExtendedTcpTable` + UDP 表，带 PID/进程身份与 `shared_socket` |
@@ -244,3 +244,4 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 | 2026-12-23 | agentd `0.77.1-alpha`（`f714455`） | 合规事实缓存按结果降级（任一 `unobserved` 5min、成功 1h）；Defender 非管理员伪排除项标记在 Rust 侧识别为 `exclusions_unobserved = permission`；补 truncation / partial firewall / 失败 TTL 测试；同步 §2 口径 |
 | 2026-12-23 | agentd `0.77.1-alpha`（`92766c2`） | Windows 自升级修复：服务模式重启改为 SCM 停→等 `SERVICE_STOPPED`→起（修复 1056）；回滚/安装不再依赖 `install` / `mv`；补 §6 自升级口径与非服务模式限制 |
 | 2026-12-23 | agentd `0.78.0-alpha`（含 #78） | Windows 进程指标：`sys_proc::snapshot` 用 sysinfo 快照（`process_probe_mode=sysinfo`），打通 `process_metrics` facts 与 `exe:`/`port:` 关键进程签名（`cmdline:` 明确不支持）；受保护进程 unreadable 不伪造，补 Windows 单测与真机验证 |
+| 2026-12-23 | agentd `0.78.0-alpha`（含 #82） | Windows 发现面增强：`GetAdaptersAddresses` 补 DNS 服务器/DHCPv4/接口类型；服务补 `service.pid` 与账户 SID/解析状态（well-known SID + LookupAccountNameW，仅缓存成功结果）；WTS 会话补客户端 IP 与 UTC 登录时间，并同步 `investigate logins` 会话备注；补 Windows 真机/解码测试 |

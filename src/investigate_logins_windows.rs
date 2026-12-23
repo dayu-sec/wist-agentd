@@ -349,6 +349,12 @@ fn sessions_finding(limit: usize) -> Finding {
                     if let Some(client) = &session.client_name {
                         note.push_str(&format!(" client={client}"));
                     }
+                    if let Some(address) = &session.client_address {
+                        note.push_str(&format!(" client_ip={address}"));
+                    }
+                    if let Some(logon_time) = &session.logon_time {
+                        note.push_str(&format!(" logon={logon_time}"));
+                    }
                     Row::new(format!("session {}", session.id), user, note)
                 })
                 .collect();

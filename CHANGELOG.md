@@ -3,7 +3,7 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased] - 2026-12-23（issue #78）
+## [Unreleased] - 2026-12-23
 
 ### 新增
 
@@ -11,6 +11,12 @@
   `process_probe_mode=sysinfo`，打通 `ProcessMetricsProvider` 的 `process_*` facts 与关键进程
   `exe:`/`port:` 签名；受保护进程/读不到的句柄记 unreadable，不伪造 0；`cmdline:` 明确不支持。
   身份令牌与 discovery 同源（秒级 `start_time`），补 Windows 真机单测与平台/关键进程文档。
+- Windows 网络发现不再跳过 DNS：`GetAdaptersAddresses` 输出 `net.if.dns.servers`、`net.if.dhcp.server`
+  与稳定 `net.if.type` token；空/不可得字段不输出。
+- 服务发现补 `service.pid`、账户 SID（`service.account.sid` / `sid_status`，失败显式
+  `denied`/`failed` 不伪造），well-known 服务账户直接映射；SID 只缓存成功结果。
+- WTS 会话补 `session.client.address`（兼容 `session.client_ip`）与 `session.logon_time`
+  （WTSINFOEX FILETIME → UTC RFC3339，解析失败省略）；`investigate logins` 的会话备注同步展示。
 
 ## [0.78.0-alpha] - 2026-12-23
 

@@ -70,6 +70,18 @@ impl DiscoveryProbe for NetworkDiscoveryProbe {
             if let Some(state) = &iface.state {
                 iface_attrs.insert("net.if.state".to_string(), state.clone());
             }
+            if !iface.dns_servers.is_empty() {
+                iface_attrs.insert(
+                    "net.if.dns.servers".to_string(),
+                    iface.dns_servers.join(","),
+                );
+            }
+            if let Some(dhcp) = &iface.dhcp_server {
+                iface_attrs.insert("net.if.dhcp.server".to_string(), dhcp.clone());
+            }
+            if let Some(interface_type) = &iface.interface_type {
+                iface_attrs.insert("net.if.type".to_string(), interface_type.clone());
+            }
 
             resources.push(DiscoveredResource {
                 resource_id: iface_id.clone(),
@@ -163,6 +175,12 @@ struct ObservedNetworkInterface {
     guid: Option<String>,
     mac: Option<String>,
     state: Option<String>,
+    /// DNS 服务器地址（Windows `FirstDnsServerAddress`；其它平台暂不填充）。
+    dns_servers: Vec<String>,
+    /// DHCPv4 服务器地址（Windows `Dhcpv4Server`；未启用/读不到则 None）。
+    dhcp_server: Option<String>,
+    /// 稳定接口类型 token（`ethernet` / `wifi` / `tunnel` / `other` 等）。
+    interface_type: Option<String>,
     addresses: Vec<ObservedIpAddress>,
 }
 
@@ -423,6 +441,9 @@ fn unix_interfaces_from_getifaddrs(
                         } else {
                             "down".to_string()
                         }),
+                        dns_servers: Vec::new(),
+                        dhcp_server: None,
+                        interface_type: None,
                         addresses: Vec::new(),
                     });
 
@@ -527,8 +548,8 @@ mod windows_net {
 
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-        GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+        GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_DNS_SERVER_ADDRESS_XP,
         IP_ADAPTER_GATEWAY_ADDRESS_LH,
     };
     use windows_sys::Win32::Networking::WinSock::{
@@ -554,10 +575,7 @@ mod windows_net {
         // `IP_ADAPTER_ADDRESSES_LH` 里有指针与 u64，缓冲区必须 8 字节对齐；
         // `Vec<u8>` 只保证 1 字节对齐，所以用 `Vec<u64>` 申请、再当字节缓冲用。
         let mut buffer: Vec<u64> = Vec::new();
-        let flags = GAA_FLAG_INCLUDE_GATEWAYS
-            | GAA_FLAG_SKIP_ANYCAST
-            | GAA_FLAG_SKIP_MULTICAST
-            | GAA_FLAG_SKIP_DNS_SERVER;
+        let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
         let mut attempt = 0;
         loop {
             buffer.resize((size as usize).div_ceil(8), 0);
@@ -612,6 +630,11 @@ mod windows_net {
             );
             let mac = mac_string(&adapter.PhysicalAddress, adapter.PhysicalAddressLength);
             let gateway_v4 = gateway_ipv4(adapter.FirstGatewayAddress);
+            let dns_servers = dns_server_addresses(adapter.FirstDnsServerAddress);
+            let dhcp_server = sockaddr_ip(&adapter.Dhcpv4Server, 0)
+                .map(|(ip, _)| ip)
+                .filter(|ip| ip != "0.0.0.0");
+            let interface_type = Some(interface_type_token(adapter.IfType).to_string());
 
             let mut addresses = Vec::new();
             let mut unicast = adapter.FirstUnicastAddress;
@@ -642,6 +665,9 @@ mod windows_net {
                 guid,
                 mac,
                 state,
+                dns_servers,
+                dhcp_server,
+                interface_type,
                 addresses,
             });
         }
@@ -660,6 +686,9 @@ mod windows_net {
             return None;
         }
         let length = address.iSockaddrLength.max(0) as usize;
+        if length < std::mem::size_of::<u16>() {
+            return None;
+        }
         let family = (*address.lpSockaddr).sa_family;
         if family == AF_INET {
             if length < std::mem::size_of::<SOCKADDR_IN>() {
@@ -693,6 +722,35 @@ mod windows_net {
             }
         }
         None
+    }
+
+    /// `FirstDnsServerAddress` 链表 → 地址列表（保持 API 顺序、去重）。
+    unsafe fn dns_server_addresses(first: *mut IP_ADAPTER_DNS_SERVER_ADDRESS_XP) -> Vec<String> {
+        let mut servers = Vec::new();
+        let mut cursor = first;
+        while !cursor.is_null() {
+            let item = &*cursor;
+            cursor = item.Next;
+            if let Some((ip, _)) = sockaddr_ip(&item.Address, 0)
+                && !ip.is_empty()
+                && !servers.contains(&ip)
+            {
+                servers.push(ip);
+            }
+        }
+        servers
+    }
+
+    /// Windows `IfType` → 稳定、与语言无关的接口类型 token。
+    fn interface_type_token(if_type: u32) -> &'static str {
+        match if_type {
+            6 => "ethernet",
+            23 => "ppp",
+            24 => "loopback",
+            71 => "wifi",
+            131 => "tunnel",
+            _ => "other",
+        }
     }
 
     fn mac_string(bytes: &[u8; 8], len: u32) -> Option<String> {
@@ -811,6 +869,34 @@ mod windows_net {
             assert_eq!(mac_string(&bytes, 0), None);
             assert_eq!(mac_string(&[0u8; 8], 6), None);
         }
+
+        #[test]
+        fn live_interfaces_include_type_dns_and_dhcp_fields() {
+            let interfaces = super::interfaces().expect("enumerate Windows adapters");
+            assert!(
+                !interfaces.is_empty(),
+                "Windows 主机至少应有一块已绑定地址的网卡"
+            );
+            let mut dns_total = 0usize;
+            let mut dhcp_total = 0usize;
+            for iface in &interfaces {
+                assert!(iface.interface_type.is_some(), "{}: 缺接口类型", iface.name);
+                assert!(!iface.addresses.is_empty());
+                for server in &iface.dns_servers {
+                    assert!(
+                        server.parse::<std::net::IpAddr>().is_ok(),
+                        "DNS 服务器不是合法 IP：{server}"
+                    );
+                }
+                dns_total += iface.dns_servers.len();
+                dhcp_total += usize::from(iface.dhcp_server.is_some());
+            }
+            println!(
+                "interfaces={} dns_total={dns_total} dhcp_total={dhcp_total}",
+                interfaces.len()
+            );
+            assert!(dns_total > 0, "GetAdaptersAddresses 未返回任何 DNS 服务器");
+        }
     }
 }
 
@@ -830,6 +916,9 @@ mod tests {
             guid: None,
             mac: None,
             state: Some("up".to_string()),
+            dns_servers: Vec::new(),
+            dhcp_server: None,
+            interface_type: None,
             addresses: addresses
                 .iter()
                 .map(|(ip, prefix)| ObservedIpAddress {
