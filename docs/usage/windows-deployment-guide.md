@@ -179,9 +179,9 @@ SQL Server ERRORLOG、Exchange message tracking、Defender MPLog、DNS debug 与
   也会归一为 Windows 路径。Windows 上 glob 大小写不敏感。显式长文件路径不会被误当 glob。
 - 授权任务从文件尾开始读（`tail`），不自动回放历史；读取不到/路径缺失/共享冲突保持现有
   `missing` / `permission` / `sharing_violation` 归因，不伪装成"没有日志"。
-- **跨仓限制**：当前 `wist-contracts 0.24.1` 的 `FileGlob` 目标校验只认 Unix 前导 `/`，网关仍可能
-  把 Windows 路径判为不可执行；agentd 本地折算已补绝对 Windows 路径判定，正式下发前需同步
-  `wist-contracts` / `wist-validate` 并发布 `wist-knowledge` 模板单元。
+- **契约跟版**：`wist-contracts 0.24.2` 已支持 Windows 盘符、UNC 与扩展绝对路径；
+  agentd 已锁到 0.24.2 并复用它作为唯一判定。网关需升级同版 contract 才能派发这些单元；
+  `wist-knowledge` 模板单元也仍需另行入库发布。
 
 ## 4. 与 AV/EDR（如 ESET）共存
 

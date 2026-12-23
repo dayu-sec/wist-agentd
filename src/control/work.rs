@@ -60,23 +60,6 @@ pub(crate) fn is_host_flow_source(kind: &str) -> bool {
     kind == HOST_FLOW_SOURCE_KIND
 }
 
-/// agentd 这层是否接得住一条来源。
-///
-/// 大部分口径继续直接复用 `wist_contracts::work::is_executable_source`，避免两边漂移；
-/// 但 `wist-contracts 0.24.1` 的 `is_file_target` 只认 Unix 前导 `/`，Windows 的
-/// `C:\...`、UNC 与 `\\?\...` 会被误判成不可执行。这里仅对 Windows 本地文件目标补一个
-/// 同口径的绝对路径判定（见 `glob_match::is_windows_file_target`），让已授权的显式
-/// Windows 路径能被折算成输入；网关侧仍需跟进契约版本才可派发这些单元。
-fn is_agentd_executable_source(kind: &str, target: &str) -> bool {
-    if kind == "FileGlob"
-        && cfg!(windows)
-        && crate::telemetry::logs::files::glob_match::is_windows_file_target(target)
-    {
-        return true;
-    }
-    wist_contracts::work::is_executable_source(kind, target)
-}
-
 /// 流记录的 `target` 是不是「由本机自选网卡」（空或 `auto`）。
 ///
 /// 这个判定有**两个**消费者（[`AppliedWorkGrant::flow_grants`] 与
@@ -817,7 +800,9 @@ impl AppliedWorkGrant {
                 let globs: Vec<&WorkSpecSource> = unit
                     .file_sources()
                     .into_iter()
-                    .filter(|source| is_agentd_executable_source(&source.kind, &source.target))
+                    .filter(|source| {
+                        wist_contracts::work::is_executable_source(&source.kind, &source.target)
+                    })
                     .collect();
                 for (index, source) in globs.iter().enumerate() {
                     // 一个单元可能有多条路径通配，任务 id 必须各不相同（它是落盘文件名的一部分）。
@@ -1445,7 +1430,7 @@ impl AppliedWorkGrant {
                     // 先看 contracts 的口径（`FileGlob` / `MetricInterval` / `Exporter` /
                     // `HostFlow`），再补上契约不吃的那几类自探域与关键进程指标（它们由上面的
                     // `is_*_source` 统一判，不在这里各写一份）。
-                    if is_agentd_executable_source(&source.kind, &source.target)
+                    if wist_contracts::work::is_executable_source(&source.kind, &source.target)
                         || is_kafka_cluster_source(&source.kind, &source.target)
                         || is_mysql_instance_source(&source.kind, &source.target)
                         || is_pg_instance_source(&source.kind, &source.target)
@@ -3491,8 +3476,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_absolute_file_globs_become_agentd_inputs() {
-        // 契约 0.24.1 只认 Unix 前导 `/`；agentd 本地折算对 Windows 绝对路径补一层
-        // 同口径的判定，至少覆盖盘符、UNC 与扩展长度前缀。递归 `**` 仍然拒绝。
+        // 契约 0.24.2 与 agentd 共用同一个 Windows 文件目标判定：覆盖盘符、UNC 与
+        // 扩展长度前缀；递归 `**` 仍然拒绝。
         let spec_text = r#"{"units":[
           {"unit_id":"windows-iis-log","capability":"collect_logs","rule_ref":"r","requires_privilege":"none","sources":[{"kind":"FileGlob","target":"C:/inetpub/logs/LogFiles/W3SVC1/*.log","multiline":"none"}]},
           {"unit_id":"windows-unc-log","capability":"collect_logs","rule_ref":"r","requires_privilege":"none","sources":[{"kind":"FileGlob","target":"\\\\fileserver\\share\\logs\\*.log","multiline":"none"}]},
@@ -3523,6 +3508,21 @@ mod tests {
                 r"\\?\C:\very\long\logs\*.log".to_string(),
             ]
         );
+        // 0.24.2 起契约与 agentd 对同一组 Windows 绝对路径给出相同结论。
+        for target in [
+            r"C:\inetpub\logs\LogFiles\W3SVC1\*.log",
+            r"\\fileserver\share\logs\*.log",
+            r"\\?\C:\very\long\logs\*.log",
+        ] {
+            assert!(
+                wist_contracts::work::is_executable_source("FileGlob", target),
+                "contract must accept {target}"
+            );
+        }
+        assert!(!wist_contracts::work::is_executable_source(
+            "FileGlob",
+            r"C:\logs\**\*.log"
+        ));
         let unsupported = applied.unsupported_units();
         assert_eq!(unsupported.len(), 1);
         assert_eq!(unsupported[0].unit_id, "windows-recursive-log");

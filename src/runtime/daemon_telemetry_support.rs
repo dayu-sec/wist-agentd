@@ -267,13 +267,7 @@ pub(super) fn unsupported_target(input: &LogFileInputSection) -> Option<Telemetr
     let target = input.path.as_str();
     // `**` 没实现：先扫固定前缀目录、`*` 不跨目录。放在这里拒，是为了报「形态不支持」
     // 而不是让文件族处理器每轮抛一次 InvalidInput（那会被当成目录不可读）。
-    let shape_ok = if cfg!(windows)
-        && crate::telemetry::logs::files::glob_match::is_windows_file_target(target)
-    {
-        true
-    } else {
-        target.starts_with('/') && !target.contains('~') && !target.contains("**")
-    };
+    let shape_ok = wist_contracts::work::is_executable_source("FileGlob", target);
     if shape_ok {
         return None;
     }

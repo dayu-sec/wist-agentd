@@ -1901,12 +1901,7 @@ async fn log_input_targets(config: &AgentConfig) -> Vec<(String, String)> {
 /// 单个目标能不能读（`Err` = 给人看的原因）。
 async fn check_log_target(target: &str) -> Result<(), LogTargetIssue> {
     // 形态先过一道：`**` / `~` / 相对路径在运行时会被报成“不可执行”，这里提前说同一句话。
-    let shape_ok = if cfg!(windows) {
-        crate::telemetry::logs::files::glob_match::is_windows_file_target(target)
-            || wist_contracts::work::is_executable_source("FileGlob", target)
-    } else {
-        wist_contracts::work::is_executable_source("FileGlob", target)
-    };
+    let shape_ok = wist_contracts::work::is_executable_source("FileGlob", target);
     if !shape_ok {
         return Err(LogTargetIssue::Problem(
             "目标形态不支持（要绝对路径；`**` 与 `~` 都不支持）".to_string(),

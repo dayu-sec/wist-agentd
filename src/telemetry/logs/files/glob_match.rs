@@ -588,8 +588,9 @@ pub(crate) fn has_glob(target: &str) -> bool {
 /// Windows 本地文件日志目标：盘符绝对路径（`C:\...` / `C:/...`）、UNC
 /// （`\\server\share\...`）或扩展长度前缀（`\\?\C:\...` / `\\?\UNC\server\share\...`）。
 ///
-/// 仅用于 agentd 这层的文件输入折算。`wist-contracts` 的 `is_executable_source`
-/// 目前只认 Unix 前导 `/`，网关侧仍需跟版契约；这个判定不改变显式授权边界：
+/// 仅用于 agentd 这层的路径分隔符归一决策；授权目标是否可执行由
+/// `wist_contracts::work::is_executable_source`（0.24.2+）统一判定，不另建策略。
+/// 这个判定不改变显式授权边界：
 /// 只接受绝对目标，拒绝 `**`、相对路径、设备命名空间与服务器/共享名里的通配符。
 pub fn is_windows_file_target(target: &str) -> bool {
     if target.is_empty() || target.contains("**") {

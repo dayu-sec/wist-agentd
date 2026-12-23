@@ -22,7 +22,7 @@
   折算接受盘符绝对路径、UNC 与扩展长度绝对路径（`**`/相对路径/设备命名空间仍拒绝）。
   新增 [`docs/design/windows-file-log-templates.md`](docs/design/windows-file-log-templates.md)
   候选模板（IIS、SQL Server、Exchange、Defender、DNS、PowerShell transcript），尚未入 knowledge；
-  `wist-contracts 0.24.1` 的网关路径校验仍需跨仓跟版。
+  `wist-contracts 0.24.2` 已发布并支持同一组 Windows 绝对路径；网关需升级同版。
 - `diagnose` 新增 Windows 自检：`windows.eventlog`（System/Application/Security 可读与启用状态）、
   `windows.audit`（关键审计子类，部分 unknown 不报 Ok）、`windows.service`（SCM 注册/运行/启动类型/PID/路径）、
   `windows.proxy`（显式与 WinINET/HKCU 配置来源、PAC、脱敏 token/userinfo，读取失败为 Warn 不伪装未启用）。

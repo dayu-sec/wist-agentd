@@ -125,7 +125,7 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 
 | 能力 | 两平台情况 |
 |---|---|
-| 增量读 / checkpoint / 轮转 / 多行 / glob 与显式路径 | 共用同一套跨平台文件采集链路；Windows 支持盘符绝对路径、UNC、`\\?\` 扩展长度与大小写不敏感的 glob 匹配，agentd 本地可折算这些 FileGlob 目标（网关仍需跟版 contract） |
+| 增量读 / checkpoint / 轮转 / 多行 / glob 与显式路径 | 共用同一套跨平台文件采集链路；Windows 支持盘符绝对路径、UNC、`\\?\` 扩展长度与大小写不敏感的 glob 匹配，`wist-contracts 0.24.2` 与 agentd 共用同一判定（网关需升级到同版 contract） |
 | 文件身份 | Linux `(dev, ino)`；Windows `(卷序列号, 文件索引)`，通过 `GetFileInformationByHandle` 取 |
 | 编码 | 支持 UTF-8 / UTF-16LE / UTF-16BE / GBK，CRLF 归一为 LF |
 | 预置基线单元 | Linux 有 auth/sudo/audit/软件变更/服务生命周期/崩溃/重启/内核/存储/数据库/容器/Suricata 等大量单元；Windows 尚无已发布的同等文件日志基线，候选模板见 [`windows-file-log-templates.md`](./windows-file-log-templates.md)（IIS/SQL Server/Exchange/Defender/DNS/PowerShell），待 wist-knowledge 入库 |
@@ -245,7 +245,7 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 | 2026-12-23 | agentd `0.77.1-alpha`（`92766c2`） | Windows 自升级修复：服务模式重启改为 SCM 停→等 `SERVICE_STOPPED`→起（修复 1056）；回滚/安装不再依赖 `install` / `mv`；补 §6 自升级口径与非服务模式限制 |
 | 2026-12-23 | agentd `0.78.0-alpha`（含 #78） | Windows 进程指标：`sys_proc::snapshot` 用 sysinfo 快照（`process_probe_mode=sysinfo`），打通 `process_metrics` facts 与 `exe:`/`port:` 关键进程签名（`cmdline:` 明确不支持）；受保护进程 unreadable 不伪造，补 Windows 单测与真机验证 |
 | 2026-12-23 | agentd `0.78.0-alpha`（含 #82） | Windows 发现面增强：`GetAdaptersAddresses` 补 DNS 服务器/DHCPv4/接口类型；服务补 `service.pid` 与账户 SID/解析状态（well-known SID + LookupAccountNameW，仅缓存成功结果）；WTS 会话补客户端 IP 与 UTC 登录时间，并同步 `investigate logins` 会话备注；补 Windows 真机/解码测试 |
-| 2026-12-23 | agentd `0.78.0-alpha`（含 #81） | Windows 文件日志路径边界：UNC/`\\?\` 不再被 glob 拆分折成单斜杠，扩展前缀的 `?` 不再当通配符；Windows glob 大小写不敏感；agentd 本地 FileGlob 折算接受盘符/UNC/扩展绝对路径（`wist-contracts 0.24.1` 仍只认 Unix 路径，网关需跟版）；新增常见日志源候选模板文档（未入 knowledge） |
+| 2026-12-23 | agentd `0.78.0-alpha`（含 #81） | Windows 文件日志路径边界：UNC/`\\?\` 不再被 glob 拆分折成单斜杠，扩展前缀的 `?` 不再当通配符；Windows glob 大小写不敏感；`wist-contracts 0.24.2` 已发布并接受盘符/UNC/扩展绝对路径（网关需升级到同版），agentd 改用统一契约判定；新增常见日志源候选模板文档（未入 knowledge） |
 | 2026-12-23 | agentd `0.78.0-alpha`（含 #87） | Windows `diagnose` 新增 `windows.eventlog`（System/Application/Security 可按 EventID/时间过滤只读查询，区分 permission/channel_disabled/channel_missing/run_failed）、`windows.audit`（部分未知不报 Ok）、`windows.service`（SCM 注册/状态/启动类型/PID/路径）、`windows.proxy`（显式/WinINET-HKCU 来源、PAC、代理脱敏、读取失败不伪装未启用；出口看 uplink）；补 Windows 测试与部署指南自检表 |
 | 2026-12-23 | agentd `0.78.0-alpha`（含 #85） | `investigate exposure` 新增 `exposure.smb_shares`（`NetShareEnum` level 2，只读、类型/使用数、limit 与失败边界；Windows 不支持 share-level security，不把 `shi2_permissions` 当有效权限）；`investigate persistence` 的启动文件夹 `.lnk` 解析本地目标/参数/工作目录（Unicode LinkInfo 优先、CommonPathSuffix 按规范字面追加、ANSI 按系统代码页解码、失败标 `shortcut_unobserved`），新增 IFEO `Debugger` 持久化来源；未做防火墙规则明细/WMI 永久订阅 |
 | 2026-12-23 | agentd `0.78.0-alpha`（含 #89 部分） | 新增管理员 SCM 生命周期验收脚本 `dev/verify-windows-lifecycle.ps1`（install/start/stop/uninstall、失败动作 5s/30s/60s、三轮 crash 重启；仅语法校验，未在管理员环境执行）、验收记录模板 `docs/usage/windows-acceptance-record.md` 与新版发布清单；当前非管理员 Windows 11 无法验证 SCM/真自升级/Server 矩阵/代理/签名，全部如实标未执行，issue 不宣称闭环 |

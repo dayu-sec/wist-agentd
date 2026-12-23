@@ -50,9 +50,10 @@
 - 同一路径的不同分隔符形态在 Windows 上会归一到 `PathBuf` 的 `\` 形态；文件身份仍由
   `(卷序列号, 文件索引)` 判定，大小写不敏感的目录枚举不会把同一文件当成两个文件。
 
-**跨仓前提**：`wist-contracts 0.24.1` 的 `is_executable_source` / `is_file_target` 仍只认 Unix 前导 `/`。
-agentd 本层只为本地折算补了 Windows 绝对路径判定；网关装载/派发与知识库单元发布前仍需同步
-`wist-contracts`（以及对应 `wist-validate`），否则单元会在网关侧被拒绝或被标成不可执行。
+**契约跟版**：`wist-contracts 0.24.2` 已发布并接受 Windows 绝对路径（盘符、UNC、扩展长度），
+`is_file_target` / `is_glob_path` / `is_explicit_path` / `is_executable_source` 与 agentd 使用
+同一判定。agentd 已锁定 0.24.2；网关需升级同版 contract，知识库单元发布前仍需同步依赖；
+`wist-validate` 若单独发布也需确认其 contracts 依赖不低于 0.24.2。
 
 ## 3. 未做 / 后续
 
