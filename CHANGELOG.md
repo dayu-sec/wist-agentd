@@ -17,6 +17,12 @@
   `denied`/`failed` 不伪造），well-known 服务账户直接映射；SID 只缓存成功结果。
 - WTS 会话补 `session.client.address`（兼容 `session.client_ip`）与 `session.logon_time`
   （WTSINFOEX FILETIME → UTC RFC3339，解析失败省略）；`investigate logins` 的会话备注同步展示。
+- Windows 文件日志：UNC / `\\?\` 前缀在路径拆分时不再被当成 Unix 双斜杠单斜杠化，
+  扩展前缀里的 `?` 不再被误认作通配符；Windows glob 大小写不敏感；agentd 本地 `FileGlob`
+  折算接受盘符绝对路径、UNC 与扩展长度绝对路径（`**`/相对路径/设备命名空间仍拒绝）。
+  新增 [`docs/design/windows-file-log-templates.md`](docs/design/windows-file-log-templates.md)
+  候选模板（IIS、SQL Server、Exchange、Defender、DNS、PowerShell transcript），尚未入 knowledge；
+  `wist-contracts 0.24.1` 的网关路径校验仍需跨仓跟版。
 
 ## [0.78.0-alpha] - 2026-12-23
 

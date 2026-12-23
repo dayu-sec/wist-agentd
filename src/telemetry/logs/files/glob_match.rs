@@ -538,7 +538,59 @@ fn list_contains(list: &[String], value: &str) -> bool {
 
 /// 目标里有没有 glob 元字符。
 pub(super) fn has_glob(target: &str) -> bool {
-    target.contains(['*', '?', '['])
+    let normalized = target.replace('\\', "/");
+    // `\\?\...` / `\\.\...` 的 `?` / `.` 是设备前缀，不是通配符。只有 Windows
+    // 扩展长度路径要跳过这两个字节；普通 `\` 分隔符路径同样先归一化。
+    let body =
+        if cfg!(windows) && (normalized.starts_with("//?/") || normalized.starts_with("//./")) {
+            &normalized[4..]
+        } else {
+            normalized.as_str()
+        };
+    body.contains(['*', '?', '['])
+}
+
+/// Windows 本地文件日志目标：盘符绝对路径（`C:\...` / `C:/...`）、UNC
+/// （`\\server\share\...`）或扩展长度前缀（`\\?\C:\...` / `\\?\UNC\server\share\...`）。
+///
+/// 仅用于 agentd 这层的文件输入折算。`wist-contracts` 的 `is_executable_source`
+/// 目前只认 Unix 前导 `/`，网关侧仍需跟版契约；这个判定不改变显式授权边界：
+/// 只接受绝对目标，拒绝 `**`、相对路径、设备命名空间与服务器/共享名里的通配符。
+pub fn is_windows_file_target(target: &str) -> bool {
+    if target.is_empty() || target.contains("**") {
+        return false;
+    }
+    let normalized = target.replace('\\', "/");
+    let invalid_name = |name: &str| name.is_empty() || has_glob(name);
+
+    if let Some(rest) = normalized.strip_prefix("//?/") {
+        if let Some(rest) = rest.strip_prefix("UNC/") {
+            let mut parts = rest.split('/');
+            let server = parts.next().unwrap_or_default();
+            let share = parts.next().unwrap_or_default();
+            return !invalid_name(server) && !invalid_name(share);
+        }
+        let bytes = rest.as_bytes();
+        return bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/';
+    }
+    if normalized.starts_with("//") {
+        // `//` 开头才是 UNC；`///` 不是 Windows 绝对路径。设备命名空间 `//./` 拒绝。
+        if normalized.starts_with("///") || normalized.starts_with("//./") {
+            return false;
+        }
+        let mut parts = normalized[2..].split('/');
+        let server = parts.next().unwrap_or_default();
+        let share = parts.next().unwrap_or_default();
+        return !invalid_name(server) && !invalid_name(share);
+    }
+    let bytes = target.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
 /// 目录目标下探的**最大深度**（子目录层数）。
@@ -802,9 +854,17 @@ fn split_pattern(pattern: &str) -> (PathBuf, Vec<String>) {
         .split('/')
         .filter(|part| !part.is_empty())
         .collect();
+    // `\\?\...` / `\\.\...` 归一化后的第一个组件就是字面量 `?` / `.`；
+    // 这里的 `?` 是设备前缀，不是 glob 的“单字符通配符”，不能当成 wildcard 起点。
+    let glob_search_start = usize::from(
+        cfg!(windows) && (normalized.starts_with("//?/") || normalized.starts_with("//./")),
+    );
     let first_glob = components
         .iter()
-        .position(|component| has_glob(component))
+        .enumerate()
+        .skip(glob_search_start)
+        .find(|(_, component)| has_glob(component))
+        .map(|(index, _)| index)
         .unwrap_or(components.len());
     let prefix = components[..first_glob].join("/");
     // 形态判定要按"第一个组件是不是盘符"来区分，而不是只看有没有前导斜杠：
@@ -813,7 +873,17 @@ fn split_pattern(pattern: &str) -> (PathBuf, Vec<String>) {
     let has_drive_prefix = components
         .first()
         .is_some_and(|component| component.len() == 2 && component.ends_with(':'));
-    let base = if normalized.starts_with('/') {
+    let has_windows_prefix = cfg!(windows)
+        && (normalized.starts_with("//?/")
+            || normalized.starts_with("//./")
+            || (normalized.starts_with("//") && !normalized.starts_with("///")));
+    let base = if has_windows_prefix {
+        // `\\server\share\logs\*.log` / `\\?\C:\logs\*.log`：前导双反斜杠是
+        // UNC/扩展长度前缀的一部分，绝不能像 Unix 的 `//` 一样折成一个斜杠。
+        // 去掉空组件后再以 `//` 还原：`//?/C:/logs` → `\\?\C:\logs`，
+        // `//server/share/logs` → `\\server\share\logs`。
+        native_path(&format!("//{prefix}"))
+    } else if normalized.starts_with('/') {
         native_path(&format!("/{prefix}"))
     } else if has_drive_prefix {
         // 盘符前缀（`D:/logs`）：PathBuf 在 Windows 上按盘符处理。
@@ -926,6 +996,9 @@ async fn open_dir(dir: &Path) -> io::Result<Option<tokio::fs::ReadDir>> {
 fn compile_glob(pattern: &str) -> io::Result<GlobMatcher> {
     GlobBuilder::new(pattern)
         .literal_separator(true)
+        // Windows 文件名大小写不敏感；`*.log` 必须能匹配 `APP.LOG`，否则显式
+        // 授权了目录却静默漏采。其它平台的匹配语义保持原样。
+        .case_insensitive(cfg!(windows))
         .build()
         .map(|glob| glob.compile_matcher())
         .map_err(|err| invalid_glob(pattern, err))
@@ -1999,7 +2072,12 @@ mod tests {
 
         // 重复 / 结尾的 `/` 不影响拆分。
         let (base, rest) = split_pattern("//var//log//*.log");
-        assert_eq!(base, PathBuf::from("/var/log"));
+        if cfg!(windows) {
+            // Windows 上 `//host/share` 是 UNC，不能折成单斜杠。
+            assert_eq!(base, PathBuf::from(r"\\var\log"));
+        } else {
+            assert_eq!(base, PathBuf::from("/var/log"));
+        }
         assert_eq!(rest, vec!["*.log".to_string()]);
     }
 
@@ -2015,6 +2093,83 @@ mod tests {
         let (base, rest) = split_pattern("logs/*.log");
         assert_eq!(base, PathBuf::from("/logs"));
         assert_eq!(rest, vec!["*.log".to_string()]);
+
+        #[cfg(windows)]
+        {
+            let (base, rest) = split_pattern(r"\\fileserver\share\logs\*.log");
+            assert_eq!(base, PathBuf::from(r"\\fileserver\share\logs"));
+            assert_eq!(rest, vec!["*.log".to_string()]);
+
+            let (base, rest) = split_pattern(r"\\?\C:\very\long\logs\*.log");
+            assert_eq!(base, PathBuf::from(r"\\?\C:\very\long\logs"));
+            assert_eq!(rest, vec!["*.log".to_string()]);
+
+            let (base, rest) = split_pattern(r"\\?\UNC\fileserver\share\logs\*.log");
+            assert_eq!(base, PathBuf::from(r"\\?\UNC\fileserver\share\logs"));
+            assert_eq!(rest, vec!["*.log".to_string()]);
+
+            // `\\?\` 的前缀 `?` 不是通配符：显式长文件路径不能进文件族分支。
+            assert!(!has_glob(r"\\?\C:\very\long\logs\app.log"));
+            assert!(has_glob(r"\\?\C:\very\long\logs\*.log"));
+            assert!(has_glob(r"\\?\C:\very\long\logs\app?.log"));
+        }
+    }
+
+    #[test]
+    fn windows_file_target_validation_is_absolute_only() {
+        for target in [
+            r"C:\inetpub\logs\LogFiles\W3SVC1\*.log",
+            r"C:/inetpub/logs/LogFiles/W3SVC1/*.log",
+            r"D:\very\long\path\to\app.log",
+            r"\\fileserver\share\logs\*.log",
+            r"\\?\C:\very\long\logs\*.log",
+            r"\\?\UNC\fileserver\share\logs\*.log",
+            r"C:\",
+            r"\\server\share",
+        ] {
+            assert!(is_windows_file_target(target), "{target} 应该合法");
+        }
+        for target in [
+            "",
+            r"logs\*.log",
+            r".\logs\*.log",
+            r"C:logs\*.log",
+            r"\\.\C:\logs\*.log",
+            r"C:\logs\**\*.log",
+            r"\\server\share\**\*.log",
+            r"\\bad*server\share\*.log",
+            r"\\server\bad*share\*.log",
+            r"\\server",
+            r"\\?\C:\logs\**\*.log",
+            r"\\?\UNC\server\*.log",
+            r"//./pipe/foo.log",
+        ] {
+            assert!(
+                !is_windows_file_target(target),
+                "{target} 不应该被判为可执行目标"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn extended_length_windows_glob_resolves_case_insensitively() {
+        let dir = temp_dir("win-extended");
+        fs::write(dir.join("APP.LOG"), "line\n").unwrap();
+        let absolute = dir.to_string_lossy().into_owned();
+        let pattern = PathBuf::from(format!(r"\\?\{absolute}\*.log"));
+        let paths = resolve_selected(&pattern, &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert_eq!(names(&paths), vec!["APP.LOG"], "{paths:?}");
+
+        let explicit = PathBuf::from(format!(r"\\?\{absolute}\APP.LOG"));
+        assert!(!has_glob(explicit.to_string_lossy().as_ref()));
+        let paths = resolve_selected(&explicit, &[], &no_filters(), 512)
+            .await
+            .unwrap();
+        assert_eq!(names(&paths), vec!["APP.LOG"], "{paths:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2040,6 +2195,10 @@ mod tests {
         let matcher = compile_glob("*").expect("compile");
         assert!(matcher.is_match("a.log"));
         assert!(!matcher.is_match("nested/a.log"), "`*` 不跨目录");
+        #[cfg(windows)]
+        assert!(compile_glob("*.log").expect("compile").is_match("APP.LOG"));
+        #[cfg(not(windows))]
+        assert!(!compile_glob("*.log").expect("compile").is_match("APP.LOG"));
 
         let err = compile_glob("[").expect_err("invalid glob");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);

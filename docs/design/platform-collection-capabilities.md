@@ -125,10 +125,10 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 
 | 能力 | 两平台情况 |
 |---|---|
-| 增量读 / checkpoint / 轮转 / 多行 / glob 与显式路径 | 共用同一套跨平台文件采集链路 |
+| 增量读 / checkpoint / 轮转 / 多行 / glob 与显式路径 | 共用同一套跨平台文件采集链路；Windows 支持盘符绝对路径、UNC、`\\?\` 扩展长度与大小写不敏感的 glob 匹配，agentd 本地可折算这些 FileGlob 目标（网关仍需跟版 contract） |
 | 文件身份 | Linux `(dev, ino)`；Windows `(卷序列号, 文件索引)`，通过 `GetFileInformationByHandle` 取 |
 | 编码 | 支持 UTF-8 / UTF-16LE / UTF-16BE / GBK，CRLF 归一为 LF |
-| 预置基线单元 | Linux 有 auth/sudo/audit/软件变更/服务生命周期/崩溃/重启/内核/存储/数据库/容器/Suricata 等大量单元；Windows 无同等文件日志基线，主要靠显式配置/自定义日志源 |
+| 预置基线单元 | Linux 有 auth/sudo/audit/软件变更/服务生命周期/崩溃/重启/内核/存储/数据库/容器/Suricata 等大量单元；Windows 尚无已发布的同等文件日志基线，候选模板见 [`windows-file-log-templates.md`](./windows-file-log-templates.md)（IIS/SQL Server/Exchange/Defender/DNS/PowerShell），待 wist-knowledge 入库 |
 | 日志路径自动发现 | 主要由 Linux `/proc` 反推进程日志路径（`discovery/log_source`）；Windows v1 明确不做日志目录自发现 |
 
 ### 4.2 系统 / 事件日志
@@ -199,7 +199,7 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 1. **主机指标深度**：缺 inode；无 eBPF 的 `internet_*` / `interface_*` 流指标（逐卷容量/文件系统/设备/`disk_kind`、整盘块设备 I/O、NIC 累计计数已补；Windows `io_time` 与 Linux `io_ticks` 不是同一口径）。
 2. **流与流量**：只有 Sysmon 连接事件，无字节/包数；无 `watch_flow` / `InternalFlow` / eBPF 级流记录。
 3. **容器 / 数据库 / 消息队列指标**：Windows 无容器指标与 DB/MQ 指标。进程指标已通过 sysinfo 快照补齐（`process_metrics`，关键进程 `exe:`/`port:` 可用；`cmdline:` 不支持）。
-4. **日志自动发现与预置基线**：无 Linux 同等的预置 FileGlob 基线单元，也不做日志目录自发现。
+4. **日志自动发现与预置基线**：Windows 无 Linux 同等的预置 FileGlob 基线单元（本轮只给候选模板，尚未入 wist-knowledge），也不做日志目录自发现。
 5. **执行面**：按决策为空；如要做需单独立项并更新范围文档。
 6. **事件日志内容跟版**：0.76.0 已支持 `event_filter` 与记录 schema；`wist-knowledge 0.26.0-alpha` 已跟版并安装到 WSL 验收网关。System / PowerShell / RDP 通道的真实查询测试通过；Security / Sysmon 需要管理员权限，Windows Server 2016 中英文实机仍待验收。
 7. **合规事实边界**：Secure Boot 只报 UEFI 是否启用，不校验启动链签名；Windows Update 只报最近热修复 / 待重启，不查询在线待装更新；Defender 排除项与 TPM 需要管理员；第三方 AV 的 WSC/策略基线仍属后续。
@@ -245,3 +245,4 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 | 2026-12-23 | agentd `0.77.1-alpha`（`92766c2`） | Windows 自升级修复：服务模式重启改为 SCM 停→等 `SERVICE_STOPPED`→起（修复 1056）；回滚/安装不再依赖 `install` / `mv`；补 §6 自升级口径与非服务模式限制 |
 | 2026-12-23 | agentd `0.78.0-alpha`（含 #78） | Windows 进程指标：`sys_proc::snapshot` 用 sysinfo 快照（`process_probe_mode=sysinfo`），打通 `process_metrics` facts 与 `exe:`/`port:` 关键进程签名（`cmdline:` 明确不支持）；受保护进程 unreadable 不伪造，补 Windows 单测与真机验证 |
 | 2026-12-23 | agentd `0.78.0-alpha`（含 #82） | Windows 发现面增强：`GetAdaptersAddresses` 补 DNS 服务器/DHCPv4/接口类型；服务补 `service.pid` 与账户 SID/解析状态（well-known SID + LookupAccountNameW，仅缓存成功结果）；WTS 会话补客户端 IP 与 UTC 登录时间，并同步 `investigate logins` 会话备注；补 Windows 真机/解码测试 |
+| 2026-12-23 | agentd `0.78.0-alpha`（含 #81） | Windows 文件日志路径边界：UNC/`\\?\` 不再被 glob 拆分折成单斜杠，扩展前缀的 `?` 不再当通配符；Windows glob 大小写不敏感；agentd 本地 FileGlob 折算接受盘符/UNC/扩展绝对路径（`wist-contracts 0.24.1` 仍只认 Unix 路径，网关需跟版）；新增常见日志源候选模板文档（未入 knowledge） |

@@ -166,6 +166,23 @@ Windows 没有 load average，所以不产出 `system_load_average_*`，管理�
 需要单独授权 `NetworkFlow` family；没装 Sysmon 时采集状态带 `channel_missing` 等原因，
 不是"没有流量"。与 `windows-evtlog-sysmon` 日志单元各自独立游标；限时观测 `watch_flow` 仅 Linux。
 
+## 3.6 Windows 文件日志（显式授权路径）
+
+Windows 文件日志 v1 **不做目录自动发现**，需要为服务/应用配置显式的 `FileGlob` 来源（单文件、
+目录、或单层 glob，不接受 `**`）。常见来源的候选模板与读取参数见
+[`docs/design/windows-file-log-templates.md`](../design/windows-file-log-templates.md)，包含 IIS W3C、
+SQL Server ERRORLOG、Exchange message tracking、Defender MPLog、DNS debug 与 PowerShell transcript。
+这些模板尚未发布为 `wist-knowledge` 的 active 单元，不能当作 `windows-base` 默认基线。
+
+- 路径可以是盘符绝对路径（`C:\inetpub\logs\LogFiles\W3SVC*\*.log`）、UNC
+  （`\\server\share\logs\*.log`）或扩展长度前缀（`\\?\C:\very\long\logs\*.log`）；`D:/logs/*.log`
+  也会归一为 Windows 路径。Windows 上 glob 大小写不敏感。显式长文件路径不会被误当 glob。
+- 授权任务从文件尾开始读（`tail`），不自动回放历史；读取不到/路径缺失/共享冲突保持现有
+  `missing` / `permission` / `sharing_violation` 归因，不伪装成"没有日志"。
+- **跨仓限制**：当前 `wist-contracts 0.24.1` 的 `FileGlob` 目标校验只认 Unix 前导 `/`，网关仍可能
+  把 Windows 路径判为不可执行；agentd 本地折算已补绝对 Windows 路径判定，正式下发前需同步
+  `wist-contracts` / `wist-validate` 并发布 `wist-knowledge` 模板单元。
+
 ## 4. 与 AV/EDR（如 ESET）共存
 
 | 项 | 要求 |
