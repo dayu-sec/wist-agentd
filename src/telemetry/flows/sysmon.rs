@@ -526,6 +526,51 @@ mod tests {
             }
         }
 
+        /// 管理员真机验收：从真实 Sysmon Operational 通道只取 Event ID 3，
+        /// 确认 agentd 的 mapping 确实能产出可过契约校验的记录（不是仅合成样例）。
+        #[test]
+        #[ignore = "需要管理员和已产生 Event ID 3 的真实 Sysmon 通道"]
+        fn live_sysmon_event3_maps_to_valid_flow_records() {
+            let filter = wist_contracts::work::ExporterEventFilter {
+                include_event_ids: vec![EVENT_ID_NETWORK_CONNECTION],
+                exclude_event_ids: Vec::new(),
+            };
+            match eventlog_windows::collect_filtered(
+                CHANNEL_SYSMON_OPERATIONAL,
+                None,
+                50,
+                Some(&filter),
+            ) {
+                Ok(batch) => {
+                    let mapped: Vec<_> = batch
+                        .events
+                        .iter()
+                        .filter_map(|event| record_from_event(event, &ctx()))
+                        .collect();
+                    println!(
+                        "live Sysmon ID 3: events={} mapped={}",
+                        batch.events.len(),
+                        mapped.len()
+                    );
+                    assert!(
+                        batch
+                            .events
+                            .iter()
+                            .all(|event| event.event_id == EVENT_ID_NETWORK_CONNECTION),
+                        "filter returned non-ID-3 events"
+                    );
+                    assert!(!mapped.is_empty(), "no real Event ID 3 mapped");
+                    for record in mapped {
+                        assert_eq!(record.validate(), Ok(()), "{record:?}");
+                    }
+                }
+                Err(EvtFailure::Permission(_)) => {
+                    eprintln!("Sysmon 通道需要管理员权限；先以管理员运行此验收")
+                }
+                Err(err) => panic!("Sysmon filtered query failed: {err:?}"),
+            }
+        }
+
         /// 游标落盘 → 重启读回 → 用读回的游标再查：不重复交付。
         #[tokio::test]
         #[ignore = "需要真实 Sysmon 通道"]
