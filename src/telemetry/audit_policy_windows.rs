@@ -180,7 +180,10 @@ pub fn parse_report(report: &str) -> Result<AuditBaseline, String> {
         if line.is_empty() || line.starts_with("Machine Name") || line.starts_with('\u{feff}') {
             continue;
         }
-        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+        let fields: Vec<&str> = line
+            .split(',')
+            .map(|field| field.trim().trim_matches('"'))
+            .collect();
         // 不用固定列号：子类名里带逗号时会整体错位（本地位/带引号的 CSV 都见过）。
         // 改为按"GUID 形状"找子类，按"最后一个能解析成整数的字段"取设置值。
         let Some(guid) = fields.iter().find_map(|field| guid_token(field)) else {
@@ -249,7 +252,21 @@ pub fn snapshot() -> Result<AuditBaseline, AuditProbeError> {
         )));
     }
     let text = decode_console(&output.stdout);
-    parse_report(&text).map_err(AuditProbeError::Unavailable)
+    parse_report(&text).map_err(|err| {
+        let first_line: String = text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(120)
+            .collect();
+        AuditProbeError::Unavailable(format!(
+            "{err}（stdout_bytes={} decoded_chars={} first_line={first_line:?}）",
+            output.stdout.len(),
+            text.chars().count()
+        ))
+    })
 }
 
 /// 控制台输出可能是 UTF-16LE（auditpol 在部分系统上就是），也可能是 OEM/UTF-8。
@@ -437,6 +454,18 @@ mod tests {
         let baseline = parse_report(report).expect("parse");
         assert_eq!(baseline.logon, AuditSetting::Success);
         assert_eq!(baseline.process_creation, AuditSetting::None);
+    }
+
+    #[test]
+    fn quoted_guid_and_value_fields_are_recognized() {
+        let report = "\"Machine Name\",\"Policy Target\",\"Subcategory\",\"Subcategory GUID\",\"Inclusion Setting\",\"Exclusion Setting\",\"Setting Value\"\r\n\
+\"\",\"System\",\"Logon\",\"{0CCE9215-69AE-11D9-BED3-505054503030}\",\"Success and Failure\",,\"3\"\r\n\
+\"\",\"System\",\"Process Creation\",\"{0CCE922B-69AE-11D9-BED3-505054503030}\",\"No Auditing\",,\"0\"\r\n\
+\"\",\"System\",\"Account Management\",\"{0CCE9235-69AE-11D9-BED3-505054503030}\",\"Success\",,\"1\"\r\n";
+        let baseline = parse_report(report).expect("quoted CSV report must parse");
+        assert_eq!(baseline.logon, AuditSetting::SuccessAndFailure);
+        assert_eq!(baseline.process_creation, AuditSetting::None);
+        assert_eq!(baseline.account_management, AuditSetting::Success);
     }
 
     #[test]
