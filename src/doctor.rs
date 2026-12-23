@@ -360,6 +360,7 @@ pub(crate) async fn checks_after_config(
 ) -> Vec<Check> {
     let mut checks = Vec::new();
     checks.extend(control_plane_checks(config));
+    checks.extend(data_plane_tls_checks(config));
     checks.extend(path_checks(config));
     checks.extend(identity_checks(config).await);
     match config_root {
@@ -591,6 +592,49 @@ fn control_plane_checks(config: &AgentConfig) -> Vec<Check> {
     }
 
     checks
+}
+
+/// 数据面上送在托管模式下自动启用 TLS 时，本地身份与信任锚是否能真正建出 TLS 客户端配置。
+///
+/// 不联网：只解析配置、读取本地证书/私钥与 CA，提前暴露「缺证书 / 证书过期 /
+/// trust_bundle 不是证书」这类会导致出口一直失败重试的配置错误。
+fn data_plane_tls_checks(config: &AgentConfig) -> Vec<Check> {
+    let output = &config.telemetry.logs.output;
+    if output.kind != "tcp" || !config.control_plane.enabled {
+        return Vec::new();
+    }
+    let Some(identity) = crate::telemetry::uplink_tls::TcpTlsIdentity::resolve(config) else {
+        return Vec::new();
+    };
+    match identity.connector() {
+        Ok(_) => vec![Check::ok(
+            "config.data_plane_tls",
+            format!(
+                "数据面 TLS/mTLS 已自动启用（server_name={}）",
+                identity.server_name
+            ),
+            format!("信任锚：{}", describe_data_plane_trust(&identity.trust)),
+        )],
+        Err(err) => vec![
+            Check::fail(
+                "config.data_plane_tls",
+                "数据面 TLS 配置不可用",
+                one_line(&err.to_string()),
+            )
+            .hint(
+                "检查 state/identity 下的客户端证书/私钥、证书有效期与 control_plane.trust_bundle",
+            ),
+        ],
+    }
+}
+
+fn describe_data_plane_trust(trust: &crate::telemetry::uplink_tls::TlsTrustSource) -> String {
+    match trust {
+        crate::telemetry::uplink_tls::TlsTrustSource::Bundle(_) => {
+            "control_plane.trust_bundle".to_string()
+        }
+        crate::telemetry::uplink_tls::TlsTrustSource::Platform => "平台根证书".to_string(),
+    }
 }
 
 /// 运行期落点（root / state / log / run）是否可写 —— 这几个目录写不了，守护进程起不来或不上报。
@@ -4240,6 +4284,96 @@ mod tests {
             .find(|c| c.id == "config.tls")
             .expect("tls check");
         assert!(tls.title.contains("平台根证书"), "{tls:?}");
+    }
+
+    #[test]
+    fn data_plane_tls_check_flags_missing_client_identity() {
+        // standalone 不启用 TLS，也不该多出这条检查。
+        let mut standalone = template_config();
+        standalone.telemetry.logs.output.kind = "tcp".to_string();
+        assert!(data_plane_tls_checks(&standalone).is_empty());
+
+        let mut config = template_config();
+        config.control_plane.enabled = true;
+        config.control_plane.endpoint = Some("https://gw.example.com".to_string());
+        config.telemetry.logs.output.kind = "tcp".to_string();
+        config.paths.state_dir = std::env::temp_dir()
+            .join(format!(
+                "wist-agentd-doctor-tls-missing-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ))
+            .display()
+            .to_string();
+
+        let checks = data_plane_tls_checks(&config);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].id, "config.data_plane_tls");
+        assert_eq!(checks[0].status, Status::Fail);
+    }
+
+    #[test]
+    fn data_plane_tls_check_reports_ready_identity() {
+        let root = std::env::temp_dir().join(format!(
+            "wist-agentd-doctor-tls-ready-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let state_dir = root.join("state");
+        let pki = crate::telemetry::uplink_tls::test_pki::issue("wparse", "agent-1");
+        crate::telemetry::uplink_tls::test_pki::write_identity(&state_dir, &pki);
+
+        let mut config = template_config();
+        config.control_plane.enabled = true;
+        config.control_plane.endpoint = Some("https://gw.example.com".to_string());
+        config.control_plane.trust_bundle = Some(pki.ca_pem.clone());
+        config.telemetry.logs.output.kind = "tcp".to_string();
+        config.paths.state_dir = state_dir.display().to_string();
+
+        let checks = data_plane_tls_checks(&config);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].id, "config.data_plane_tls");
+        assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
+        assert!(checks[0].title.contains("server_name=wparse"), "{checks:?}");
+        assert!(
+            checks[0].detail.contains("control_plane.trust_bundle"),
+            "{checks:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn data_plane_tls_check_flags_malformed_trust_bundle() {
+        let root = std::env::temp_dir().join(format!(
+            "wist-agentd-doctor-tls-bad-trust-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let state_dir = root.join("state");
+        let pki = crate::telemetry::uplink_tls::test_pki::issue("wparse", "agent-1");
+        crate::telemetry::uplink_tls::test_pki::write_identity(&state_dir, &pki);
+
+        let mut config = template_config();
+        config.control_plane.enabled = true;
+        config.control_plane.trust_bundle = Some("not a pem certificate".to_string());
+        config.telemetry.logs.output.kind = "tcp".to_string();
+        config.paths.state_dir = state_dir.display().to_string();
+
+        let checks = data_plane_tls_checks(&config);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].id, "config.data_plane_tls");
+        assert_eq!(checks[0].status, Status::Fail);
+        assert!(checks[0].detail.contains("trust_bundle"), "{checks:?}");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

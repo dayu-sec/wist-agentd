@@ -363,6 +363,26 @@ LogsOutputSection {
 - `tcp.framing`
   TCP 分帧方式：`len`（默认，且上送固定使用）/ `line`（兼容旧配置，会被升级为 `len` 并提示一次），其他值报 `invalid_logs_output_tcp_framing`
 
+#### 数据面上送 TLS/mTLS：托管模式自动启用（无配置项）
+
+当 `[control_plane] enabled = true` 且生效输出为 `kind = "tcp"` 时，agentd 自动对数据面上送启用
+**TLS + mTLS**（不提供开关、不需要逐台改配置）：
+
+- 客户端证书/私钥复用控制面身份（`<state_dir>/identity/client.crt.pem` / `client.key.pem`）；
+- 服务端主机名校验：固定按服务名 `wparse`（数据面服务端证书 SAN 只含 `wparse`，不覆盖
+  网关控制面域名；连接地址仍由 `tcp.addr` 决定）—— 数据面私钥被窃不能冒充控制面；
+- 信任锚用 `control_plane.trust_bundle`（未配时回落平台根证书）；
+- **过渡期端口策略**：网关下发默认数据面端口（`9000` / 已切到 `9443`）时，agentd 优先连接
+  同主机的 `9443`（TLS + mTLS）；`9443` 建连或握手失败时回退到网关下发的旧明文目标（默认 `9000`），
+  并打 `event=UplinkTlsFallbackPlaintext` 告警。两条都失败才退回 spool 重试。
+  自定义端口（既非 `9000` 也非 `9443`）视为显式目标，仍在原端口上走 TLS 且不回退明文；
+- 本地证书缺失、过期、CA 解析失败、验链/主机名不匹配会使 TLS 连接失败（过渡策略下会触发上述回退）；
+- `standalone`（`enabled = false`）保持本机明文 TCP 调试行为，不做 `9443` 映射也不回退；
+- TLS 只更换传输层，帧格式、`len` 分帧与 spool 重试语义不变。
+
+> 网关侧需同时提供 mTLS 数据面入口（`tcp_tls:9443`）与旧明文入口（`tcp_1:9000`）以支持过渡；
+> 旧版 agentd 仍连 `9000`，新版 agentd 优先走 `9443`。
+
 ---
 
 ## 8. `discovery`

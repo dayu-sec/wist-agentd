@@ -222,16 +222,19 @@ pub(super) fn uplink_framing_forced(output: &LogsOutputSection) -> bool {
 /// 分帧**不看配置**：`line` 的帧边界是 `\n`，连接在帧中途断掉时（对端 RST、进程被杀、
 /// tick future 被取消），线上留下的是一条没有换行的前缀；接收端只要在 EOF 上把残行
 /// 当记录交付，数据面就会收到半条 JSON（issue #34、#43）。所以 TCP 上送固定 `len`
-/// （见 [`SinkIdentity::resolve`]）；配置写 `line` 仍然能启动，但这里提示一次，
+/// （见 [`SinkIdentity::resolve_with_config`]）；配置写 `line` 仍然能启动，但这里提示一次，
 /// 避免「配了 line、实际跑 len」成为隐式行为。
 ///
 /// 分帧取的是**生效输出**（`[telemetry.logs.output]` 与 grant 合流后的结论，见
 /// [`effective_output`]），因此 grant 把本机 `file` 覆盖成 tcp 时也照样走 `len`。
-pub(super) fn build_telemetry_sink(output: &LogsOutputSection) -> io::Result<TelemetryRecordSink> {
+pub(super) fn build_telemetry_sink(
+    output: &LogsOutputSection,
+    config: Option<&AgentConfig>,
+) -> io::Result<TelemetryRecordSink> {
     if uplink_framing_forced(output) {
         warn_uplink_framing_forced_once();
     }
-    Ok(SinkIdentity::resolve(output)?.sink())
+    Ok(SinkIdentity::resolve_with_config(output, config)?.sink())
 }
 
 /// 只提示一次：`build_telemetry_sink` / `get_or_build` 每 3s 一拍都会跑，按拍打印会把日志刷满。
@@ -266,11 +269,12 @@ impl TelemetrySinkSlot {
     pub(super) fn get_or_build(
         &mut self,
         output: &LogsOutputSection,
+        config: Option<&AgentConfig>,
     ) -> io::Result<&mut TelemetryRecordSink> {
         if uplink_framing_forced(output) {
             warn_uplink_framing_forced_once();
         }
-        let identity = SinkIdentity::resolve(output)?;
+        let identity = SinkIdentity::resolve_with_config(output, config)?;
         if self.identity.as_ref() != Some(&identity) {
             // 上一帧已经写完（写失败会交给后台收尾，见 `finish_in_background`），
             // 所以这里直接丢弃旧实例是干净的。
@@ -1330,8 +1334,8 @@ mod tests {
 
         let config = lag_signal_config(&root);
         let grant = lag_signal_grant(&source);
-        let mut sink =
-            super::build_telemetry_sink(&config.telemetry.logs.output).expect("build sink");
+        let mut sink = super::build_telemetry_sink(&config.telemetry.logs.output, Some(&config))
+            .expect("build sink");
         let mut next_seq = 0u64;
         let mut runtime = LogInputRuntime::new();
 
@@ -1831,7 +1835,7 @@ mod tests {
         let output = tcp_output(port);
         let mut slot = TelemetrySinkSlot::default();
         for seq in [1u64, 2] {
-            let sink = slot.get_or_build(&output).expect("sink");
+            let sink = slot.get_or_build(&output, None).expect("sink");
             sink.write_fact(
                 &DataFrame::new("agent-1", "2026-11-08T00:00:00Z", seq),
                 b"{}",
@@ -1870,7 +1874,7 @@ mod tests {
 
         // 第一拍：真的去连，被拒 → 进退避。
         let first = slot
-            .get_or_build(&output)
+            .get_or_build(&output, None)
             .expect("第一拍要能构造 sink")
             .write_fact(&DataFrame::new("agent-1", "2026-11-08T00:00:00Z", 1), b"{}")
             .await
@@ -1882,7 +1886,7 @@ mod tests {
 
         // 第二拍（同一目标）：**不得再连一次**，直接按退避失败。
         let second = slot
-            .get_or_build(&output)
+            .get_or_build(&output, None)
             .expect("第二拍要能取回同一份 sink")
             .write_fact(&DataFrame::new("agent-1", "2026-11-08T00:00:00Z", 2), b"{}")
             .await
@@ -1926,7 +1930,7 @@ mod tests {
 
         let mut slot = TelemetrySinkSlot::default();
         for (port, seq) in [(first_port, 1u64), (second_port, 2)] {
-            let sink = slot.get_or_build(&tcp_output(port)).expect("sink");
+            let sink = slot.get_or_build(&tcp_output(port), None).expect("sink");
             sink.write_fact(
                 &DataFrame::new("agent-1", "2026-11-08T00:00:00Z", seq),
                 b"{}",

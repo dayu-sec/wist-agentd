@@ -2,9 +2,12 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use crate::config::agent_config::LogsOutputSection;
+use crate::config::agent_config::{AgentConfig, LogsOutputSection};
+use crate::telemetry::uplink_tls::{self, TcpTlsIdentity};
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -125,8 +128,13 @@ pub(crate) enum SinkIdentity {
     },
     Tcp {
         addr: String,
+        /// 首选目标端口：托管模式启用 TLS 时优先走安全入口 `9443`；
+        /// standalone / 非默认端口则保持配置或下发的端口。
         port: u16,
+        /// 明文回退端口：仅托管模式过渡期有值（优先 `9443` 失败后回退旧入口 `9000`）。
+        fallback_port: Option<u16>,
         framing: TcpFraming,
+        tls: Option<Box<TcpTlsIdentity>>,
     },
 }
 
@@ -137,7 +145,14 @@ impl SinkIdentity {
     /// （对端 RST、进程被杀、tick future 被取消）线上留下的是一条没有换行的前缀；接收端只要
     /// 在 EOF 上把残行当记录交付，数据面就会收到半条 JSON（issue #34、#43）。`len` 自带长度
     /// 前缀，半帧永远凑不齐。配置里的 `line` 仍然接受（升级不破坏旧配置），但会提示一次。
-    pub(crate) fn resolve(output: &LogsOutputSection) -> io::Result<Self> {
+    /// 带 Agent 配置的构造入口：数据面 TLS 需要 `control_plane.trust_bundle` 与 `paths.state_dir`。
+    ///
+    /// `config = None` 只用于旧测试/无 TLS 场景，保持明文；托管模式的自动 TLS 由
+    /// `config.control_plane.enabled` 决定（本地证书/信任锚是否可用在 `connector()` 建连时校验）。
+    pub(crate) fn resolve_with_config(
+        output: &LogsOutputSection,
+        config: Option<&AgentConfig>,
+    ) -> io::Result<Self> {
         match output.kind.as_str() {
             "file" => Ok(Self::File {
                 path: output.file.path.clone(),
@@ -145,10 +160,32 @@ impl SinkIdentity {
             "tcp" => {
                 // 仍然解析一次：非法值要在建 sink 时就是一个显式错误（配置校验之外的第二道）。
                 TcpFraming::parse(&output.tcp.framing)?;
+                let tls = match config {
+                    Some(config) => TcpTlsIdentity::resolve(config).map(Box::new),
+                    None => None,
+                };
+                let configured_port = output.tcp.port;
+                // 过渡期：托管模式优先安全入口 9443，失败再回退旧明文入口 9000。
+                // 仅在网关下发默认端口（9000 / 已切到 9443）时映射；自定义端口视为显式，
+                // 仍在原端口上走 TLS，不猜另一个端口。
+                let (port, fallback_port) = match &tls {
+                    Some(_)
+                        if configured_port == UPLINK_LEGACY_PLAINTEXT_PORT
+                            || configured_port == PREFERRED_TLS_UPLINK_PORT =>
+                    {
+                        (
+                            PREFERRED_TLS_UPLINK_PORT,
+                            Some(UPLINK_LEGACY_PLAINTEXT_PORT),
+                        )
+                    }
+                    _ => (configured_port, None),
+                };
                 Ok(Self::Tcp {
                     addr: output.tcp.addr.clone(),
-                    port: output.tcp.port,
+                    port,
+                    fallback_port,
                     framing: TcpFraming::Len,
+                    tls,
                 })
             }
             other => Err(io::Error::new(
@@ -166,8 +203,20 @@ impl SinkIdentity {
             Self::Tcp {
                 addr,
                 port,
+                fallback_port,
                 framing,
-            } => TelemetryRecordSink::Tcp(TcpRecordSink::new(addr.clone(), *port, *framing)),
+                tls,
+            } => {
+                let sink = TcpRecordSink::new(addr.clone(), *port, *framing);
+                let sink = match fallback_port {
+                    Some(port) => sink.with_plaintext_fallback(addr.clone(), *port),
+                    None => sink,
+                };
+                TelemetryRecordSink::Tcp(match tls {
+                    Some(tls) => sink.with_tls(tls.as_ref().clone()),
+                    None => sink,
+                })
+            }
         }
     }
 }
@@ -342,7 +391,7 @@ pub(crate) enum TcpFraming {
     /// `{帧}\n`。**只用于测试与协议兼容**：上送链路不再使用它。
     ///
     /// 帧边界是 `\n`，而 TCP 是字节流：连接在帧中途断掉时，线上留下的是一条没有
-    /// 换行的前缀，接收端无法把它和「一条完整记录」区分开（见 `SinkIdentity::resolve`）。
+    /// 换行的前缀，接收端无法把它和「一条完整记录」区分开（见 `SinkIdentity::resolve_with_config`）。
     Line,
     /// `{字节长度} {帧}`。上送固定使用这一种：半帧凑不齐长度，接收端天然可以丢弃。
     Len,
@@ -363,6 +412,10 @@ impl TcpFraming {
 
 /// TCP 连接超时：避免死网卡/黑洞地址让 tick 永久挂起。
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 安全数据面入口的约定端口（wparse source `tcp_tls`）。
+const PREFERRED_TLS_UPLINK_PORT: u16 = 9443;
+/// 旧明文数据面入口的约定端口（wparse source `tcp_1`，过渡期保留）。
+const UPLINK_LEGACY_PLAINTEXT_PORT: u16 = 9000;
 /// 上送连接的空闲探测周期。
 ///
 /// 原来不需要：连接每 tick 都重建，永远不会“老”。现在 sink 跨 tick 复用（见
@@ -410,12 +463,73 @@ fn enable_keepalive(stream: &TcpStream) {
     }
 }
 
+/// 上送连接：明文 TCP 或 TLS(mTLS) 包装。
+///
+/// TLS 只改变传输层；`write_payload_bytes` / `finish_in_background` 仍按
+/// `AsyncWrite` 逐字节写出，分帧与 spool 语义不变。
+enum UplinkStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl UplinkStream {
+    #[cfg(test)]
+    fn tcp(&self) -> &TcpStream {
+        match self {
+            Self::Plain(stream) => stream,
+            Self::Tls(stream) => stream.get_ref().0,
+        }
+    }
+}
+
+impl std::fmt::Debug for UplinkStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain(_) => f.write_str("Plain(TcpStream)"),
+            Self::Tls(_) => f.write_str("Tls(TlsStream<TcpStream>)"),
+        }
+    }
+}
+
+impl AsyncWrite for UplinkStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
 #[derive(Debug, ::jumo_derive::Jumo)]
 #[jumo(kind = "struct", domain = "Discovery", module = "Discovery.Collect")]
 pub(crate) struct TcpRecordSink {
+    /// 首选目标地址（TLS 启用时是安全入口）。
     target_addr: String,
+    /// 明文回退地址（仅托管模式过渡期有值）。
+    fallback_addr: Option<String>,
+    /// 当前连接实际落在哪个地址上；`None` = 未连接 / 首选地址。
+    active_addr: Option<String>,
     framing: TcpFraming,
-    stream: Option<TcpStream>,
+    tls: Option<Box<TcpTlsIdentity>>,
+    stream: Option<UplinkStream>,
     /// 退避窗口内不允许再尝试连接的时间点（指数退避）。
     next_attempt_at: Option<Instant>,
     /// 当前退避时长：**写失败**翻倍、整段写成功才重置为初始值。
@@ -429,11 +543,30 @@ impl TcpRecordSink {
     pub(crate) fn new(addr: String, port: u16, framing: TcpFraming) -> Self {
         Self {
             target_addr: format!("{addr}:{port}"),
+            fallback_addr: None,
+            active_addr: None,
             framing,
+            tls: None,
             stream: None,
             next_attempt_at: None,
             backoff: TCP_BACKOFF_INITIAL,
         }
+    }
+
+    /// 启用数据面 TLS/mTLS：下次建连时先按给定身份握手。
+    /// 失败时是否回退明文由 [`Self::with_plaintext_fallback`] 显式决定。
+    pub(crate) fn with_tls(mut self, tls: TcpTlsIdentity) -> Self {
+        self.tls = Some(Box::new(tls));
+        self
+    }
+
+    /// 过渡期：TLS 建连失败时回退到给定明文地址（wparse `tcp_1:9000`）。
+    ///
+    /// 仅在网关下发默认端口时由 [`SinkIdentity::resolve_with_config`] 设置；
+    /// 回退会打一条告警，连接复用期间不会反复重试 9443，直到当前连接失败。
+    pub(crate) fn with_plaintext_fallback(mut self, addr: String, port: u16) -> Self {
+        self.fallback_addr = Some(format!("{addr}:{port}"));
+        self
     }
 
     fn in_backoff(&self) -> bool {
@@ -451,7 +584,8 @@ impl TcpRecordSink {
     /// 而 OS 的 "Connection refused (os error 61)" 只说“连不上”，不说“连谁”——
     /// 运维看到第一行必须能知道是哪个 `host:port`。
     fn tag_target(&self, err: io::Error) -> io::Error {
-        io::Error::new(err.kind(), format!("{}: {err}", self.target_addr))
+        let target = self.active_addr.as_deref().unwrap_or(&self.target_addr);
+        io::Error::new(err.kind(), format!("{target}: {err}"))
     }
 
     fn backoff_error(&self) -> io::Error {
@@ -461,7 +595,51 @@ impl TcpRecordSink {
         ))
     }
 
+    async fn connect_plain(&self, addr: &str) -> io::Result<UplinkStream> {
+        match timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                enable_keepalive(&stream);
+                Ok(UplinkStream::Plain(stream))
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "tcp connect timed out",
+            )),
+        }
+    }
+
+    async fn connect_tls(&self, tls: &TcpTlsIdentity) -> io::Result<UplinkStream> {
+        let (connector, server_name) = tls.connector()?;
+        let attempt = async {
+            let stream = TcpStream::connect(&self.target_addr).await?;
+            enable_keepalive(&stream);
+            connector.connect(server_name, stream).await.map_err(|err| {
+                io::Error::new(err.kind(), uplink_tls::describe_handshake_error(&err))
+            })
+        };
+        // 连接 + 握手共用一个上限：两者都在串行的主循环里，不能无限等。
+        match timeout(TCP_CONNECT_TIMEOUT, attempt).await {
+            Ok(Ok(stream)) => {
+                log::info!(
+                    "event=UplinkTlsConnected target={} server_name={}",
+                    self.target_addr,
+                    tls.server_name
+                );
+                Ok(UplinkStream::Tls(Box::new(stream)))
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "tcp connect / tls handshake timed out",
+            )),
+        }
+    }
+
     /// 确保连接可用：无连接则先 connect（带超时）；退避窗口内直接失败交给 spool。
+    ///
+    /// 托管模式过渡期：先 TLS 连安全入口；失败且配置了明文回退时，再连旧入口。
+    /// 两条都失败才进入退避。
     async fn ensure_connected(&mut self) -> io::Result<()> {
         if self.stream.is_some() {
             return Ok(());
@@ -469,25 +647,55 @@ impl TcpRecordSink {
         if self.in_backoff() {
             return Err(self.backoff_error());
         }
-        match timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(&self.target_addr)).await {
-            Ok(Ok(stream)) => {
-                enable_keepalive(&stream);
+        let connected: io::Result<(UplinkStream, Option<String>)> = if let Some(tls) =
+            self.tls.as_deref()
+        {
+            match self.connect_tls(tls).await {
+                Ok(stream) => Ok((stream, None)),
+                Err(primary_err) => match self.fallback_addr.as_deref() {
+                    Some(fallback) => {
+                        log::warn!(
+                            "event=UplinkTlsFallbackPlaintext primary={} fallback={} reason=\"{}\"",
+                            self.target_addr,
+                            fallback,
+                            primary_err
+                        );
+                        match self.connect_plain(fallback).await {
+                            Ok(stream) => Ok((stream, Some(fallback.to_string()))),
+                            Err(fallback_err) => Err(io::Error::new(
+                                fallback_err.kind(),
+                                format!(
+                                    "tls {} failed: {}; plaintext fallback {} failed: {}",
+                                    self.target_addr, primary_err, fallback, fallback_err
+                                ),
+                            )),
+                        }
+                    }
+                    None => Err(primary_err),
+                },
+            }
+        } else {
+            self.connect_plain(&self.target_addr)
+                .await
+                .map(|stream| (stream, None))
+        };
+        match connected {
+            Ok((stream, active)) => {
                 self.stream = Some(stream);
+                self.active_addr = active;
                 // 只清窗口，**不动退避**：能连上不等于对端在收，退避的复位在
                 // `write_payload` 整段写成功那一支。
                 self.next_attempt_at = None;
                 Ok(())
             }
-            Ok(Err(err)) => {
+            Err(err) => {
                 self.schedule_backoff();
-                Err(self.tag_target(err))
-            }
-            Err(_) => {
-                self.schedule_backoff();
-                Err(self.tag_target(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "tcp connect timed out",
-                )))
+                self.active_addr = None;
+                Err(if self.tls.is_some() && self.fallback_addr.is_some() {
+                    err
+                } else {
+                    self.tag_target(err)
+                })
             }
         }
     }
@@ -525,7 +733,9 @@ impl TcpRecordSink {
             PayloadWrite::Failed(err) => {
                 self.schedule_backoff();
                 // 连接已坏：错误前出去多少字节**不可知**，只能当作一条都没写出去（宁重不丢）。
-                PayloadOutcome::unknown(self.tag_target(err))
+                let tagged = self.tag_target(err);
+                self.active_addr = None;
+                PayloadOutcome::unknown(tagged)
             }
             PayloadWrite::Stalled { written } => {
                 self.schedule_backoff();
@@ -536,13 +746,12 @@ impl TcpRecordSink {
                 }
                 // 其余情况（`written == 0`，或记录帧选择放弃尾巴）直接关：
                 // 一个字节都没出去是干净的；`len` 分帧下半帧会被接收端丢掉，数据由 spool 兜住。
-                PayloadOutcome::stalled(
-                    written,
-                    self.tag_target(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "tcp write stalled (no progress)",
-                    )),
-                )
+                let tagged = self.tag_target(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "tcp write stalled (no progress)",
+                ));
+                self.active_addr = None;
+                PayloadOutcome::stalled(written, tagged)
             }
         }
     }
@@ -631,7 +840,7 @@ impl TcpRecordSink {
     #[cfg(test)]
     fn stream_keepalive(&self) -> Option<bool> {
         let stream = self.stream.as_ref()?;
-        socket2::SockRef::from(stream).keepalive().ok()
+        socket2::SockRef::from(stream.tcp()).keepalive().ok()
     }
 }
 
@@ -974,6 +1183,8 @@ fn build_payload_bytes(data: &[u8], framing: TcpFraming) -> Vec<u8> {
 mod tests {
     use std::fs;
     use std::io;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use tokio::io::AsyncReadExt;
@@ -985,7 +1196,12 @@ mod tests {
         TcpRecordSink, build_payload_bytes,
     };
 
+    use crate::config::agent_config::{
+        AgentConfig, AgentSection, ControlPlaneSection, ExecutionSection, LogsTcpOutputSection,
+        PathsSection,
+    };
     use crate::telemetry::metrics::samples::{VmMetricLabels, VmMetricLine};
+    use crate::telemetry::uplink_tls::{TcpTlsIdentity, test_pki};
     use crate::telemetry::warp_parse::LogsOutputSection;
     use wist_contracts::telemetry_record::{DataFrame, TelemetryRecord};
 
@@ -1330,7 +1546,7 @@ mod tests {
             ..Default::default()
         };
 
-        let identity = SinkIdentity::resolve(&output).expect("line sink");
+        let identity = SinkIdentity::resolve_with_config(&output, None).expect("line sink");
         match identity {
             SinkIdentity::Tcp { framing, .. } => assert_eq!(framing, TcpFraming::Len),
             other => panic!("tcp output must build a tcp identity, got {other:?}"),
@@ -1603,10 +1819,10 @@ mod tests {
             },
             ..Default::default()
         };
-        let line = SinkIdentity::resolve(&output).expect("line sink");
+        let line = SinkIdentity::resolve_with_config(&output, None).expect("line sink");
         assert_eq!(
             line,
-            SinkIdentity::resolve(&output).expect("same config, same identity"),
+            SinkIdentity::resolve_with_config(&output, None).expect("same config, same identity"),
             "配置没变，身份必须逐字相同（否则每拍都会重建）"
         );
         match &line {
@@ -1620,7 +1836,7 @@ mod tests {
         len_config.tcp.framing = "len".to_string();
         assert_eq!(
             line,
-            SinkIdentity::resolve(&len_config).expect("len sink"),
+            SinkIdentity::resolve_with_config(&len_config, None).expect("len sink"),
             "分帧不再随配置变：line/len 应复用同一身份"
         );
 
@@ -1628,7 +1844,7 @@ mod tests {
         moved.tcp.port = 9001;
         assert_ne!(
             line,
-            SinkIdentity::resolve(&moved).expect("moved sink"),
+            SinkIdentity::resolve_with_config(&moved, None).expect("moved sink"),
             "换目标必须重建（旧连接指向旧目标）"
         );
     }
@@ -2001,5 +2217,470 @@ mod tests {
             body.contains("\"__name__\":\"system_load_average_1m\""),
             "frame: {body}"
         );
+    }
+
+    fn temp_state_dir(name: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "wist-agentd-warp-parse-tls-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn tls_test_config(state_dir: &std::path::Path, ca_pem: &str) -> AgentConfig {
+        AgentConfig::new(
+            AgentSection::default(),
+            ControlPlaneSection {
+                enabled: true,
+                endpoint: Some("https://localhost".to_string()),
+                trust_bundle: Some(ca_pem.to_string()),
+                ..Default::default()
+            },
+            PathsSection {
+                state_dir: state_dir.display().to_string(),
+                ..Default::default()
+            },
+            ExecutionSection::default(),
+        )
+    }
+
+    fn tls_output(port: u16) -> LogsOutputSection {
+        LogsOutputSection {
+            kind: "tcp".to_string(),
+            tcp: LogsTcpOutputSection {
+                addr: "127.0.0.1".to_string(),
+                port,
+                framing: "len".to_string(),
+            },
+            ..Default::default()
+        }
+    }
+
+    async fn spawn_mtls_test_server(
+        pki: test_pki::TestPki,
+    ) -> (u16, tokio::task::JoinHandle<Result<Vec<u8>, String>>) {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(test_pki::server_config(&pki)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.map_err(|err| err.to_string())?;
+            let mut stream = acceptor
+                .accept(stream)
+                .await
+                .map_err(|err| err.to_string())?;
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            let marker = b" OBSFACT: ";
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) => return Ok(seen),
+                    Ok(read) => {
+                        seen.extend_from_slice(&buf[..read]);
+                        if seen.windows(marker.len()).any(|window| window == marker) {
+                            return Ok(seen);
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(seen),
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn managed_default_port_prefers_tls_9443_with_plaintext_fallback() {
+        let root = temp_state_dir("prefer-9443");
+        let config = tls_test_config(
+            &root.join("state"),
+            "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+        );
+        match SinkIdentity::resolve_with_config(&tls_output(9000), Some(&config)).expect("resolve")
+        {
+            SinkIdentity::Tcp {
+                port,
+                fallback_port,
+                tls,
+                ..
+            } => {
+                assert_eq!(port, 9443, "托管模式默认端口应优先走 TLS 9443");
+                assert_eq!(fallback_port, Some(9000), "9443 不行要能回退旧明文 9000");
+                assert!(tls.is_some());
+            }
+            other => panic!("expected tcp identity, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn managed_configured_9443_keeps_tls_and_plaintext_fallback() {
+        let root = temp_state_dir("prefer-9443-configured");
+        let config = tls_test_config(
+            &root.join("state"),
+            "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+        );
+        match SinkIdentity::resolve_with_config(&tls_output(9443), Some(&config)).expect("resolve")
+        {
+            SinkIdentity::Tcp {
+                port,
+                fallback_port,
+                tls,
+                ..
+            } => {
+                assert_eq!(port, 9443);
+                assert_eq!(fallback_port, Some(9000));
+                assert!(tls.is_some());
+            }
+            other => panic!("expected tcp identity, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn standalone_mode_keeps_configured_port_without_tls_or_fallback() {
+        let root = temp_state_dir("standalone-port");
+        let mut config = tls_test_config(&root.join("state"), "bundle");
+        config.control_plane.enabled = false;
+        match SinkIdentity::resolve_with_config(&tls_output(9000), Some(&config)).expect("resolve")
+        {
+            SinkIdentity::Tcp {
+                port,
+                fallback_port,
+                tls,
+                ..
+            } => {
+                assert_eq!(port, 9000, "standalone 保持配置端口，不做 9443 映射");
+                assert_eq!(fallback_port, None, "standalone 不回退明文");
+                assert!(tls.is_none(), "standalone 不自动上 TLS");
+            }
+            other => panic!("expected tcp identity, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn custom_port_keeps_configured_target_without_implicit_fallback() {
+        let root = temp_state_dir("custom-port");
+        let config = tls_test_config(&root.join("state"), "bundle");
+        match SinkIdentity::resolve_with_config(&tls_output(9123), Some(&config)).expect("resolve")
+        {
+            SinkIdentity::Tcp {
+                port,
+                fallback_port,
+                tls,
+                ..
+            } => {
+                assert_eq!(port, 9123);
+                assert_eq!(fallback_port, None);
+                assert!(tls.is_some());
+            }
+            other => panic!("expected tcp identity, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tls_sink_falls_back_to_plaintext_when_9443_unavailable() {
+        let root = temp_state_dir("fallback");
+        let state_dir = root.join("state");
+        let pki = test_pki::issue("localhost", "agent-a");
+        test_pki::write_identity(&state_dir, &pki);
+        let config = tls_test_config(&state_dir, &pki.ca_pem);
+        let tls =
+            crate::telemetry::uplink_tls::TcpTlsIdentity::resolve(&config).expect("tls identity");
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind plaintext fallback");
+        let fallback_port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.expect("read");
+            buf[..n].to_vec()
+        });
+
+        let mut sink = TcpRecordSink::new("127.0.0.1".to_string(), 1, TcpFraming::Len)
+            .with_plaintext_fallback("127.0.0.1".to_string(), fallback_port)
+            .with_tls(tls);
+        sink.write_fact(&DataFrame::new("agent-a", "2026-05-01T00:00:00Z", 1), b"{}")
+            .await
+            .expect("write fact over plaintext fallback");
+
+        let seen = server.await.expect("server task");
+        let text = String::from_utf8_lossy(&seen);
+        assert!(
+            text.contains(" OBSFACT: "),
+            "fallback must carry frame: {text}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tls_record_sink_writes_frames_over_mtls() {
+        let root = temp_state_dir("mtls");
+        let state_dir = root.join("state");
+        let pki = test_pki::issue("wparse", "agent-a");
+        test_pki::write_identity(&state_dir, &pki);
+
+        let (port, server) = spawn_mtls_test_server(pki.clone()).await;
+        let config = tls_test_config(&state_dir, &pki.ca_pem);
+        let output = tls_output(port);
+        let mut sink = SinkIdentity::resolve_with_config(&output, Some(&config))
+            .expect("tls identity")
+            .sink();
+
+        sink.write_fact(&DataFrame::new("agent-a", "2026-05-01T00:00:00Z", 1), b"{}")
+            .await
+            .expect("write fact over mTLS");
+
+        let seen = server
+            .await
+            .expect("server task")
+            .expect("server handshake");
+        drop(sink);
+        let text = String::from_utf8_lossy(&seen);
+        assert!(
+            text.contains(" OBSFACT: "),
+            "frame must reach the TLS server: {text}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tls_record_sink_rejects_hostname_mismatch() {
+        let root = temp_state_dir("hostname-mismatch");
+        let state_dir = root.join("state");
+        // 服务端证书是给 other.example 签的，客户端固定按 wparse 校验 → 必须拒绝。
+        let pki = test_pki::issue("other.example", "agent-a");
+        test_pki::write_identity(&state_dir, &pki);
+
+        let (port, server) = spawn_mtls_test_server(pki.clone()).await;
+        let config = tls_test_config(&state_dir, &pki.ca_pem);
+        let output = tls_output(port);
+        let mut sink = SinkIdentity::resolve_with_config(&output, Some(&config))
+            .expect("tls identity")
+            .sink();
+
+        let err = sink
+            .write_fact(&DataFrame::new("agent-a", "2026-05-01T00:00:00Z", 1), b"{}")
+            .await
+            .expect_err("hostname mismatch must fail");
+        let text = err.to_string();
+        assert!(
+            text.contains("TLS certificate verification failed") || text.contains("handshake"),
+            "unexpected error: {text}"
+        );
+        if let Ok(seen) = server.await.expect("server task") {
+            let text = String::from_utf8_lossy(&seen);
+            assert!(
+                !text.contains(" OBSFACT: "),
+                "no application frame may reach the server after a failed handshake: {text}"
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tls_record_sink_rejects_client_identity_from_another_ca() {
+        let root = temp_state_dir("wrong-client-ca");
+        let state_dir = root.join("state");
+        let server_pki = test_pki::issue("wparse", "agent-a");
+        let client_pki = test_pki::issue("wparse", "agent-a");
+        test_pki::write_identity(&state_dir, &client_pki);
+
+        let (port, server) = spawn_mtls_test_server(server_pki.clone()).await;
+        let config = tls_test_config(&state_dir, &server_pki.ca_pem);
+        let output = tls_output(port);
+        let mut sink = SinkIdentity::resolve_with_config(&output, Some(&config))
+            .expect("tls identity")
+            .sink();
+
+        // TLS 1.3 下客户端的第一次 write 可能在服务端的 client-cert alert 到达前就本地成功；
+        // 这里不依赖本端立刻报错，而是验证服务端确实拒绝了握手（未授权证书进不了应用层）。
+        let _ = sink
+            .write_fact(&DataFrame::new("agent-a", "2026-05-01T00:00:00Z", 1), b"{}")
+            .await;
+        let server_result = server.await.expect("server task");
+        assert!(
+            server_result.is_err(),
+            "server must reject a client certificate signed by another CA"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tls_record_sink_rejects_control_plane_domain_certificate() {
+        let root = temp_state_dir("domain-cert-rejected");
+        let state_dir = root.join("state");
+        // 控制面域名证书（SAN = gw.example.com）不得通过数据面 wparse 校验。
+        let pki = test_pki::issue("gw.example.com", "agent-a");
+        test_pki::write_identity(&state_dir, &pki);
+
+        let (port, server) = spawn_mtls_test_server(pki.clone()).await;
+        let config = tls_test_config(&state_dir, &pki.ca_pem);
+        let output = tls_output(port);
+        let mut sink = SinkIdentity::resolve_with_config(&output, Some(&config))
+            .expect("tls identity")
+            .sink();
+
+        let err = sink
+            .write_fact(&DataFrame::new("agent-a", "2026-05-01T00:00:00Z", 1), b"{}")
+            .await
+            .expect_err("control-plane domain cert must not be accepted for data plane");
+        let text = err.to_string();
+        assert!(
+            text.contains("TLS certificate verification failed") || text.contains("handshake"),
+            "unexpected error: {text}"
+        );
+        if let Ok(seen) = server.await.expect("server task") {
+            let text = String::from_utf8_lossy(&seen);
+            assert!(
+                !text.contains(" OBSFACT: "),
+                "no frame may reach a server presenting a control-plane certificate: {text}"
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tls_sink_falls_back_to_plaintext_when_handshake_fails() {
+        let root = temp_state_dir("fallback-handshake");
+        let state_dir = root.join("state");
+        let pki = test_pki::issue("wparse", "agent-a");
+        test_pki::write_identity(&state_dir, &pki);
+        let config = tls_test_config(&state_dir, &pki.ca_pem);
+        let tls = TcpTlsIdentity::resolve(&config).expect("tls identity");
+
+        // 主入口接受 TCP 后立即断开 → TLS 握手失败。
+        let primary = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind primary");
+        let primary_port = primary.local_addr().expect("addr").port();
+        let primary_task = tokio::spawn(async move {
+            let (stream, _) = primary.accept().await.expect("accept primary");
+            drop(stream);
+        });
+
+        let fallback = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fallback");
+        let fallback_port = fallback.local_addr().expect("addr").port();
+        let fallback_task = tokio::spawn(async move {
+            let (mut socket, _) = fallback.accept().await.expect("accept fallback");
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            let marker = b" OBSFACT: ";
+            loop {
+                match socket.read(&mut buf).await {
+                    Ok(0) => return seen,
+                    Ok(n) => {
+                        seen.extend_from_slice(&buf[..n]);
+                        if seen.windows(marker.len()).any(|w| w == marker) {
+                            return seen;
+                        }
+                    }
+                    Err(_) => return seen,
+                }
+            }
+        });
+
+        let mut sink = TcpRecordSink::new("127.0.0.1".to_string(), primary_port, TcpFraming::Len)
+            .with_plaintext_fallback("127.0.0.1".to_string(), fallback_port)
+            .with_tls(tls);
+        sink.write_fact(&DataFrame::new("agent-a", "2026-05-01T00:00:00Z", 1), b"{}")
+            .await
+            .expect("write fact over plaintext fallback");
+
+        let seen = fallback_task.await.expect("fallback task");
+        let text = String::from_utf8_lossy(&seen);
+        assert!(
+            text.contains(" OBSFACT: "),
+            "fallback must carry frame after TLS handshake failure: {text}"
+        );
+        primary_task.await.expect("primary task");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn plaintext_fallback_is_sticky_until_connection_breaks() {
+        let root = temp_state_dir("fallback-sticky");
+        let state_dir = root.join("state");
+        let pki = test_pki::issue("wparse", "agent-a");
+        test_pki::write_identity(&state_dir, &pki);
+        let config = tls_test_config(&state_dir, &pki.ca_pem);
+        let tls = TcpTlsIdentity::resolve(&config).expect("tls identity");
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_bg = attempts.clone();
+        let primary = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind primary");
+        let primary_port = primary.local_addr().expect("addr").port();
+        let primary_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = primary.accept().await else {
+                    return;
+                };
+                attempts_bg.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+
+        let fallback = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fallback");
+        let fallback_port = fallback.local_addr().expect("addr").port();
+        let fallback_task = tokio::spawn(async move {
+            let (mut socket, _) = fallback.accept().await.expect("accept fallback");
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 8192];
+            let marker = b" OBSFACT: ";
+            loop {
+                match socket.read(&mut buf).await {
+                    Ok(0) => return seen,
+                    Ok(n) => {
+                        seen.extend_from_slice(&buf[..n]);
+                        let count = seen.windows(marker.len()).filter(|w| *w == marker).count();
+                        if count >= 2 {
+                            return seen;
+                        }
+                    }
+                    Err(_) => return seen,
+                }
+            }
+        });
+
+        let mut sink = TcpRecordSink::new("127.0.0.1".to_string(), primary_port, TcpFraming::Len)
+            .with_plaintext_fallback("127.0.0.1".to_string(), fallback_port)
+            .with_tls(tls);
+        for seq in 1..=2 {
+            sink.write_fact(
+                &DataFrame::new("agent-a", "2026-05-01T00:00:00Z", seq),
+                b"{}",
+            )
+            .await
+            .expect("write fact over fallback");
+        }
+
+        let seen = fallback_task.await.expect("fallback task");
+        let text = String::from_utf8_lossy(&seen);
+        assert_eq!(
+            text.matches(" OBSFACT: ").count(),
+            2,
+            "both frames must use the sticky fallback connection: {text}"
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "fallback connection must be sticky: no second primary attempt while connected"
+        );
+        primary_task.abort();
+        let _ = fs::remove_dir_all(root);
     }
 }

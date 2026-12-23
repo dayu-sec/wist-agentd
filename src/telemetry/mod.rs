@@ -15,4 +15,5 @@ pub mod metrics;
 pub mod pod_log_ref;
 pub mod secret_guard;
 pub mod spool;
+pub(crate) mod uplink_tls;
 pub mod warp_parse;

@@ -2458,7 +2458,7 @@ where
     F: FnOnce(&TelemetryRecordSink) -> bool,
 {
     let output = effective_output(config, uplink.grant());
-    let sink = build_telemetry_sink(&output).map_err(|err| err.to_string())?;
+    let sink = build_telemetry_sink(&output, Some(config)).map_err(|err| err.to_string())?;
     if !carries_frames(&sink) {
         return Ok(None);
     }
@@ -3806,7 +3806,7 @@ async fn shutdown_flows(
     let effective = effective_output(config, uplink.grant());
     // 关闸时不发：数据面此刻不收，硬发只会把一次停机变成一串失败日志。
     let sink = if effective.enabled {
-        telemetry_sink.get_or_build(&effective).ok()
+        telemetry_sink.get_or_build(&effective, Some(config)).ok()
     } else {
         None
     };
@@ -3895,7 +3895,7 @@ async fn run_once_with_failure_cache(
     let mut exporter_report = ExporterReport::default();
     // 本轮流记录结论（同上：只在 enabled 分支里填）。
     let mut flow_report = flows_support::FlowReport::default();
-    let telemetry_tick = match telemetry_sink.get_or_build(&effective) {
+    let telemetry_tick = match telemetry_sink.get_or_build(&effective, Some(loop_ctx.config)) {
         Ok(sink) => {
             if !effective.enabled {
                 // 待命（本机 `enabled = false`，或控制面 grant 明确 `enabled = false`）：
@@ -6683,6 +6683,8 @@ mod tests {
         // 待命：本机总闸关掉（安装模板就是这个），且控制面没派活。
         config.telemetry.logs.output.enabled = false;
         // 但上送地址已在（安装时管理面已设），事实帧就得靠它出去。
+        // 这里用本机明文测试服务：关闭托管模式（否则托管模式会自动上数据面 mTLS）。
+        config.control_plane.enabled = false;
         config.telemetry.logs.output.kind = "tcp".to_string();
         config.telemetry.logs.output.tcp.addr = "127.0.0.1".to_string();
         config.telemetry.logs.output.tcp.port = port;
@@ -8234,6 +8236,7 @@ mod tests {
         config.paths.state_dir = root.join("state").display().to_string();
         config.paths.log_dir = root.join("log").display().to_string();
         config.telemetry.logs.output.enabled = false;
+        config.control_plane.enabled = false;
         config.telemetry.logs.output.kind = "tcp".to_string();
         config.telemetry.logs.output.tcp.addr = "127.0.0.1".to_string();
         config.telemetry.logs.output.tcp.port = port;
@@ -8509,6 +8512,7 @@ mod tests {
         config.paths.run_dir = root.join("run").display().to_string();
         config.paths.state_dir = root.join("state").display().to_string();
         config.paths.log_dir = root.join("log").display().to_string();
+        config.control_plane.enabled = false;
         config.telemetry.logs.output.kind = "tcp".to_string();
         config.telemetry.logs.output.tcp.addr = "127.0.0.1".to_string();
         config.telemetry.logs.output.tcp.port = port;
@@ -8574,6 +8578,7 @@ mod tests {
         config.paths.run_dir = root.join("run").display().to_string();
         config.paths.state_dir = root.join("state").display().to_string();
         config.paths.log_dir = root.join("log").display().to_string();
+        config.control_plane.enabled = false;
         config.telemetry.logs.output.kind = "tcp".to_string();
         config.telemetry.logs.output.tcp.addr = "127.0.0.1".to_string();
         config.telemetry.logs.output.tcp.port = port;
@@ -8761,6 +8766,7 @@ mod tests {
         let mut config = test_config();
         config.agent.agent_id = None;
         config.paths.state_dir = root.join("state").display().to_string();
+        config.control_plane.enabled = false;
         config.telemetry.logs.output.kind = "tcp".to_string();
         config.telemetry.logs.output.tcp.addr = "127.0.0.1".to_string();
         config.telemetry.logs.output.tcp.port = port;
@@ -8802,6 +8808,7 @@ mod tests {
         let mut config = test_config();
         config.agent.agent_id = None;
         config.paths.state_dir = root.join("state").display().to_string();
+        config.control_plane.enabled = false;
         config.telemetry.logs.output.kind = "tcp".to_string();
         config.telemetry.logs.output.tcp.addr = "127.0.0.1".to_string();
         config.telemetry.logs.output.tcp.port = port;
