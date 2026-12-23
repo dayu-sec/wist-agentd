@@ -8,6 +8,7 @@
 //! | `startup_folder` | 用户/公共「启动」文件夹 | 丢一个快捷方式即可，不需要注册表权限 |
 //! | `service` | 服务（`start_type` = boot/system/auto） | 服务自启最"合法"，也最常被滥用 |
 //! | `scheduled_task` | `%SystemRoot%\System32\Tasks` 下的 XML | 计划任务能带触发器/权限，比 Run 键更隐蔽 |
+//! | `ifeo` | IFEO 的 `Debugger` 值 | 调试器劫持：启动目标进程时实际执行 Debugger |
 //!
 //! 计划任务特意**不解析 `schtasks` 的 CSV**：列名随系统语言变，中文机上字段就对不上。
 //! 直接读任务目录里的 XML（`<Command>` / `<Arguments>` / `<UserId>` / `<Enabled>`），
@@ -26,7 +27,7 @@ use super::service_windows::list_services;
 /// 一条自启动项（平台无关的中间形态，便于单测）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AutostartEntry {
-    /// `registry_run` / `registry_runonce` / `startup_folder` / `service` / `scheduled_task`
+    /// `registry_run` / `registry_runonce` / `startup_folder` / `service` / `scheduled_task` / `ifeo`
     pub source: &'static str,
     pub name: String,
     /// 命令行（或服务的可执行路径、快捷方式的文件名）。
@@ -35,6 +36,13 @@ pub(crate) struct AutostartEntry {
     pub account: Option<String>,
     /// `Some(false)` = 明确被禁用（如服务 `disabled`、任务 `<Enabled>false</Enabled>`）。
     pub enabled: Option<bool>,
+    /// Startup 文件夹里的 `.lnk`：解析出的本地目标 / 参数 / 工作目录。
+    /// 非快捷方式或非启动文件夹项为 None。
+    pub shortcut_target: Option<String>,
+    pub shortcut_arguments: Option<String>,
+    pub shortcut_working_dir: Option<String>,
+    /// `.lnk` 读取/解析失败时的稳定原因 token（`unreadable` / `invalid_shell_link`）。
+    pub shortcut_unobserved: Option<&'static str>,
 }
 
 /// 命令行的最大保留长度：够看清"跑的是什么"，又不至于把一条自启动项变成几 KB。
@@ -51,6 +59,7 @@ pub(crate) fn collect() -> Vec<AutostartEntry> {
     entries.extend(startup_folders());
     entries.extend(auto_services());
     entries.extend(scheduled_tasks());
+    entries.extend(ifeo_debuggers());
     sort_and_dedup(&mut entries);
     entries
 }
@@ -90,6 +99,10 @@ fn registry_runs() -> Vec<AutostartEntry> {
                 command: truncate_command(&command),
                 account: None,
                 enabled: None,
+                shortcut_target: None,
+                shortcut_arguments: None,
+                shortcut_working_dir: None,
+                shortcut_unobserved: None,
             });
         }
     }
@@ -115,18 +128,53 @@ fn startup_folders() -> Vec<AutostartEntry> {
             continue; // 没有这个目录 / 无权读：跳过，不编造
         };
         for item in read_dir.flatten() {
+            let path = item.path();
+            if !path.is_file() {
+                continue;
+            }
             let name = item.file_name().to_string_lossy().to_string();
             // `desktop.ini` 是 Windows 自己放的，不是自启动项
             if name.eq_ignore_ascii_case("desktop.ini") {
                 continue;
             }
-            entries.push(AutostartEntry {
+            let mut entry = AutostartEntry {
                 source: "startup_folder",
                 name,
-                command: folder.display().to_string(),
+                command: path.display().to_string(),
                 account: None,
                 enabled: None,
-            });
+                shortcut_target: None,
+                shortcut_arguments: None,
+                shortcut_working_dir: None,
+                shortcut_unobserved: None,
+            };
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+            {
+                match read_lnk_details(&path) {
+                    Ok(details) => {
+                        let mut command = details.target.clone().unwrap_or_default();
+                        if let Some(args) = &details.arguments {
+                            if !command.is_empty() {
+                                command.push(' ');
+                            }
+                            command.push_str(args);
+                        }
+                        if !command.is_empty() {
+                            entry.command = truncate_command(&command);
+                        }
+                        entry.shortcut_target = details.target;
+                        entry.shortcut_arguments = details.arguments;
+                        entry.shortcut_working_dir = details.working_dir;
+                        if entry.shortcut_target.is_none() {
+                            entry.shortcut_unobserved = Some("target_unresolved");
+                        }
+                    }
+                    Err(reason) => entry.shortcut_unobserved = Some(reason),
+                }
+            }
+            entries.push(entry);
         }
     }
     entries
@@ -156,6 +204,10 @@ fn auto_services() -> Vec<AutostartEntry> {
             account: service.account,
             // 服务被禁用 = 明确不自启；这里给 false，而不是省略
             enabled: Some(service.start_type != Some("disabled")),
+            shortcut_target: None,
+            shortcut_arguments: None,
+            shortcut_working_dir: None,
+            shortcut_unobserved: None,
         })
         .collect()
 }
@@ -224,6 +276,10 @@ fn parse_task_xml(root: &Path, path: &Path, text: &str) -> Option<AutostartEntry
         command: truncate_command(&command_line),
         account: xml_tag(text, "UserId"),
         enabled: xml_tag(text, "Enabled").map(|value| !value.eq_ignore_ascii_case("false")),
+        shortcut_target: None,
+        shortcut_arguments: None,
+        shortcut_working_dir: None,
+        shortcut_unobserved: None,
     })
 }
 
@@ -302,6 +358,325 @@ fn enum_string_values(root: HKEY, subkey: &str) -> Vec<(String, String)> {
     values
 }
 
+const LNK_CLSID: [u8; 16] = [
+    0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct LnkDetails {
+    target: Option<String>,
+    arguments: Option<String>,
+    working_dir: Option<String>,
+}
+
+fn read_lnk_details(path: &Path) -> Result<LnkDetails, &'static str> {
+    let metadata = std::fs::metadata(path).map_err(|_| "unreadable")?;
+    if metadata.len() > 2 * 1024 * 1024 {
+        return Err("invalid_shell_link");
+    }
+    let bytes = std::fs::read(path).map_err(|_| "unreadable")?;
+    parse_lnk_bytes(&bytes)
+}
+
+fn lnk_u16(data: &[u8], offset: usize) -> Option<u16> {
+    let bytes: [u8; 2] = data.get(offset..offset + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(bytes))
+}
+
+fn lnk_u32(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn lnk_c_string(data: &[u8], offset: usize) -> Option<String> {
+    let tail = data.get(offset..)?;
+    let end = tail.iter().position(|byte| *byte == 0)?;
+    let text = String::from_utf8_lossy(&tail[..end]).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// LinkInfo 块内的 UTF-16LE NUL 结尾字符串（`LocalBasePathOffsetUnicode` 等）。
+fn lnk_utf16_string(data: &[u8], offset: usize) -> Option<String> {
+    let tail = data.get(offset..)?;
+    let mut units = Vec::new();
+    for pair in tail.chunks_exact(2) {
+        let unit = u16::from_le_bytes([pair[0], pair[1]]);
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    if units.is_empty() {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&units).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn append_link_info_suffix(base: String, suffix: Option<String>) -> String {
+    let Some(suffix) = suffix else {
+        return base;
+    };
+    let suffix = suffix.trim_start_matches(['\\', '/']).trim();
+    // LinkInfo 规范要求把 CommonPathSuffix 追加到 LocalBasePath 后面，不能靠
+    // `ends_with` 猜测“已经拼过了”：例如 base=`C:\apps\app` + suffix=`app`
+    // 的规范结果就是 `C:\apps\app\app`，去重会把它错误地截成 base。
+    if suffix.is_empty() {
+        return base;
+    }
+    if base.ends_with(['\\', '/']) {
+        format!("{base}{suffix}")
+    } else {
+        format!("{base}\\{suffix}")
+    }
+}
+
+fn read_lnk_optional_string(
+    data: &[u8],
+    offset: &mut usize,
+    unicode: bool,
+) -> Result<String, &'static str> {
+    let count = lnk_u16(data, *offset).ok_or("invalid_shell_link")? as usize;
+    *offset += 2;
+    if unicode {
+        let bytes = count.checked_mul(2).ok_or("invalid_shell_link")?;
+        let slice = data
+            .get(*offset..offset.checked_add(bytes).ok_or("invalid_shell_link")?)
+            .ok_or("invalid_shell_link")?;
+        let units: Vec<u16> = slice
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        *offset += bytes;
+        Ok(String::from_utf16_lossy(&units)
+            .trim_end_matches('\0')
+            .to_string())
+    } else {
+        let slice = data
+            .get(*offset..offset.checked_add(count).ok_or("invalid_shell_link")?)
+            .ok_or("invalid_shell_link")?;
+        *offset += count;
+        Ok(String::from_utf8_lossy(slice)
+            .trim_end_matches('\0')
+            .to_string())
+    }
+}
+
+/// 从 LinkInfo 块里取本地目标；优先 header >= 0x24 时的 Unicode 路径（中文 Windows
+/// 上 ANSI 字段可能是 GBK，不能按 UTF-8 读数），否则退回 ANSI。
+fn parse_lnk_link_info_target(block: &[u8]) -> Option<String> {
+    let header_size = lnk_u32(block, 4)?;
+    let flags = lnk_u32(block, 8)?;
+    let volume_id_offset = lnk_u32(block, 12)? as usize;
+    let local_base_path_offset = lnk_u32(block, 16)? as usize;
+    if header_size < 0x1c || block.len() < header_size as usize {
+        return None;
+    }
+    let _ = volume_id_offset;
+    // VolumeIDAndLocalBasePath（bit 0）：本地路径在这个块内，相对块起点寻址。
+    if flags & 0x1 == 0 {
+        return None;
+    }
+
+    let suffix_offset_ansi = lnk_u32(block, 24).unwrap_or(0) as usize;
+    let suffix_ansi = (suffix_offset_ansi != 0)
+        .then(|| lnk_c_string(block, suffix_offset_ansi))
+        .flatten();
+    if header_size >= 0x24 {
+        let local_base_path_unicode = lnk_u32(block, 28).unwrap_or(0) as usize;
+        let suffix_offset_unicode = lnk_u32(block, 32).unwrap_or(0) as usize;
+        if local_base_path_unicode != 0
+            && local_base_path_unicode < block.len()
+            && let Some(base) = lnk_utf16_string(block, local_base_path_unicode)
+        {
+            let suffix = (suffix_offset_unicode != 0)
+                .then(|| lnk_utf16_string(block, suffix_offset_unicode))
+                .flatten();
+            return Some(append_link_info_suffix(base, suffix));
+        }
+    }
+    if local_base_path_offset < block.len() {
+        if let Some(base) = lnk_c_string(block, local_base_path_offset) {
+            return Some(append_link_info_suffix(base, suffix_ansi));
+        }
+    }
+    None
+}
+
+/// 最小只读 `.lnk`（MS-SHLLINK）解析：本地目标、参数、工作目录。
+///
+/// 不执行、不创建任何 COM 对象；只读磁盘上已有的文件。解析失败返回稳定 token，
+/// 调用方必须把它写进 `shortcut_unobserved`，而不是假装快捷方式没有目标。
+fn parse_lnk_bytes(data: &[u8]) -> Result<LnkDetails, &'static str> {
+    if data.len() < 0x4c
+        || lnk_u32(data, 0) != Some(0x4c)
+        || data.get(4..20) != Some(LNK_CLSID.as_slice())
+    {
+        return Err("invalid_shell_link");
+    }
+    let flags = lnk_u32(data, 20).ok_or("invalid_shell_link")?;
+    let unicode = flags & 0x80 != 0;
+    let mut offset = 0x4cusize;
+
+    if flags & 0x1 != 0 {
+        let id_list_size = lnk_u16(data, offset).ok_or("invalid_shell_link")? as usize;
+        offset = offset
+            .checked_add(2)
+            .and_then(|value| value.checked_add(id_list_size))
+            .filter(|end| *end <= data.len())
+            .ok_or("invalid_shell_link")?;
+    }
+
+    let mut link_info_target = None;
+    if flags & 0x2 != 0 {
+        let info_size = lnk_u32(data, offset).ok_or("invalid_shell_link")? as usize;
+        if info_size < 4 {
+            return Err("invalid_shell_link");
+        }
+        let end = offset.checked_add(info_size).ok_or("invalid_shell_link")?;
+        let block = data.get(offset..end).ok_or("invalid_shell_link")?;
+        link_info_target = parse_lnk_link_info_target(block);
+        offset = end;
+    }
+
+    let mut read_if_present =
+        |flag: u32, offset: &mut usize| -> Result<Option<String>, &'static str> {
+            if flags & flag == 0 {
+                return Ok(None);
+            }
+            let text = read_lnk_optional_string(data, offset, unicode)?;
+            Ok((!text.is_empty()).then_some(text))
+        };
+    let _name = read_if_present(0x4, &mut offset)?;
+    let relative_path = read_if_present(0x8, &mut offset)?;
+    let working_dir = read_if_present(0x10, &mut offset)?;
+    let arguments = read_if_present(0x20, &mut offset)?;
+    let _icon_location = read_if_present(0x40, &mut offset)?;
+
+    // ANSI LinkInfo 在中文路径上可能出现 U+FFFD；此时若有未损坏的 relative_path 就优先它。
+    let target = match link_info_target {
+        Some(info) if info.contains('\u{FFFD}') => relative_path
+            .clone()
+            .filter(|path| !path.contains('\u{FFFD}'))
+            .or(Some(info)),
+        Some(info) => Some(info),
+        None => relative_path,
+    };
+    Ok(LnkDetails {
+        target,
+        arguments,
+        working_dir,
+    })
+}
+
+/// 枚举注册表子键名（用于 IFEO 的每个映像选项）。
+fn enum_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
+    use windows_sys::Win32::System::Registry::RegEnumKeyExW;
+
+    let subkey = wide(subkey);
+    let mut handle: HKEY = std::ptr::null_mut();
+    // SAFETY: handle 是指向本栈的有效输出变量。
+    let status = unsafe { RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_READ, &mut handle) };
+    if status != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    let mut index: u32 = 0;
+    loop {
+        let mut name = [0u16; 1024];
+        let mut name_len = name.len() as u32;
+        // SAFETY: 缓冲区与长度由本栈持有；可选输出（class/time）传空。
+        let status = unsafe {
+            RegEnumKeyExW(
+                handle,
+                index,
+                name.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS || status != ERROR_SUCCESS {
+            break;
+        }
+        index += 1;
+        let text = String::from_utf16_lossy(&name[..name_len as usize]);
+        if !text.is_empty() {
+            names.push(text);
+        }
+    }
+    // SAFETY: handle 由 RegOpenKeyExW 成功打开。
+    unsafe { RegCloseKey(handle) };
+    names
+}
+
+fn reg_query_string(root: HKEY, subkey: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
+
+    let subkey = wide(subkey);
+    let value = wide(value);
+    let mut buffer = [0u16; 1024];
+    let mut size = (buffer.len() * 2) as u32;
+    // SAFETY: 输出缓冲区在栈上，大小以字节数传入。
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let len = (size as usize / 2).min(buffer.len());
+    let end = buffer[..len]
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(len);
+    let text = String::from_utf16_lossy(&buffer[..end]);
+    (!text.trim().is_empty()).then(|| text.trim().to_string())
+}
+
+/// IFEO `Debugger` 劫持：设置该值后启动映像时实际执行 Debugger 指向的程序。
+fn ifeo_debuggers() -> Vec<AutostartEntry> {
+    const IFEO_ROOTS: [(&str, HKEY); 2] = [
+        (
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options",
+            HKEY_LOCAL_MACHINE,
+        ),
+        (
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options",
+            HKEY_LOCAL_MACHINE,
+        ),
+    ];
+    let mut entries = Vec::new();
+    for (root_path, root) in IFEO_ROOTS {
+        for image in enum_subkeys(root, root_path) {
+            let subkey = format!(r"{root_path}\{image}");
+            if let Some(debugger) = reg_query_string(root, &subkey, "Debugger") {
+                entries.push(AutostartEntry {
+                    source: "ifeo",
+                    name: format!("ifeo:{image}"),
+                    command: truncate_command(&debugger),
+                    account: None,
+                    enabled: Some(true),
+                    shortcut_target: None,
+                    shortcut_arguments: None,
+                    shortcut_working_dir: None,
+                    shortcut_unobserved: None,
+                });
+            }
+        }
+    }
+    entries
+}
+
 fn truncate_command(command: &str) -> String {
     let trimmed = command.trim();
     if trimmed.chars().count() <= MAX_COMMAND_CHARS {
@@ -367,6 +742,10 @@ mod tests {
             command: "cmd".to_string(),
             account: None,
             enabled: None,
+            shortcut_target: None,
+            shortcut_arguments: None,
+            shortcut_working_dir: None,
+            shortcut_unobserved: None,
         };
         let mut entries = vec![
             make("b", "registry_run"),
@@ -410,6 +789,111 @@ mod tests {
         let truncated = truncate_command(&over);
         assert_eq!(truncated.chars().count(), MAX_COMMAND_CHARS + 1);
         assert!(truncated.ends_with('…'));
+    }
+
+    fn synthetic_lnk(relative_path: &str, working_dir: &str, arguments: &str) -> Vec<u8> {
+        let mut data = vec![0u8; 0x4c];
+        data[..4].copy_from_slice(&0x4cu32.to_le_bytes());
+        data[4..20].copy_from_slice(&LNK_CLSID);
+        // HasRelativePath | HasWorkingDir | HasArguments, ANSI strings.
+        data[20..24].copy_from_slice(&(0x8u32 | 0x10 | 0x20).to_le_bytes());
+        for text in [relative_path, working_dir, arguments] {
+            data.extend_from_slice(&(text.len() as u16).to_le_bytes());
+            data.extend_from_slice(text.as_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn shell_link_reads_target_arguments_and_working_directory() {
+        let data = synthetic_lnk(
+            r"..\..\App\evil.exe",
+            r"C:\Users\alice\AppData\Local\Temp",
+            "/run --quiet",
+        );
+        let details = parse_lnk_bytes(&data).expect("valid lnk");
+        assert_eq!(details.target.as_deref(), Some(r"..\..\App\evil.exe"));
+        assert_eq!(details.arguments.as_deref(), Some("/run --quiet"));
+        assert_eq!(
+            details.working_dir.as_deref(),
+            Some(r"C:\Users\alice\AppData\Local\Temp")
+        );
+        assert_eq!(
+            parse_lnk_bytes(b"not a shell link"),
+            Err("invalid_shell_link")
+        );
+    }
+
+    #[test]
+    fn shell_link_rejects_truncated_strings() {
+        let mut data = synthetic_lnk("relative.exe", "", "");
+        data.truncate(data.len() - 1);
+        assert!(parse_lnk_bytes(&data).is_err());
+    }
+
+    #[test]
+    fn link_info_prefers_unicode_local_path_and_appends_suffix() {
+        let base = r"C:\日志\";
+        let suffix = "app.exe";
+        let base_units: Vec<u16> = base.encode_utf16().chain(std::iter::once(0)).collect();
+        let suffix_units: Vec<u16> = suffix.encode_utf16().chain(std::iter::once(0)).collect();
+        let header = 0x24usize;
+        let base_offset = header as u32;
+        let suffix_offset = (header + base_units.len() * 2) as u32;
+        let total = header + (base_units.len() + suffix_units.len()) * 2;
+        let mut block = vec![0u8; total];
+        block[0..4].copy_from_slice(&(total as u32).to_le_bytes());
+        block[4..8].copy_from_slice(&(header as u32).to_le_bytes());
+        block[8..12].copy_from_slice(&1u32.to_le_bytes()); // VolumeIDAndLocalBasePath
+        block[28..32].copy_from_slice(&base_offset.to_le_bytes());
+        block[32..36].copy_from_slice(&suffix_offset.to_le_bytes());
+        let mut cursor = base_offset as usize;
+        for unit in base_units.iter().chain(suffix_units.iter()) {
+            block[cursor..cursor + 2].copy_from_slice(&unit.to_le_bytes());
+            cursor += 2;
+        }
+        assert_eq!(
+            parse_lnk_link_info_target(&block).as_deref(),
+            Some(r"C:\日志\app.exe")
+        );
+    }
+
+    #[test]
+    fn link_info_common_path_suffix_is_always_appended() {
+        assert_eq!(
+            append_link_info_suffix(r"C:\apps\app".to_string(), Some("app".to_string())),
+            r"C:\apps\app\app"
+        );
+        assert_eq!(
+            append_link_info_suffix("C:\\logs\\".to_string(), Some(r"\app.exe".to_string())),
+            r"C:\logs\app.exe"
+        );
+    }
+
+    #[test]
+    fn mojibake_ansi_link_info_falls_back_to_relative_path() {
+        let mut data = vec![0u8; 0x4c];
+        data[..4].copy_from_slice(&0x4cu32.to_le_bytes());
+        data[4..20].copy_from_slice(&LNK_CLSID);
+        data[20..24].copy_from_slice(&(0x2u32 | 0x8).to_le_bytes());
+
+        let header = 0x1cusize;
+        let ansi_path: &[u8] = b"C:\\\xB2\xE2\\app.exe\0";
+        let local_offset = header as u32;
+        let total = header + ansi_path.len();
+        let mut info = vec![0u8; total];
+        info[0..4].copy_from_slice(&(total as u32).to_le_bytes());
+        info[4..8].copy_from_slice(&(header as u32).to_le_bytes());
+        info[8..12].copy_from_slice(&1u32.to_le_bytes());
+        info[16..20].copy_from_slice(&local_offset.to_le_bytes());
+        info[header..].copy_from_slice(ansi_path);
+        data.extend_from_slice(&info);
+        let relative = r"..\app.exe";
+        data.extend_from_slice(&(relative.len() as u16).to_le_bytes());
+        data.extend_from_slice(relative.as_bytes());
+
+        let details = parse_lnk_bytes(&data).expect("lnk with relative fallback");
+        assert_eq!(details.target.as_deref(), Some(relative));
     }
 
     /// 真机·回归：枚举遇到**非字符串值**要跳过它，但**不能跳过后面的值**。

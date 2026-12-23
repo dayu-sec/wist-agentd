@@ -6,11 +6,12 @@
 //! |---|---|
 //! | `exposure.listeners` | `discovery::endpoint::discover_service_endpoints()`（`GetExtendedTcpTable` / UDP 表，带 PID 与进程名；同一端口多进程会标 `shared_socket`） |
 //! | `exposure.firewall` | 注册表 `...\SharedAccess\Parameters\FirewallPolicy\{Domain,Standard,Public}Profile` 的 `EnableFirewall` |
+//! | `exposure.smb_shares` | `NetShareEnum`（level 2，只读；列出共享名、路径、类型/权限与使用数） |
 //!
 //! 边界（写进 limits，不假装覆盖）：
 //! - 快照一次；生命周期短于一次枚举的连接看不到；
 //! - 只看本机；容器/嵌套命名空间不在本报告；
-//! - **SMB 共享未做**（`NetShareEnum` 不在当前 windows-sys 特性里），要补是独立切片。
+//! - SMB 共享只列本机共享配置；不读取共享中的文件内容；
 
 use crate::discovery::endpoint::ObservedServiceEndpoint;
 use crate::doctor::Status;
@@ -23,7 +24,11 @@ pub(crate) fn investigate(
     _config: Option<&crate::config::agent_config::AgentConfig>,
 ) -> Result<Vec<Finding>, String> {
     let limit = request.top.max(1).min(MAX_LISTED);
-    Ok(vec![listeners_finding(limit), firewall_finding()])
+    Ok(vec![
+        listeners_finding(limit),
+        firewall_finding(),
+        smb_shares_finding(limit),
+    ])
 }
 
 fn listeners_finding(limit: usize) -> Finding {
@@ -96,7 +101,7 @@ fn listeners_finding_from(mut endpoints: Vec<ObservedServiceEndpoint>, limit: us
     .coverage(Coverage::new(total, 0, 0))
     .limit("这是一次快照：生命周期短于一次枚举的连接不会出现在报告里")
     .limit("只覆盖本机；容器或嵌套命名空间里的监听端口不在本报告里")
-    .limit("SMB 共享未采集（NetShareEnum 未在 windows-sys 特性里）");
+    .limit("SMB 共享见 exposure.smb_shares 节");
     if shared > 0 {
         finding = finding.limit(format!(
             "有 {shared} 个端点被多个进程共享（shared_socket），归属不能只取第一个"
@@ -106,6 +111,196 @@ fn listeners_finding_from(mut endpoints: Vec<ObservedServiceEndpoint>, limit: us
         finding = finding.limit(format!("另有 {hidden} 个监听端点未展示（用 `--top` 调大）"));
     }
     finding
+}
+
+/// 一条本机 SMB 共享（`SHARE_INFO_2` 的只读投影；不保留口令字段）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SmbShare {
+    name: String,
+    path: Option<String>,
+    remark: String,
+    kind: &'static str,
+    special: bool,
+    current_uses: u32,
+    max_uses: Option<u32>,
+    /// `shi2_permissions`（访问权限位：`ACCESS_READ` / `ACCESS_WRITE` / `ACCESS_CREATE`）。
+    permissions: [bool; 3],
+}
+
+fn share_kind(share_type: u32) -> &'static str {
+    match share_type & 0xff {
+        0 => "disk",
+        1 => "print",
+        3 => "ipc",
+        _ => "other",
+    }
+}
+
+fn smb_shares_finding(limit: usize) -> Finding {
+    match enumerate_smb_shares() {
+        Ok(shares) => {
+            let total = shares.len();
+            let rows: Vec<Row> = shares
+                .iter()
+                .take(limit)
+                .map(|share| {
+                    let path = share.path.as_deref().unwrap_or("-");
+                    let mut note = format!(
+                        "path={path} type={} current_uses={} max_uses={}",
+                        share.kind,
+                        share.current_uses,
+                        share
+                            .max_uses
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "unlimited".to_string())
+                    );
+                    if share.special {
+                        note.push_str(" special=true");
+                    }
+                    let readable = [
+                        ("read", share.permissions[0]),
+                        ("write", share.permissions[1]),
+                        ("create", share.permissions[2]),
+                    ]
+                    .iter()
+                    .filter(|(_, enabled)| *enabled)
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>();
+                    if !readable.is_empty() {
+                        note.push_str(&format!(" permissions={}", readable.join(",")));
+                    }
+                    if !share.remark.is_empty() {
+                        note.push_str(&format!(" remark={}", truncate_chars(&share.remark, 120)));
+                    }
+                    Row::new(share.name.clone(), share.kind, note)
+                })
+                .collect();
+            let hidden = total.saturating_sub(rows.len());
+            let mut finding = Finding::new(
+                "exposure.smb_shares",
+                Status::Ok,
+                if total == 0 {
+                    "没有配置 SMB 共享".to_string()
+                } else {
+                    "SMB 共享已列出".to_string()
+                },
+                format!("共 {total} 个本机 SMB 共享（最多列 {limit} 条）"),
+            )
+            .rows(rows)
+            .coverage(Coverage::new(total, 0, 0))
+            .limit("通过 NetShareEnum(level=2) 只读枚举本机共享；不读取共享目录中的文件内容")
+            .limit("权限字段是 LAN Manager 共享级权限位；NTFS ACL 与每个用户的访问需另行核对")
+            .limit("拒绝访问通常表示当前账户无权枚举 SMB 共享（不是“没有共享”）");
+            if hidden > 0 {
+                finding = finding.limit(format!("另有 {hidden} 个共享未展示（用 `--top` 调大）"));
+            }
+            finding
+        }
+        Err(err) => Finding::new(
+            "exposure.smb_shares",
+            Status::Unknown,
+            "无法枚举 SMB 共享（不等于没有共享）",
+            format!("NetShareEnum 失败：{err}"),
+        )
+        .coverage(Coverage::new(0, 0, 0))
+        .limit("需要本机权限；可改用管理员/PowerShell `Get-SmbShare` 交叉核对"),
+    }
+}
+
+fn truncate_chars(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        value.to_string()
+    } else {
+        value.chars().take(max).collect::<String>() + "…"
+    }
+}
+
+fn enumerate_smb_shares() -> std::io::Result<Vec<SmbShare>> {
+    use std::ffi::c_void;
+
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::NetManagement::NetApiBufferFree;
+    use windows_sys::Win32::Storage::FileSystem::{NetShareEnum, SHARE_INFO_2};
+
+    let mut resume: u32 = 0;
+    let mut shares = Vec::new();
+    loop {
+        let mut buffer: *mut u8 = std::ptr::null_mut();
+        let mut read: u32 = 0;
+        let mut total: u32 = 0;
+        // SAFETY: `NetShareEnum` 成功/ERROR_MORE_DATA 时分配 buffer，并填入 read 条
+        // SHARE_INFO_2；我们只读取到 read 条，最后统一 NetApiBufferFree。
+        let status = unsafe {
+            NetShareEnum(
+                std::ptr::null(),
+                2,
+                &mut buffer,
+                u32::MAX, // MAX_PREFERRED_LENGTH
+                &mut read,
+                &mut total,
+                &mut resume,
+            )
+        };
+        if status != ERROR_SUCCESS && status != ERROR_MORE_DATA {
+            if !buffer.is_null() {
+                // SAFETY: buffer 由 NetShareEnum 的 NetApiBufferAllocate 分配。
+                unsafe { NetApiBufferFree(buffer.cast::<c_void>()) };
+            }
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        if !buffer.is_null() {
+            // SAFETY: SHARE_INFO_2 指针数组由 API 填充；read 是有效条目数。
+            let entries =
+                unsafe { std::slice::from_raw_parts(buffer.cast::<SHARE_INFO_2>(), read as usize) };
+            for entry in entries {
+                let name = unsafe { pwstr_to_string(entry.shi2_netname) };
+                if name.is_empty() {
+                    continue;
+                }
+                // 只读指针里的展示字段；口令字段 shi2_passwd 永不读取/记录。
+                let path = unsafe { pwstr_to_string(entry.shi2_path) };
+                let remark = unsafe { pwstr_to_string(entry.shi2_remark) };
+                let share_type = entry.shi2_type;
+                shares.push(SmbShare {
+                    name,
+                    path: (!path.is_empty()).then_some(path),
+                    remark: remark.trim().to_string(),
+                    kind: share_kind(share_type),
+                    special: (share_type & 0x8000_0000) != 0,
+                    current_uses: entry.shi2_current_uses,
+                    max_uses: (entry.shi2_max_uses != u32::MAX).then_some(entry.shi2_max_uses),
+                    permissions: [
+                        entry.shi2_permissions & 1 != 0,
+                        entry.shi2_permissions & 2 != 0,
+                        entry.shi2_permissions & 4 != 0,
+                    ],
+                });
+            }
+            // SAFETY: buffer 由 NetShareEnum 分配。
+            unsafe { NetApiBufferFree(buffer.cast::<c_void>()) };
+        }
+        if status == ERROR_SUCCESS {
+            break;
+        }
+    }
+    shares.sort_by(|left, right| {
+        left.name
+            .to_ascii_lowercase()
+            .cmp(&right.name.to_ascii_lowercase())
+    });
+    Ok(shares)
+}
+
+/// SAFETY: pointer 要么为空，要么指向 API 保证的 NUL 结尾 UTF-16 字符串。
+unsafe fn pwstr_to_string(pointer: *const u16) -> String {
+    if pointer.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while *pointer.add(len) != 0 && len < 32_768 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(pointer, len))
 }
 
 fn firewall_finding() -> Finding {
@@ -344,6 +539,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn share_types_are_mapped_to_stable_tokens() {
+        assert_eq!(share_kind(0), "disk");
+        assert_eq!(share_kind(1), "print");
+        assert_eq!(share_kind(3), "ipc");
+        assert_eq!(share_kind(0x8000_0000), "disk");
+        assert_eq!(share_kind(55), "other");
+    }
+
     /// 真机：监听端点与防火墙各给出一节；出错也必须是带原因的结论。
     #[test]
     fn live_exposure_findings_are_present() {
@@ -353,9 +557,10 @@ mod tests {
             ..InvestigateRequest::default()
         };
         let findings = investigate(&request, None).expect("exposure");
-        assert_eq!(findings.len(), 2);
+        assert_eq!(findings.len(), 3);
         assert_eq!(findings[0].id, "exposure.listeners");
         assert_eq!(findings[1].id, "exposure.firewall");
+        assert_eq!(findings[2].id, "exposure.smb_shares");
         // 监听：读得到时即使 0 条也是 Ok（"查过了、没有"）；读不到才是 Unknown
         if findings[0].status == Status::Unknown {
             assert!(findings[0].detail.contains("endpoint") || findings[0].detail.contains("监听"));
@@ -364,5 +569,13 @@ mod tests {
             assert!(findings[0].rows.len() <= 10);
         }
         assert_eq!(findings[1].rows.len(), 3);
+        if findings[2].status == Status::Unknown {
+            assert!(
+                findings[2].detail.contains("NetShareEnum") || findings[2].detail.contains("权限")
+            );
+        } else {
+            assert_eq!(findings[2].status, Status::Ok);
+            assert!(findings[2].rows.len() <= 10);
+        }
     }
 }

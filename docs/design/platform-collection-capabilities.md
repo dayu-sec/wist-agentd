@@ -171,7 +171,7 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 
 | 能力 | Linux | Windows |
 |---|---|---|
-| 调查 7 题 | 7/7（disk/load/accounts/persistence/exposure/logins/telemetry-health） | 7/7；差异：disk 用固定盘卷枚举、默认扫描系统盘（支持 `--path C:\...`），无 Linux 的「已删除仍打开」一节；load 没有 load average，改用 CPU 使用率/每核占用/PDH 处理器队列与上下文切换，服务按 SCM 映射；exposure 未做 SMB 共享；logins 依赖 Security 4624/4625 + 审计策略，EventID 与 `since` 时间窗下推到 EvtQuery（单批最多 500 条） |
+| 调查 7 题 | 7/7（disk/load/accounts/persistence/exposure/logins/telemetry-health） | 7/7；差异：disk 用固定盘卷枚举、默认扫描系统盘（支持 `--path C:\...`），无 Linux 的「已删除仍打开」一节；load 没有 load average，改用 CPU 使用率/每核占用/PDH 处理器队列与上下文切换，服务按 SCM 映射；exposure 新增 SMB 共享只读枚举（`NetShareEnum` level 2，权限不足与无共享可区分），防火墙仍只报三 profile 开关、不含规则明细；persistence 解析启动文件夹 `.lnk` 目标/参数/工作目录并新增 IFEO `Debugger` 来源，WMI 永久事件订阅未实现；logins 依赖 Security 4624/4625 + 审计策略，EventID 与 `since` 时间窗下推到 EvtQuery（单批最多 500 条） |
 | `extract_fact process` | ✅ | ✅（Windows 用启动时间令牌 + SID） |
 | `watch_flow` | ✅ | ❌ 仅 Linux |
 | 执行面 `exec` | ✅ 有生产 op | ❌ 按决策完全为空：`current_platform()` 返回 `None`，capabilities 为空，网关排活前拒绝 |
@@ -247,3 +247,4 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 | 2026-12-23 | agentd `0.78.0-alpha`（含 #82） | Windows 发现面增强：`GetAdaptersAddresses` 补 DNS 服务器/DHCPv4/接口类型；服务补 `service.pid` 与账户 SID/解析状态（well-known SID + LookupAccountNameW，仅缓存成功结果）；WTS 会话补客户端 IP 与 UTC 登录时间，并同步 `investigate logins` 会话备注；补 Windows 真机/解码测试 |
 | 2026-12-23 | agentd `0.78.0-alpha`（含 #81） | Windows 文件日志路径边界：UNC/`\\?\` 不再被 glob 拆分折成单斜杠，扩展前缀的 `?` 不再当通配符；Windows glob 大小写不敏感；agentd 本地 FileGlob 折算接受盘符/UNC/扩展绝对路径（`wist-contracts 0.24.1` 仍只认 Unix 路径，网关需跟版）；新增常见日志源候选模板文档（未入 knowledge） |
 | 2026-12-23 | agentd `0.78.0-alpha`（含 #87） | Windows `diagnose` 新增 `windows.eventlog`（System/Application/Security 可按 EventID/时间过滤只读查询，区分 permission/channel_disabled/channel_missing/run_failed）、`windows.audit`（部分未知不报 Ok）、`windows.service`（SCM 注册/状态/启动类型/PID/路径）、`windows.proxy`（显式/WinINET-HKCU 来源、PAC、代理脱敏、读取失败不伪装未启用；出口看 uplink）；补 Windows 测试与部署指南自检表 |
+| 2026-12-23 | agentd `0.78.0-alpha`（含 #85） | `investigate exposure` 新增 `exposure.smb_shares`（`NetShareEnum` level 2，只读、类型/权限/使用数、limit 与失败边界）；`investigate persistence` 的启动文件夹 `.lnk` 解析本地目标/参数/工作目录（Unicode LinkInfo 优先、CommonPathSuffix 按规范追加、ANSI 乱码回退、失败标 `shortcut_unobserved`），新增 IFEO `Debugger` 持久化来源；未做防火墙规则明细/WMI 永久订阅 |

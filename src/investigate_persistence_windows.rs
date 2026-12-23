@@ -47,6 +47,7 @@ fn overview_finding(entries: &[AutostartEntry], total: usize) -> Finding {
         "startup_folder",
         "service",
         "scheduled_task",
+        "ifeo",
     ] {
         let count = entries
             .iter()
@@ -67,6 +68,12 @@ fn overview_finding(entries: &[AutostartEntry], total: usize) -> Finding {
         let mut note = entry.command.clone();
         if note.chars().count() > 90 {
             note = note.chars().take(90).collect::<String>() + "…";
+        }
+        if let Some(workdir) = &entry.shortcut_working_dir {
+            note.push_str(&format!("；workdir={workdir}"));
+        }
+        if let Some(reason) = entry.shortcut_unobserved {
+            note.push_str(&format!("；shortcut_unobserved={reason}"));
         }
         rows.push(Row::new(entry.name.clone(), entry.source, note));
     }
@@ -89,8 +96,10 @@ fn overview_finding(entries: &[AutostartEntry], total: usize) -> Finding {
     )
     .rows(rows)
     .coverage(Coverage::new(total, 0, 0));
-    // 已知边界：启动文件夹只报目录与文件名，不解析 .lnk 的目标（要 COM，留后续）
-    finding = finding.limit("启动文件夹项只给目录/文件名，不解析快捷方式目标");
+    finding = finding.limit(
+        "启动文件夹的 .lnk 只读解析本地目标/参数/工作目录；网络快捷方式或损坏链接标记 shortcut_unobserved",
+    );
+    finding = finding.limit("IFEO 只列带 Debugger 值的映像选项；没有 Debugger 的配置不算自启动");
     if hidden > 0 {
         finding = finding.limit(format!(
             "只列了前 {DEFAULT_TOP} 条，另有 {hidden} 条未展示（用 `--top` 调大）"
@@ -250,6 +259,10 @@ mod tests {
             command: command.to_string(),
             account: None,
             enabled: None,
+            shortcut_target: None,
+            shortcut_arguments: None,
+            shortcut_working_dir: None,
+            shortcut_unobserved: None,
         }
     }
 

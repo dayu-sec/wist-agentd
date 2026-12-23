@@ -26,6 +26,9 @@
 - `diagnose` 新增 Windows 自检：`windows.eventlog`（System/Application/Security 可读与启用状态）、
   `windows.audit`（关键审计子类，部分 unknown 不报 Ok）、`windows.service`（SCM 注册/运行/启动类型/PID/路径）、
   `windows.proxy`（显式与 WinINET/HKCU 配置来源、PAC、脱敏 token/userinfo，读取失败为 Warn 不伪装未启用）。
+- `investigate exposure` 新增 `exposure.smb_shares`（`NetShareEnum` level 2；共享名/路径/类型/权限位/使用数，
+  只读不读共享内容，失败不伪装无共享）；`investigate persistence` 解析启动文件夹 `.lnk`
+  的目标/参数/工作目录，并新增 IFEO `Debugger` 持久化来源；防火墙规则明细与 WMI 永久事件订阅仍未做。
 
 ## [0.78.0-alpha] - 2026-12-23
 
