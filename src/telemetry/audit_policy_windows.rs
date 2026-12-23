@@ -255,16 +255,11 @@ pub fn snapshot() -> Result<AuditBaseline, AuditProbeError> {
     }
     let text = decode_console(&output.stdout);
     parse_report(&text).map_err(|err| {
-        let first_line: String = text
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .chars()
-            .take(120)
-            .collect();
+        let mut nonempty = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let first_line: String = nonempty.next().unwrap_or("").chars().take(120).collect();
+        let data_line: String = nonempty.next().unwrap_or("").chars().take(320).collect();
         AuditProbeError::Unavailable(format!(
-            "{err}（stdout_bytes={} decoded_chars={} first_line={first_line:?}）",
+            "{err}（stdout_bytes={} decoded_chars={} first_line={first_line:?} data_line={data_line:?}）",
             output.stdout.len(),
             text.chars().count()
         ))
