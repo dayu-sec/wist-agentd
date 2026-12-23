@@ -180,8 +180,10 @@ pub fn parse_report(report: &str) -> Result<AuditBaseline, String> {
         if line.is_empty() || line.starts_with("Machine Name") || line.starts_with('\u{feff}') {
             continue;
         }
+        // 中文版 auditpol /r 用全角逗号 `，` 分隔字段（不是 ASCII CSV），
+        // 只按 `,` 切会把整行当成一个字段，GUID 永远读不到。
         let fields: Vec<&str> = line
-            .split(',')
+            .split(|ch| ch == ',' || ch == '，')
             .map(|field| field.trim().trim_matches('"'))
             .collect();
         // 不用固定列号：子类名里带逗号时会整体错位（本地位/带引号的 CSV 都见过）。
@@ -502,6 +504,18 @@ mod tests {
 \"\",\"System\",\"Process Creation\",\"{0CCE922B-69AE-11D9-BED3-505054503030}\",\"No Auditing\",,\"0\"\r\n\
 \"\",\"System\",\"Account Management\",\"{0CCE9235-69AE-11D9-BED3-505054503030}\",\"Success\",,\"1\"\r\n";
         let baseline = parse_report(report).expect("quoted CSV report must parse");
+        assert_eq!(baseline.logon, AuditSetting::SuccessAndFailure);
+        assert_eq!(baseline.process_creation, AuditSetting::None);
+        assert_eq!(baseline.account_management, AuditSetting::Success);
+    }
+
+    #[test]
+    fn chinese_localized_full_width_commas_are_parsed() {
+        let report = "计算机名称，策略目标，子类别，子类别 GUID，包含设置，排除设置，设置值\r\n\
+,System，登录，{0CCE9215-69AE-11D9-BED3-505054503030}，成功和失败，，3\r\n\
+,System，进程创建，{0CCE922B-69AE-11D9-BED3-505054503030}，无审核，，0\r\n\
+,System，账户管理，{0CCE9235-69AE-11D9-BED3-505054503030}，成功，，1\r\n";
+        let baseline = parse_report(report).expect("full-width comma report must parse");
         assert_eq!(baseline.logon, AuditSetting::SuccessAndFailure);
         assert_eq!(baseline.process_creation, AuditSetting::None);
         assert_eq!(baseline.account_management, AuditSetting::Success);
