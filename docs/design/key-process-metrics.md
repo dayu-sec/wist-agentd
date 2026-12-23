@@ -148,12 +148,12 @@ value   := 非空、不含 "|" 与空白的字符串
 
 **语义是「或」**：任一签名命中即算这个单元采到了。
 
-| 前缀 | 匹配的本机事实 | 取值来源 | Linux | macOS |
-|---|---|---|---|---|
-| `unit` | systemd 单元名包含 `value`（大小写不敏感子串） | `service.unit`（cgroup，`src/discovery/process.rs:163`） | ✅ | ❌ 恒为 `None` |
-| `exe` | 可执行名 basename 等于 `value`（大小写不敏感） | `process.executable.name`（`exe → argv[0] → comm`，`src/discovery/process.rs:225-233`） | ✅ | ✅ |
-| `port` | 该进程持有 `value` 端口的监听 socket | endpoint / `db_source` 的端口反查 | ✅ | ✅ |
-| `cmdline` | `argv` 里**有且仅有一个 token 与 `value` 完全相等** | `/proc/<pid>/cmdline`（**只在内存里读，不落盘**，见 §9） | ✅ | ❌ v1 不支持 |
+| 前缀 | 匹配的本机事实 | 取值来源 | Linux | macOS | Windows |
+|---|---|---|---|---|---|
+| `unit` | systemd 单元名包含 `value`（大小写不敏感子串） | `service.unit`（cgroup，`src/discovery/process.rs:163`） | ✅ | ❌ 恒为 `None` | ❌ 无 systemd |
+| `exe` | 可执行名 basename 等于 `value`（大小写不敏感） | `process.executable.name`（`exe → argv[0] → comm`，`src/discovery/process.rs:225-233`） | ✅ | ✅ | ✅（完整路径按 `/` 或 `\` 取 basename） |
+| `port` | 该进程持有 `value` 端口的监听 socket | endpoint / `db_source` 的端口反查 | ✅ | ✅ | ✅（复用 endpoint 端口反查） |
+| `cmdline` | `argv` 里**有且仅有一个 token 与 `value` 完全相等** | `/proc/<pid>/cmdline`（**只在内存里读，不落盘**，见 §9） | ✅ | ❌ v1 不支持 | ❌ 明确不支持（无 `/proc`） |
 
 **`cmdline` 用"token 完全相等"而不是子串**，两个理由：
 
@@ -185,6 +185,10 @@ value   := 非空、不含 "|" 与空白的字符串
 | `process.executable.name` | 有（`/proc/<pid>/exe` 全路径） | 有（`ps comm` 全路径） | 0.35.0 起两端同口径，见 CHANGELOG |
 | 端口反查 | 有 | 有 | 复用 endpoint 探针的既有实现 |
 | `cmdline` | 有（`/proc/<pid>/cmdline`） | 无（`ps -axo command=` 会给，但 v1 不做） | — |
+
+Windows（issue #78）：`sys_proc::snapshot` 走 sysinfo 快照，`process.executable.name` 为带反斜杠的完整路径，
+`exe:` 与 `port:` 签名可用；`cmdline:` 仅在 Linux 有来源，Windows 明确不支持并在无匹配原因中说明；
+`process.identity` 仍使用发现面同源的 `start_time` 秒级令牌。
 
 **决策：第一版只开 `platforms = ["linux"]`。**
 

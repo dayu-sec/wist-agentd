@@ -3,6 +3,15 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] - 2026-12-23（issue #78）
+
+### 新增
+
+- Windows 进程指标：`sys_proc::snapshot()` 使用 sysinfo 一轮进程表（pid/state/RSS/累计 CPU/start_time/exe），
+  `process_probe_mode=sysinfo`，打通 `ProcessMetricsProvider` 的 `process_*` facts 与关键进程
+  `exe:`/`port:` 签名；受保护进程/读不到的句柄记 unreadable，不伪造 0；`cmdline:` 明确不支持。
+  身份令牌与 discovery 同源（秒级 `start_time`），补 Windows 真机单测与平台/关键进程文档。
+
 ## [0.78.0-alpha] - 2026-12-23
 
 **Windows 主机指标、安全合规发现与调查能力补齐。**

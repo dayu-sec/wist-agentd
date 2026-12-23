@@ -49,7 +49,7 @@
 |---|---|---|
 | 定位 | 全能力采集：指标最深、日志/流最全、执行面可用 | Server v1 形态：资产/发现面齐全 + 原生事件日志 + 基础主机指标 + 可选 Sysmon flow |
 | 发现面 | 容器、systemd/cgroup 归属、endpoint 强；`package` 仅安全相关共享库白名单（`ldconfig -p` + `/proc/*/maps`），全量包清单未实现；服务/会话/自启动/外设显式 `unobserved` | 服务/会话/自启动/外设/软件/补丁五面为 Windows 独有实现；缺容器（不适用） |
-| 指标 | 逐核全 mode CPU、逐挂载点文件系统、块设备 I/O / IOPS、eBPF 流量、进程/容器/DB/MQ 指标 | 逐核 `user/system/idle` CPU、内存、逐固定卷容量/文件系统/设备/介质、整盘块设备 I/O / IOPS、网卡累计计数（`system_network_nic_*`）、uptime；**无 load average、无 inode、无 eBPF `internet_*` / `interface_*` 流指标、无进程/容器/DB/MQ 指标** |
+| 指标 | 逐核全 mode CPU、逐挂载点文件系统、块设备 I/O / IOPS、eBPF 流量、进程/容器/DB/MQ 指标 | 逐核 `user/system/idle` CPU、内存、逐固定卷容量/文件系统/设备/介质、整盘块设备 I/O / IOPS、网卡累计计数（`system_network_nic_*`）、uptime、进程指标（`sys_proc` sysinfo 快照）；**无 load average、无 inode、无 eBPF `internet_*` / `interface_*` 流指标、无容器/DB/MQ 指标** |
 | 日志 | 文件日志 + journald/audit/dmesg/smartctl 等预置单元 | 文件日志（显式路径为主）+ 进程内 EvtApi 事件日志（System/Application/Security/Sysmon/附加通道） |
 | 流 | eBPF `host_flow/v2` / `nic_flow/v2`（含 packets/bytes） + `InternalFlow` + `watch_flow` | Sysmon Event ID 3 → `wist.sysmon_flow/v1` 连接事件（无 bytes/packets，依赖 Sysmon）；无 `watch_flow` |
 | 调查 / 执行 | 7/7 调查题；执行面有生产 op | 7/7 调查题（局部边界）；执行面按决策为空（不下发） |
@@ -114,10 +114,10 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 | 磁盘容量 | `system`/`data` 角色汇总 + 逐挂载点 filesystem/inode/`disk_kind`/`device` | 固定盘符按 `system`/`data` 角色汇总，另有逐卷 filesystem/`device`（卷 GUID）/`disk_kind`（`GetDiskFreeSpaceExW` + `GetVolumeInformationW` + `IOCTL_STORAGE_QUERY_PROPERTY`）；**无 inode** |
 | 块设备 I/O | `/proc/diskstats` 累计字节/操作数/`io_ticks` + 60s 窗口 IOPS | 固定整盘 `PhysicalDriveN`：`IOCTL_DISK_PERFORMANCE` 的累计字节/操作数 + 60s 窗口 IOPS；`io_time` 取 `ReadTime+WriteTime`（100ns→秒），不是 Linux `io_ticks` 的直接等价；分区/网络盘/光驱/可移动盘不计 |
 | 网络流量指标 | eBPF 流采集的 `host.net.internet_*` / `host.net.interface_*` | 网卡累计计数 `system_network_nic_*`（`GetIfTable2`：收/发字节、包、错误、丢弃共 8 项；`device` 为小写接口 GUID，零 GUID 回退别名；只保留上线硬件接口，排除 NDIS 过滤 / loopback / 隧道 / PPP / 虚拟接口）；**无** `internet_*` / `interface_*` 流口径；Sysmon flow 不产出流量字节/包数 |
-| 进程指标 | ✅ 一轮 `/proc` 表 | ❌ `sys_proc` 在 Windows 返回不支持；provider 只有 `host_metrics` 产出实际数据 |
+| 进程指标 | ✅ 一轮 `/proc` 表 | ✅ 一轮 sysinfo 进程表（pid/state/RSS/累计 CPU/start_time/exe，`process_probe_mode=sysinfo`）；受保护/打不开的进程记 unreadable、不伪造 0 值 |
 | 容器指标 | ✅ 容器运行时 + cgroup | ❌ 不适用 |
 | 数据库 / 消息队列指标 | PostgreSQL / MySQL / Doris / Kafka（Linux/macOS，需凭据） | ❌ 暂无 |
-| 关键进程指标 | ✅（Linux） | ❌ 无 `/proc` 进程表与命令行匹配链路 |
+| 关键进程指标 | ✅（Linux） | ✅ `exe:` / `port:` 可用（完整 Windows 路径按 basename 匹配）；`cmdline:` 明确不支持（仅 Linux `/proc/<pid>/cmdline`） |
 
 ## 4. 日志采集
 
@@ -198,7 +198,7 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 
 1. **主机指标深度**：缺 inode；无 eBPF 的 `internet_*` / `interface_*` 流指标（逐卷容量/文件系统/设备/`disk_kind`、整盘块设备 I/O、NIC 累计计数已补；Windows `io_time` 与 Linux `io_ticks` 不是同一口径）。
 2. **流与流量**：只有 Sysmon 连接事件，无字节/包数；无 `watch_flow` / `InternalFlow` / eBPF 级流记录。
-3. **进程 / 容器 / 数据库 / 消息队列指标**：Windows 实际只有 `host_metrics` provider 产出数据；进程表指标、容器指标、DB/MQ 指标均未实现。
+3. **容器 / 数据库 / 消息队列指标**：Windows 无容器指标与 DB/MQ 指标。进程指标已通过 sysinfo 快照补齐（`process_metrics`，关键进程 `exe:`/`port:` 可用；`cmdline:` 不支持）。
 4. **日志自动发现与预置基线**：无 Linux 同等的预置 FileGlob 基线单元，也不做日志目录自发现。
 5. **执行面**：按决策为空；如要做需单独立项并更新范围文档。
 6. **事件日志内容跟版**：0.76.0 已支持 `event_filter` 与记录 schema；`wist-knowledge 0.26.0-alpha` 已跟版并安装到 WSL 验收网关。System / PowerShell / RDP 通道的真实查询测试通过；Security / Sysmon 需要管理员权限，Windows Server 2016 中英文实机仍待验收。
@@ -215,8 +215,8 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 
 1. `wist-knowledge 0.26.0-alpha` 已跟版并安装到 WSL 验收网关；下一步在管理员权限、Server 2016 实机上触发四个 P0 单元并核对上报字段。
 2. 主机指标的基础盘（逐卷容量/文件系统/介质、整盘块设备 I/O/IOPS、NIC 累计计数）已补齐；
-   剩余差距主要在进程/容器/DB/MQ 指标与 inode（Windows 无 inode）。
-3. Windows 进程指标需补齐 `sys_proc::snapshot` 的 Windows 分支（`GetProcessTimes` / `NtQuerySystemInformation`）；否则关键进程/容器指标链路保持空缺。
+   剩余差距主要在容器/DB/MQ 指标与 inode（Windows 无 inode）。
+3. Windows 进程指标（issue #78）已补 `sys_proc::snapshot` 的 sysinfo 分支并打通 `process_metrics` / 关键进程；身份令牌保持发现面同源的秒级 `start_time`，未来若升级 100ns CreationTime 需与 discovery/endpoint/state 迁移一起评估。
 4. 若还需字节/包数级流量看板，再评估 ETW/WFP 方案（成本与 EDR/Sysmon 共存风险较高）。
 5. 同步检查历史设计稿（`windows-support-assessment.md` 等）中的过期结论，避免与当前实现对照时产生误读。
 
@@ -243,3 +243,4 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #86） | Windows 主机发现新增 Secure Boot / TPM / Defender 实时与排除项 / Update / 防火墙合规事实；失败带 unobserved 原因，PowerShell/WMI 结果缓存；补纯映射、缓存与真机管理员验证 |
 | 2026-12-23 | agentd `0.77.1-alpha`（`f714455`） | 合规事实缓存按结果降级（任一 `unobserved` 5min、成功 1h）；Defender 非管理员伪排除项标记在 Rust 侧识别为 `exclusions_unobserved = permission`；补 truncation / partial firewall / 失败 TTL 测试；同步 §2 口径 |
 | 2026-12-23 | agentd `0.77.1-alpha`（`92766c2`） | Windows 自升级修复：服务模式重启改为 SCM 停→等 `SERVICE_STOPPED`→起（修复 1056）；回滚/安装不再依赖 `install` / `mv`；补 §6 自升级口径与非服务模式限制 |
+| 2026-12-23 | agentd `0.78.0-alpha`（含 #78） | Windows 进程指标：`sys_proc::snapshot` 用 sysinfo 快照（`process_probe_mode=sysinfo`），打通 `process_metrics` facts 与 `exe:`/`port:` 关键进程签名（`cmdline:` 明确不支持）；受保护进程 unreadable 不伪造，补 Windows 单测与真机验证 |

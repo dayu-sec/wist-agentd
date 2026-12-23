@@ -55,6 +55,9 @@ pub(super) fn target_pid(target: &MetricsTargetViewEntry) -> Option<u32> {
 /// 「表里没有这个 pid」的说明：整表取数失败和进程已退出要分开讲，
 /// 否则一次 `ps` 失败会被 900 个目标重复报成「进程消失」。
 pub(super) fn missing_row_error(pid: u32, table: &ProcSnapshot) -> String {
+    if let Some(reason) = table.unreadable_reason(pid) {
+        return format!("process {pid} unreadable: {reason}");
+    }
     match table.error() {
         Some(err) => format!("process table unavailable: {err}"),
         None => format!("process {pid} not found in snapshot"),
@@ -126,7 +129,11 @@ pub(super) fn process_probe_mode() -> &'static str {
     {
         "ps"
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        "sysinfo"
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         "unsupported"
     }

@@ -145,15 +145,26 @@ pub(crate) fn select_key_process_candidates(
 
     let groups = best.len();
     if groups == 0 {
+        let mut reason = format!(
+            "no process matched {}",
+            signatures
+                .iter()
+                .map(OwnedSignature::label)
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        #[cfg(not(target_os = "linux"))]
+        if signatures
+            .iter()
+            .any(|signature| matches!(signature.prefix, KeyProcessSignaturePrefix::Cmdline))
+        {
+            reason.push_str(
+                "; note: cmdline signatures are unsupported on this platform \
+                 (only Linux /proc/<pid>/cmdline is available)",
+            );
+        }
         return KeyProcessSelection {
-            reason: Some(format!(
-                "no process matched {}",
-                signatures
-                    .iter()
-                    .map(OwnedSignature::label)
-                    .collect::<Vec<_>>()
-                    .join("|")
-            )),
+            reason: Some(reason),
             ..KeyProcessSelection::default()
         };
     }
@@ -254,7 +265,8 @@ fn matches(
 }
 
 fn basename(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+    // Windows 的进程可执行路径用反斜杠；EXE 签名按 basename 相等比较时必须跨平台。
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 /// 分组键：**归属**优先，其次才是“哪条签名命中的”。
@@ -638,5 +650,83 @@ mod tests {
             select_key_process_candidates(&snapshot(), &[], &no_cmdline, KEY_PROCESS_TARGET_LIMIT);
         assert!(selection.candidates.is_empty());
         assert!(selection.reason.is_some());
+    }
+
+    #[test]
+    fn exe_basename_handles_windows_backslash_paths() {
+        assert_eq!(basename(r"C:\Windows\System32\svchost.exe"), "svchost.exe");
+        assert_eq!(basename(r"C:\Program Files\App\agent.exe"), "agent.exe");
+        assert_eq!(basename("svchost.exe"), "svchost.exe");
+        assert_eq!(basename("/usr/bin/nginx"), "nginx");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn cmdline_signature_failure_explicitly_says_unsupported() {
+        let selection = select_key_process_candidates(
+            &snapshot(),
+            &[signature(KeyProcessSignaturePrefix::Cmdline, "kafka.Kafka")],
+            &no_cmdline,
+            KEY_PROCESS_TARGET_LIMIT,
+        );
+        assert_eq!(selection.groups, 0);
+        let reason = selection.reason.expect("reason");
+        assert!(
+            reason.contains("cmdline signatures are unsupported"),
+            "{reason}"
+        );
+    }
+
+    /// Windows 真机：当前进程使用带反斜杠的完整 exe 路径时，`exe:` 与 `port:`
+    /// 两种签名都能选出代表进程；这是 #78 验收里「关键进程可用」的直接证据。
+    #[cfg(windows)]
+    #[test]
+    fn live_windows_exe_and_port_signatures_match_current_process() {
+        let pid = std::process::id();
+        let pid_text = pid.to_string();
+        let exe = std::env::current_exe().expect("current exe");
+        let exe_text = exe.to_string_lossy().into_owned();
+        let exe_name = exe
+            .file_name()
+            .expect("exe basename")
+            .to_string_lossy()
+            .into_owned();
+        let resource_id = format!("host-1:pid:{pid}");
+        let process = resource(
+            &resource_id,
+            &[
+                ("process.pid", &pid_text),
+                ("process.executable.name", &exe_text),
+            ],
+        );
+        let port = "54321";
+        let endpoint = endpoint("host-1:endpoint:live-window", &pid_text, port);
+        let mut test_snapshot = DiscoverySnapshot::new(
+            "snap-live".to_string(),
+            1,
+            "2026-12-23T00:00:00Z".to_string(),
+        );
+        test_snapshot.resources = vec![process, endpoint];
+        test_snapshot.targets = vec![target(&resource_id, &resource_id)];
+
+        let exe_selection = select_key_process_candidates(
+            &test_snapshot,
+            &[signature(KeyProcessSignaturePrefix::Exe, &exe_name)],
+            &cmdline_text,
+            KEY_PROCESS_TARGET_LIMIT,
+        );
+        assert_eq!(exe_selection.groups, 1);
+        assert_eq!(exe_selection.candidates.len(), 1);
+        assert_eq!(exe_selection.candidates[0].resource_ref, resource_id);
+
+        let port_selection = select_key_process_candidates(
+            &test_snapshot,
+            &[signature(KeyProcessSignaturePrefix::Port, port)],
+            &cmdline_text,
+            KEY_PROCESS_TARGET_LIMIT,
+        );
+        assert_eq!(port_selection.groups, 1);
+        assert_eq!(port_selection.candidates.len(), 1);
+        assert_eq!(port_selection.candidates[0].resource_ref, resource_id);
     }
 }

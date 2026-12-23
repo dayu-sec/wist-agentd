@@ -49,6 +49,9 @@ pub struct ProcRow {
 #[derive(Default)]
 pub struct ProcSnapshot {
     rows: BTreeMap<u32, ProcRow>,
+    /// 能看到 PID、但连进程句柄/令牌都读不到的条目（典型是 Windows PPL/受保护进程）。
+    /// 不放进 `rows`：避免把「读不到」写成 RSS=0 / CPU=0 的假数据。
+    unreadable: BTreeMap<u32, String>,
     error: Option<String>,
 }
 
@@ -61,18 +64,23 @@ impl ProcSnapshot {
     ///
     /// 只给 macOS 的发现侧用：Linux 的发现侧仍自己读 `/proc`（`exe → cmdline → comm`
     /// 三级回退不能退化成 15 字符的 basename），所以这张表在 Linux 上只被按 pid 查。
-    #[cfg(any(all(unix, not(target_os = "linux")), test))]
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "linux")), test))]
     pub fn iter(&self) -> impl Iterator<Item = &ProcRow> {
         self.rows.values()
     }
 
-    #[cfg(any(all(unix, not(target_os = "linux")), test))]
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "linux")), test))]
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
 
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// 某个 PID 存在但读不到的原因（不是「进程不存在」）。
+    pub fn unreadable_reason(&self, pid: u32) -> Option<&str> {
+        self.unreadable.get(&pid).map(String::as_str)
     }
 
     #[cfg(test)]
@@ -83,6 +91,7 @@ impl ProcSnapshot {
         }
         Self {
             rows: map,
+            unreadable: BTreeMap::new(),
             error: None,
         }
     }
@@ -92,6 +101,7 @@ impl ProcSnapshot {
     pub(crate) fn from_error(error: &str) -> Self {
         Self {
             rows: BTreeMap::new(),
+            unreadable: BTreeMap::new(),
             error: Some(error.to_string()),
         }
     }
@@ -201,7 +211,86 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod imp {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    use super::*;
+
+    /// 一轮 sysinfo 刷新：拿 PID、内存、累计 CPU、可执行路径与启动时刻。
+    ///
+    /// Windows 没有 `/proc`。sysinfo 在 Windows 上通过系统进程表枚举 + 进程句柄查询
+    /// 实现同样的快照；启动时刻也用于发现面的身份令牌（`start_time` 秒），两边
+    /// **必须同源**，否则端点/进程指标按 `(host, pid, identity)` join 不上。
+    pub(super) fn snapshot() -> ProcSnapshot {
+        let mut table = ProcSnapshot::default();
+        let mut system = System::new();
+        let kind = ProcessRefreshKind::nothing()
+            .with_memory()
+            .with_cpu()
+            .with_exe(UpdateKind::OnlyIfNotSet);
+        system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+
+        for (pid, process) in system.processes() {
+            let pid = pid.as_u32();
+            if pid == 0 {
+                // Windows 的 pid 0 是空闲进程，不是实体进程。
+                continue;
+            }
+            let start_time = process.start_time();
+            if start_time == 0 {
+                // 进程条目存在，但受保护进程（PPL）/已退出进程会让进程句柄打不开，
+                // sysinfo 此时拿不到启动时刻/内存/CPU；不能把它们写成 0 的事实。
+                table.unreadable.insert(
+                    pid,
+                    "process handle unavailable (protected process, or exited during snapshot)"
+                        .to_string(),
+                );
+                continue;
+            }
+            let name = process.name().to_string_lossy().to_string();
+            let comm = process
+                .exe()
+                .map(|path| path.to_string_lossy().to_string())
+                .filter(|path| !path.is_empty())
+                .or_else(|| (!name.is_empty()).then_some(name));
+            table.rows.insert(
+                pid,
+                ProcRow {
+                    pid,
+                    state: windows_state_char(process.status()),
+                    rss_bytes: process.memory(),
+                    cpu_seconds: process.accumulated_cpu_time() as f64 / 1000.0,
+                    // 与发现面一致：Windows 发现用 start_time 秒做身份令牌。
+                    // 升级成 100ns CreationTime 需要 discovery/endpoint/state 同步迁移，
+                    // 不在本次跨面改动里单方面改格式。
+                    start_token: Some(start_time.to_string()),
+                    comm,
+                },
+            );
+        }
+        table
+    }
+}
+
+/// Windows 的进程状态映射（纯函数，任何平台单测都能验证）。
+#[cfg(any(windows, test))]
+fn windows_state_char(status: sysinfo::ProcessStatus) -> char {
+    use sysinfo::ProcessStatus as P;
+    match status {
+        P::Run => 'R',
+        P::Sleep => 'S',
+        P::Idle => 'I',
+        P::Stop | P::Suspended => 'T',
+        P::Zombie => 'Z',
+        P::Dead => 'X',
+        P::UninterruptibleDiskSleep => 'D',
+        P::Tracing => 't',
+        _ => '?',
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use super::*;
 
@@ -319,21 +408,11 @@ mod tests {
         }
     }
 
-    /// 真机自检：表必须覆盖当前进程，否则说明列格式/解析已经和平台的 `ps` 脱节。
-    ///
-    /// Windows 上进程表还没实现——这里断言的是**"未实现必须报错"**：返回空表冒充
-    /// "这台机器没有进程"会让上层把未观测当成事实。
+    /// 真机自检：表必须覆盖当前进程，否则说明取数已经与平台脱节。
+    /// Linux（/proc）、macOS（ps）、Windows（sysinfo）三端都必须真实可用。
     #[test]
     fn snapshot_contains_the_current_process() {
         let table = snapshot();
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
-            assert!(
-                table.error().is_some(),
-                "未实现的平台必须给出错误，不能返回空表"
-            );
-            assert!(table.get(std::process::id()).is_none());
-            return;
-        }
         assert!(
             table.error().is_none(),
             "进程表取数失败: {:?}",
@@ -347,6 +426,32 @@ mod tests {
             row.comm.is_some(),
             "可执行名两端都发（macOS `comm` / Linux `/proc/<pid>/exe`）"
         );
+    }
+
+    #[test]
+    fn unreadable_processes_are_stated_without_fabricating_zero_rows() {
+        let mut table = ProcSnapshot::default();
+        table
+            .unreadable
+            .insert(4, "process handle unavailable".to_string());
+        assert!(table.get(4).is_none());
+        assert_eq!(
+            table.unreadable_reason(4),
+            Some("process handle unavailable")
+        );
+        assert_eq!(table.unreadable_reason(5), None);
+    }
+
+    #[cfg(any(windows, test))]
+    #[test]
+    fn windows_process_states_map_to_the_canonical_letters() {
+        use sysinfo::ProcessStatus as P;
+        assert_eq!(windows_state_char(P::Run), 'R');
+        assert_eq!(windows_state_char(P::Sleep), 'S');
+        assert_eq!(windows_state_char(P::Idle), 'I');
+        assert_eq!(windows_state_char(P::Stop), 'T');
+        assert_eq!(windows_state_char(P::UninterruptibleDiskSleep), 'D');
+        assert_eq!(windows_state_char(P::Unknown(123)), '?');
     }
 
     #[test]

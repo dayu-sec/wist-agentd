@@ -1686,6 +1686,77 @@ mod tests {
         }
     }
 
+    /// Windows 真机端到端：provider → sys_proc 快照 → 当前进程的 process_* facts。
+    /// 不注入 mock，直接证明 #78 的 provider 链路在 Windows 上实际产出数据。
+    #[cfg(windows)]
+    #[test]
+    fn windows_process_provider_collects_current_process_end_to_end() {
+        use super::MetricProvider;
+
+        let pid = std::process::id();
+        let target = MetricsTargetViewEntry {
+            candidate_id: format!("proc:{pid}:process_metrics"),
+            collection_kind: "process_metrics".to_string(),
+            target_ref: format!("host-1:pid:{pid}:process"),
+            resource_ref: format!("host-1:pid:{pid}"),
+            execution_hints: vec![StringKeyValue::new("process.pid", pid.to_string())],
+        };
+        let outcome = super::ProcessMetricsProvider.collect(vec![&target]);
+
+        assert_eq!(outcome.collection_kind, "process_metrics");
+        assert_eq!(
+            outcome.status, "succeeded",
+            "last_error={:?}",
+            outcome.last_error
+        );
+        assert_eq!(outcome.attempted_targets, 1);
+        assert_eq!(outcome.succeeded_targets, 1);
+        assert_eq!(outcome.failed_targets, 0);
+        assert_eq!(outcome.sample_targets.len(), 1);
+
+        let sample = &outcome.sample_targets[0];
+        assert_eq!(
+            sample.status, "succeeded",
+            "last_error={:?}",
+            sample.last_error
+        );
+        let fact = |key: &str| {
+            sample
+                .runtime_facts
+                .iter()
+                .find(|fact| fact.key == key)
+                .map(|fact| fact.value.as_str())
+        };
+        assert_eq!(fact("process.pid"), Some(pid.to_string().as_str()));
+        assert!(
+            fact("process.memory.rss_bytes")
+                .and_then(|value| value.parse::<u64>().ok())
+                .is_some_and(|rss| rss > 0),
+            "current process RSS should be positive"
+        );
+        assert!(fact("process.cpu.seconds").is_some());
+        assert!(matches!(
+            fact("process.state"),
+            Some("running" | "sleeping" | "idle" | "stopped" | "unknown")
+        ));
+        let comm = fact("process.executable.name").expect("executable name");
+        let current = std::env::current_exe().expect("current exe");
+        let expected_name = current.file_name().expect("exe filename").to_string_lossy();
+        assert!(
+            comm.to_ascii_lowercase()
+                .ends_with(&expected_name.to_ascii_lowercase()),
+            "comm={comm} current={}",
+            current.display()
+        );
+        assert!(
+            outcome
+                .runtime_facts
+                .iter()
+                .any(|item| { item.key == "process.probe.mode" && item.value == "sysinfo" }),
+            "probe mode should be sysinfo on Windows"
+        );
+    }
+
     /// 旧名已下线：事实与样本里都不允许再出现 `legacy.*` 或点分名字。
     #[test]
     fn no_legacy_facts_or_names_are_emitted() {
