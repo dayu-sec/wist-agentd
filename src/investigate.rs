@@ -1038,7 +1038,41 @@ pub(crate) fn running_as_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-#[cfg(not(unix))]
+/// Windows：当前进程是否以**提权令牌**运行（管理员身份运行 / 系统服务）。
+///
+/// 不能只看用户名或是否属于 Administrators 组：UAC 下普通启动的进程也是
+/// Administrators 成员但拿的是受限令牌（读不到受保护资源）。`TokenElevation`
+/// 才区分「真正提权」与「只是组员」；LocalSystem 服务同样为提权。
+#[cfg(windows)]
+pub(crate) fn running_as_root() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // SAFETY: 只查询当前进程令牌的 TokenElevation；句柄在返回前关闭，
+    // 缓冲区大小与 TOKEN_ELEVATION 一致。
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation: TOKEN_ELEVATION = std::mem::zeroed();
+        let mut returned: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn running_as_root() -> bool {
     false
 }
