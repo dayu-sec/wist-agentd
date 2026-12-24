@@ -471,9 +471,16 @@ mod tests {
         }
     }
 
-    /// 结果里**任何地方**都不许出现这些值。
+    /// 结果里**任何地方**都不许出现这些值（回显的输入路径除外）。
     fn assert_no_values(value: &Value, secrets: &[&str]) {
-        let text = serde_json::to_string(value).expect("serialize");
+        // `path` / `canonical` 回显的是测试临时目录（带时间戳 / TMPDIR），不是配置值；
+        // 路径里偶然含 `8080` / `w1` 之类会误伤，扫描前摘掉。
+        let mut checked = value.clone();
+        if let Some(object) = checked.as_object_mut() {
+            object.remove("path");
+            object.remove("canonical");
+        }
+        let text = serde_json::to_string(&checked).expect("serialize");
         for secret in secrets {
             assert!(
                 !text.contains(secret),
