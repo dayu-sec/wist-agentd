@@ -3,6 +3,16 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.79.1-alpha] - 2026-12-25
+
+### 修复
+
+- Windows 调查与事实抽取能力正确识别**提权令牌**（管理员身份运行 / 系统服务运行），
+  不再在已是管理员权限时仍上报 `privileged = false`、把报告标成“非 root 部分答案”。
+- Windows `diagnose` 审计基线解析失败时，在错误详情里附带首条非空数据行，便于直接定位
+  本地化 `auditpol` 输出格式（分隔符 / GUID 外观）。
+- 新建本地客户端身份密钥改用 ECDSA P-384（`ECDSA_P384_SHA384`）；已有密钥不受影响。
+
 ## [0.79.0-alpha] - 2026-12-23
 
 ### 新增
