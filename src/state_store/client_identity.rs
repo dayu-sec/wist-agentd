@@ -71,7 +71,7 @@ pub fn load_or_generate_key_pair(paths: &ClientIdentityPaths) -> io::Result<KeyP
             ))
         });
     }
-    let key_pair = KeyPair::generate()
+    let key_pair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
         .map_err(|err| io::Error::other(format!("failed to generate local client key: {err}")))?;
     write_private(&paths.key_file, key_pair.serialize_pem().as_bytes())?;
     Ok(key_pair)
@@ -288,6 +288,11 @@ mod tests {
         let paths = ClientIdentityPaths::under(&dir);
 
         let first = load_or_generate_key_pair(&paths).expect("generate");
+        assert_eq!(
+            first.algorithm(),
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            "new client identity keys must be P-384"
+        );
         assert!(paths.key_file.exists());
         #[cfg(unix)]
         {
