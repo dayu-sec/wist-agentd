@@ -540,7 +540,9 @@ mod tests {
 
     #[test]
     fn chinese_oem_console_output_is_decoded_not_replaced() {
-        use windows_sys::Win32::Globalization::{GetOEMCP, WideCharToMultiByte};
+        use windows_sys::Win32::Globalization::{
+            GetOEMCP, MultiByteToWideChar, WideCharToMultiByte,
+        };
 
         let text = "计算机名,策略目标,子类别,子类别 GUID,包含设置,排除设置,设置值\r\n\
 ,System,登录,{0CCE9215-69AE-11D9-BED3-505054503030},成功,,1\r\n";
@@ -573,6 +575,22 @@ mod tests {
             )
         };
         assert_eq!(written, needed);
+        // 英文 Windows 的 OEM 代码页（437）无法表示中文：放过去不能验证解码行为，反而必然失败。
+        let mut roundtrip = vec![0u16; units.len() + 1];
+        let back = unsafe {
+            MultiByteToWideChar(
+                code_page,
+                0,
+                bytes.as_ptr(),
+                needed,
+                roundtrip.as_mut_ptr(),
+                roundtrip.len() as i32,
+            )
+        };
+        if back <= 0 || String::from_utf16_lossy(&roundtrip[..back as usize]) != text {
+            eprintln!("skip: OEM code page {code_page} 无法无损表示中文测试文本");
+            return;
+        }
         let decoded = decode_console(&bytes);
         assert_eq!(decoded, text, "OEM code page {code_page}");
         assert!(!decoded.contains('\u{FFFD}'));
