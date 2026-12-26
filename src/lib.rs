@@ -7,6 +7,8 @@ pub mod discovery;
 pub(crate) mod doctor;
 pub mod error;
 pub mod exec;
+/// 暴露面扩展事实草稿（`wist.extfact.exposure/v1`）。
+pub(crate) mod exposure_extended_fact;
 /// 事实抽取通道（`command_kind=extract_fact`，首期 `fact_kind=process`）。
 pub(crate) mod extract_fact;
 pub(crate) mod fs_async;
@@ -42,6 +44,8 @@ pub(crate) mod investigate_reachability;
 pub mod investigate_safety;
 /// 遥测健康（我们瞎了多久）：源还在产出吗、积压送得出去吗。
 pub(crate) mod investigate_telemetry;
+/// 弱口令（用随知识库下发的弱口令字典核对本机账号口令）。
+pub(crate) mod investigate_weak_passwords;
 /// 死亡遗言兜底：致命错误同时写内核环形缓冲（磁盘写满时 journald 也写不了盘）。
 pub mod kmsg;
 pub mod reporting;

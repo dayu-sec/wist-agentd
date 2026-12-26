@@ -106,6 +106,9 @@ pub struct MetricsSampleRecord {
     /// 来自采集事实的动态 label（如 `mountpoint` / `device` / `state`）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<StringKeyValue>,
+    /// 样本自带时间戳（Unix 毫秒）；`None` = 使用批次采集时间。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<i64>,
 }
 
 /// VM（VictoriaMetrics）`/api/v1/import` 的 JSON line 单条指标。
@@ -221,7 +224,7 @@ pub fn build_vm_metric_frames_with(
     // 两个同名键 —— JSON 允许、语义上是后者赢，等于一条配置就能**改写身份**。
     // 正常路径上键闭集早已挡住它；这里是纵深防御（缓存文件可被手工改、网关也可能有 bug）。
     let selection = sanitize_selection(selection);
-    let timestamp_ms = timestamp_ms(&snapshot.collected_at).unwrap_or_else(now_ts_ms);
+    let batch_timestamp_ms = timestamp_ms(&snapshot.collected_at).unwrap_or_else(now_ts_ms);
     let mut lines = Vec::new();
     for group in &snapshot.groups {
         for sample in &group.samples {
@@ -231,6 +234,17 @@ pub fn build_vm_metric_frames_with(
             let Some(value) = wire_number(&sample.value, &sample.value_type) else {
                 continue;
             };
+            let mut sample_selection = selection.clone();
+            for label in &sample.labels {
+                if known_vm_label_key(&label.key)
+                    || label.key == "__name__"
+                    || label.key == "agent"
+                    || label.key == "instance"
+                {
+                    continue;
+                }
+                sample_selection.insert(label.key.clone(), label.value.clone());
+            }
             let line = VmMetricLine {
                 metric: VmMetricLabels {
                     name: sample.name.clone(),
@@ -261,10 +275,10 @@ pub fn build_vm_metric_frames_with(
                     os: label_value(&sample.labels, label::OS).map(str::to_string),
                     arch: label_value(&sample.labels, label::ARCH).map(str::to_string),
                     kernel: label_value(&sample.labels, label::KERNEL).map(str::to_string),
-                    selection: selection.clone(),
+                    selection: sample_selection,
                 },
                 values: vec![value],
-                timestamps: vec![timestamp_ms],
+                timestamps: vec![sample.timestamp_ms.unwrap_or(batch_timestamp_ms)],
             };
             lines.push(VmMetricFrame {
                 line: sanitize_vm_metric_line(line),
@@ -275,6 +289,37 @@ pub fn build_vm_metric_frames_with(
         }
     }
     lines
+}
+
+/// 已在 `VmMetricLabels` 中有固定字段的 label 键（它们从 `sample.labels` 映射到结构体字段，
+/// 不应再重复塞进 flatten 的 selection map）。
+fn known_vm_label_key(key: &str) -> bool {
+    matches!(
+        key,
+        "disk_role"
+            | "mountpoint"
+            | "fstype"
+            | "device"
+            | "disk_kind"
+            | "cpu"
+            | "mode"
+            | "state"
+            | "group"
+            | "topic"
+            | "be"
+            | "wait_type"
+            | "op"
+            | "backend"
+            | "table"
+            | "slot"
+            | "target_kind"
+            | "outcome"
+            | "host_name"
+            | "host_ip"
+            | "os"
+            | "arch"
+            | "kernel"
+    )
 }
 
 /// 采集侧密钥禁采（D9/P6）：对指标字符串 label 执行硬编码规则。
@@ -380,6 +425,7 @@ where
     for outcome in &runtime.outcomes {
         build_outcome_groups(outcome, &mut groups, origin_for(&outcome.collection_kind));
     }
+    groups.extend(super::file_metrics::snapshot_groups());
     if let Some(group) = build_agent_group(runtime) {
         groups.push(group);
     }
@@ -435,6 +481,7 @@ fn build_collect_target_samples(runtime: &MetricsRuntimeSnapshot) -> Vec<Metrics
         };
         let mut push = |result: &str, count: usize| {
             samples.push(MetricsSampleRecord {
+                timestamp_ms: None,
                 name: agent_metric::COLLECT_TARGETS.to_string(),
                 value: Value::Number(count.into()),
                 value_type: "gauge_i64".to_string(),
@@ -468,6 +515,7 @@ fn build_self_observation_samples(obs: &self_obs::SelfObservation) -> Vec<Metric
     let mut samples = Vec::new();
     let mut push = |name: &str, value: Value, value_type: &str| {
         samples.push(MetricsSampleRecord {
+            timestamp_ms: None,
             name: name.to_string(),
             value,
             value_type: value_type.to_string(),
@@ -687,6 +735,7 @@ fn push_metric_sample(
             .collect();
         labels.push(StringKeyValue::new("state", normalize_state(raw_value)));
         samples.push(MetricsSampleRecord {
+            timestamp_ms: None,
             name: spec.name.to_string(),
             value: Value::Number(1.into()),
             value_type: spec.value_type.to_string(),
@@ -712,6 +761,7 @@ fn push_metric_sample(
         .collect();
 
     samples.push(MetricsSampleRecord {
+        timestamp_ms: None,
         name: spec.name.to_string(),
         value,
         value_type: spec.value_type.to_string(),
@@ -1129,6 +1179,7 @@ mod tests {
             groups: vec![MetricsSampleGroup {
                 instance: "host-1".to_string(),
                 samples: vec![MetricsSampleRecord {
+                    timestamp_ms: None,
                     name: "system_uptime_seconds".to_string(),
                     value: serde_json::json!(42.0),
                     value_type: "gauge_f64".to_string(),
@@ -1151,6 +1202,7 @@ mod tests {
             groups: vec![MetricsSampleGroup {
                 instance: "host-1".to_string(),
                 samples: vec![MetricsSampleRecord {
+                    timestamp_ms: None,
                     name: "system_uptime_seconds".to_string(),
                     value: serde_json::json!(42.0),
                     value_type: "gauge_f64".to_string(),
@@ -1816,6 +1868,7 @@ mod tests {
             groups: vec![MetricsSampleGroup {
                 instance: "host-1".to_string(),
                 samples: vec![MetricsSampleRecord {
+                    timestamp_ms: None,
                     name: "process_state".to_string(),
                     value: serde_json::json!("running"),
                     value_type: "gauge_string".to_string(),
@@ -1881,6 +1934,58 @@ mod tests {
     }
 
     #[test]
+    fn direct_file_metric_sample_keeps_name_value_timestamp_and_dynamic_labels() {
+        let snapshot = MetricsSamplesSnapshot {
+            batch_seq: 0,
+            collected_at: "2026-04-19T00:00:00Z".to_string(),
+            groups: vec![MetricsSampleGroup {
+                instance: "host-1".to_string(),
+                samples: vec![MetricsSampleRecord {
+                    name: "wparse_send_to_sink".to_string(),
+                    value: serde_json::json!(25),
+                    value_type: "gauge_i64".to_string(),
+                    const_labels: Vec::new(),
+                    labels: vec![
+                        StringKeyValue::new("sink_group", "demo"),
+                        StringKeyValue::new("sink_name", "json-file"),
+                        StringKeyValue::new("instance", "pid-123"),
+                    ],
+                    timestamp_ms: Some(1_700_000_000_123),
+                }],
+                family: "CustomMetrics".to_string(),
+                unit: "file-metrics-wparse".to_string(),
+                sensitivity: None,
+            }],
+        };
+        let lines = build_vm_metric_lines_with(&snapshot, "agent-1", &BTreeMap::new());
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].metric.name, "wparse_send_to_sink");
+        assert_eq!(lines[0].values, vec![serde_json::Number::from(25)]);
+        assert_eq!(lines[0].timestamps, vec![1_700_000_000_123]);
+        assert_eq!(lines[0].metric.instance, "host-1");
+        assert_eq!(
+            lines[0]
+                .metric
+                .selection
+                .get("sink_group")
+                .map(String::as_str),
+            Some("demo")
+        );
+        assert_eq!(
+            lines[0]
+                .metric
+                .selection
+                .get("sink_name")
+                .map(String::as_str),
+            Some("json-file")
+        );
+        assert!(
+            !lines[0].metric.selection.contains_key("instance"),
+            "记录 label 不得覆盖身份 instance"
+        );
+    }
+
+    #[test]
     fn metric_frames_carry_origin_and_mask_secret_labels() {
         let sensitivity = wist_contracts::work::UnitSensitivity {
             impact_scope: "organization".to_string(),
@@ -1894,6 +1999,7 @@ mod tests {
             groups: vec![MetricsSampleGroup {
                 instance: "host-1".to_string(),
                 samples: vec![MetricsSampleRecord {
+                    timestamp_ms: None,
                     name: "system_filesystem_size_bytes".to_string(),
                     value: serde_json::json!(42),
                     value_type: "gauge_i64".to_string(),

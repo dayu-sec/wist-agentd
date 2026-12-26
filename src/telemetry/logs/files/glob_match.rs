@@ -118,7 +118,7 @@ fn reject_recursive_glob(target: &str) -> io::Result<()> {
 /// 与网关的目录级黑名单是**同一张表的两层**（网关判“目录在哪”，这里判“具体哪个文件”）：
 /// 一个目录里同时有 `app.log` 与 `id_rsa` 时，网关那一层管不到后者。
 /// 为什么不可配：读到私钥/口令就出事，不该随现场的目录配置变化。
-pub(super) fn sensitive_path_reason(path: &Path) -> Option<&'static str> {
+pub(crate) fn sensitive_path_reason(path: &Path) -> Option<&'static str> {
     const DENIED_SEGMENTS: &[&str] = &[
         ".ssh",
         ".gnupg",

@@ -1,0 +1,111 @@
+//! 暴露面扩展事实草稿（`wist.extfact.exposure/v1`）。
+//!
+//! 设计见 `wist-design/doc/design/center/exposure-reachability-lighthouse.md` §14：
+//! `exposure` 调查任务完成时，除 `IVSREP` 调查报告外，再产出一份结构化资产事实
+//! （主机监听 + 网络可达性 + 网关声明的网络暴露等级/威胁等级），经数据面
+//! ` DSNAP: `（信封 `schema=atlas.in.extfact.v1`）进 Atlas。
+//!
+//! 草稿在执行调查时产出；`command_id` 与 `observed_at` 在 daemon 收尾回传时注入。
+
+use wist_contracts::extended_fact::{
+    EXTFACT_EXPOSURE_SCHEMA_V1, ExposureExtendedFact, ExposureListenerFact,
+    ExposureReachabilityFact, ExtendedFactHost, TOPIC_EXPOSURE as EXTFACT_TOPIC_EXPOSURE,
+};
+
+/// 暴露面调查的本地扫描结果：报告 finding + 供扩展事实的结构化监听列表。
+pub(crate) struct ExposureScanOutcome {
+    pub findings: Vec<crate::investigate::Finding>,
+    /// 主机暴露：本次扫描的完整监听集合（不受报告 `rows` 展示截断影响）。
+    pub listeners: Vec<ExposureListenerFact>,
+}
+
+/// 暴露面扩展事实草稿。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExposureExtendedFactDraft {
+    pub host: ExtendedFactHost,
+    pub network_exposure_level: Option<u8>,
+    pub threat_level: String,
+    pub listeners: Vec<ExposureListenerFact>,
+    pub reachability: Vec<ExposureReachabilityFact>,
+}
+
+impl ExposureExtendedFactDraft {
+    /// 注入命令 id 与观测时刻，得到可校验/可上行的 `wist.extfact.exposure/v1`。
+    pub(crate) fn into_fact(self, command_id: &str, observed_at: &str) -> ExposureExtendedFact {
+        ExposureExtendedFact {
+            schema: EXTFACT_EXPOSURE_SCHEMA_V1.to_string(),
+            observed_at: observed_at.to_string(),
+            command_id: command_id.to_string(),
+            topic: EXTFACT_TOPIC_EXPOSURE.to_string(),
+            host: self.host,
+            network_exposure_level: self.network_exposure_level,
+            threat_level: self.threat_level,
+            listeners: self.listeners,
+            reachability: self.reachability,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wist_contracts::extended_fact::network_exposure_threat_level;
+
+    #[test]
+    fn draft_becomes_a_valid_exposure_extended_fact() {
+        let draft = ExposureExtendedFactDraft {
+            host: ExtendedFactHost {
+                host_name: "node-02".into(),
+                machine_id: Some("hostname:node-02".into()),
+            },
+            network_exposure_level: Some(1),
+            threat_level: network_exposure_threat_level(Some(1)).to_string(),
+            listeners: vec![ExposureListenerFact {
+                proto: "tcp".into(),
+                address: "0.0.0.0".into(),
+                port: 443,
+                bind_scope: "all".into(),
+                uid: Some(0),
+                pids: vec![1234],
+                process_names: vec!["nginx".into()],
+            }],
+            reachability: vec![ExposureReachabilityFact {
+                vantage_id: "internal-X4".into(),
+                vantage_kind: Some("internal".into()),
+                lighthouse_id: Some("internal-X4".into()),
+                proto: "tcp".into(),
+                family: "v4".into(),
+                port: 443,
+                outcome: "reachable".into(),
+                observed_source_ip: Some("192.168.97.1".into()),
+                egress_attribution: Some("direct_interface".into()),
+                binding_outcome: Some("verified".into()),
+                binding_port: Some(18443),
+            }],
+        };
+        let fact = draft.into_fact("cmd-exposure-1", "2026-12-26T06:13:37Z");
+        fact.validate().expect("draft fact must be contract-valid");
+        assert_eq!(fact.schema, EXTFACT_EXPOSURE_SCHEMA_V1);
+        assert_eq!(fact.topic, "exposure");
+        assert_eq!(fact.command_id, "cmd-exposure-1");
+        assert_eq!(fact.threat_level, "medium");
+    }
+
+    #[test]
+    fn unset_level_uses_unknown_threat_and_still_validates() {
+        let draft = ExposureExtendedFactDraft {
+            host: ExtendedFactHost {
+                host_name: "node-02".into(),
+                machine_id: None,
+            },
+            network_exposure_level: None,
+            threat_level: network_exposure_threat_level(None).to_string(),
+            listeners: Vec::new(),
+            reachability: Vec::new(),
+        };
+        let fact = draft.into_fact("cmd-exposure-2", "2026-12-26T06:13:37Z");
+        fact.validate().expect("unset exposure fact valid");
+        assert_eq!(fact.threat_level, "unknown");
+        assert!(fact.network_exposure_level.is_none());
+    }
+}

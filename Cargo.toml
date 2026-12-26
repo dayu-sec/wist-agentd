@@ -84,6 +84,8 @@ rustls-pemfile = "2"
 # SCRAM 运行时要用 SHA-256/512（不再只是测试夹具）；`accounts.keys` 的公钥指纹
 # （`SHA256:<base64>`，与 sshd 日志一致）也走它。
 sha2 = "0.10"
+# 弱口令调查：校验 `/etc/shadow` 里的 md5crypt（`$1$`）哈希（`$5$`/`$6$` 用上面的 sha2）。
+md-5 = "0.10"
 # SCRAM 的 salt / nonce / proof 都是 base64；`/dev/urandom` 只提供随机字节。
 # 公钥指纹的正文解码与 base64 编码同理。
 base64 = "0.22"
@@ -178,7 +180,9 @@ path = "src/bin/wist-upgrader.rs"
 # `patch location ... does not contain packages`）。
 # 2026-12-17（#68 / initiator v2）：`flow_origin` / `internal_flow` / `wist.host_flow/v2` 是
 # contracts 0.18.2 的新增内容 —— 0.18.2 发布后把下面的 patch 注回 registry。
-# wist-contracts = { path = "../wist-contracts" }
+# 2026-12-26：暴露面扩展事实（extfact exposure v1）与弱口令调查面已在 contracts **0.24.3**
+# 发布，patch 保持注释。
+#wist-contracts = { path = "../wist-contracts" }
 # wist-api = { path = "../wist-api" }
 # wist-validate = { path = "../wist-validate" }
 #

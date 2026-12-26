@@ -162,7 +162,7 @@ fn process_entry(
 /// `machine_id` 只在 `host.id` 是真实机器标识时给：`hostname:<name>` 是读不到
 /// machine-id 时的回退名，Atlas 适配器不会把它当 `machine_id`（见 `is_real_machine_id`），
 /// 这里跟着同一个口径，否则会带着一个 Atlas 不存在的主机键去匹配。
-fn local_host() -> ExtendedFactHost {
+pub(crate) fn local_host() -> ExtendedFactHost {
     let host_name = crate::discovery::host::default_host_name();
     let host_id = crate::discovery::host::default_host_id();
     let machine_id = (!host_id.starts_with("hostname:")).then_some(host_id);

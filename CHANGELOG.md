@@ -7,12 +7,27 @@
 
 ### 新增
 
+- 调查面 `weak-passwords`（Linux、root）：用独立字典库 `wist-weak-passwords`（网关下发）的弱口令字典核对本机账号口令。
+  启动时向网关 `POST /api/v1/agent/weak-password-dictionary:poll` 查最新字典（按 sha256 判新旧，
+  缓存到 `<state_dir>/weak-passwords/`，网关不可达/旧网关 404 时回退缓存），只在本机把候选算成
+  `$1$`/`$5$`/`$6$` 哈希与 `/etc/shadow` 比对；三节 `weak-passwords.dictionary` /
+  `weak-passwords.accounts` / `weak-passwords.scan`。命中为 FAIL，空口令 FAIL；非 root、
+  预算截断、yescrypt/bcrypt/argon2 等未实现算法标 `Unknown`/`not_checked`/`unsupported_hash`
+  （不当作“未命中=强”）。报告不回传哈希/字典正文；命中口令脱敏展示（首尾字符 + 位数 + 常见弱口令排名，
+  如 `p******d（共 8 位，常见弱口令第 2 名）`）。
+
 - 暴露面报告带网关声明的网络威胁等级：`exposure` 调查参数支持可选
-  `network_exposure_level`（0 互联网 / 1 办公网 / 2 受限内网 / 3 隔离，由网关配置注入，
+  `network_exposure_level`（0 互联网 / 1 办公网 / 2 受限内网 / 3 隔离，由网关管理面设置注入，
   调用方不能自报；宽容解析，越界/非数字忽略）；每条 `exposure.reachability` finding 写
   `network_exposure_level` 与声明映射的 `threat_level`（`0→high` / `1→medium` / `2→low` /
   `3→none` / 未配置 `unknown`），`detail` 末尾追加「网络暴露等级 Lx（zone，网关声明）；
   威胁等级 <threat>」。主机暴露节 `exposure.listeners` 不挂该标签，旧报告形状不变。
+- 暴露面调查完成时另发一帧**扩展事实** `wist.extfact.exposure/v1`（`DSNAP` 信封
+  `schema=atlas.in.extfact.v1`，topic `exposure`，与 `IVSREP` 报告共用 seq/sink），
+  供 Atlas 入库并在主机视图展示：`host`、`network_exposure_level?`、`threat_level`、
+  `listeners[]`（本次扫描的完整监听集合，不受 `top` 截断）、`reachability[]`
+  （每个 vantage 的 `(协议, 地址族, 端口)` 的可达性结果与 `egress_attribution` / `binding_*`）。
+  报告本身与旧流程不变。
 - 暴露面外部可达性实测（`exposure.reachability`）：`exposure` 调查命令可带 `probe_token` +
   `lighthouses: [{lighthouse_id, vantage_id, kind, endpoint, probe_id, ca_pem?}]`（旧单灯塔
   `probe_id` + `probe_token` 形态仍可用，灯塔地址/信任锚回落 `[light].endpoint` /`ca_file`）；

@@ -1559,6 +1559,19 @@ async fn deliver_investigation(
     )
     .await;
     detail.push_str(&delivery);
+    // 暴露面调查同时产出扩展事实（主机监听 + 网络可达性）→ Atlas；不影响报告结论。
+    if let Some(draft) = outcome.extended_fact.as_ref() {
+        let fact_delivery = deliver_exposure_extended_fact_uplink(
+            config,
+            &command.command_id,
+            &report.observed_at,
+            draft,
+            uplink,
+            state_dir,
+        )
+        .await;
+        detail.push_str(&fact_delivery);
+    }
     detail.push_str(&format!("；完整报告：{}", path.display()));
     // ack 是 3s 一次的状态上报里的一段文本：给它一个硬上限，不靠“各段都自觉”。
     (
@@ -2541,17 +2554,105 @@ async fn send_extended_fact_frame(
     next_seq: &mut u64,
     seq_path: &Path,
 ) -> Result<(), String> {
-    let agent_id = enrolled_agent_id(config)?;
     let fact = draft.clone().into_fact(command_id);
     fact.validate()?;
     let body = serde_json::to_vec(&fact).map_err(|err| format!("扩展事实序列化失败：{err}"))?;
+    write_extended_fact_frame(
+        sink,
+        config,
+        command_id,
+        &fact.observed_at,
+        &body,
+        next_seq,
+        seq_path,
+    )
+    .await
+}
+
+/// 发一帧暴露面扩展事实（` DSNAP: ` + `wist.extfact.exposure/v1` 正文）。
+async fn send_exposure_extended_fact_frame(
+    sink: &mut TelemetryRecordSink,
+    config: &AgentConfig,
+    command_id: &str,
+    observed_at: &str,
+    draft: &crate::exposure_extended_fact::ExposureExtendedFactDraft,
+    next_seq: &mut u64,
+    seq_path: &Path,
+) -> Result<(), String> {
+    let fact = draft.clone().into_fact(command_id, observed_at);
+    fact.validate()?;
+    let body = serde_json::to_vec(&fact).map_err(|err| format!("扩展事实序列化失败：{err}"))?;
+    write_extended_fact_frame(
+        sink,
+        config,
+        command_id,
+        observed_at,
+        &body,
+        next_seq,
+        seq_path,
+    )
+    .await
+}
+
+/// 写一帧 ` DSNAP: ` 扩展事实：信封 `schema=atlas.in.extfact.v1`，正文是具体事实 JSON。
+async fn write_extended_fact_frame(
+    sink: &mut TelemetryRecordSink,
+    config: &AgentConfig,
+    command_id: &str,
+    observed_at: &str,
+    body: &[u8],
+    next_seq: &mut u64,
+    seq_path: &Path,
+) -> Result<(), String> {
+    let agent_id = enrolled_agent_id(config)?;
     let seq = reserve_frame_seq(seq_path, next_seq).await?;
     let mut envelope =
-        DataFrame::new(agent_id, fact.observed_at.clone(), seq).with_command_id(command_id);
+        DataFrame::new(agent_id, observed_at.to_string(), seq).with_command_id(command_id);
     envelope.schema_version = EXTENDED_FACT_FRAME_SCHEMA.to_string();
-    sink.write_discovery(&envelope, &body)
+    sink.write_discovery(&envelope, body)
         .await
         .map_err(|err| err.to_string())
+}
+
+/// 暴露面扩展事实的回传收尾（与报告共用数据面上行，单独开一次通道）。
+async fn deliver_exposure_extended_fact_uplink(
+    config: &AgentConfig,
+    command_id: &str,
+    observed_at: &str,
+    draft: &crate::exposure_extended_fact::ExposureExtendedFactDraft,
+    uplink: &AppliedUplink,
+    state_dir: &Path,
+) -> String {
+    match open_frame_channel(config, uplink, state_dir, |sink| {
+        sink.carries_discovery_frames()
+    })
+    .await
+    {
+        Ok(Some(mut channel)) => match send_exposure_extended_fact_frame(
+            &mut channel.sink,
+            config,
+            command_id,
+            observed_at,
+            draft,
+            &mut channel.next_seq,
+            &channel.seq_path,
+        )
+        .await
+        {
+            Ok(()) => format!(
+                "；暴露面扩展事实已回传（DSNAP，seq={}）",
+                channel.next_seq.saturating_sub(1)
+            ),
+            Err(err) => {
+                log::warn!(
+                    "event=ExposureExtendedFactUplinkFailed command_id={command_id} detail=\"{err}\""
+                );
+                format!("；暴露面扩展事实回传失败：{err}")
+            }
+        },
+        Ok(None) => "；无数据面上送通道（output kind ≠ tcp），暴露面扩展事实未回传".to_string(),
+        Err(err) => format!("；出口配置不可用（{err}），暴露面扩展事实未回传"),
+    }
 }
 
 /// 一次重采的结果（`refresh_facts` 的判定细节，不属于命令队列本身）。
@@ -3373,6 +3474,12 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
         {
             source_results.push((refresh_what::WORK, result));
         }
+        // 文件指标：来源完全由工作授权下发（本机不配），这里只把最新来源集合
+        // 应用到采集模块；撤授权后集合变空，模块立即停读。
+        crate::telemetry::metrics::file_metrics::apply(
+            work_runtime.file_metrics_grants(),
+            Path::new(&loop_ctx.config.paths.state_dir),
+        );
         // Kafka：授权来自采集面，端点来自本机自探（不经过网关）。
         //
         // 自探要读 `/proc` 并做有界 TCP 探测（每端点 ≤300ms），所以**不在这里做**：
@@ -7300,6 +7407,7 @@ mod tests {
                     rule_ref: "r".to_string(),
                     requires_privilege: "root".to_string(),
                     sources: vec![WorkSpecSource {
+                        file_metrics: None,
                         event_filter: None,
                         kind: "FileGlob".to_string(),
                         target: "/var/lib/systemd/coredump/core.1".to_string(),
@@ -8556,6 +8664,124 @@ mod tests {
         // `command_id` 是把数据面报告接回控制面 ack 的唯一关联键。
         assert_eq!(body["command_id"], "cmd-inv");
         assert_eq!(body["report_schema"], "wist.investigation.disk/v1");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 暴露面调查完成时：报告走 IVSREP，同时额外回传一帧 ` DSNAP: ` 扩展事实（`wist.extfact.exposure/v1`）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exposure_investigation_also_sends_extended_fact_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let mut collected = String::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut body = Vec::new();
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let n = socket.read(&mut buf).await.expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&buf[..n]);
+                    if body.contains(&b'\n') {
+                        break;
+                    }
+                }
+                collected.push_str(&String::from_utf8_lossy(&body));
+            }
+            collected
+        });
+
+        let root = local_state_dir("investigate-exposure-extfact");
+        let mut config = test_config();
+        config.paths.root_dir = root.display().to_string();
+        config.paths.run_dir = root.join("run").display().to_string();
+        config.paths.state_dir = root.join("state").display().to_string();
+        config.paths.log_dir = root.join("log").display().to_string();
+        config.control_plane.enabled = false;
+        config.telemetry.logs.output.kind = "tcp".to_string();
+        config.telemetry.logs.output.tcp.addr = "127.0.0.1".to_string();
+        config.telemetry.logs.output.tcp.port = port;
+
+        let report = crate::investigate::Report {
+            topic: crate::investigate::TOPIC_EXPOSURE.to_string(),
+            observed_at: "2026-12-26T06:13:37Z".to_string(),
+            findings: vec![crate::investigate::Finding::new(
+                "exposure.listeners",
+                crate::doctor::Status::Ok,
+                "监听端口已列出",
+                "监听套接字 1 个",
+            )],
+        };
+        let draft = crate::exposure_extended_fact::ExposureExtendedFactDraft {
+            host: wist_contracts::extended_fact::ExtendedFactHost {
+                host_name: "node-02".to_string(),
+                machine_id: None,
+            },
+            network_exposure_level: Some(1),
+            threat_level: "medium".to_string(),
+            listeners: vec![wist_contracts::extended_fact::ExposureListenerFact {
+                proto: "tcp".to_string(),
+                address: "0.0.0.0".to_string(),
+                port: 443,
+                bind_scope: "all".to_string(),
+                uid: Some(0),
+                pids: vec![1234],
+                process_names: vec!["nginx".to_string()],
+            }],
+            reachability: Vec::new(),
+        };
+        let outcome = crate::investigate::InvestigationOutcome {
+            report,
+            path: root.join("state/investigations/exposure.json"),
+            extended_fact: Some(draft),
+        };
+        let command = sample_command("cmd-exp", crate::investigate::COMMAND_KIND, now_ts_ms());
+        let (status, detail) = deliver_investigation(
+            &config,
+            &command,
+            &outcome,
+            &AppliedUplink::default(),
+            std::path::Path::new(&config.paths.state_dir),
+        )
+        .await;
+        assert_eq!(status, command_outcome::SUCCEEDED);
+        assert!(detail.contains("IVSREP"), "{detail}");
+        assert!(detail.contains("暴露面扩展事实已回传"), "{detail}");
+
+        let text = server.await.expect("server task");
+        let frames = split_len_frames(&text);
+        assert_eq!(frames.len(), 2, "should send report + extfact: {text}");
+        let report_frame = frames
+            .iter()
+            .find(|frame| frame.contains(" IVSREP: "))
+            .expect("report frame");
+        let (envelope, _) = report_frame.split_once(" IVSREP: ").expect("IVSREP");
+        let envelope: serde_json::Value = serde_json::from_str(envelope).expect("envelope");
+        assert_eq!(envelope["command_id"], "cmd-exp");
+
+        let fact_frame = frames
+            .iter()
+            .find(|frame| frame.contains(" DSNAP: "))
+            .expect("extfact frame");
+        let (envelope, body) = fact_frame.split_once(" DSNAP: ").expect("DSNAP");
+        let envelope: serde_json::Value = serde_json::from_str(envelope).expect("envelope");
+        assert_eq!(envelope["schema"], "atlas.in.extfact.v1");
+        assert_eq!(envelope["command_id"], "cmd-exp");
+        let fact: wist_contracts::extended_fact::ExposureExtendedFact =
+            serde_json::from_str(body).expect("exposure extfact body");
+        fact.validate()
+            .expect("extended fact must be contract-valid");
+        assert_eq!(fact.schema, "wist.extfact.exposure/v1");
+        assert_eq!(fact.topic, "exposure");
+        assert_eq!(fact.command_id, "cmd-exp");
+        assert_eq!(fact.observed_at, "2026-12-26T06:13:37Z");
+        assert_eq!(fact.network_exposure_level, Some(1));
+        assert_eq!(fact.threat_level, "medium");
+        assert_eq!(fact.listeners.len(), 1);
 
         let _ = std::fs::remove_dir_all(root);
     }

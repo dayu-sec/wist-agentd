@@ -195,6 +195,7 @@ fn collect_logs_unit(
         rule_ref: "agent_uplink".to_string(),
         requires_privilege: "none".to_string(),
         sources: vec![WorkSpecSource {
+            file_metrics: None,
             event_filter: None,
             kind: "FileGlob".to_string(),
             target: target.to_string(),
@@ -231,6 +232,7 @@ fn collect_unit(
         rule_ref: "agent_uplink".to_string(),
         requires_privilege: "none".to_string(),
         sources: vec![WorkSpecSource {
+            file_metrics: None,
             event_filter: None,
             kind: source_kind.to_string(),
             target: source_target.to_string(),

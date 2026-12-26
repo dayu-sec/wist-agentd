@@ -25,6 +25,8 @@ pub mod source_search_policy;
 // 合并与准入都在网关，agentd 复核后贴到指标上（[metrics.labels] 已废弃）。
 pub mod action_results;
 pub mod metrics_labels;
+// 弱口令字典（知识包 `weak-passwords.txt`）：调查启动时向网关查最新版本并缓存。
+pub mod weak_password_dictionary;
 pub mod work;
 
 pub(crate) use runtime_entry::run;

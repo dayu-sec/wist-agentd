@@ -141,6 +141,10 @@ fn build_snapshot(
         outcome.last_error = Some(reason.to_string());
     }
 
+    if let Some(outcome) = file_metrics_outcome() {
+        outcomes.push(outcome);
+    }
+
     MetricsRuntimeSnapshot {
         generated_at: now_rfc3339(),
         total_targets: host_targets + process_targets + container_targets,
@@ -149,6 +153,37 @@ fn build_snapshot(
         container_targets,
         outcomes,
     }
+}
+
+/// 文件指标源的采集结果（来源由工作授权下发，不走主机目标视图）。
+///
+/// 没有带样本事实（`runtime_facts` 为空），所以不会重复产出样本组（样本由
+/// `file_metrics::snapshot_groups()` 追加）；这条 outcome 只用于采集健康度。
+fn file_metrics_outcome() -> Option<MetricsCollectionOutcome> {
+    let health = super::file_metrics::health();
+    if health.active_sources == 0 {
+        return None;
+    }
+    let succeeded = health.active_sources.saturating_sub(health.failed_sources);
+    let status = if health.failed_sources == 0 {
+        wist_metrics::provider::outcome_status::SUCCEEDED
+    } else if succeeded == 0 {
+        wist_metrics::provider::outcome_status::FAILED
+    } else {
+        wist_metrics::provider::outcome_status::PARTIAL
+    };
+    Some(MetricsCollectionOutcome {
+        collection_kind: "file_metrics".to_string(),
+        status: status.to_string(),
+        attempted_targets: health.active_sources,
+        succeeded_targets: succeeded,
+        failed_targets: health.failed_sources,
+        dropped_targets: 0,
+        last_error: health.last_error,
+        runtime_facts: Vec::new(),
+        labeled_facts: Vec::new(),
+        sample_targets: Vec::new(),
+    })
 }
 
 pub fn path_for(state_dir: &Path) -> std::path::PathBuf {

@@ -1088,9 +1088,46 @@ impl AppliedWorkGrant {
         grants
     }
 
+    /// 网关下发的文件指标来源（`FileMetrics`）：每个来源独立采集，
+    /// 语义完全来自来源配置（agentd 不做 wparse 特判）。
+    pub fn file_metrics_grants(
+        &self,
+    ) -> Vec<crate::telemetry::metrics::file_metrics::FileMetricsTarget> {
+        let mut grants = Vec::new();
+        for work in self.works.values() {
+            if !work.is_working() {
+                continue;
+            }
+            let Some(spec) = work.spec.as_ref() else {
+                continue;
+            };
+            for unit in &spec.units {
+                if unit.capability != "collect_metrics" {
+                    continue;
+                }
+                for source in &unit.sources {
+                    if source.kind != CollectionSourceKind::FileMetrics.as_str() {
+                        continue;
+                    }
+                    let Some(config) = source.file_metrics.clone() else {
+                        continue;
+                    };
+                    grants.push(crate::telemetry::metrics::file_metrics::FileMetricsTarget {
+                        source: config,
+                        family: work.family.clone(),
+                        unit_id: unit.unit_id.clone(),
+                        sensitivity: unit.sensitivity.clone(),
+                    });
+                }
+            }
+        }
+        grants
+    }
+
     /// 指标某采集域的有效来源/策略元数据（多个单元贡献同一流时取最严档）。
     pub(crate) fn metrics_origin(&self, collection_kind: &str) -> Option<UnitOriginMeta> {
         let matches: fn(&str, &str) -> bool = match collection_kind {
+            "file_metrics" => |kind, _| kind == CollectionSourceKind::FileMetrics.as_str(),
             "host_metrics" => |kind, _| kind == CollectionSourceKind::MetricInterval.as_str(),
             "container_metrics" => is_container_metrics_source,
             "process_metrics" => is_key_process_source,
@@ -4170,5 +4207,39 @@ mod tests {
                 assert!(!accepted(other.as_str(), "auto"), "{kind} vs {other:?}");
             }
         }
+    }
+
+    #[test]
+    fn file_metrics_source_is_carried_from_v2_spec_into_grants() {
+        let spec = r#"{"schema_version":"v2","units":[{"unit_id":"file-metrics-wparse","capability":"collect_metrics","rule_ref":"","requires_privilege":"none","sources":[{"kind":"FileMetrics","path":"/var/lib/wparse/data/out_dat/monitor.jsonl","interval":"15s","format":"jsonl","name_field":"__name__","value_field":"values","timestamp_field":"ts","label_fields":["sink_group","sink_name"],"startup_position":"tail"}]}]}"#;
+        let mut applied = AppliedWorkGrant::default();
+        applied.apply(&grant(
+            1,
+            vec![standing(
+                "w-file-metrics",
+                "CustomMetrics",
+                1,
+                "active",
+                spec,
+            )],
+        ));
+        let grants = applied.file_metrics_grants();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].family, "CustomMetrics");
+        assert_eq!(grants[0].unit_id, "file-metrics-wparse");
+        assert_eq!(
+            grants[0].source.path,
+            "/var/lib/wparse/data/out_dat/monitor.jsonl"
+        );
+        assert_eq!(grants[0].source.interval, "15s");
+        assert_eq!(grants[0].source.name_field, "__name__");
+        assert_eq!(grants[0].source.value_field, "values");
+        assert_eq!(grants[0].source.timestamp_field.as_deref(), Some("ts"));
+        assert_eq!(
+            grants[0].source.label_fields,
+            vec!["sink_group", "sink_name"]
+        );
+        assert!(applied.unsupported_units().is_empty());
+        assert_eq!(applied.metrics_interval(), Some(Duration::from_secs(15)));
     }
 }

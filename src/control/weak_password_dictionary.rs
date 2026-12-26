@@ -1,0 +1,548 @@
+//! 弱口令字典：`weak-passwords` 调查启动时向网关查最新版本（按 sha256），有新版才拉正文。
+//!
+//! ## 为什么是“查网关 + 本地缓存”
+//!
+//! 字典是独立字典库 `wist-weak-passwords` 的制品（经 Center → gwlinkd → 网关环回端点
+//! `POST /api/v1/gateway/weak-password-dictionary` 下发；不随 `wist-knowledge` 发布）。
+//! agentd 侧没有配置项：每次调查启动时向网关问“现在生效的是哪一版（sha256）”，与本地缓存
+//! 不同才下载正文，校验摘要后原子落盘到 `<state_dir>/weak-passwords/<sha256>.txt`。
+//!
+//! ## 拿不到怎么办（fail-safe）
+//!
+//! 未入网 / 旧网关（404）/ 网络失败 / 响应坏 → 用**上一份已落盘的缓存**（重启后也还在），
+//! 并在报告里明确写出“网关不可达，使用本地缓存”；连缓存都没有 → `Err`，调查把
+//! `weak-passwords.accounts` 标成 `Unknown`（**绝不能**把“没字典”读成“没有弱口令”）。
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use wist_contracts::API_VERSION_V1;
+use wist_shared::time::now_rfc3339;
+
+use crate::config::agent_config::AgentConfig;
+use crate::control::enrollment::enrollment_http_client;
+use crate::fs_async::{ensure_parent_async, write_json_atomic_async};
+
+/// 与网关约定的 `kind`（网关侧同名常量在 `api/weak_password_dictionary.rs`）。
+pub(crate) const POLL_KIND: &str = "weak_password_dictionary";
+/// 响应契约版本（与网关同值）。
+pub(crate) const SCHEMA_V1: &str = "wist.weak_password_dictionary/v1";
+/// 拉字典的超时：它只在调查启动时走一次，允许比心跳类 `:poll` 稍长。
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// 与网关同值的上限（防御性复核：网关已校验过，本地不再让坏数据进内存）。
+const MAX_BYTES: usize = 512 * 1024;
+const MAX_ENTRIES: usize = 100_000;
+const MAX_ENTRY_BYTES: usize = 256;
+/// 本地缓存目录（在 `paths.state_dir` 下）。
+const CACHE_DIR: &str = "weak-passwords";
+const META_FILE: &str = "current.json";
+
+/// 一份可用于比对的弱口令字典。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedDictionary {
+    /// `gateway`（本次从网关拉取）或 `cache`（本地缓存；值与网关确认一致或网关不可达）。
+    pub source: String,
+    /// 字典原文的 sha256（裸 hex），也是它的“版本”。
+    pub sha256: String,
+    /// 解析后的候选口令（已去重、按原顺序）。
+    pub entries: Vec<String>,
+    /// 字典原文字节数。
+    pub size: usize,
+    /// 给人看的补充说明（如“网关不可达，使用本地缓存”）。
+    pub note: Option<String>,
+}
+
+/// 本地缓存的元数据。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedMeta {
+    sha256: String,
+    entries: usize,
+    size: usize,
+    fetched_at: String,
+}
+
+/// 发往网关的 `:poll` 请求（与网关 `PollWeakPasswordDictionary` 同一形状）。
+#[derive(Debug, Serialize)]
+struct PollRequest {
+    api_version: &'static str,
+    kind: &'static str,
+    agent_id: String,
+    instance_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    known_sha256: Option<String>,
+    requested_at: String,
+}
+
+/// 网关响应。**故意不用 `deny_unknown_fields`**（同 `attestation_keys`）：
+/// 同版本内网关追加可忽略字段不该让 agentd 整份拒收。
+#[derive(Debug, Deserialize)]
+struct Returned {
+    #[serde(default)]
+    schema: String,
+    api_version: String,
+    kind: String,
+    available: bool,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    entries: Option<usize>,
+    #[serde(default)]
+    size: Option<usize>,
+    #[serde(default)]
+    unchanged: bool,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    returned_at: String,
+}
+
+/// 解析字典正文：去空行 / `#` 注释 / 首尾空白，按首次出现顺序去重（与网关同一口径）。
+pub(crate) fn parse_dictionary(text: &str) -> Result<Vec<String>, String> {
+    if text.len() > MAX_BYTES {
+        return Err(format!("字典过大：{} 字节（上限 {MAX_BYTES}）", text.len()));
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.len() > MAX_ENTRY_BYTES {
+            return Err(format!(
+                "第 {} 行过长（{} 字节，上限 {MAX_ENTRY_BYTES}）",
+                index + 1,
+                trimmed.len()
+            ));
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+            if out.len() > MAX_ENTRIES {
+                return Err(format!("字典条目超过上限 {MAX_ENTRIES}"));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("字典没有任何有效条目".to_string());
+    }
+    Ok(out)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex_lower(&Sha256::digest(bytes))
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn cache_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join(CACHE_DIR)
+}
+
+fn meta_path(state_dir: &Path) -> PathBuf {
+    cache_dir(state_dir).join(META_FILE)
+}
+
+/// 读本地缓存；不存在 / 坏 JSON / 摘要不符都返回 `None`（不把坏缓存当字典用）。
+fn load_cache(state_dir: &Path) -> Option<ResolvedDictionary> {
+    let meta_text = std::fs::read_to_string(meta_path(state_dir)).ok()?;
+    let meta: CachedMeta = match serde_json::from_str(&meta_text) {
+        Ok(meta) => meta,
+        Err(err) => {
+            log::warn!("weak password dictionary: invalid cache meta: {err}");
+            return None;
+        }
+    };
+    if !is_sha256_hex(&meta.sha256) {
+        log::warn!(
+            "weak password dictionary: invalid cached sha256 `{}`",
+            meta.sha256
+        );
+        return None;
+    }
+    let data_path = cache_dir(state_dir).join(format!("{}.txt", meta.sha256));
+    let bytes = match std::fs::read(&data_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            log::warn!(
+                "weak password dictionary: read cache {} failed: {err}",
+                data_path.display()
+            );
+            return None;
+        }
+    };
+    if bytes.len() > MAX_BYTES {
+        log::warn!(
+            "weak password dictionary: cached dictionary too large ({} bytes)",
+            bytes.len()
+        );
+        return None;
+    }
+    if sha256_hex(&bytes) != meta.sha256 {
+        log::warn!(
+            "weak password dictionary: cached dictionary digest mismatch (expected {})",
+            meta.sha256
+        );
+        return None;
+    }
+    let text = match String::from_utf8(bytes.clone()) {
+        Ok(text) => text,
+        Err(_) => {
+            log::warn!("weak password dictionary: cached dictionary is not UTF-8");
+            return None;
+        }
+    };
+    let entries = match parse_dictionary(&text) {
+        Ok(entries) => entries,
+        Err(err) => {
+            log::warn!("weak password dictionary: invalid cached dictionary: {err}");
+            return None;
+        }
+    };
+    Some(ResolvedDictionary {
+        source: "cache".to_string(),
+        sha256: meta.sha256,
+        entries,
+        size: bytes.len(),
+        note: None,
+    })
+}
+
+async fn store_cache(
+    state_dir: &Path,
+    sha256: &str,
+    raw: &str,
+    entries: &[String],
+) -> Result<(), String> {
+    if !is_sha256_hex(sha256) {
+        return Err(format!("invalid dictionary sha256 `{sha256}`"));
+    }
+    let dir = cache_dir(state_dir);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|err| format!("创建缓存目录 {} 失败：{err}", dir.display()))?;
+    let data_path = dir.join(format!("{sha256}.txt"));
+    write_raw_atomic_async(&data_path, raw.as_bytes())
+        .await
+        .map_err(|err| format!("写入缓存 {} 失败：{err}", data_path.display()))?;
+    let meta = CachedMeta {
+        sha256: sha256.to_string(),
+        entries: entries.len(),
+        size: raw.len(),
+        fetched_at: now_rfc3339(),
+    };
+    write_json_atomic_async(&meta_path(state_dir), &meta)
+        .await
+        .map_err(|err| format!("写入缓存元数据失败：{err}"))?;
+    // 清掉旧版本的字典文件（只留当前这版；best-effort）。
+    if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
+        let keep = format!("{sha256}.txt");
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".txt") && name != keep {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 原字节原子写（不能用 `write_bytes_atomic_async`：它会补一个尾随 `\n`，
+/// 那会让落盘的字典字节与摘要不再一致）。
+async fn write_raw_atomic_async(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    ensure_parent_async(path).await?;
+    let tmp_path = path.with_extension("tmp");
+    tokio::fs::write(&tmp_path, bytes).await?;
+    tokio::fs::rename(&tmp_path, path).await?;
+    Ok(())
+}
+
+fn fallback(
+    cached: Option<ResolvedDictionary>,
+    reason: impl Into<String>,
+) -> Result<ResolvedDictionary, String> {
+    match cached {
+        Some(mut cached) => {
+            cached.note = Some(format!("{}；使用本地缓存", reason.into()));
+            cached.source = "cache".to_string();
+            Ok(cached)
+        }
+        None => Err(reason.into()),
+    }
+}
+
+/// 向网关查最新字典并落到本地缓存。返回可直接用于比对的字典。
+pub(crate) async fn resolve(config: Option<&AgentConfig>) -> Result<ResolvedDictionary, String> {
+    let Some(config) = config else {
+        return Err("缺少 agent 配置：无法向网关拉取弱口令字典".to_string());
+    };
+    let state_dir = PathBuf::from(&config.paths.state_dir);
+    let cached = load_cache(&state_dir);
+    let Some(endpoint) = config
+        .control_plane
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return fallback(cached, "未配置控制面地址（control_plane.endpoint）");
+    };
+
+    let request = PollRequest {
+        api_version: API_VERSION_V1,
+        kind: POLL_KIND,
+        agent_id: config.agent.agent_id.clone().unwrap_or_default(),
+        instance_id: config.agent.instance_name.clone().unwrap_or_default(),
+        known_sha256: cached.as_ref().map(|dict| dict.sha256.clone()),
+        requested_at: now_rfc3339(),
+    };
+    let url = format!(
+        "{}/api/v1/agent/weak-password-dictionary:poll",
+        endpoint.trim_end_matches('/')
+    );
+    let client = match enrollment_http_client(config) {
+        Ok(client) => client,
+        Err(err) => return fallback(cached, format!("构建控制面客户端失败：{err}")),
+    };
+    let response = match client
+        .post(&url)
+        .timeout(FETCH_TIMEOUT)
+        .json(&request)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(err) => return fallback(cached, format!("请求网关失败：{err}")),
+    };
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return fallback(cached, "网关不支持弱口令字典下发（旧网关）");
+    }
+    if !response.status().is_success() {
+        return fallback(cached, format!("网关返回 HTTP {}", response.status()));
+    }
+    let returned: Returned = match response.json().await {
+        Ok(returned) => returned,
+        Err(err) => return fallback(cached, format!("网关响应无法解析：{err}")),
+    };
+    if returned.api_version != API_VERSION_V1 || returned.kind != POLL_KIND {
+        return fallback(cached, "网关响应版本/类型不符");
+    }
+    if !returned.schema.is_empty() && returned.schema != SCHEMA_V1 {
+        return fallback(cached, format!("不支持的字典契约版本 {}", returned.schema));
+    }
+    if !returned.available {
+        return fallback(cached, "网关当前没有可用的弱口令字典");
+    }
+    let Some(remote_sha) = returned
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| is_sha256_hex(value))
+    else {
+        return fallback(cached, "网关响应缺少合法的字典 sha256");
+    };
+
+    // 摘要一致 + 本地缓存可读：不需要正文。
+    if returned.unchanged {
+        if let Some(dict) = cached.as_ref().filter(|dict| dict.sha256 == remote_sha) {
+            let mut dict = dict.clone();
+            dict.note = Some("已与网关核对为最新".to_string());
+            return Ok(dict);
+        }
+        // 本地缓存缺失/损坏但网关说 unchanged：当作需要正文，重发一次不带 known_sha256。
+        return fetch_content_without_known(config, &url, &request, remote_sha).await;
+    }
+
+    let Some(content) = returned.content else {
+        return fallback(cached, "网关响应既不是 unchanged 也没有字典正文");
+    };
+    let bytes = content.as_bytes();
+    if bytes.len() > MAX_BYTES {
+        return fallback(cached, "网关下发的字典超过大小上限");
+    }
+    let actual_sha = sha256_hex(bytes);
+    if actual_sha != remote_sha {
+        return fallback(
+            cached,
+            format!("字典摘要不符（期望 {remote_sha}，实际 {actual_sha}）"),
+        );
+    }
+    let entries = match parse_dictionary(&content) {
+        Ok(entries) => entries,
+        Err(err) => return fallback(cached, format!("网关下发的字典非法：{err}")),
+    };
+    if let Some(expected) = returned.entries
+        && expected != entries.len()
+    {
+        return fallback(
+            cached,
+            format!(
+                "字典条目数不符（网关报 {expected}，实得 {}）",
+                entries.len()
+            ),
+        );
+    }
+    if let Some(expected) = returned.size
+        && expected != bytes.len()
+    {
+        return fallback(
+            cached,
+            format!("字典大小不符（网关报 {expected}，实得 {}）", bytes.len()),
+        );
+    }
+    if let Err(err) = store_cache(&state_dir, &actual_sha, &content, &entries).await {
+        log::warn!("weak password dictionary: cache write failed: {err}");
+    }
+    log::info!(
+        "event=WeakPasswordDictionaryFetched sha256={} entries={} size={}",
+        actual_sha,
+        entries.len(),
+        bytes.len()
+    );
+    Ok(ResolvedDictionary {
+        source: "gateway".to_string(),
+        sha256: actual_sha,
+        entries,
+        size: bytes.len(),
+        note: None,
+    })
+}
+
+/// 摘要一致但本地缓存缺失（或损坏）时补拉一次正文。
+async fn fetch_content_without_known(
+    config: &AgentConfig,
+    url: &str,
+    original: &PollRequest,
+    expected_sha: &str,
+) -> Result<ResolvedDictionary, String> {
+    let Some(client) = enrollment_http_client(config).ok() else {
+        return Err("构建控制面客户端失败".to_string());
+    };
+    let request = PollRequest {
+        api_version: API_VERSION_V1,
+        kind: POLL_KIND,
+        agent_id: original.agent_id.clone(),
+        instance_id: original.instance_id.clone(),
+        known_sha256: None,
+        requested_at: now_rfc3339(),
+    };
+    let response = match client
+        .post(url)
+        .timeout(FETCH_TIMEOUT)
+        .json(&request)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(err) => return Err(format!("请求网关失败：{err}")),
+    };
+    if !response.status().is_success() {
+        return Err(format!("网关返回 HTTP {}", response.status()));
+    }
+    let returned: Returned = response
+        .json()
+        .await
+        .map_err(|err| format!("网关响应无法解析：{err}"))?;
+    let Some(content) = returned.content else {
+        return Err("网关未下发字典正文".to_string());
+    };
+    let bytes = content.as_bytes();
+    if bytes.len() > MAX_BYTES {
+        return Err("网关下发的字典超过大小上限".to_string());
+    }
+    let actual_sha = sha256_hex(bytes);
+    if actual_sha != expected_sha {
+        return Err(format!(
+            "字典摘要不符（期望 {expected_sha}，实际 {actual_sha}）"
+        ));
+    }
+    let entries = parse_dictionary(&content).map_err(|err| format!("网关下发的字典非法：{err}"))?;
+    let state_dir = PathBuf::from(&config.paths.state_dir);
+    if let Err(err) = store_cache(&state_dir, &actual_sha, &content, &entries).await {
+        log::warn!("weak password dictionary: cache write failed: {err}");
+    }
+    Ok(ResolvedDictionary {
+        source: "gateway".to_string(),
+        sha256: actual_sha,
+        entries,
+        size: bytes.len(),
+        note: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_dedupes_dictionary_lines() {
+        let entries = parse_dictionary("# header\n\n123456\npassword\n123456\n").expect("entries");
+        assert_eq!(entries, vec!["123456", "password"]);
+    }
+
+    #[test]
+    fn rejects_empty_and_invalid_dictionaries() {
+        assert!(parse_dictionary("").is_err());
+        assert!(parse_dictionary("# only\n").is_err());
+        assert!(parse_dictionary(&"x".repeat(MAX_ENTRY_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn sha256_helper_is_lowercase_hex_and_filenames_are_validated() {
+        assert_eq!(sha256_hex(b"").len(), 64);
+        assert!(is_sha256_hex(&sha256_hex(b"x")));
+        assert!(!is_sha256_hex("../../etc/passwd"));
+        assert!(!is_sha256_hex("abc"));
+    }
+
+    #[test]
+    fn cache_round_trip_round_trips_and_detects_tampering() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "wist-weak-dict-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let raw = "123456\npassword\n";
+        let sha = sha256_hex(raw.as_bytes());
+        let entries = parse_dictionary(raw).expect("entries");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime
+            .block_on(store_cache(&state_dir, &sha, raw, &entries))
+            .expect("store");
+        let loaded = load_cache(&state_dir).expect("cache");
+        assert_eq!(loaded.sha256, sha);
+        assert_eq!(loaded.entries, entries);
+        assert_eq!(loaded.source, "cache");
+
+        // 篡改缓存文件：摘要不符 → 不能当字典用。
+        std::fs::write(
+            cache_dir(&state_dir).join(format!("{sha}.txt")),
+            "tampered\n",
+        )
+        .expect("tamper");
+        assert!(load_cache(&state_dir).is_none());
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+}

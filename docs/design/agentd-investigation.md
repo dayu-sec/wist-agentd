@@ -481,12 +481,21 @@ agentd 用既有客户端证书（mTLS）逐台向 `endpoint` 的 `POST /api/v1/
 不能扩大范围。
 
 **网络暴露等级（2026-12-26）**：`exposure` 命令参数可选 `network_exposure_level`（0 互联网 /
-1 办公网 / 2 受限内网 / 3 隔离，由网关配置声明注入，调用方不能自报；agentd 宽容解析，越界或
-非数字忽略）。带该参数时每条 `exposure.reachability` finding 额外写 `network_exposure_level`
+1 办公网 / 2 受限内网 / 3 隔离，由网关管理面设置并随调查命令注入，调用方不能自报；agentd
+宽容解析，越界或非数字忽略）。带该参数时每条 `exposure.reachability` finding 额外写 `network_exposure_level`
 与声明映射的 `threat_level`（`0→high` / `1→medium` / `2→low` / `3→none`；未配置 = `unknown`
 且不写 `network_exposure_level`），`detail` 末尾追加「网络暴露等级 Lx（zone，网关声明）；
 威胁等级 <threat>」。这只是**声明映射**，不是实测危险判定（`judged` 仍为 `false`）；主机暴露节
 `exposure.listeners` 不变，旧报告形状不变。
+
+**暴露面扩展事实（`wist.extfact.exposure/v1`）**：`exposure` 调查结束后，除 `IVSREP` 报告外再向
+数据面发一帧扩展事实（` DSNAP: ` 信封，`schema=atlas.in.extfact.v1`，topic `exposure`，与报告
+共用 seq/sink），供 Atlas 入库并在主机视图展示。正文见 `wist-contracts` 的
+`ExposureExtendedFact`：`host`、`network_exposure_level?`、`threat_level`、
+`listeners[]`（本次扫描的**完整**监听集合，不受报告 `top` 截断）、`reachability[]`
+（每个 vantage 的 `(proto, family, port)` 可达性结果，含 `egress_attribution` 与
+`binding_outcome`/`binding_port`；缺省/越界值收敛到闭集）。扩展事实是**观测快照**，
+不改变报告本身的形状与判定；发送失败只记 detail，不回滚已生成的报告。
 
 ### 10.4 只读与预算
 
@@ -575,3 +584,51 @@ SSH 爆破、口令喷洒、异常登录告警最常问的是「告警来源 IP 
 
 已在 `investigation/redaction-policy.toml` 登记（`[topics.logins] id_prefixes = ["logins."]`），
 样本：`tests/fixtures/investigation/good-report-logins.json`。
+
+## 13. 弱口令（`weak-passwords`）：字典随独立字典库下发，本机比对
+
+问题：哪些可登录账号的口令**命中常见弱口令字典**。不读明文、不做在线尝试，
+只在本机把字典逐条算成哈希与 `/etc/shadow` 里的哈希比对。
+
+### 13.1 字典怎么下来（Center → Gateway → agentd）
+
+* 字典是**独立字典库** `wist-weak-passwords` 的制品（`wist-weak-passwords-<版本>.tar.gz`，
+  含 `weak-passwords.txt` + `manifest.json`），**不随 `wist-knowledge` 发布**。
+  中心发布组件 `wist-weak-passwords` 后，用 rollout 动作 `push-weak-password-dictionary`
+  下发：gwlinkd 取包（持中心信任）→ 落投放目录 → 环回 `POST /api/v1/gateway/weak-password-dictionary`
+  → 网关校验摘要并解析 `weak-passwords.txt`，落到 `<state>/weak-password-dictionary/<sha256>.txt`
+  + `current.json` 成为当前生效字典。
+* 网关经 `POST /api/v1/agent/weak-password-dictionary:poll` 下发给 agentd：
+  agentd 带本地缓存的 `known_sha256` 去问，摘要一致则 `unchanged=true` 不下发正文；
+  不同才回 `content`（摘要即版本）。网关还没收到字典时 `available=false`（不是错误）。
+* agentd 在**调查启动时**向网关查最新版本（`control::weak_password_dictionary::resolve`），
+  校验 sha256 后落盘到 `<state_dir>/weak-passwords/<sha256>.txt`；网关不可达/旧网关 404/
+  无网络时回退本地缓存并在报告里写明。连缓存都没有 → `weak-passwords.accounts` 是 `Unknown`
+  （缺字典不能被读成“没有弱口令”）。
+
+### 13.2 三节
+
+| 节 | 内容 | 判定 |
+| --- | --- | --- |
+| `weak-passwords.dictionary` | 字典来源（`gateway` / `cache`）、sha256（= 版本）、条目数、大小 | 可用 → OK；不可用 → WARN |
+| `weak-passwords.accounts` | 每个可登录账号：`weak` / `not-weak` / `empty` / `locked` / `no-record` / `unsupported_hash` / `not_checked` | 命中或空口令 → FAIL；有账号未核对 → WARN；全部核对且未命中 → OK |
+| `weak-passwords.scan` | 比对候选数、耗时、预算是否截断、受支持/不支持哈希算法分布 | 被 `max_seconds` 截断 → WARN |
+
+命中的候选口令在账号行 note 里以**脱敏形式**展示：首尾字符 + 位数 + 常见弱口令排名
+（如 `p******d（共 8 位，常见弱口令第 2 名）`）；不出现明文、不出现哈希。
+
+### 13.3 边界
+
+* **只在本机比对**（R1 只读）：不 exec、不尝试在线登录、不写系统文件。
+* **不回传敏感原文**：`/etc/shadow` 哈希与字典正文都不出现在报告里；命中口令只以脱敏形式展示
+  （首尾字符 + 位数 + 常见弱口令排名）。
+* **读不到 / 查不完 ≠ 安全**：非 root 读不到 `/etc/shadow` → `Unknown`；
+  预算截断或哈希算法不支持 → `not_checked` / `unsupported_hash` 并标 WARN；
+  每账号候选上限 `MAX_CANDIDATES_PER_ACCOUNT=5000`，全局时长用 `max_seconds`（默认 120s）。
+* **算法覆盖**：首版纯 Rust 实现 `$1$`(md5crypt) / `$5$`(sha256crypt) / `$6$`(sha512crypt)
+  （musl 静态产物可用，不依赖 libcrypt）；`$y$`(yescrypt) / bcrypt / argon2 标 `unsupported_hash`
+  并在 `limits` 点名（不能当“未命中=强”）。
+* 平台：首版仅 Linux。
+
+已在 `investigation/redaction-policy.toml` 登记（`[topics."weak-passwords"] id_prefixes = ["weak-passwords."]`），
+样本：`tests/fixtures/investigation/good-report-weak-passwords.json`。

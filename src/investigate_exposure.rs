@@ -20,18 +20,24 @@ use std::path::Path;
 
 use crate::config::agent_config::AgentConfig;
 use crate::doctor::Status;
+use crate::exposure_extended_fact::ExposureScanOutcome;
 use crate::investigate::{Finding, InvestigateRequest, Row, running_as_root};
 use crate::investigate_probe::{Tally, truncate_rows};
 use crate::sys_sockets::{self, Socket};
+use wist_contracts::extended_fact::ExposureListenerFact;
 
 pub(crate) fn investigate(
     request: &InvestigateRequest,
     _config: Option<&AgentConfig>,
-) -> Result<Vec<Finding>, String> {
+) -> Result<ExposureScanOutcome, String> {
     if !cfg!(target_os = "linux") {
         return Err("exposure 调查暂只支持 Linux（macOS 需要 netstat/sysctl 的只读白名单）".into());
     }
-    Ok(vec![listeners_finding(request.top)])
+    let (finding, listeners) = listeners_finding(request.top);
+    Ok(ExposureScanOutcome {
+        findings: vec![finding],
+        listeners,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -72,7 +78,7 @@ fn discovered_tcp_ports(listeners: &[Listener]) -> Vec<u16> {
     ports
 }
 
-fn listeners_finding(top: usize) -> Finding {
+fn listeners_finding(top: usize) -> (Finding, Vec<ExposureListenerFact>) {
     let mut tally = Tally::default();
     let mut sockets: Vec<Socket> = Vec::new();
     let mut unreadable = 0usize;
@@ -88,14 +94,17 @@ fn listeners_finding(top: usize) -> Finding {
         }
     }
     if sockets.is_empty() && unreadable == 4 {
-        return Finding::new(
-            "exposure.listeners",
-            Status::Unknown,
-            "无法读取套接字表",
-            "/proc/net/tcp{,6} 与 udp{,6} 都不可读",
-        )
-        .coverage(tally.coverage())
-        .limit("本机可能是受限容器（/proc/net 被隐藏）");
+        return (
+            Finding::new(
+                "exposure.listeners",
+                Status::Unknown,
+                "无法读取套接字表",
+                "/proc/net/tcp{,6} 与 udp{,6} 都不可读",
+            )
+            .coverage(tally.coverage())
+            .limit("本机可能是受限容器（/proc/net 被隐藏）"),
+            Vec::new(),
+        );
     }
 
     let root = running_as_root();
@@ -153,6 +162,19 @@ fn listeners_finding(top: usize) -> Finding {
 
     // 发现到的可测端口：从**完整**监听集合算（不受 `top` 展示截断影响）。
     let discovered_ports = discovered_tcp_ports(&listeners);
+    // 扩展事实的监听条目也从**完整**集合算（与报告 `rows` 截断无关）。
+    let listener_facts: Vec<ExposureListenerFact> = listeners
+        .iter()
+        .map(|listener| ExposureListenerFact {
+            proto: listener.proto.clone(),
+            address: listener.addr.clone(),
+            port: listener.port,
+            bind_scope: sys_sockets::bind_scope(&listener.addr).to_string(),
+            uid: Some(listener.uid),
+            pids: listener.pids.iter().copied().collect(),
+            process_names: listener.names.iter().cloned().collect(),
+        })
+        .collect();
     let mut public = 0usize;
     let mut rows: Vec<Row> = Vec::new();
     for listener in &listeners {
@@ -236,7 +258,9 @@ fn listeners_finding(top: usize) -> Finding {
         finding =
             finding.limit("本机有容器运行时：宿主 netns 之外的端口需要另行检查（container 题）");
     }
-    finding.hint("绑定 `0.0.0.0` / `::` 只说明本机在听；是否真的对外取决于反代、安全组与拓扑")
+    let finding =
+        finding.hint("绑定 `0.0.0.0` / `::` 只说明本机在听；是否真的对外取决于反代、安全组与拓扑");
+    (finding, listener_facts)
 }
 
 #[cfg(test)]

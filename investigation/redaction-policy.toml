@@ -66,6 +66,10 @@ id_prefixes = ["diagnose."]
 [topics.logins]
 id_prefixes = ["logins."]
 
+# 弱口令（字典比对）：只给账号判定与字典摘要/序号，不回传哈希或候选口令。
+[topics."weak-passwords"]
+id_prefixes = ["weak-passwords."]
+
 # 进程面（调查任务产出扩展事实：pid / identity / executable / ppid / account / start_time）。
 [topics.process]
 id_prefixes = ["process."]

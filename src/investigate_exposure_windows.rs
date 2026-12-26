@@ -17,38 +17,51 @@ use std::net::Ipv4Addr;
 
 use crate::discovery::endpoint::ObservedServiceEndpoint;
 use crate::doctor::Status;
+use crate::exposure_extended_fact::ExposureScanOutcome;
 use crate::investigate::{Coverage, Finding, InvestigateRequest, Row};
+use crate::sys_sockets;
+use wist_contracts::extended_fact::ExposureListenerFact;
 
 const MAX_LISTED: usize = 200;
 
 pub(crate) fn investigate(
     request: &InvestigateRequest,
     _config: Option<&crate::config::agent_config::AgentConfig>,
-) -> Result<Vec<Finding>, String> {
+) -> Result<ExposureScanOutcome, String> {
     let limit = request.top.max(1).min(MAX_LISTED);
-    Ok(vec![
-        listeners_finding(limit),
-        firewall_finding(),
-        smb_shares_finding(limit),
-    ])
+    let (listeners_finding, listeners) = listeners_finding(limit);
+    Ok(ExposureScanOutcome {
+        findings: vec![
+            listeners_finding,
+            firewall_finding(),
+            smb_shares_finding(limit),
+        ],
+        listeners,
+    })
 }
 
-fn listeners_finding(limit: usize) -> Finding {
+fn listeners_finding(limit: usize) -> (Finding, Vec<ExposureListenerFact>) {
     match crate::discovery::endpoint::discover_service_endpoints() {
         Ok(endpoints) => listeners_finding_from(endpoints, limit),
-        Err(err) => Finding::new(
-            "exposure.listeners",
-            Status::Unknown,
-            "无法读取监听端点",
-            format!("endpoint discovery: {err}"),
-        )
-        .coverage(Coverage::new(0, 0, 0))
-        .limit("Windows 上用 GetExtendedTcpTable/UDP 表；读不到时不会当作\"没有监听\""),
+        Err(err) => (
+            Finding::new(
+                "exposure.listeners",
+                Status::Unknown,
+                "无法读取监听端点",
+                format!("endpoint discovery: {err}"),
+            )
+            .coverage(Coverage::new(0, 0, 0))
+            .limit("Windows 上用 GetExtendedTcpTable/UDP 表；读不到时不会当作\"没有监听\""),
+            Vec::new(),
+        ),
     }
 }
 
 /// 纯逻辑：把端点列表渲染成 finding（排序、截断、shared_socket 统计都在这里，可单测）。
-fn listeners_finding_from(mut endpoints: Vec<ObservedServiceEndpoint>, limit: usize) -> Finding {
+fn listeners_finding_from(
+    mut endpoints: Vec<ObservedServiceEndpoint>,
+    limit: usize,
+) -> (Finding, Vec<ExposureListenerFact>) {
     let total = endpoints.len();
     let shared = endpoints
         .iter()
@@ -66,6 +79,35 @@ fn listeners_finding_from(mut endpoints: Vec<ObservedServiceEndpoint>, limit: us
                 right.local_port,
             ))
     });
+
+    // 扩展事实的监听条目从**完整**集合算（不受 `limit` 展示截断影响）。
+    let listener_facts: Vec<ExposureListenerFact> = endpoints
+        .iter()
+        .map(|endpoint| {
+            let process_names = endpoint
+                .process_name
+                .as_deref()
+                .map(|name| {
+                    name.rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(name)
+                        .trim()
+                        .to_string()
+                })
+                .filter(|name| !name.is_empty())
+                .into_iter()
+                .collect();
+            ExposureListenerFact {
+                proto: endpoint.protocol.clone(),
+                address: endpoint.local_ip.clone(),
+                port: endpoint.local_port,
+                bind_scope: sys_sockets::bind_scope(&endpoint.local_ip).to_string(),
+                uid: None,
+                pids: endpoint.pid.into_iter().collect(),
+                process_names,
+            }
+        })
+        .collect();
 
     let rows: Vec<Row> = endpoints
         .iter()
@@ -131,7 +173,7 @@ fn listeners_finding_from(mut endpoints: Vec<ObservedServiceEndpoint>, limit: us
     if hidden > 0 {
         finding = finding.limit(format!("另有 {hidden} 个监听端点未展示（用 `--top` 调大）"));
     }
-    finding
+    (finding, listener_facts)
 }
 
 /// 一条本机 SMB 共享（`SHARE_INFO_2` 的只读投影；不保留口令字段）。
@@ -420,7 +462,7 @@ mod tests {
 
     #[test]
     fn listeners_are_sorted_and_limited() {
-        let finding = listeners_finding_from(
+        let (finding, _) = listeners_finding_from(
             vec![
                 endpoint("tcp", "0.0.0.0", 445, Some(4), false),
                 endpoint("tcp", "0.0.0.0", 135, Some(2092), false),
@@ -447,7 +489,7 @@ mod tests {
 
     #[test]
     fn shared_socket_is_called_out() {
-        let finding = listeners_finding_from(
+        let (finding, _) = listeners_finding_from(
             vec![
                 endpoint("tcp", "0.0.0.0", 80, Some(1), true),
                 endpoint("tcp", "0.0.0.0", 443, Some(2), false),
@@ -469,7 +511,7 @@ mod tests {
     /// 读得到但没有监听：Ok（查过了、没有），不是 Unknown。
     #[test]
     fn empty_listeners_is_ok_not_unknown() {
-        let finding = listeners_finding_from(Vec::new(), 10);
+        let (finding, _) = listeners_finding_from(Vec::new(), 10);
         assert_eq!(finding.status, Status::Ok);
         assert!(finding.rows.is_empty());
         assert_eq!(finding.coverage.checked, 0);

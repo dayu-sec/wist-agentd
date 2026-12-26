@@ -16,29 +16,38 @@ use std::net::Ipv4Addr;
 
 use crate::discovery::endpoint::{ObservedServiceEndpoint, discover_service_endpoints};
 use crate::doctor::Status;
+use crate::exposure_extended_fact::ExposureScanOutcome;
 use crate::investigate::{Coverage, Finding, InvestigateRequest, Row, running_as_root};
 use crate::sys_sockets;
+use wist_contracts::extended_fact::ExposureListenerFact;
 
 pub(crate) fn investigate(
     request: &InvestigateRequest,
     _config: Option<&crate::config::agent_config::AgentConfig>,
-) -> Result<Vec<Finding>, String> {
+) -> Result<ExposureScanOutcome, String> {
     let limit = request.top.max(1);
-    Ok(vec![listeners_finding(limit)])
+    let (finding, listeners) = listeners_finding(limit);
+    Ok(ExposureScanOutcome {
+        findings: vec![finding],
+        listeners,
+    })
 }
 
-fn listeners_finding(limit: usize) -> Finding {
+fn listeners_finding(limit: usize) -> (Finding, Vec<ExposureListenerFact>) {
     match discover_service_endpoints() {
         Ok(endpoints) => listeners_finding_from(endpoints, limit, running_as_root()),
-        Err(err) => Finding::new(
-            "exposure.listeners",
-            Status::Unknown,
-            "无法读取监听端口",
-            format!("endpoint discovery: {err}"),
-        )
-        .coverage(Coverage::new(0, if running_as_root() { 0 } else { 1 }, 0))
-        .limit("macOS 上用 libproc 逐进程读取 socket fd；读不到时不会当作「没有监听」")
-        .limit("非 root：只能看到当前用户的进程；以 root 重跑才完整"),
+        Err(err) => (
+            Finding::new(
+                "exposure.listeners",
+                Status::Unknown,
+                "无法读取监听端口",
+                format!("endpoint discovery: {err}"),
+            )
+            .coverage(Coverage::new(0, if running_as_root() { 0 } else { 1 }, 0))
+            .limit("macOS 上用 libproc 逐进程读取 socket fd；读不到时不会当作「没有监听」")
+            .limit("非 root：只能看到当前用户的进程；以 root 重跑才完整"),
+            Vec::new(),
+        ),
     }
 }
 
@@ -49,7 +58,7 @@ fn listeners_finding_from(
     endpoints: Vec<ObservedServiceEndpoint>,
     limit: usize,
     root: bool,
-) -> Finding {
+) -> (Finding, Vec<ExposureListenerFact>) {
     struct Listener {
         proto: String,
         addr: String,
@@ -86,6 +95,18 @@ fn listeners_finding_from(
 
     let listeners: Vec<Listener> = grouped.into_values().collect();
     let total = listeners.len();
+    let listener_facts: Vec<ExposureListenerFact> = listeners
+        .iter()
+        .map(|listener| ExposureListenerFact {
+            proto: listener.proto.clone(),
+            address: listener.addr.clone(),
+            port: listener.port,
+            bind_scope: sys_sockets::bind_scope(&listener.addr).to_string(),
+            uid: None,
+            pids: listener.pids.iter().copied().collect(),
+            process_names: listener.names.iter().cloned().collect(),
+        })
+        .collect();
     let public = listeners
         .iter()
         .filter(|listener| sys_sockets::bind_scope(&listener.addr) == "all")
@@ -178,7 +199,9 @@ fn listeners_finding_from(
         finding = finding
             .limit("本机有容器运行时：容器 / 虚拟机 netns 里的端口需要另行检查（container 题）");
     }
-    finding.hint("绑定 `0.0.0.0` / `::` 只说明本机在听；是否真的对外取决于反代、安全组与拓扑")
+    let finding =
+        finding.hint("绑定 `0.0.0.0` / `::` 只说明本机在听；是否真的对外取决于反代、安全组与拓扑");
+    (finding, listener_facts)
 }
 
 #[cfg(test)]
@@ -209,7 +232,7 @@ mod tests {
 
     #[test]
     fn listeners_are_ranked_all_specific_loopback_and_aggregated() {
-        let finding = listeners_finding_from(
+        let (finding, _) = listeners_finding_from(
             vec![
                 endpoint(
                     "tcp",
@@ -268,7 +291,7 @@ mod tests {
 
     #[test]
     fn truncation_reports_omitted_rows() {
-        let finding = listeners_finding_from(
+        let (finding, _) = listeners_finding_from(
             vec![
                 endpoint("tcp", "0.0.0.0", 443, Some(1), None),
                 endpoint("tcp", "0.0.0.0", 80, Some(2), None),
@@ -286,7 +309,7 @@ mod tests {
 
     #[test]
     fn non_root_empty_listeners_is_unknown_not_empty() {
-        let finding = listeners_finding_from(Vec::new(), 20, false);
+        let (finding, _) = listeners_finding_from(Vec::new(), 20, false);
         assert_eq!(finding.status, Status::Unknown);
         assert!(
             finding.detail.contains("监听套接字 0 个"),
@@ -302,7 +325,7 @@ mod tests {
 
     #[test]
     fn non_root_partial_listeners_is_unknown_not_ok() {
-        let finding = listeners_finding_from(
+        let (finding, _) = listeners_finding_from(
             vec![
                 endpoint("tcp", "0.0.0.0", 443, Some(1), None),
                 endpoint("tcp", "0.0.0.0", 80, Some(2), None),
@@ -316,7 +339,7 @@ mod tests {
 
     #[test]
     fn root_empty_listeners_is_ok() {
-        let finding = listeners_finding_from(Vec::new(), 20, true);
+        let (finding, _) = listeners_finding_from(Vec::new(), 20, true);
         assert_eq!(finding.status, Status::Ok);
         assert_eq!(finding.rows.len(), 0);
     }

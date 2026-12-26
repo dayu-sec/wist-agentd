@@ -50,6 +50,8 @@ pub const TOPIC_EXPOSURE: &str = "exposure";
 pub const TOPIC_TELEMETRY: &str = "telemetry-health";
 /// 登录历史：成功登录、失败登录、每个账号的最后登录与当前会话（Linux）。
 pub const TOPIC_LOGINS: &str = "logins";
+/// 弱口令：用随知识库下发的弱口令字典核对本机账号口令（Linux；只在本机比对）。
+pub const TOPIC_WEAK_PASSWORDS: &str = "weak-passwords";
 /// 历史题面 id：自检（已迁出自检通道 `command_kind=diagnose`，不再可执行）。
 pub const TOPIC_DIAGNOSE: &str = "diagnose";
 /// 历史题面 id：进程事实（已迁出事实抽取通道 `command_kind=extract_fact`，不再可执行）。
@@ -1002,10 +1004,11 @@ const BOLD: &str = "1";
 const CYAN: &str = "36";
 const RESET: &str = "\x1b[0m";
 
-/// 守护进程收尾回传用的完整产出：报告 + 落盘路径。
+/// 守护进程收尾回传用的完整产出：报告 + 落盘路径 + （可选）暴露面扩展事实草稿。
 pub(crate) struct InvestigationOutcome {
     pub report: Report,
     pub path: PathBuf,
+    pub extended_fact: Option<crate::exposure_extended_fact::ExposureExtendedFactDraft>,
 }
 
 /// 跑一次调查（**不含 IO 输出**）。CLI 与一次性命令都从这里进。
@@ -1013,72 +1016,137 @@ pub async fn execute(
     request: &InvestigateRequest,
     config: Option<&AgentConfig>,
 ) -> Result<Report, String> {
+    execute_with_extended_fact(request, config)
+        .await
+        .map(|(report, _)| report)
+}
+
+/// 与 [`execute`] 同一次执行，额外返回暴露面扩展事实草稿（非 `exposure` 题为 `None`）。
+pub(crate) async fn execute_with_extended_fact(
+    request: &InvestigateRequest,
+    config: Option<&AgentConfig>,
+) -> Result<
+    (
+        Report,
+        Option<crate::exposure_extended_fact::ExposureExtendedFactDraft>,
+    ),
+    String,
+> {
     let mut request = request.clone();
     request.normalize();
     let topic = request.topic.clone();
     let probe = request.probe.clone();
     let config_for_task = config.cloned();
     let config_for_claim = config.cloned();
+    // `weak-passwords` 启动时向网关查最新字典（异步，必须在进 blocking 池之前）。
+    let weak_password_dictionary = if topic == TOPIC_WEAK_PASSWORDS {
+        Some(crate::control::weak_password_dictionary::resolve(config_for_task.as_ref()).await)
+    } else {
+        None
+    };
     // 扫描是**同步阻塞**的（目录遍历 + stat），而守护进程跑在同一套 tokio 运行时上：
-    // 留在 async 线程里会把 3s 的心跳/上报一起拖住。丢到 blocking 池，tick 照常走。
+    // 留在 async 线程里会把 3s 心跳/上报一起拖住。丢到 blocking 池，tick 照常走。
     let topic_for_task = topic.clone();
-    let mut findings = tokio::task::spawn_blocking(move || match topic_for_task.as_str() {
-        TOPIC_DISK => crate::investigate_disk::investigate(&request, config_for_task.as_ref()),
-        TOPIC_LOAD => crate::investigate_load::investigate(&request, config_for_task.as_ref()),
-        TOPIC_ACCOUNTS => {
-            #[cfg(windows)]
-            {
-                crate::investigate_accounts_windows::investigate(&request, config_for_task.as_ref())
+    let (mut findings, exposure_listeners) = tokio::task::spawn_blocking(move || {
+        let outcome: Result<
+            (
+                Vec<Finding>,
+                Vec<wist_contracts::extended_fact::ExposureListenerFact>,
+            ),
+            String,
+        > = match topic_for_task.as_str() {
+            TOPIC_DISK => crate::investigate_disk::investigate(&request, config_for_task.as_ref())
+                .map(|findings| (findings, Vec::new())),
+            TOPIC_LOAD => crate::investigate_load::investigate(&request, config_for_task.as_ref())
+                .map(|findings| (findings, Vec::new())),
+            TOPIC_ACCOUNTS => {
+                #[cfg(windows)]
+                {
+                    crate::investigate_accounts_windows::investigate(
+                        &request,
+                        config_for_task.as_ref(),
+                    )
+                    .map(|findings| (findings, Vec::new()))
+                }
+                #[cfg(not(windows))]
+                {
+                    crate::investigate_accounts::investigate(&request, config_for_task.as_ref())
+                        .map(|findings| (findings, Vec::new()))
+                }
             }
-            #[cfg(not(windows))]
-            {
-                crate::investigate_accounts::investigate(&request, config_for_task.as_ref())
+            TOPIC_PERSISTENCE => {
+                #[cfg(windows)]
+                {
+                    crate::investigate_persistence_windows::investigate(
+                        &request,
+                        config_for_task.as_ref(),
+                    )
+                    .map(|findings| (findings, Vec::new()))
+                }
+                #[cfg(not(windows))]
+                {
+                    crate::investigate_persistence::investigate(&request, config_for_task.as_ref())
+                        .map(|findings| (findings, Vec::new()))
+                }
             }
-        }
-        TOPIC_PERSISTENCE => {
-            #[cfg(windows)]
-            {
-                crate::investigate_persistence_windows::investigate(
-                    &request,
-                    config_for_task.as_ref(),
-                )
+            TOPIC_EXPOSURE => {
+                #[cfg(windows)]
+                {
+                    crate::investigate_exposure_windows::investigate(
+                        &request,
+                        config_for_task.as_ref(),
+                    )
+                    .map(|scan| (scan.findings, scan.listeners))
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    crate::investigate_exposure_macos::investigate(
+                        &request,
+                        config_for_task.as_ref(),
+                    )
+                    .map(|scan| (scan.findings, scan.listeners))
+                }
+                #[cfg(not(any(windows, target_os = "macos")))]
+                {
+                    crate::investigate_exposure::investigate(&request, config_for_task.as_ref())
+                        .map(|scan| (scan.findings, scan.listeners))
+                }
             }
-            #[cfg(not(windows))]
-            {
-                crate::investigate_persistence::investigate(&request, config_for_task.as_ref())
+            TOPIC_TELEMETRY => {
+                crate::investigate_telemetry::investigate(&request, config_for_task.as_ref())
+                    .map(|findings| (findings, Vec::new()))
             }
-        }
-        TOPIC_EXPOSURE => {
-            #[cfg(windows)]
-            {
-                crate::investigate_exposure_windows::investigate(&request, config_for_task.as_ref())
+            TOPIC_LOGINS => {
+                #[cfg(windows)]
+                {
+                    crate::investigate_logins_windows::investigate(
+                        &request,
+                        config_for_task.as_ref(),
+                    )
+                    .map(|findings| (findings, Vec::new()))
+                }
+                #[cfg(not(windows))]
+                {
+                    crate::investigate_logins::investigate(&request, config_for_task.as_ref())
+                        .map(|findings| (findings, Vec::new()))
+                }
             }
-            #[cfg(target_os = "macos")]
-            {
-                crate::investigate_exposure_macos::investigate(&request, config_for_task.as_ref())
-            }
-            #[cfg(not(any(windows, target_os = "macos")))]
-            {
-                crate::investigate_exposure::investigate(&request, config_for_task.as_ref())
-            }
-        }
-        TOPIC_TELEMETRY => {
-            crate::investigate_telemetry::investigate(&request, config_for_task.as_ref())
-        }
-        TOPIC_LOGINS => {
-            #[cfg(windows)]
-            {
-                crate::investigate_logins_windows::investigate(&request, config_for_task.as_ref())
-            }
-            #[cfg(not(windows))]
-            {
-                crate::investigate_logins::investigate(&request, config_for_task.as_ref())
-            }
-        }
-        other => Err(format!("unknown investigation topic `{other}`")),
+            TOPIC_WEAK_PASSWORDS => crate::investigate_weak_passwords::investigate(
+                &request,
+                weak_password_dictionary
+                    .unwrap_or_else(|| Err("内部错误：未预取弱口令字典".to_string())),
+            )
+            .map(|findings| (findings, Vec::new())),
+            other => Err(format!("unknown investigation topic `{other}`")),
+        };
+        outcome
     })
     .await
     .map_err(|err| format!("调查任务执行失败：{err}"))??;
+    let network_exposure_level = probe
+        .as_ref()
+        .and_then(|probe| probe.network_exposure_level);
+    let mut reachability_facts = Vec::new();
     // `exposure.reachability` 是可选节：只有命令里带了灯塔取件号才执行/上报（D16）。
     // 每台灯塔各自成一节（按 vantage 分栏）；认领失败的那台落成 `unknown`，不影响其它 vantage
     // 与本机调查（D8）。
@@ -1092,21 +1160,38 @@ pub async fn execute(
         let listener_scan_ok = findings
             .iter()
             .any(|finding| finding.id == "exposure.listeners" && finding.status == Status::Ok);
-        findings.extend(
-            crate::investigate_reachability::investigate(
+        let (reachability_findings, facts) =
+            crate::investigate_reachability::investigate_with_facts(
                 config_for_claim.as_ref(),
                 &probe,
                 &discovered_ports,
                 listener_scan_ok,
             )
-            .await,
-        );
+            .await;
+        findings.extend(reachability_findings);
+        reachability_facts = facts;
     }
-    Ok(Report {
-        topic,
-        observed_at: now_rfc3339(),
-        findings,
-    })
+    let observed_at = now_rfc3339();
+    let extended_fact = (topic == TOPIC_EXPOSURE).then(|| {
+        crate::exposure_extended_fact::ExposureExtendedFactDraft {
+            host: crate::investigate_process::local_host(),
+            network_exposure_level,
+            threat_level: wist_contracts::extended_fact::network_exposure_threat_level(
+                network_exposure_level,
+            )
+            .to_string(),
+            listeners: exposure_listeners,
+            reachability: reachability_facts,
+        }
+    });
+    Ok((
+        Report {
+            topic,
+            observed_at,
+            findings,
+        },
+        extended_fact,
+    ))
 }
 
 /// CLI 入口：`wist-agentd investigate [topic] [--path …] [--json]`。
@@ -1149,7 +1234,7 @@ pub(crate) async fn run_for_command(
     config: &AgentConfig,
     request: &InvestigateRequest,
 ) -> Result<InvestigationOutcome, String> {
-    let report = execute(request, Some(config)).await?;
+    let (report, extended_fact) = execute_with_extended_fact(request, Some(config)).await?;
     let path = report_path(Path::new(&config.paths.state_dir), &report.topic);
     if let Err(err) = crate::fs_async::write_json_atomic_async(&path, &report.to_json()).await {
         log::warn!(
@@ -1157,7 +1242,11 @@ pub(crate) async fn run_for_command(
             path.display()
         );
     }
-    Ok(InvestigationOutcome { report, path })
+    Ok(InvestigationOutcome {
+        report,
+        path,
+        extended_fact,
+    })
 }
 
 /// 完整报告的落点：`state/investigations/<topic>.json`（每个题目只留最新一份，不会长）。
@@ -1202,6 +1291,9 @@ pub(crate) fn topic_supported_here(topic: &str) -> bool {
     // macOS 仍未实现。exposure 已补齐 macOS 版（libproc 逐进程枚举监听 socket）。
     if [TOPIC_ACCOUNTS, TOPIC_LOGINS].contains(&topic) {
         return cfg!(target_os = "linux") || cfg!(target_os = "windows");
+    }
+    if topic == TOPIC_WEAK_PASSWORDS {
+        return cfg!(target_os = "linux");
     }
     if topic == TOPIC_EXPOSURE {
         return cfg!(target_os = "linux")
@@ -2200,9 +2292,10 @@ mod tests {
             TOPIC_PERSISTENCE,
             TOPIC_EXPOSURE,
             TOPIC_LOGINS,
+            TOPIC_WEAK_PASSWORDS,
         ] {
             // persistence / accounts / exposure / logins 各平台实现情况：
-            // exposure：Linux + Windows + macOS；其余三题：Linux + Windows。
+            // exposure：Linux + Windows + macOS；其余三题：Linux + Windows；weak-passwords：Linux。
             let supported = match topic {
                 TOPIC_PERSISTENCE | TOPIC_ACCOUNTS | TOPIC_LOGINS => {
                     cfg!(target_os = "linux") || cfg!(target_os = "windows")
@@ -2212,6 +2305,7 @@ mod tests {
                         || cfg!(target_os = "windows")
                         || cfg!(target_os = "macos")
                 }
+                TOPIC_WEAK_PASSWORDS => cfg!(target_os = "linux"),
                 _ => cfg!(target_os = "linux"),
             };
             assert_eq!(
@@ -2234,6 +2328,7 @@ mod tests {
             TOPIC_PERSISTENCE,
             TOPIC_EXPOSURE,
             TOPIC_LOGINS,
+            TOPIC_WEAK_PASSWORDS,
         ] {
             let request = InvestigateRequest::for_topic(topic).expect("known topic");
             match execute(&request, None).await {
@@ -2355,6 +2450,26 @@ mod tests {
         }
         let value = report.to_json();
         assert_eq!(value["judged"], false);
+    }
+
+    /// 暴露面调查同时产出扩展事实草稿：无灯塔时威胁等级为 unknown、reachability 为空，
+    /// 注入 command_id/observed_at 后能通过契约校验。
+    #[tokio::test]
+    async fn exposure_execute_returns_a_contract_valid_extended_fact_draft() {
+        let request = InvestigateRequest::from_params(r#"{"topic":"exposure"}"#).expect("params");
+        let (report, extended_fact) = execute_with_extended_fact(&request, None)
+            .await
+            .expect("exposure report");
+        let draft = extended_fact.expect("exposure should carry an extended fact draft");
+        assert_eq!(draft.threat_level, "unknown");
+        assert!(draft.network_exposure_level.is_none());
+        assert!(draft.reachability.is_empty());
+        let fact = draft.into_fact("cmd-exposure-extfact", &report.observed_at);
+        fact.validate()
+            .expect("extended fact must be contract-valid");
+        assert_eq!(fact.schema, "wist.extfact.exposure/v1");
+        assert_eq!(fact.topic, "exposure");
+        assert_eq!(fact.command_id, "cmd-exposure-extfact");
     }
 
     /// 网关下发路径的完整回路：跑完 → 完整报告落盘 → ack 里带结论与落点。

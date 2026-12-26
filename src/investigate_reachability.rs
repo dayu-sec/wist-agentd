@@ -160,10 +160,25 @@ pub async fn investigate(
     discovered_ports: &[u16],
     listener_scan_ok: bool,
 ) -> Vec<Finding> {
+    investigate_with_facts(config, task, discovered_ports, listener_scan_ok)
+        .await
+        .0
+}
+
+/// 与 [`investigate`] 同一次执行，额外返回结构化可达性事实（扩展事实用）。
+pub(crate) async fn investigate_with_facts(
+    config: Option<&AgentConfig>,
+    task: &ProbeTask,
+    discovered_ports: &[u16],
+    listener_scan_ok: bool,
+) -> (
+    Vec<Finding>,
+    Vec<wist_contracts::extended_fact::ExposureReachabilityFact>,
+) {
     if discovered_ports.is_empty() {
         // 没发现可测监听端口：不向灯塔认领（不能把“没东西可测”做成“认领失败”）。
         // 扫描本身不可用/不完整时不能说“未发现端口”，要写“无法判定/未执行”。
-        return task
+        let findings = task
             .lighthouses
             .iter()
             .map(|lighthouse| {
@@ -175,6 +190,7 @@ pub async fn investigate(
                 tag_network_exposure(finding, task.network_exposure_level)
             })
             .collect();
+        return (findings, Vec::new());
     }
     // 一次调查只开一个临时验证监听（同端口 + 同 nonce），所有灯塔认领共用；
     // 调查结束（包括中途失败）Drop 即关闭。
@@ -200,8 +216,9 @@ pub async fn investigate(
         None => None,
     };
     let mut findings = Vec::with_capacity(task.lighthouses.len());
+    let mut facts = Vec::new();
     for lighthouse in &task.lighthouses {
-        let finding = match claim(
+        let (finding, target_facts) = match claim(
             config,
             lighthouse,
             &task.probe_token,
@@ -210,12 +227,97 @@ pub async fn investigate(
         )
         .await
         {
-            Ok(result) => finding_from_result(lighthouse, &result),
-            Err(detail) => unavailable_finding(lighthouse, &detail),
+            Ok(result) => (
+                finding_from_result(lighthouse, &result),
+                reachability_facts(lighthouse, &result),
+            ),
+            Err(detail) => (unavailable_finding(lighthouse, &detail), Vec::new()),
         };
+        facts.extend(target_facts);
         findings.push(tag_network_exposure(finding, task.network_exposure_level));
     }
-    findings
+    (findings, facts)
+}
+
+/// 把一次灯塔实测结果转成结构化可达性事实（逐目标）。
+///
+/// 值域向契约闭集收口：outcome / binding_outcome 不在闭集内时分别回落 `unknown` / 省略，
+/// 端口 0 或无 vantage 的条目直接跳过 —— 不让一条脏数据拖死整份扩展事实。
+fn reachability_facts(
+    lighthouse: &ProbeLighthouse,
+    result: &LightProbeResult,
+) -> Vec<wist_contracts::extended_fact::ExposureReachabilityFact> {
+    use wist_contracts::extended_fact::{
+        BINDING_OUTCOMES, ExposureReachabilityFact, REACHABILITY_OUTCOMES,
+    };
+    let vantage_id = if !result.vantage_id.trim().is_empty() {
+        result.vantage_id.trim().to_string()
+    } else {
+        lighthouse.vantage_id.trim().to_string()
+    };
+    if vantage_id.is_empty() {
+        return Vec::new();
+    }
+    let local_ipv4 = local_ipv4_addresses();
+    let attribution = classify_attribution(
+        &result.observed_source_ip,
+        &local_ipv4,
+        result.binding.as_ref(),
+    );
+    let vantage_kind = Some(lighthouse.kind.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let lighthouse_id = Some(lighthouse.lighthouse_id.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let observed_source_ip = Some(result.observed_source_ip.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let binding = result.binding.as_ref();
+    let binding_outcome = binding.and_then(|binding| {
+        let outcome = binding.outcome.trim();
+        BINDING_OUTCOMES
+            .contains(&outcome)
+            .then(|| outcome.to_string())
+    });
+    let binding_port = binding.map(|binding| binding.port).filter(|port| *port > 0);
+    result
+        .targets
+        .iter()
+        .filter_map(|target| {
+            if target.port == 0 {
+                return None;
+            }
+            let proto = if target.proto.trim().is_empty() {
+                "tcp".to_string()
+            } else {
+                target.proto.trim().to_string()
+            };
+            let family = if target.family.trim().is_empty() {
+                "v4".to_string()
+            } else {
+                target.family.trim().to_string()
+            };
+            let outcome = if REACHABILITY_OUTCOMES.contains(&target.outcome.trim()) {
+                target.outcome.trim().to_string()
+            } else {
+                "unknown".to_string()
+            };
+            Some(ExposureReachabilityFact {
+                vantage_id: vantage_id.clone(),
+                vantage_kind: vantage_kind.clone(),
+                lighthouse_id: lighthouse_id.clone(),
+                proto,
+                family,
+                port: target.port,
+                outcome,
+                observed_source_ip: observed_source_ip.clone(),
+                egress_attribution: Some(attribution.to_string()),
+                binding_outcome: binding_outcome.clone(),
+                binding_port,
+            })
+        })
+        .collect()
 }
 
 /// 灯塔标签（报告人话用）：优先 vantage_id，其次 lighthouse_id，旧单灯塔兼容两者为空。
@@ -1444,5 +1546,71 @@ mod tests {
                 finding.detail
             );
         }
+    }
+
+    #[test]
+    fn reachability_facts_map_targets_and_clamp_closed_sets() {
+        let light = light("internal-X4", "vantage-1", "internal", "", "prb_1");
+        let facts = reachability_facts(&light, &result());
+        assert_eq!(facts.len(), 2);
+        assert_eq!(facts[0].vantage_id, "vantage-1");
+        assert_eq!(facts[0].vantage_kind.as_deref(), Some("internal"));
+        assert_eq!(facts[0].lighthouse_id.as_deref(), Some("internal-X4"));
+        assert_eq!(facts[0].proto, "tcp");
+        assert_eq!(facts[0].family, "v4");
+        assert_eq!(facts[0].port, 443);
+        assert_eq!(facts[0].outcome, "reachable");
+        assert_eq!(facts[0].observed_source_ip.as_deref(), Some("203.0.113.10"));
+        assert_eq!(facts[0].egress_attribution.as_deref(), Some("egress_only"));
+        assert_eq!(facts[1].port, 8080);
+        assert_eq!(facts[1].outcome, "timeout");
+
+        // 未知 outcome / binding outcome 向闭集收口；0 端口条目跳过。
+        let mut odd = result();
+        odd.targets.push(LightTargetResult {
+            proto: "".into(),
+            family: "".into(),
+            port: 443,
+            outcome: "open".into(),
+            latency_ms: 1,
+            detail: None,
+        });
+        odd.targets.push(LightTargetResult {
+            proto: "tcp".into(),
+            family: "v4".into(),
+            port: 0,
+            outcome: "reachable".into(),
+            latency_ms: 1,
+            detail: None,
+        });
+        odd.binding = Some(LightBindingResult {
+            port: 0,
+            outcome: "weird".into(),
+            detail: None,
+        });
+        let facts = reachability_facts(&light, &odd);
+        assert_eq!(facts.len(), 3, "port 0 entry is skipped");
+        let mapped = facts.last().expect("mapped target");
+        assert_eq!(mapped.proto, "tcp");
+        assert_eq!(mapped.family, "v4");
+        assert_eq!(mapped.outcome, "unknown");
+        assert!(mapped.binding_outcome.is_none());
+        assert!(mapped.binding_port.is_none());
+    }
+
+    /// 扩展事实草稿的连通性：发现端口为空时不认领灯塔，但仍返回空 reachability 列表。
+    #[tokio::test]
+    async fn investigate_with_facts_returns_empty_reachability_when_no_ports() {
+        let config = test_config("http://127.0.0.1:1".to_string());
+        let task = task(vec![light(
+            "internal-X4",
+            "internal-X4",
+            "internal",
+            "http://127.0.0.1:1",
+            "prb_1",
+        )]);
+        let (findings, facts) = investigate_with_facts(Some(&config), &task, &[], true).await;
+        assert_eq!(findings.len(), 1);
+        assert!(facts.is_empty());
     }
 }

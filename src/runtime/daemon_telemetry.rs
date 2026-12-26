@@ -1282,6 +1282,7 @@ mod tests {
                     rule_ref: "agent_uplink".to_string(),
                     requires_privilege: "none".to_string(),
                     sources: vec![WorkSpecSource {
+                        file_metrics: None,
                         event_filter: None,
                         kind: "FileGlob".to_string(),
                         target: source.display().to_string(),

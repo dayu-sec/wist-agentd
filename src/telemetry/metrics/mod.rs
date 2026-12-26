@@ -4,6 +4,8 @@ pub mod collection;
 pub mod cpu;
 /// Doris 指标采集（连 FE 的 MySQL 协议口，读 BE 视图）。
 pub mod doris;
+/// 通用文件指标来源（按网关下发的 `FileMetrics` 来源周期读取并原样透传）。
+pub mod file_metrics;
 pub mod kafka;
 pub mod kafka_auth;
 pub mod kafka_groups;
