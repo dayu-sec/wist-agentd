@@ -50,6 +50,8 @@ pub(crate) struct ResolvedDictionary {
     pub entries: Vec<String>,
     /// 字典原文字节数。
     pub size: usize,
+    /// 字典制品版本（`wist-weak-passwords-<版本>` 或包内 manifest）；旧缓存可能缺失。
+    pub version: Option<String>,
     /// 给人看的补充说明（如“网关不可达，使用本地缓存”）。
     pub note: Option<String>,
 }
@@ -61,6 +63,8 @@ struct CachedMeta {
     sha256: String,
     entries: usize,
     size: usize,
+    #[serde(default)]
+    version: Option<String>,
     fetched_at: String,
 }
 
@@ -91,6 +95,8 @@ struct Returned {
     entries: Option<usize>,
     #[serde(default)]
     size: Option<usize>,
+    #[serde(default)]
+    version: Option<String>,
     #[serde(default)]
     unchanged: bool,
     #[serde(default)]
@@ -148,6 +154,14 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// 规范化制品版本：去首尾空白，空串当缺失（旧缓存/旧网关没有 version 时不伪造版本）。
+pub(crate) fn normalize_version(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 fn cache_dir(state_dir: &Path) -> PathBuf {
@@ -219,6 +233,7 @@ fn load_cache(state_dir: &Path) -> Option<ResolvedDictionary> {
         sha256: meta.sha256,
         entries,
         size: bytes.len(),
+        version: normalize_version(meta.version.as_deref()),
         note: None,
     })
 }
@@ -228,6 +243,7 @@ async fn store_cache(
     sha256: &str,
     raw: &str,
     entries: &[String],
+    version: Option<&str>,
 ) -> Result<(), String> {
     if !is_sha256_hex(sha256) {
         return Err(format!("invalid dictionary sha256 `{sha256}`"));
@@ -244,6 +260,7 @@ async fn store_cache(
         sha256: sha256.to_string(),
         entries: entries.len(),
         size: raw.len(),
+        version: normalize_version(version),
         fetched_at: now_rfc3339(),
     };
     write_json_atomic_async(&meta_path(state_dir), &meta)
@@ -362,6 +379,7 @@ pub(crate) async fn resolve(config: Option<&AgentConfig>) -> Result<ResolvedDict
     if returned.unchanged {
         if let Some(dict) = cached.as_ref().filter(|dict| dict.sha256 == remote_sha) {
             let mut dict = dict.clone();
+            dict.version = normalize_version(returned.version.as_deref()).or(dict.version);
             dict.note = Some("已与网关核对为最新".to_string());
             return Ok(dict);
         }
@@ -406,7 +424,16 @@ pub(crate) async fn resolve(config: Option<&AgentConfig>) -> Result<ResolvedDict
             format!("字典大小不符（网关报 {expected}，实得 {}）", bytes.len()),
         );
     }
-    if let Err(err) = store_cache(&state_dir, &actual_sha, &content, &entries).await {
+    let version = normalize_version(returned.version.as_deref());
+    if let Err(err) = store_cache(
+        &state_dir,
+        &actual_sha,
+        &content,
+        &entries,
+        version.as_deref(),
+    )
+    .await
+    {
         log::warn!("weak password dictionary: cache write failed: {err}");
     }
     log::info!(
@@ -420,6 +447,7 @@ pub(crate) async fn resolve(config: Option<&AgentConfig>) -> Result<ResolvedDict
         sha256: actual_sha,
         entries,
         size: bytes.len(),
+        version,
         note: None,
     })
 }
@@ -474,7 +502,16 @@ async fn fetch_content_without_known(
     }
     let entries = parse_dictionary(&content).map_err(|err| format!("网关下发的字典非法：{err}"))?;
     let state_dir = PathBuf::from(&config.paths.state_dir);
-    if let Err(err) = store_cache(&state_dir, &actual_sha, &content, &entries).await {
+    let version = normalize_version(returned.version.as_deref());
+    if let Err(err) = store_cache(
+        &state_dir,
+        &actual_sha,
+        &content,
+        &entries,
+        version.as_deref(),
+    )
+    .await
+    {
         log::warn!("weak password dictionary: cache write failed: {err}");
     }
     Ok(ResolvedDictionary {
@@ -482,6 +519,7 @@ async fn fetch_content_without_known(
         sha256: actual_sha,
         entries,
         size: bytes.len(),
+        version,
         note: None,
     })
 }
@@ -504,11 +542,93 @@ mod tests {
     }
 
     #[test]
+    fn gateway_response_version_is_optional_and_parsed() {
+        let with_version = r#"{
+            "api_version": "v1",
+            "kind": "weak_password_dictionary",
+            "available": true,
+            "sha256": "c63d5e4ccc31344d662583cc39ca4bd5bd20517ff1d24501f0c4e0c22d9b722a",
+            "entries": 9999,
+            "size": 76497,
+            "version": "0.1.0",
+            "unchanged": true
+        }"#;
+        let returned: Returned = serde_json::from_str(with_version).expect("parse with version");
+        assert_eq!(returned.version.as_deref(), Some("0.1.0"));
+        assert!(returned.unchanged);
+
+        // 旧网关没有 version 字段也应能解析（不能因加字段整份拒收）。
+        let without_version = r#"{
+            "api_version": "v1",
+            "kind": "weak_password_dictionary",
+            "available": true,
+            "sha256": "c63d5e4ccc31344d662583cc39ca4bd5bd20517ff1d24501f0c4e0c22d9b722a",
+            "unchanged": true
+        }"#;
+        let returned: Returned =
+            serde_json::from_str(without_version).expect("parse without version");
+        assert!(returned.version.is_none());
+    }
+
+    #[test]
     fn sha256_helper_is_lowercase_hex_and_filenames_are_validated() {
         assert_eq!(sha256_hex(b"").len(), 64);
         assert!(is_sha256_hex(&sha256_hex(b"x")));
         assert!(!is_sha256_hex("../../etc/passwd"));
         assert!(!is_sha256_hex("abc"));
+    }
+
+    #[test]
+    fn version_normalization_and_legacy_cache_meta() {
+        assert_eq!(normalize_version(Some(" 0.1.0 ")), Some("0.1.0".into()));
+        assert_eq!(normalize_version(Some("  ")), None);
+        assert_eq!(normalize_version(Some("")), None);
+        assert_eq!(normalize_version(None), None);
+
+        let state_dir = std::env::temp_dir().join(format!(
+            "wist-weak-dict-legacy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(cache_dir(&state_dir)).expect("cache dir");
+        let raw = "123456\npassword\n";
+        let sha = sha256_hex(raw.as_bytes());
+        std::fs::write(cache_dir(&state_dir).join(format!("{sha}.txt")), raw)
+            .expect("write dictionary");
+        // 旧版 current.json 没有 version 字段：仍可读取，版本为 None。
+        let legacy = serde_json::json!({
+            "sha256": sha,
+            "entries": 2,
+            "size": raw.len(),
+            "fetched_at": "2026-12-26T00:00:00Z",
+        });
+        std::fs::write(
+            meta_path(&state_dir),
+            serde_json::to_vec(&legacy).expect("json"),
+        )
+        .expect("write legacy meta");
+        let loaded = load_cache(&state_dir).expect("legacy cache");
+        assert!(loaded.version.is_none());
+
+        let entries = parse_dictionary(raw).expect("entries");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime
+            .block_on(store_cache(
+                &state_dir,
+                &sha,
+                raw,
+                &entries,
+                Some(" 0.4.0 "),
+            ))
+            .expect("store");
+        let loaded = load_cache(&state_dir).expect("cache");
+        assert_eq!(loaded.version.as_deref(), Some("0.4.0"));
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 
     #[test]
@@ -529,12 +649,13 @@ mod tests {
             .build()
             .expect("runtime");
         runtime
-            .block_on(store_cache(&state_dir, &sha, raw, &entries))
+            .block_on(store_cache(&state_dir, &sha, raw, &entries, Some("0.1.0")))
             .expect("store");
         let loaded = load_cache(&state_dir).expect("cache");
         assert_eq!(loaded.sha256, sha);
         assert_eq!(loaded.entries, entries);
         assert_eq!(loaded.source, "cache");
+        assert_eq!(loaded.version.as_deref(), Some("0.1.0"));
 
         // 篡改缓存文件：摘要不符 → 不能当字典用。
         std::fs::write(

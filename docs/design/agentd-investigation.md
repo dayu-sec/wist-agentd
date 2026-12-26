@@ -594,23 +594,26 @@ SSH 爆破、口令喷洒、异常登录告警最常问的是「告警来源 IP 
 
 * 字典是**独立字典库** `wist-weak-passwords` 的制品（`wist-weak-passwords-<版本>.tar.gz`，
   含 `weak-passwords.txt` + `manifest.json`），**不随 `wist-knowledge` 发布**。
+  字典正文为 SecLists（MIT）`Passwords/Common-Credentials/xato-net-10-million-passwords-10000.txt`
+  的固定 commit（10,000 条按出现频率从高到低，见该仓库 `scripts/update.sh`）。
   中心发布组件 `wist-weak-passwords` 后，用 rollout 动作 `push-weak-password-dictionary`
   下发：gwlinkd 取包（持中心信任）→ 落投放目录 → 环回 `POST /api/v1/gateway/weak-password-dictionary`
   → 网关校验摘要并解析 `weak-passwords.txt`，落到 `<state>/weak-password-dictionary/<sha256>.txt`
-  + `current.json` 成为当前生效字典。
+  + `current.json`（含制品 `version`）成为当前生效字典。
 * 网关经 `POST /api/v1/agent/weak-password-dictionary:poll` 下发给 agentd：
   agentd 带本地缓存的 `known_sha256` 去问，摘要一致则 `unchanged=true` 不下发正文；
-  不同才回 `content`（摘要即版本）。网关还没收到字典时 `available=false`（不是错误）。
+  不同才回 `content`。sha256 是内容身份，`version` 是制品版本，两者都随响应返回
+  （`unchanged=true` 也回 `version`）。网关还没收到字典时 `available=false`（不是错误）。
 * agentd 在**调查启动时**向网关查最新版本（`control::weak_password_dictionary::resolve`），
-  校验 sha256 后落盘到 `<state_dir>/weak-passwords/<sha256>.txt`；网关不可达/旧网关 404/
-  无网络时回退本地缓存并在报告里写明。连缓存都没有 → `weak-passwords.accounts` 是 `Unknown`
-  （缺字典不能被读成“没有弱口令”）。
+  校验 sha256 后落盘到 `<state_dir>/weak-passwords/<sha256>.txt`（`current.json` 同时记 `version`）；
+  网关不可达/旧网关 404/无网络时回退本地缓存并在报告里写明。连缓存都没有 →
+  `weak-passwords.accounts` 是 `Unknown`（缺字典不能被读成“没有弱口令”）。
 
 ### 13.2 三节
 
 | 节 | 内容 | 判定 |
 | --- | --- | --- |
-| `weak-passwords.dictionary` | 字典来源（`gateway` / `cache`）、sha256（= 版本）、条目数、大小 | 可用 → OK；不可用 → WARN |
+| `weak-passwords.dictionary` | 字典来源（`gateway` / `cache`）、sha256（内容身份）、制品版本、条目数、大小 | 可用 → OK；不可用 → WARN |
 | `weak-passwords.accounts` | 每个可登录账号：`weak` / `not-weak` / `empty` / `locked` / `no-record` / `unsupported_hash` / `not_checked` | 命中或空口令 → FAIL；有账号未核对 → WARN；全部核对且未命中 → OK |
 | `weak-passwords.scan` | 比对候选数、耗时、预算是否截断、受支持/不支持哈希算法分布 | 被 `max_seconds` 截断 → WARN |
 
@@ -624,10 +627,16 @@ SSH 爆破、口令喷洒、异常登录告警最常问的是「告警来源 IP 
   （首尾字符 + 位数 + 常见弱口令排名）。
 * **读不到 / 查不完 ≠ 安全**：非 root 读不到 `/etc/shadow` → `Unknown`；
   预算截断或哈希算法不支持 → `not_checked` / `unsupported_hash` 并标 WARN；
-  每账号候选上限 `MAX_CANDIDATES_PER_ACCOUNT=5000`，全局时长用 `max_seconds`（默认 120s）。
-* **算法覆盖**：首版纯 Rust 实现 `$1$`(md5crypt) / `$5$`(sha256crypt) / `$6$`(sha512crypt)
-  （musl 静态产物可用，不依赖 libcrypt）；`$y$`(yescrypt) / bcrypt / argon2 标 `unsupported_hash`
-  并在 `limits` 点名（不能当“未命中=强”）。
+  每账号候选上限 `MAX_CANDIDATES_PER_ACCOUNT=10000`（覆盖当前 SecLists 10k 字典），全局时长用
+  `max_seconds`（默认 120s）；yescrypt / bcrypt / argon2 单条耗时长，每条候选前都检查预算。
+  某些哈希参数会超出调查资源上限（bcrypt cost >18、argon2 内存 >512MiB / 迭代 >8 / 并行 >16、
+  sha-crypt `rounds=` >1,000,000、yescrypt 内存 >512MiB），这些账号标 `unsupported_hash`（未比对），
+  避免单条校验长时间卡住或吃光内存。
+* **算法覆盖**：`$1$`(md5crypt) / `$5$`(sha256crypt) / `$6$`(sha512crypt) 自实现；
+  yescrypt（`$y$`，含 `$y$j9T$` 默认参数）/ bcrypt（`$2a/$2b/$2x/$2y$`）/
+  argon2（`argon2id/argon2i/argon2d`）用纯 Rust crate（musl 静态产物可用，不依赖 libcrypt）。
+  其余算法（如 `$7$` scrypt、明文、未知格式）标 `unsupported_hash` 并在 `limits` 点名
+  （不能当“未命中=强”）。
 * 平台：首版仅 Linux。
 
 已在 `investigation/redaction-policy.toml` 登记（`[topics."weak-passwords"] id_prefixes = ["weak-passwords."]`），

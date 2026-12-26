@@ -11,8 +11,8 @@
 //! 2. **永不回传哈希或口令明文**：报告给账号名、判定（`weak` / `not-weak` / ...）与字典条目
 //!    序号/字典 sha256；命中的候选口令只以**脱敏形式**展示（首尾字符 + 位数 + 常见弱口令排名，
 //!    如 `p******d（共 8 位，常见弱口令第 2 名）`），不给明文。出口仍由 `investigate_safety` 兜底。
-//! 3. **读不到 / 查不完 ≠ 安全**：非 root、算法不支持（yescrypt / bcrypt / argon2）、预算
-//!    截断都必须标 `Unknown` / `unsupported_hash` / `not_checked`，绝不能写成“未命中=强”。
+//! 3. **读不到 / 查不完 ≠ 安全**：非 root、算法不支持、预算截断都必须标
+//!    `Unknown` / `unsupported_hash` / `not_checked`，绝不能写成“未命中=强”。
 //! 4. **平台先只做 Linux**：`/etc/shadow` 的哈希格式与算法只在这边有共识实现。
 //!
 //! 三节：`weak-passwords.accounts` / `.dictionary` / `.scan`。
@@ -30,8 +30,19 @@ use crate::investigate::{Coverage, Finding, InvestigateRequest, Row};
 use crate::investigate_accounts::{is_login_shell, parse_passwd};
 use crate::investigate_probe::{Tally, truncate_rows};
 
-/// 单个账号最多尝试的候选数（字典可能更大；靠前的更常见）。预算兜底由 `max_seconds` 管。
-pub(crate) const MAX_CANDIDATES_PER_ACCOUNT: usize = 5000;
+/// 单个账号最多尝试的候选数（覆盖当前 SecLists 10k 字典；字典更大时靠前条目优先）。
+/// 预算兜底由 `max_seconds` 管。
+pub(crate) const MAX_CANDIDATES_PER_ACCOUNT: usize = 10_000;
+
+// 单条哈希校验的资源上限：超出上限的哈希标 `unsupported_hash`（未比对），
+// 避免一条损坏/恶意参数让调查长时间卡住或吃光内存（预算只能在候选之间检查）。
+const MAX_CRYPT_ROUNDS: u32 = 1_000_000;
+const MAX_BCRYPT_COST: u32 = 18;
+const MAX_ARGON2_M_COST_KIB: u32 = 512 * 1024;
+const MAX_ARGON2_T_COST: u32 = 8;
+const MAX_ARGON2_P_COST: u32 = 16;
+const MAX_YESCRYPT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_YESCRYPT_P: u32 = 64;
 
 /// 题目入口：CLI 与网关命令共用。
 pub(crate) fn investigate(
@@ -79,10 +90,18 @@ fn dictionary_finding(dictionary: &Result<ResolvedDictionary, String>) -> Findin
     match dictionary {
         Ok(dict) => {
             let short = &dict.sha256[..dict.sha256.len().min(12)];
+            let version = dict
+                .version
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("unknown")
+                .to_string();
             let mut detail = format!(
-                "sha256={}; 来源={}; 条目={}；大小={} 字节",
+                "sha256={}; 来源={}; 版本={}; 条目={}；大小={} 字节",
                 dict.sha256,
                 dict.source,
+                version,
                 dict.entries.len(),
                 dict.size
             );
@@ -91,7 +110,8 @@ fn dictionary_finding(dictionary: &Result<ResolvedDictionary, String>) -> Findin
             }
             let mut rows = vec![
                 Row::new("source", dict.source.clone(), ""),
-                Row::new("sha256", dict.sha256.clone(), "字典内容摘要（= 版本）"),
+                Row::new("sha256", dict.sha256.clone(), "字典内容摘要（= 内容身份）"),
+                Row::new("version", version, "字典制品版本"),
                 Row::new("entries", dict.entries.len().to_string(), "有效候选口令数"),
             ];
             if let Some(note) = &dict.note {
@@ -231,25 +251,47 @@ fn account_findings(
             continue;
         };
         let algo = parsed.algo.label();
-        *supported_algos.entry(algo).or_default() += 1;
 
         let cap = dictionary.entries.len().min(MAX_CANDIDATES_PER_ACCOUNT);
         let mut checked = 0usize;
         let mut hit: Option<usize> = None;
         let mut budget_stopped = false;
+        let mut verify_unsupported = false;
         for (index, candidate) in dictionary.entries.iter().take(cap).enumerate() {
-            if index % 16 == 0 && Instant::now() >= deadline {
+            // yescrypt / bcrypt / argon2 单条就要几十~几百毫秒，每条前都查一次预算。
+            if Instant::now() >= deadline {
                 budget_stopped = true;
                 budget_exhausted = true;
                 break;
             }
-            checked += 1;
-            candidates_checked += 1;
-            if verify_parsed(&parsed, candidate) {
-                hit = Some(index);
-                break;
+            match verify_parsed(&parsed, candidate) {
+                VerifyOutcome::Match => {
+                    checked += 1;
+                    candidates_checked += 1;
+                    hit = Some(index);
+                    break;
+                }
+                VerifyOutcome::Mismatch => {
+                    checked += 1;
+                    candidates_checked += 1;
+                }
+                VerifyOutcome::Unsupported => {
+                    verify_unsupported = true;
+                    break;
+                }
             }
         }
+        if verify_unsupported {
+            unsupported += 1;
+            *unsupported_algos.entry(algo).or_default() += 1;
+            rows.push(Row::new(
+                entry.name.clone(),
+                "unsupported_hash",
+                format!("不支持的哈希算法 {algo}（哈希参数无法校验，未比对）"),
+            ));
+            continue;
+        }
+        *supported_algos.entry(algo).or_default() += 1;
         if let Some(index) = hit {
             weak += 1;
             let candidate = dictionary
@@ -269,12 +311,17 @@ fn account_findings(
             ));
         } else if budget_stopped || checked < dictionary.entries.len() {
             not_checked += 1;
+            let reason = if budget_stopped {
+                "时长预算用尽".to_string()
+            } else {
+                format!("达到每账号上限 {MAX_CANDIDATES_PER_ACCOUNT} 条")
+            };
             rows.push(Row::new(
                 entry.name.clone(),
                 "not_checked",
                 format!(
-                    "未完成核对：已比对 {checked}/{} 条（未命中不等于强口令）",
-                    dictionary.entries.len().min(MAX_CANDIDATES_PER_ACCOUNT)
+                    "未完成核对：已比对 {checked}/{} 条（{reason}；未命中不等于强口令）",
+                    dictionary.entries.len()
                 ),
             ));
         } else {
@@ -328,8 +375,7 @@ fn account_findings(
         .limit("只核对弱口令字典内的候选；字典不完整，未命中不等于强口令")
         .limit("不尝试在线登录、不读明文口令、不回传哈希");
     if unsupported > 0 {
-        finding =
-            finding.limit("yescrypt（$y$）/ bcrypt / argon2 哈希暂未实现比对，相关账号标为未核对");
+        finding = finding.limit("不支持的哈希算法标为 unsupported_hash（未比对）；不能当作未命中");
     }
     if weak + empty > 0 {
         finding = finding.hint(
@@ -370,7 +416,7 @@ fn account_findings(
         scan_rows.push(Row::new(
             format!("hash:{algo}"),
             count.to_string(),
-            "未实现的哈希算法（未比对）",
+            "不支持或无法校验的哈希算法（未比对）",
         ));
     }
     let (scan_rows, scan_omitted) = truncate_rows(scan_rows, request.limit);
@@ -470,7 +516,8 @@ fn parse_shadow_hashes(text: &str) -> BTreeMap<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// 哈希算法：只实现 `$1$` / `$5$` / `$6$`（纯 Rust，musl 静态产物可用）
+// 哈希算法：`$1$` / `$5$` / `$6$` 自实现；yescrypt / bcrypt / argon2 走纯 Rust crate
+//（musl 静态产物可用，不依赖 libcrypt）
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -478,6 +525,11 @@ enum HashAlgo {
     Md5,
     Sha256,
     Sha512,
+    Yescrypt,
+    Bcrypt,
+    Argon2id,
+    Argon2i,
+    Argon2d,
 }
 
 impl HashAlgo {
@@ -486,6 +538,11 @@ impl HashAlgo {
             Self::Md5 => "md5crypt",
             Self::Sha256 => "sha256crypt",
             Self::Sha512 => "sha512crypt",
+            Self::Yescrypt => "yescrypt",
+            Self::Bcrypt => "bcrypt",
+            Self::Argon2id => "argon2id",
+            Self::Argon2i => "argon2i",
+            Self::Argon2d => "argon2d",
         }
     }
 }
@@ -494,35 +551,162 @@ impl HashAlgo {
 struct ParsedHash {
     algo: HashAlgo,
     salt: String,
-    /// `$5$` / `$6$` 的 `rounds=`（缺省 5000）。
+    /// `$5$` / `$6$` 的 `rounds=`（缺省 5000）；bcrypt 为 cost。
     rounds: u32,
     expected: String,
+    /// 原样保存的完整哈希串（MCF 类算法交给对应库校验）。
+    raw: String,
 }
 
 /// 不支持 / 不认识的哈希算法名（给人看 + 报告里点名）。
 fn algo_label(hash: &str) -> &'static str {
     if hash.starts_with("$y$") {
         "yescrypt"
-    } else if hash.starts_with("$2a$") || hash.starts_with("$2b$") || hash.starts_with("$2y$") {
+    } else if hash.starts_with("$2a$")
+        || hash.starts_with("$2b$")
+        || hash.starts_with("$2x$")
+        || hash.starts_with("$2y$")
+        || hash.starts_with("$2$")
+    {
         "bcrypt"
+    } else if hash.starts_with("$argon2id$") {
+        "argon2id"
+    } else if hash.starts_with("$argon2i$") {
+        "argon2i"
+    } else if hash.starts_with("$argon2d$") {
+        "argon2d"
     } else if hash.starts_with("$argon2") {
         "argon2"
+    } else if hash.starts_with("$1$") {
+        "md5crypt"
+    } else if hash.starts_with("$5$") {
+        "sha256crypt"
+    } else if hash.starts_with("$6$") {
+        "sha512crypt"
+    } else if hash.starts_with("$7$") {
+        "scrypt"
     } else {
         "unknown"
     }
 }
 
 fn parse_hash(hash: &str) -> Option<ParsedHash> {
+    // MCF 类算法：语法交给库校验，失败就归到 unsupported_hash（不能当“未命中”）。
+    if hash.starts_with("$y$") {
+        let parsed = yescrypt::PasswordHashRef::new(hash).ok()?;
+        let mut fields = parsed.fields();
+        let params = fields.next()?;
+        let params = params.as_str().parse::<yescrypt::Params>().ok()?;
+        let salt = fields.next()?;
+        let expected = fields.next()?;
+        let salt_text = salt.as_str();
+        let expected_text = expected.as_str();
+        // crypt(3) 的 yescrypt 固定 32 字节输出 → 43 个 crypt base64 字符；
+        // 长度/字符集/参数都不对的哈希不能当成“未命中”。
+        if fields.next().is_some()
+            || salt_text.len() > 22
+            || salt_text.len() % 4 == 1
+            || expected_text.len() != 43
+            || !is_crypt_b64(salt_text)
+            || !is_crypt_b64(expected_text)
+        {
+            return None;
+        }
+        if params.n() <= 1 || params.r() < 1 || params.p() < 1 || params.p() > MAX_YESCRYPT_P {
+            return None;
+        }
+        let blocks = params.n().checked_add(u64::from(params.p()))?;
+        let memory = 32u64
+            .checked_mul(u64::from(params.r()))
+            .and_then(|bytes| bytes.checked_mul(blocks))?;
+        if memory > MAX_YESCRYPT_BYTES {
+            return None;
+        }
+        return Some(ParsedHash {
+            algo: HashAlgo::Yescrypt,
+            salt: salt.as_str().to_string(),
+            rounds: 0,
+            expected: expected.as_str().to_string(),
+            raw: hash.to_string(),
+        });
+    }
+    if hash.starts_with("$2a$")
+        || hash.starts_with("$2b$")
+        || hash.starts_with("$2x$")
+        || hash.starts_with("$2y$")
+    {
+        // bcrypt：`$2[abxy]$` + 2 位 cost + `$` + 22 位 salt + 31 位 hash，固定 60 字节。
+        let bytes = hash.as_bytes();
+        if bytes.len() != 60 || !bytes.is_ascii() || bytes[6] != b'$' {
+            return None;
+        }
+        let cost_text = &hash[4..6];
+        if !cost_text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let cost = cost_text.parse::<u32>().ok()?;
+        if !(4..=MAX_BCRYPT_COST).contains(&cost) || !is_crypt_b64(&hash[7..]) {
+            return None;
+        }
+        return Some(ParsedHash {
+            algo: HashAlgo::Bcrypt,
+            salt: hash[7..29].to_string(),
+            rounds: cost,
+            expected: hash[29..60].to_string(),
+            raw: hash.to_string(),
+        });
+    }
+    let argon_algo = if hash.starts_with("$argon2id$") {
+        Some(HashAlgo::Argon2id)
+    } else if hash.starts_with("$argon2i$") {
+        Some(HashAlgo::Argon2i)
+    } else if hash.starts_with("$argon2d$") {
+        Some(HashAlgo::Argon2d)
+    } else {
+        None
+    };
+    if let Some(algo) = argon_algo {
+        let parsed = argon2::PasswordHash::new(hash).ok()?;
+        let params = argon2::Params::try_from(&parsed).ok()?;
+        if parsed.salt.is_none() || parsed.hash.is_none() {
+            return None;
+        }
+        if let Some(version) = parsed.version
+            && version != 16
+            && version != 19
+        {
+            return None;
+        }
+        if params.m_cost() > MAX_ARGON2_M_COST_KIB
+            || params.t_cost() > MAX_ARGON2_T_COST
+            || params.p_cost() > MAX_ARGON2_P_COST
+        {
+            return None;
+        }
+        return Some(ParsedHash {
+            algo,
+            salt: String::new(),
+            rounds: 0,
+            expected: String::new(),
+            raw: hash.to_string(),
+        });
+    }
     if let Some(rest) = hash.strip_prefix("$1$") {
         let (salt, expected) = rest.split_once('$')?;
-        if salt.is_empty() || expected.is_empty() {
+        if salt.is_empty()
+            || salt.len() > 8
+            || !is_crypt_b64(salt)
+            || expected.len() != 22
+            || !is_crypt_b64(expected)
+        {
             return None;
         }
         return Some(ParsedHash {
             algo: HashAlgo::Md5,
-            salt: salt.chars().take(8).collect(),
+            salt: salt.to_string(),
             rounds: 0,
             expected: expected.to_string(),
+            raw: hash.to_string(),
         });
     }
     let (algo, rest) = if let Some(rest) = hash.strip_prefix("$5$") {
@@ -536,39 +720,109 @@ fn parse_hash(hash: &str) -> Option<ParsedHash> {
         let (value, tail) = after.split_once('$')?;
         let parsed = value.parse::<u32>().ok()?;
         rounds = parsed.clamp(1000, 999_999_999);
+        if rounds > MAX_CRYPT_ROUNDS {
+            return None;
+        }
         rest = tail;
     }
     let (salt, expected) = rest.split_once('$')?;
-    if salt.is_empty() || expected.is_empty() {
+    let expected_len = match algo {
+        HashAlgo::Sha256 => 43,
+        HashAlgo::Sha512 => 86,
+        _ => return None,
+    };
+    if salt.is_empty()
+        || salt.len() > 16
+        || !is_crypt_b64(salt)
+        || expected.len() != expected_len
+        || !is_crypt_b64(expected)
+    {
         return None;
     }
     Some(ParsedHash {
         algo,
-        salt: salt.chars().take(16).collect(),
+        salt: salt.to_string(),
         rounds,
         expected: expected.to_string(),
+        raw: hash.to_string(),
     })
 }
 
-/// 用一条候选口令对已解析的哈希做验证。
-fn verify_parsed(parsed: &ParsedHash, candidate: &str) -> bool {
-    let encoded = match parsed.algo {
-        HashAlgo::Md5 => md5_crypt(candidate.as_bytes(), parsed.salt.as_bytes()),
-        HashAlgo::Sha256 => {
-            sha_crypt_256(candidate.as_bytes(), parsed.salt.as_bytes(), parsed.rounds)
-        }
-        HashAlgo::Sha512 => {
-            sha_crypt_512(candidate.as_bytes(), parsed.salt.as_bytes(), parsed.rounds)
-        }
-    };
-    encoded == parsed.expected
+/// crypt(3) / yescrypt 的 base64 字符集（`./0-9A-Za-z`）。
+fn is_crypt_b64(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| B64_CHARS.contains(&byte))
 }
 
-/// 公开给测试的验证入口：`None` = 不支持的算法。
+/// 一次哈希校验的结果：库报错不能当成“未命中”（否则畸形哈希会被判成强口令）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifyOutcome {
+    Match,
+    Mismatch,
+    Unsupported,
+}
+
+/// 用一条候选口令对已解析的哈希做验证。
+fn verify_parsed(parsed: &ParsedHash, candidate: &str) -> VerifyOutcome {
+    match parsed.algo {
+        HashAlgo::Md5 => {
+            outcome(md5_crypt(candidate.as_bytes(), parsed.salt.as_bytes()) == parsed.expected)
+        }
+        HashAlgo::Sha256 => outcome(
+            sha_crypt_256(candidate.as_bytes(), parsed.salt.as_bytes(), parsed.rounds)
+                == parsed.expected,
+        ),
+        HashAlgo::Sha512 => outcome(
+            sha_crypt_512(candidate.as_bytes(), parsed.salt.as_bytes(), parsed.rounds)
+                == parsed.expected,
+        ),
+        HashAlgo::Yescrypt => {
+            use yescrypt::PasswordVerifier as _;
+            match yescrypt::Yescrypt::default()
+                .verify_password(candidate.as_bytes(), parsed.raw.as_str())
+            {
+                Ok(()) => VerifyOutcome::Match,
+                Err(yescrypt::password_hash::Error::PasswordInvalid) => VerifyOutcome::Mismatch,
+                Err(_) => VerifyOutcome::Unsupported,
+            }
+        }
+        HashAlgo::Bcrypt => match bcrypt::verify(candidate.as_bytes(), &parsed.raw) {
+            Ok(true) => VerifyOutcome::Match,
+            Ok(false) => VerifyOutcome::Mismatch,
+            Err(_) => VerifyOutcome::Unsupported,
+        },
+        HashAlgo::Argon2id | HashAlgo::Argon2i | HashAlgo::Argon2d => {
+            use argon2::password_hash::PasswordVerifier as _;
+            match argon2::PasswordHash::new(&parsed.raw) {
+                Ok(hash) => {
+                    match argon2::Argon2::default().verify_password(candidate.as_bytes(), &hash) {
+                        Ok(()) => VerifyOutcome::Match,
+                        Err(argon2::password_hash::Error::Password) => VerifyOutcome::Mismatch,
+                        Err(_) => VerifyOutcome::Unsupported,
+                    }
+                }
+                Err(_) => VerifyOutcome::Unsupported,
+            }
+        }
+    }
+}
+
+fn outcome(matched: bool) -> VerifyOutcome {
+    if matched {
+        VerifyOutcome::Match
+    } else {
+        VerifyOutcome::Mismatch
+    }
+}
+
+/// 公开给测试的验证入口：`None` = 不支持的算法/参数（未比对）。
 #[cfg(test)]
 pub(crate) fn verify_candidate_hash(candidate: &str, hash: &str) -> Option<bool> {
     let parsed = parse_hash(hash)?;
-    Some(verify_parsed(&parsed, candidate))
+    match verify_parsed(&parsed, candidate) {
+        VerifyOutcome::Match => Some(true),
+        VerifyOutcome::Mismatch => Some(false),
+        VerifyOutcome::Unsupported => None,
+    }
 }
 
 const B64_CHARS: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -814,14 +1068,22 @@ fn md5_crypt(password: &[u8], salt: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    fn dict(entries: &[&str]) -> Result<ResolvedDictionary, String> {
+    fn dict_with_version(
+        entries: &[&str],
+        version: Option<&str>,
+    ) -> Result<ResolvedDictionary, String> {
         Ok(ResolvedDictionary {
             source: "gateway".to_string(),
             sha256: "a".repeat(64),
             entries: entries.iter().map(|value| value.to_string()).collect(),
             size: 100,
+            version: version.map(str::to_string),
             note: None,
         })
+    }
+
+    fn dict(entries: &[&str]) -> Result<ResolvedDictionary, String> {
+        dict_with_version(entries, Some("0.1.0"))
     }
 
     fn request() -> InvestigateRequest {
@@ -832,7 +1094,10 @@ mod tests {
     }
 
     #[test]
-    fn verifies_crypt_vectors_from_openssl() {
+    fn verifies_supported_hash_vectors() {
+        // 向量来源：`$6$`/`$5$`/`$1$` 来自 openssl passwd；yescrypt 来自 libcrypt
+        // （Ubuntu 24.04 perl crypt `$y$j9T$`）；bcrypt 来自 python bcrypt / htpasswd -B；
+        // argon2 来自 python argon2-cffi。都不由被测实现生成。
         let vectors = [
             (
                 "Hello world!",
@@ -843,6 +1108,46 @@ mod tests {
                 "$5$saltstring$5B8vYYiY.CVt1RlTTf8KbXBH3hsxY/GNooZaBBGWEc5",
             ),
             ("Hello world!", "$1$saltstri$YMyguxXMBpd2TEZ.vS/3q1"),
+            (
+                "password",
+                "$y$j9T$somesalt$iGhRMnaJJNPsNZRwyoexFRuhykT.PdjzaRbLRzfugFD",
+            ),
+            (
+                "Hello world!",
+                "$y$j9T$somesalt$g10EAXXJRxL86lHk1Cx8hIQ2SunQAIwVQMGcD/I0H8C",
+            ),
+            (
+                "password",
+                "$y$j9T$0123456789abcdef$2HqTDVqYS1PkSGZ.JdxiCgwMLbrKg1zxzoK.Qe0Qf09",
+            ),
+            (
+                "password",
+                "$2b$04$VUE23Jhl5NhWEh0ZQU7DKull0IKRk2ePB3Ky/ZPRGqHlC1WgqG8NG",
+            ),
+            (
+                "password",
+                "$2a$04$huQPAJgik.pR7LcnTOPOF.sROIs9n5Xa.tIK/2kqPSLmb1npKk8mW",
+            ),
+            (
+                "password",
+                "$2y$04$YJJMIdT5UMGnJ21DlV.OJeujwsg1W8D0WrwvFVJzJO1c9vleRVCGO",
+            ),
+            (
+                "Hello world!",
+                "$2b$04$WUBA5Y.E14YYA06J5f.Qj.y8abJa8VrW1yBf/Y1oAt5HOn/6YCdda",
+            ),
+            (
+                "password",
+                "$argon2id$v=19$m=1024,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$k/CHwIHWN/DMFIpEWqAKaG0QDKyrb3t8OfGqTiLnC3E",
+            ),
+            (
+                "password",
+                "$argon2i$v=19$m=1024,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$LaHpEfDrjgLR2TvrEl0Xj4F9roryCcfSJRKM9M3+53w",
+            ),
+            (
+                "password",
+                "$argon2d$v=19$m=1024,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$6c4KHI1pv848M9A/B54YVzatnk8LpATGcLn+AlyeGaM",
+            ),
         ];
         for (password, hash) in vectors {
             assert_eq!(verify_candidate_hash(password, hash), Some(true), "{hash}");
@@ -852,8 +1157,8 @@ mod tests {
                 "{hash}"
             );
         }
-        // 不支持的算法显式返回 None（不能当“未命中”）。
-        assert_eq!(verify_candidate_hash("x", "$y$j9T$abc$def"), None);
+        // 不支持的 / 格式非法的哈希显式返回 None（不能当“未命中”）。
+        assert_eq!(verify_candidate_hash("x", "$7$abc$def"), None);
         assert_eq!(
             verify_candidate_hash("x", "$2b$12$abcdefghijklmnopqrstuv"),
             None
@@ -861,6 +1166,157 @@ mod tests {
         assert_eq!(
             verify_candidate_hash("x", "$argon2id$v=19$m=1,t=1,p=1$x$y"),
             None
+        );
+        assert_eq!(verify_candidate_hash("x", "$y$j9T$abc"), None);
+        assert_eq!(verify_candidate_hash("x", "$y$!!!!$abc$def"), None);
+    }
+
+    #[test]
+    fn rejects_malformed_and_over_limit_hashes() {
+        // 旧 crypt 哈希必须连长度/字符集都对，否则不能当“未命中”。
+        assert!(parse_hash(&format!("$1$saltstri${}", "a".repeat(22))).is_some());
+        assert!(parse_hash(&format!("$1$saltstri${}", "a".repeat(21))).is_none());
+        assert!(parse_hash(&format!("$1$saltstri${}", "!".repeat(22))).is_none());
+        assert!(parse_hash(&format!("$5$saltstring${}", "a".repeat(43))).is_some());
+        assert!(parse_hash(&format!("$5$saltstring${}", "a".repeat(42))).is_none());
+        assert!(parse_hash(&format!("$6$saltstring${}", "a".repeat(86))).is_some());
+        assert!(parse_hash(&format!("$6$saltstring${}", "a".repeat(85))).is_none());
+        assert!(parse_hash(&format!("$6$rounds=1000000$saltstring${}", "a".repeat(86))).is_some());
+        assert!(parse_hash(&format!("$6$rounds=1000001$saltstring${}", "a".repeat(86))).is_none());
+
+        // bcrypt：cost 上限、字符集、长度。
+        let b64_22 = "a".repeat(22);
+        let b64_31 = "a".repeat(31);
+        assert!(parse_hash(&format!("$2b$18${b64_22}{b64_31}")).is_some());
+        assert!(parse_hash(&format!("$2b$19${b64_22}{b64_31}")).is_none());
+        assert!(parse_hash(&format!("$2b$03${b64_22}{b64_31}")).is_none());
+        assert!(parse_hash(&format!("$2b$04$!{}{}", "a".repeat(21), b64_31)).is_none());
+        assert!(parse_hash(&format!("$2b$04${b64_22}{}", "a".repeat(30))).is_none());
+
+        // yescrypt：长度/字符集/参数解码/内存上限。
+        assert!(parse_hash("$y$j9T$abc$def").is_none());
+        assert!(parse_hash(&format!("$y$j9T$abc${}", "!".repeat(43))).is_none());
+        assert!(parse_hash(&format!("$y$j9T$somesalt${}", "a".repeat(42))).is_none());
+        assert!(parse_hash("$y$!!!!$somesalt$").is_none());
+        let huge = yescrypt::Params::new(yescrypt::Mode::default(), 1u64 << 40, 8, 1)
+            .expect("huge params");
+        let huge_hash = format!("$y${huge}$somesalt${}", "a".repeat(43));
+        assert!(parse_hash(&huge_hash).is_none(), "{huge_hash}");
+
+        // argon2：版本/内存/迭代/并行度上限。
+        let salt = "MDEyMzQ1Njc4OWFiY2RlZg";
+        let digest = "k/CHwIHWN/DMFIpEWqAKaG0QDKyrb3t8OfGqTiLnC3E";
+        let argon = |m: u32, t: u32, p: u32, v: u32| {
+            format!("$argon2id$v={v}$m={m},t={t},p={p}${salt}${digest}")
+        };
+        assert!(parse_hash(&argon(1024, 1, 1, 19)).is_some());
+        assert!(parse_hash(&argon(1024, 1, 1, 16)).is_some());
+        assert!(parse_hash(&argon(1024, 8, 16, 19)).is_some());
+        assert!(parse_hash(&argon(512 * 1024, 8, 16, 19)).is_some());
+        assert!(parse_hash(&argon(512 * 1024 + 1, 1, 1, 19)).is_none());
+        assert!(parse_hash(&argon(1024, 9, 1, 19)).is_none());
+        assert!(parse_hash(&argon(1024, 1, 17, 19)).is_none());
+        assert!(parse_hash(&argon(1024, 1, 1, 99)).is_none());
+        assert!(parse_hash(&argon(1, 1, 1, 19)).is_none());
+
+        // 畸形前缀也要给出可读的算法名（不是 unknown）。
+        assert_eq!(algo_label("$1$bad"), "md5crypt");
+        assert_eq!(algo_label("$5$bad"), "sha256crypt");
+        assert_eq!(algo_label("$6$bad"), "sha512crypt");
+        assert_eq!(algo_label("$2$bad"), "bcrypt");
+    }
+
+    #[test]
+    fn runtime_verify_errors_are_unsupported_not_not_weak() {
+        // 能通过解析但库里校验失败的哈希（salt 解码后不足 8 字节）不能当“未命中”。
+        let short_salt =
+            "$argon2id$v=19$m=1024,t=1,p=1$YWJj$k/CHwIHWN/DMFIpEWqAKaG0QDKyrb3t8OfGqTiLnC3E";
+        assert!(parse_hash(short_salt).is_some());
+        assert_eq!(verify_candidate_hash("password", short_salt), None);
+    }
+
+    #[test]
+    fn malformed_or_unverifiable_hash_is_reported_unsupported_hash() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\nbad:x:1000:1000:bad:/home/bad:/bin/bash\n";
+        let shadow = [
+            // 解析阶段就拒绝（版本 99）。
+            "root:$argon2id$v=99$m=1024,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$k/CHwIHWN/DMFIpEWqAKaG0QDKyrb3t8OfGqTiLnC3E:1::::::",
+            // 解析通过但校验时报错（salt 太短）。
+            "bad:$argon2id$v=19$m=1024,t=1,p=1$YWJj$k/CHwIHWN/DMFIpEWqAKaG0QDKyrb3t8OfGqTiLnC3E:1::::::",
+        ]
+        .join("\n");
+        let findings = evaluate(
+            &request(),
+            &dict(&["123456"]),
+            Some(passwd),
+            Some(&shadow),
+            Coverage::default(),
+        );
+        let accounts = findings
+            .iter()
+            .find(|finding| finding.id == "weak-passwords.accounts")
+            .expect("accounts");
+        assert_eq!(accounts.status, Status::Warn);
+        let text = format!("{:?}", accounts);
+        assert_eq!(
+            accounts
+                .rows
+                .iter()
+                .filter(|row| row.value == "unsupported_hash")
+                .count(),
+            2,
+            "{text}"
+        );
+        assert!(!text.contains("$argon2"), "hash must never appear: {text}");
+        assert!(accounts.detail.contains("算法不支持 2"), "{text}");
+
+        let scan = findings
+            .iter()
+            .find(|finding| finding.id == "weak-passwords.scan")
+            .expect("scan");
+        let argon_rows: Vec<_> = scan
+            .rows
+            .iter()
+            .filter(|row| row.label == "hash:argon2id")
+            .collect();
+        assert_eq!(argon_rows.len(), 1, "{scan:?}");
+        assert_eq!(argon_rows[0].value, "2");
+        assert!(argon_rows[0].note.contains("无法校验"), "{scan:?}");
+    }
+
+    #[test]
+    fn dictionary_finding_reports_artifact_version() {
+        let finding = dictionary_finding(&dict(&["123456"]));
+        assert_eq!(finding.status, Status::Ok);
+        assert!(
+            finding
+                .rows
+                .iter()
+                .any(|row| row.label == "version" && row.value == "0.1.0"),
+            "dictionary version should be shown: {:?}",
+            finding
+        );
+
+        // 旧缓存/旧网关没有版本（或只有空白）：展示 unknown，不能留空。
+        for version in [None, Some("   ")] {
+            let finding = dictionary_finding(&dict_with_version(&["123456"], version));
+            assert!(
+                finding
+                    .rows
+                    .iter()
+                    .any(|row| row.label == "version" && row.value == "unknown"),
+                "missing version should be unknown: {:?}",
+                finding
+            );
+        }
+        let finding = dictionary_finding(&dict_with_version(&["123456"], Some(" 0.2.0 ")));
+        assert!(
+            finding
+                .rows
+                .iter()
+                .any(|row| row.label == "version" && row.value == "0.2.0"),
+            "version should be trimmed: {:?}",
+            finding
         );
     }
 
@@ -928,6 +1384,49 @@ mod tests {
     }
 
     #[test]
+    fn empty_password_is_fail_and_locked_is_not_confused_with_weak() {
+        let passwd = "\
+root:x:0:0:root:/root:/bin/bash\n\
+deploy:x:1000:1000:deploy:/home/deploy:/bin/bash\n\
+admin:x:1001:1001:admin:/home/admin:/bin/bash\n";
+        let shadow = "\
+root::1::::::\n\
+deploy:!:1::::::\n\
+admin:$1$saltstri$YMyguxXMBpd2TEZ.vS/3q1:1::::::\n";
+        let findings = evaluate(
+            &request(),
+            &dict(&["123456"]),
+            Some(passwd),
+            Some(shadow),
+            Coverage::default(),
+        );
+        let accounts = findings
+            .iter()
+            .find(|finding| finding.id == "weak-passwords.accounts")
+            .expect("accounts");
+        assert_eq!(accounts.status, Status::Fail);
+        assert!(
+            accounts
+                .rows
+                .iter()
+                .any(|row| row.label == "root" && row.value == "empty")
+        );
+        assert!(
+            accounts
+                .rows
+                .iter()
+                .any(|row| row.label == "deploy" && row.value == "locked")
+        );
+        assert!(
+            accounts
+                .rows
+                .iter()
+                .any(|row| row.label == "admin" && row.value == "not-weak")
+        );
+        assert!(accounts.detail.contains("空口令 1"), "{}", accounts.detail);
+    }
+
+    #[test]
     fn no_dictionary_marks_accounts_unknown_not_ok() {
         let findings = evaluate(
             &request(),
@@ -951,7 +1450,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_shadow_is_unknown_not_ok_and_yescrypt_is_not_checked() {
+    fn unreadable_shadow_is_unknown_not_ok_and_unsupported_hash_is_not_checked() {
         let passwd = "root:x:0:0:root:/root:/bin/bash\n";
         let findings = evaluate(
             &request(),
@@ -971,7 +1470,7 @@ mod tests {
             &request(),
             &dict(&["123456"]),
             Some(passwd),
-            Some("root:$y$j9T$abcdefghijklmnopqrstuv$xyz:1::::::\n"),
+            Some("root:$7$abcdefghijklmnop$xyz:1::::::\n"),
             Coverage::default(),
         );
         let accounts = findings
@@ -985,6 +1484,43 @@ mod tests {
                 .iter()
                 .any(|row| row.value == "unsupported_hash")
         );
+    }
+
+    #[test]
+    fn modern_hash_accounts_are_checked_and_weak_hits_are_masked() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\ndeploy:x:1000:1000:deploy:/home/deploy:/bin/bash\nbackup:x:1001:1001:backup:/home/backup:/bin/bash\n";
+        let shadow = [
+            "root:$y$j9T$somesalt$iGhRMnaJJNPsNZRwyoexFRuhykT.PdjzaRbLRzfugFD:1::::::",
+            "deploy:$2b$04$VUE23Jhl5NhWEh0ZQU7DKull0IKRk2ePB3Ky/ZPRGqHlC1WgqG8NG:1::::::",
+            "backup:$argon2id$v=19$m=1024,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$k/CHwIHWN/DMFIpEWqAKaG0QDKyrb3t8OfGqTiLnC3E:1::::::",
+        ]
+        .join("\n");
+        let findings = evaluate(
+            &request(),
+            &dict(&["123456", "password"]),
+            Some(passwd),
+            Some(&shadow),
+            Coverage::default(),
+        );
+        let accounts = findings
+            .iter()
+            .find(|finding| finding.id == "weak-passwords.accounts")
+            .expect("accounts");
+        assert_eq!(accounts.status, Status::Fail);
+        let text = format!("{:?}", accounts);
+        for account in ["root", "deploy", "backup"] {
+            assert!(
+                accounts
+                    .rows
+                    .iter()
+                    .any(|row| row.label == account && row.value == "weak"),
+                "{account} should be weak: {text}"
+            );
+        }
+        assert!(text.contains("p******d"), "candidate masked: {text}");
+        assert!(!text.contains("$y$"), "hash must never appear: {text}");
+        assert!(!text.contains("$2b$"), "hash must never appear: {text}");
+        assert!(!text.contains("$argon2"), "hash must never appear: {text}");
     }
 
     #[test]

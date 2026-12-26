@@ -86,6 +86,11 @@ rustls-pemfile = "2"
 sha2 = "0.10"
 # 弱口令调查：校验 `/etc/shadow` 里的 md5crypt（`$1$`）哈希（`$5$`/`$6$` 用上面的 sha2）。
 md-5 = "0.10"
+# 弱口令调查：现代 Linux 哈希（yescrypt `$y$` / bcrypt `$2*$` / argon2 `$argon2*$`）。
+# 都是纯 Rust 实现（musl 静态产物可用，不依赖 libcrypt）。
+yescrypt = { version = "0.1", default-features = false, features = ["password-hash"] }
+bcrypt = "0.19"
+argon2 = { version = "0.5", default-features = false, features = ["std", "password-hash"] }
 # SCRAM 的 salt / nonce / proof 都是 base64；`/dev/urandom` 只提供随机字节。
 # 公钥指纹的正文解码与 base64 编码同理。
 base64 = "0.22"

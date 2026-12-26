@@ -3,6 +3,28 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 变更
+
+- `weak-passwords` 字典来源换成成熟来源：SecLists（MIT）Common-Credentials
+  `xato-net-10-million-passwords-10000.txt`（10,000 条按出现频率从高到低，固定 commit `c205c36a`）；
+  `weak-passwords.dictionary` 增加 `version` 行，展示独立字典库制品版本（网关 `:poll` 响应与
+  本地缓存透传 `version`，旧缓存缺失时显示 `unknown`）。
+- `weak-passwords` 每账号候选上限从 5000 提到 10000，覆盖当前 SecLists 10k 字典；
+  超过上限/预算时 `not_checked` 注明实际比对进度与原因；新增哈希参数资源上限，
+  超限或畸形哈希标 `unsupported_hash`（不当“未命中=强”）。
+- `weak-passwords` 现代 Linux 哈希补齐：新增纯 Rust 实现的 yescrypt（`$y$`，Ubuntu 22.04+/
+  Debian 12 默认）、bcrypt（`$2a/$2b/$2x/$2y$`）与 argon2（`argon2id/argon2i/argon2d`）；
+  `$1$` / `$5$` / `$6$` 保持不变。慢哈希每条候选前都检查 `max_seconds` 预算；不支持的算法
+  （如 `$7$` scrypt）仍标 `unsupported_hash`（未比对，不当作“未命中=强”）。
+
+### 测试
+
+- 新增 yescrypt（libcrypt/perl crypt 交叉向量）、bcrypt（python bcrypt / htpasswd）、
+  argon2id/argon2i/argon2d（python argon2-cffi）向量单测，覆盖命中/未命中/格式非法；
+  新增三种现代哈希的账号比对与脱敏断言、字典制品版本行断言。
+
 ## [0.80.0-alpha] - 2026-12-26
 
 ### 新增

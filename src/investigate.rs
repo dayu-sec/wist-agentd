@@ -50,7 +50,7 @@ pub const TOPIC_EXPOSURE: &str = "exposure";
 pub const TOPIC_TELEMETRY: &str = "telemetry-health";
 /// 登录历史：成功登录、失败登录、每个账号的最后登录与当前会话（Linux）。
 pub const TOPIC_LOGINS: &str = "logins";
-/// 弱口令：用随知识库下发的弱口令字典核对本机账号口令（Linux；只在本机比对）。
+/// 弱口令：用随独立弱口令字典库下发的弱口令字典核对本机账号口令（Linux；只在本机比对）。
 pub const TOPIC_WEAK_PASSWORDS: &str = "weak-passwords";
 /// 历史题面 id：自检（已迁出自检通道 `command_kind=diagnose`，不再可执行）。
 pub const TOPIC_DIAGNOSE: &str = "diagnose";
