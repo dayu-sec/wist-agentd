@@ -13,6 +13,7 @@
 //! 本模块不在本机扫描、不触碰目标端口，也不新增第二套长期凭据。
 
 use std::fs;
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -20,6 +21,7 @@ use serde::Deserialize;
 use crate::config::agent_config::AgentConfig;
 use crate::doctor::Status;
 use crate::investigate::{Coverage, Finding, Row, TOPIC_EXPOSURE};
+use crate::investigate_binding;
 
 /// 中心随 `exposure` 调查命令下发的灯塔通道信息：一次调查共用一个取件号，
 /// 每个目标灯塔各自一个取件号（`lighthouses[]`）。
@@ -75,8 +77,21 @@ struct LightProbeResult {
     observed_source_ip: String,
     #[serde(default)]
     targets: Vec<LightTargetResult>,
+    /// 路径绑定验证结果（旧灯塔不返回时缺省为空）。
+    #[serde(default)]
+    binding: Option<LightBindingResult>,
     started_at: String,
     finished_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LightBindingResult {
+    #[serde(default)]
+    port: u16,
+    #[serde(default)]
+    outcome: String,
+    #[serde(default)]
+    detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -117,9 +132,40 @@ pub async fn investigate(
             })
             .collect();
     }
+    // 一次调查只开一个临时验证监听（同端口 + 同 nonce），所有灯塔认领共用；
+    // 调查结束（包括中途失败）Drop 即关闭。
+    let binding_listener = match config {
+        Some(config) => {
+            let listener =
+                investigate_binding::start(&config.light.binding_port_candidates, discovered_ports)
+                    .await;
+            match listener.as_ref() {
+                Some(listener) => log::info!(
+                    "event=LightBindingListening port={} lighthouses={}",
+                    listener.port,
+                    task.lighthouses.len()
+                ),
+                None => log::info!(
+                    "event=LightBindingSkipped candidates={:?} discovered={} reason=no_free_candidate_or_disabled",
+                    config.light.binding_port_candidates,
+                    discovered_ports.len()
+                ),
+            }
+            listener
+        }
+        None => None,
+    };
     let mut findings = Vec::with_capacity(task.lighthouses.len());
     for lighthouse in &task.lighthouses {
-        let finding = match claim(config, lighthouse, &task.probe_token, discovered_ports).await {
+        let finding = match claim(
+            config,
+            lighthouse,
+            &task.probe_token,
+            discovered_ports,
+            binding_listener.as_ref(),
+        )
+        .await
+        {
             Ok(result) => finding_from_result(lighthouse, &result),
             Err(detail) => unavailable_finding(lighthouse, &detail),
         };
@@ -147,6 +193,7 @@ async fn claim(
     lighthouse: &ProbeLighthouse,
     probe_token: &str,
     discovered_ports: &[u16],
+    binding_listener: Option<&investigate_binding::BindingListener>,
 ) -> Result<LightProbeResult, String> {
     let Some(config) = config else {
         return Err("没有加载到 agentd 配置，无法识别 [light]".to_string());
@@ -215,6 +262,12 @@ async fn claim(
     // 空数组不发送，保留与旧版灯塔的兼容（旧版 `ClaimRequest` 是 deny_unknown_fields）。
     if !discovered_ports.is_empty() {
         claim_body["ports"] = serde_json::json!(discovered_ports);
+    }
+    if let Some(listener) = binding_listener {
+        claim_body["binding"] = serde_json::json!({
+            "port": listener.port,
+            "nonce": listener.nonce,
+        });
     }
     let response = http
         .post(url)
@@ -319,7 +372,44 @@ fn split_pem_certificates(pem: &str) -> Vec<String> {
     certs
 }
 
+fn local_ipv4_addresses() -> Vec<String> {
+    crate::discovery::network::local_ip_addresses()
+        .into_iter()
+        .filter_map(|entry| {
+            let cidr = entry.split_whitespace().last()?;
+            let ip = cidr.split('/').next()?;
+            ip.parse::<Ipv4Addr>().ok().map(|value| value.to_string())
+        })
+        .collect()
+}
+
+/// 出口归属判定（四态）：
+/// - `direct_interface`：灯塔观测到的源 IP 在本机地址集合里；
+/// - `verified_path`：验证端口挑战应答成功（仅证明该端口上的回程路径）；
+/// - `reachable_but_unauthenticated`：验证端口 TCP 可达但不是 agentd（A 上是另一个服务）；
+/// - `egress_only`：只有出站观测，未验证回程归属（NAT/代理/未尝试验证）。
+fn classify_attribution(
+    observed_source_ip: &str,
+    local_ipv4: &[String],
+    binding: Option<&LightBindingResult>,
+) -> &'static str {
+    if local_ipv4.iter().any(|ip| ip == observed_source_ip) {
+        return "direct_interface";
+    }
+    match binding.map(|item| item.outcome.as_str()) {
+        Some("verified") => "verified_path",
+        Some("unauthenticated") => "reachable_but_unauthenticated",
+        _ => "egress_only",
+    }
+}
+
 fn finding_from_result(lighthouse: &ProbeLighthouse, result: &LightProbeResult) -> Finding {
+    let local_ipv4 = local_ipv4_addresses();
+    let attribution = classify_attribution(
+        &result.observed_source_ip,
+        &local_ipv4,
+        result.binding.as_ref(),
+    );
     let mut rows: Vec<Row> = Vec::with_capacity(result.targets.len());
     let mut reachable = 0usize;
     let vantage_kind = lighthouse.kind.trim();
@@ -354,6 +444,13 @@ fn finding_from_result(lighthouse: &ProbeLighthouse, result: &LightProbeResult) 
             " observed_source_ip={}; started_at={}; finished_at={}; latency_ms={}",
             result.observed_source_ip, result.started_at, result.finished_at, target.latency_ms,
         ));
+        note.push_str(&format!(" egress_attribution={attribution};"));
+        if let Some(binding) = result.binding.as_ref() {
+            note.push_str(&format!(
+                " binding_port={}; binding_outcome={};",
+                binding.port, binding.outcome
+            ));
+        }
         if let Some(detail) = target.detail.as_deref().filter(|value| !value.is_empty()) {
             note.push_str("; detail=");
             note.push_str(detail);
@@ -369,16 +466,25 @@ fn finding_from_result(lighthouse: &ProbeLighthouse, result: &LightProbeResult) 
     } else {
         format!("kind={vantage_kind}, ")
     };
+    let binding_note = match result.binding.as_ref() {
+        Some(binding) => format!(
+            "；路径绑定 {}（验证端口 {}）",
+            binding.outcome, binding.port
+        ),
+        None => "；路径绑定未执行".to_string(),
+    };
     let detail = format!(
-        "probe_id={} 灯塔 {}（{kind_prefix}mode={}）回连实测 {} 个目标：reachable {}；观测源 IP {}；窗口 {} .. {}",
+        "probe_id={} 灯塔 {}（{kind_prefix}mode={}）回连实测 {} 个目标：reachable {}；观测源 IP {}；出口归属 {}；窗口 {} .. {}{}",
         result.probe_id,
         result.vantage_id,
         result.mode,
         result.targets.len(),
         reachable,
         result.observed_source_ip,
+        attribution,
         result.started_at,
         result.finished_at,
+        binding_note,
     );
     let _ = (&result.tenant_id, &result.env_id, &result.agent_id);
     let mut finding = Finding::new(
@@ -393,6 +499,9 @@ fn finding_from_result(lighthouse: &ProbeLighthouse, result: &LightProbeResult) 
     .limit("只有 `reachable` 是暴露证据；refused/timeout/unreachable/unknown 不得读成「未暴露」")
     .limit(
         "terminated_at_host=unconfirmed：握手成功不等于终止在本机服务（可能 LB/反代/NAT/hairpin）",
+    )
+    .limit(
+        "出口归属 egress_attribution：direct_interface=源 IP 在本机地址；verified_path=验证端口挑战成功（仅证明该端口路径）；reachable_but_unauthenticated=A 上另有服务；egress_only=仅有出站观测，主机归属未验证",
     )
     .limit("side_effect=tcp_handshake_only：只做 TCP 握手即关闭，不发送应用层数据")
     .hint("外部可达性要结合本机监听快照、云侧入口与入站流联合判断；本报告只出证据，不做安全判定");
@@ -526,6 +635,7 @@ mod tests {
                     detail: Some("connect timed out".into()),
                 },
             ],
+            binding: None,
             started_at: "2026-12-25T00:00:00Z".into(),
             finished_at: "2026-12-25T00:00:02Z".into(),
         }
@@ -627,6 +737,9 @@ mod tests {
         config.light.timeout_seconds = 5;
         // 测试里的本地 mock 灯塔是明文 http；显式开启开发开关。
         config.light.allow_insecure_http = true;
+        // 单元测试不临时监听候选端口（避免绑定 443/80 等真实端口）；
+        // 专门验证 binding 的用例自行指定空闲端口。
+        config.light.binding_port_candidates.clear();
         config
     }
 
@@ -783,15 +896,63 @@ mod tests {
 
     /// 灯塔响应里的身份字段必须与请求对齐：错配落 `unknown`，不得写进报告。
     #[test]
+    fn binding_result_marks_attribution_states() {
+        assert_eq!(
+            classify_attribution("192.168.1.10", &["192.168.1.10".to_string()], None),
+            "direct_interface"
+        );
+        assert_eq!(
+            classify_attribution("203.0.113.10", &[], None),
+            "egress_only"
+        );
+        let verified = LightBindingResult {
+            port: 443,
+            outcome: "verified".into(),
+            detail: None,
+        };
+        assert_eq!(
+            classify_attribution("203.0.113.10", &[], Some(&verified)),
+            "verified_path"
+        );
+        let unauthenticated = LightBindingResult {
+            port: 443,
+            outcome: "unauthenticated".into(),
+            detail: None,
+        };
+        assert_eq!(
+            classify_attribution("203.0.113.10", &[], Some(&unauthenticated)),
+            "reachable_but_unauthenticated"
+        );
+
+        let mut with_binding = result();
+        with_binding.binding = Some(verified);
+        let finding = finding_from_result(
+            &light("internet", "vantage-1", "internet", "", "prb_1"),
+            &with_binding,
+        );
+        assert!(
+            finding.detail.contains("verified_path"),
+            "{}",
+            finding.detail
+        );
+        assert!(
+            finding.detail.contains("路径绑定 verified（验证端口 443）"),
+            "{}",
+            finding.detail
+        );
+        assert!(
+            finding.rows[0]
+                .note
+                .contains("egress_attribution=verified_path"),
+            "{}",
+            finding.rows[0].note
+        );
+    }
+
+    #[test]
     fn mismatched_claim_response_identity_is_rejected() {
         let config = test_config(String::new());
-        let expected = light(
-            "internal-X4",
-            "vantage-1",
-            "internal",
-            "https://l",
-            "prb_1",
-        );
+        let expected = light("internal-X4", "vantage-1", "internal", "https://l", "prb_1");
         let mut outcome = result();
         assert!(validate_probe_result(&config, &expected, &outcome).is_ok());
 
@@ -874,9 +1035,11 @@ mod tests {
         let listeners = Finding::new("exposure.listeners", Status::Ok, "监听端口已列出", "d")
             .rows(vec![Row::new("0.0.0.0:443", "tcp / uid 0", "all")])
             .with_discovered_ports(vec![443, 22, 443]);
-        let other = Finding::new("exposure.firewall", Status::Ok, "t", "d").rows(vec![
-            Row::new("0.0.0.0:9999", "tcp", "not listeners"),
-        ]);
+        let other = Finding::new("exposure.firewall", Status::Ok, "t", "d").rows(vec![Row::new(
+            "0.0.0.0:9999",
+            "tcp",
+            "not listeners",
+        )]);
         assert_eq!(
             discovered_listener_ports(&[other, listeners]),
             vec![443, 22]
@@ -919,6 +1082,61 @@ mod tests {
         let finding = &findings[0];
         assert_eq!(finding.status, Status::Unknown);
         assert!(finding.detail.contains("https://"), "{}", finding.detail);
+    }
+
+    /// 认领请求带上临时验证端口的 `binding{port,nonce}`；响应里的路径绑定结果写进报告归属。
+    #[tokio::test]
+    async fn claim_body_carries_binding_listener_and_reports_attribution() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = http_listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = http_listener.accept().await {
+                let mut buf = [0u8; 8 * 1024];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..read]).to_string());
+                let body = r#"{"probe_id":"prb_bind","tenant_id":"tenant-a","env_id":"env-dev","agent_id":"agent-1","vantage_id":"internal-X4","mode":"existing_listener","observed_source_ip":"203.0.113.10","targets":[{"proto":"tcp","family":"v4","port":443,"outcome":"reachable","latency_ms":1}],"binding":{"port":8443,"outcome":"verified"},"started_at":"2026-12-25T00:00:00Z","finished_at":"2026-12-25T00:00:01Z"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let probe = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let bind_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut config = test_config(String::new());
+        config.light.binding_port_candidates = vec![bind_port];
+        let task = task(vec![light(
+            "internal-X4",
+            "internal-X4",
+            "internal",
+            &format!("http://{addr}"),
+            "prb_bind",
+        )]);
+        let findings = investigate(Some(&config), &task, &[443], true).await;
+        let request = rx.await.expect("request captured");
+        assert!(request.contains("\"binding\""), "{request}");
+        assert!(
+            request.contains(&bind_port.to_string()),
+            "request should carry binding port {bind_port}: {request}"
+        );
+        assert!(
+            findings[0]
+                .detail
+                .contains("路径绑定 verified（验证端口 8443）"),
+            "{}",
+            findings[0].detail
+        );
+        assert!(
+            findings[0].detail.contains("verified_path"),
+            "{}",
+            findings[0].detail
+        );
     }
 
     #[tokio::test]

@@ -51,6 +51,13 @@ pub fn validate_config(contract: &AgentConfig) -> Result<(), ValidationError> {
     if contract.light.timeout_seconds == 0 {
         return Err(ValidationError::new("invalid_light_timeout_seconds"));
     }
+    if contract.light.binding_port_candidates.len() > 16
+        || contract.light.binding_port_candidates.contains(&0)
+    {
+        return Err(ValidationError::new(
+            "invalid_light_binding_port_candidates",
+        ));
+    }
     // `[attestation]`：验签强制，但**空表是合法的** —— 锚可以从
     // `<config-dir>/attestation/keys/` 异步同步而来。这里只校验「显式钉死的那几把」的形状。
     for key in &contract.attestation.trusted_keys {

@@ -98,7 +98,8 @@ fn listeners_finding_from(mut endpoints: Vec<ObservedServiceEndpoint>, limit: us
             let Ok(ip) = endpoint.local_ip.parse::<Ipv4Addr>() else {
                 continue;
             };
-            if ip.is_loopback() || endpoint.local_port == 0 || ports.contains(&endpoint.local_port) {
+            if ip.is_loopback() || endpoint.local_port == 0 || ports.contains(&endpoint.local_port)
+            {
                 continue;
             }
             ports.push(endpoint.local_port);

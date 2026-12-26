@@ -19,6 +19,13 @@
 - `exposure` 调查支持 macOS：通过 libproc 逐进程读取监听 socket（只取 LISTEN / 已绑定 UDP）。
 - 新增 `[light]` 配置段（`endpoint` / `ca_file` / `timeout_seconds` / `allow_insecure_http`）；
   灯塔地址默认只接受 `https://`，明文 `http://` 需显式开发开关。
+- 暴露面路径绑定验证（binding，P0）：认领前从 `[light].binding_port_candidates`（默认
+  `[443, 80, 8443, 8080]`，空 = 关闭）挑空闲且不在发现端口里的端口临时监听（一次调查共用
+  一个端口 + 一次性 nonce，短 TTL / 连接数上限，claim 结束关闭）；claim 请求带
+  `binding: {port, nonce}`；灯塔从认证会话观测到的源 IP 连该端口做 HMAC 挑战应答，报告
+  `exposure.reachability` 标 `egress_attribution`（`direct_interface` / `verified_path` /
+  `reachable_but_unauthenticated` / `egress_only`）并记验证端口与结果，解决“出口 IP 与主机
+  关系不确定”的问题。
 
 ### 修复
 
@@ -31,6 +38,8 @@
 - 新增 reachability / 发现端口 / 监听扫描状态 / `[light]` 配置解析与 https-only 校验单测；
   覆盖发现端口集合不受 `rows` 截断、0 端口不认领、认领失败写 `unknown`、单灯失败不影响
   其他 vantage、取件号不入报告与 Debug 脱敏等。
+- 新增路径绑定验证单测：候选项跳过已占用/被排除端口、临时监听回正确的 HMAC 应答、
+  RFC 4231 标准 MAC 对照、认领请求携带 `binding{port,nonce}`，以及四种出口归属分类。
 
 ## [0.79.1-alpha] - 2026-12-25
 

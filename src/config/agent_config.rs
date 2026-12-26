@@ -409,6 +409,10 @@ pub struct LightSection {
     /// 取件号与发现端口会走这条连接，生产不得开启。
     #[serde(default)]
     pub allow_insecure_http: bool,
+    /// 路径绑定验证端口候选（按顺序尝试第一个未占用/未在发现端口里的；空 = 关闭验证）。
+    /// 默认 `[443, 80, 8443, 8080]`：常见入向放行端口优先。
+    #[serde(default = "default_light_binding_port_candidates")]
+    pub binding_port_candidates: Vec<u16>,
 }
 
 impl Default for LightSection {
@@ -418,12 +422,17 @@ impl Default for LightSection {
             ca_file: None,
             timeout_seconds: default_light_timeout_seconds(),
             allow_insecure_http: false,
+            binding_port_candidates: default_light_binding_port_candidates(),
         }
     }
 }
 
 fn default_light_timeout_seconds() -> u64 {
     15
+}
+
+fn default_light_binding_port_candidates() -> Vec<u16> {
+    vec![443, 80, 8443, 8080]
 }
 
 /// 一把可信的公钥。
@@ -1108,6 +1117,10 @@ mod tests {
         assert_eq!(LightSection::default().endpoint, None);
         assert_eq!(LightSection::default().timeout_seconds, 15);
         assert!(!LightSection::default().allow_insecure_http);
+        assert_eq!(
+            LightSection::default().binding_port_candidates,
+            vec![443, 80, 8443, 8080]
+        );
         let section: LightSection = serde_json::from_str(
             r#"{"endpoint":"https://light.example","ca_file":"/etc/wist-agentd/light-ca.pem","timeout_seconds":5}"#,
         )
@@ -1115,11 +1128,13 @@ mod tests {
         assert_eq!(section.endpoint.as_deref(), Some("https://light.example"));
         assert_eq!(section.timeout_seconds, 5);
         assert!(!section.allow_insecure_http);
+        assert_eq!(section.binding_port_candidates, vec![443, 80, 8443, 8080]);
         let insecure: LightSection = serde_json::from_str(
-            r#"{"endpoint":"http://127.0.0.1:19500","allow_insecure_http":true}"#,
+            r#"{"endpoint":"http://127.0.0.1:19500","allow_insecure_http":true,"binding_port_candidates":[8443,8080]}"#,
         )
         .expect("decode");
         assert!(insecure.allow_insecure_http);
+        assert_eq!(insecure.binding_port_candidates, vec![8443, 8080]);
         assert!(serde_json::from_str::<LightSection>(r#"{"nope":1}"#).is_err());
     }
 

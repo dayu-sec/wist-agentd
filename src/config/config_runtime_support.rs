@@ -65,6 +65,8 @@ snapshot_uplink_interval_seconds = 3600
 # endpoint = "https://light.example.com"
 # ca_file = "/etc/wist-agentd/light-ca.pem"   # 灯塔服务端信任锚（缺省系统根）
 # timeout_seconds = 15
+# 路径绑定验证端口候选（按顺序挑第一个空闲且未在发现端口里的；空 = 关闭验证）
+# binding_port_candidates = [443, 80, 8443, 8080]
 #
 # 注册 token（一次性）不写配置，装的时候传一次就行（不落盘）：
 #   sudo wist-agentd service install --enrollment-token <token>
