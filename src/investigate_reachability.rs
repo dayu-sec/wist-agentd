@@ -31,6 +31,8 @@ use crate::investigate_binding;
 pub struct ProbeTask {
     pub probe_token: String,
     pub lighthouses: Vec<ProbeLighthouse>,
+    /// 网关声明的网络暴露等级（0 互联网 / 1 办公网 / 2 受限内网 / 3 隔离）；无/未配 = `None`。
+    pub network_exposure_level: Option<u8>,
 }
 
 impl std::fmt::Debug for ProbeTask {
@@ -38,8 +40,49 @@ impl std::fmt::Debug for ProbeTask {
         f.debug_struct("ProbeTask")
             .field("probe_token", &"<redacted>")
             .field("lighthouses", &self.lighthouses)
+            .field("network_exposure_level", &self.network_exposure_level)
             .finish()
     }
+}
+
+/// 网关网络暴露等级 → 区域名（报告人话用）。
+pub(crate) fn network_zone(level: Option<u8>) -> &'static str {
+    match level {
+        Some(0) => "internet",
+        Some(1) => "office",
+        Some(2) => "restricted",
+        Some(3) => "isolated",
+        _ => "unknown",
+    }
+}
+
+/// 网关网络暴露等级 → 威胁等级（仅声明映射，不是实测危险判定）。
+pub(crate) fn network_threat_level(level: Option<u8>) -> &'static str {
+    match level {
+        Some(0) => "high",
+        Some(1) => "medium",
+        Some(2) => "low",
+        Some(3) => "none",
+        _ => "unknown",
+    }
+}
+
+/// 给暴露面网络节（`exposure.reachability`）挂上网关声明的威胁等级与等级值。
+fn tag_network_exposure(mut finding: Finding, level: Option<u8>) -> Finding {
+    let threat = network_threat_level(level);
+    let zone = network_zone(level);
+    finding.threat_level = Some(threat.to_string());
+    finding.network_exposure_level = level;
+    finding.detail = format!(
+        "{}；网络暴露等级 {}（{}，网关声明）；威胁等级 {}",
+        finding.detail,
+        level
+            .map(|value| format!("L{value}"))
+            .unwrap_or_else(|| "未配置".to_string()),
+        zone,
+        threat,
+    );
+    finding
 }
 
 /// 一台要关联的灯塔（互联网灯塔 / 办公灯塔）。
@@ -124,11 +167,12 @@ pub async fn investigate(
             .lighthouses
             .iter()
             .map(|lighthouse| {
-                if listener_scan_ok {
+                let finding = if listener_scan_ok {
                     no_listener_ports_finding(lighthouse)
                 } else {
                     listener_scan_unavailable_finding(lighthouse)
-                }
+                };
+                tag_network_exposure(finding, task.network_exposure_level)
             })
             .collect();
     }
@@ -169,7 +213,7 @@ pub async fn investigate(
             Ok(result) => finding_from_result(lighthouse, &result),
             Err(detail) => unavailable_finding(lighthouse, &detail),
         };
-        findings.push(finding);
+        findings.push(tag_network_exposure(finding, task.network_exposure_level));
     }
     findings
 }
@@ -662,6 +706,7 @@ mod tests {
         ProbeTask {
             probe_token: "plt_secret".into(),
             lighthouses,
+            network_exposure_level: None,
         }
     }
 
@@ -1156,5 +1201,103 @@ mod tests {
         assert_eq!(finding.title, "外部可达性实测未执行");
         assert!(finding.detail.contains("监听扫描不可用或不完整"));
         assert!(!finding.detail.contains("未发现非回环 TCP IPv4 监听端口"));
+    }
+
+    #[test]
+    fn network_exposure_level_maps_to_zone_and_threat_level() {
+        assert_eq!(network_zone(Some(0)), "internet");
+        assert_eq!(network_zone(Some(1)), "office");
+        assert_eq!(network_zone(Some(2)), "restricted");
+        assert_eq!(network_zone(Some(3)), "isolated");
+        assert_eq!(network_zone(None), "unknown");
+        // 越界值防御性落到 unknown（网关配置校验会拒 >3）。
+        assert_eq!(network_zone(Some(9)), "unknown");
+
+        assert_eq!(network_threat_level(Some(0)), "high");
+        assert_eq!(network_threat_level(Some(1)), "medium");
+        assert_eq!(network_threat_level(Some(2)), "low");
+        assert_eq!(network_threat_level(Some(3)), "none");
+        assert_eq!(network_threat_level(None), "unknown");
+        assert_eq!(network_threat_level(Some(9)), "unknown");
+    }
+
+    #[test]
+    fn network_findings_carry_declared_threat_level_in_report_json() {
+        let tagged = tag_network_exposure(
+            finding_from_result(
+                &light("internet", "vantage-1", "internet", "", "prb_1"),
+                &result(),
+            ),
+            Some(1),
+        );
+        assert_eq!(tagged.threat_level.as_deref(), Some("medium"));
+        assert_eq!(tagged.network_exposure_level, Some(1));
+        assert!(
+            tagged
+                .detail
+                .ends_with("；网络暴露等级 L1（office，网关声明）；威胁等级 medium"),
+            "{}",
+            tagged.detail
+        );
+
+        let report = crate::investigate::Report {
+            topic: crate::investigate::TOPIC_EXPOSURE.to_string(),
+            observed_at: "t".to_string(),
+            findings: vec![
+                tagged,
+                Finding::new("exposure.listeners", Status::Ok, "a", "b"),
+            ],
+        };
+        let value = report.to_json();
+        assert_eq!(value["findings"][0]["threat_level"], "medium");
+        assert_eq!(value["findings"][0]["network_exposure_level"], 1);
+        // 主机暴露节（exposure.listeners）不挂网络威胁等级，旧 JSON 形状不变。
+        assert!(value["findings"][1].get("threat_level").is_none());
+        assert!(value["findings"][1].get("network_exposure_level").is_none());
+    }
+
+    #[test]
+    fn unknown_network_exposure_level_is_marked_unknown_not_high() {
+        let tagged = tag_network_exposure(
+            unavailable_finding(
+                &light("internal-X4", "internal-X4", "internal", "", "prb_1"),
+                "灯塔认领请求失败：connect refused",
+            ),
+            None,
+        );
+        assert_eq!(tagged.threat_level.as_deref(), Some("unknown"));
+        assert_eq!(tagged.network_exposure_level, None);
+        assert!(
+            tagged
+                .detail
+                .ends_with("；网络暴露等级 未配置（unknown，网关声明）；威胁等级 unknown"),
+            "{}",
+            tagged.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn no_discovered_ports_finding_carries_network_exposure_tag() {
+        let config = test_config("http://127.0.0.1:1".to_string());
+        let mut task = task(vec![light(
+            "internal-X4",
+            "internal-X4",
+            "internal",
+            "http://127.0.0.1:1",
+            "prb_1",
+        )]);
+        task.network_exposure_level = Some(2);
+        let findings = investigate(Some(&config), &task, &[], true).await;
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding.threat_level.as_deref(), Some("low"));
+        assert_eq!(finding.network_exposure_level, Some(2));
+        assert!(
+            finding
+                .detail
+                .ends_with("；网络暴露等级 L2（restricted，网关声明）；威胁等级 low"),
+            "{}",
+            finding.detail
+        );
     }
 }

@@ -308,9 +308,15 @@ impl InvestigateRequest {
                     ca_pem: None,
                 });
             }
+            let network_exposure_level = object
+                .get("network_exposure_level")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u8::try_from(value).ok())
+                .filter(|level| *level <= 3);
             request.probe = Some(crate::investigate_reachability::ProbeTask {
                 probe_token: probe_token.to_string(),
                 lighthouses,
+                network_exposure_level,
             });
         }
         request.normalize();
@@ -460,6 +466,11 @@ pub struct Finding {
     pub coverage: Coverage,
     /// 这一节的能力边界（人话）。报告级 `limits` 是各节并集，去重保序。
     pub limits: Vec<String>,
+    /// 威胁等级（由网关声明的网络暴露等级映射）：`high` / `medium` / `low` / `none` / `unknown`。
+    /// 仅暴露面网络节（`exposure.reachability`）有值；不是实测危险判定。
+    pub threat_level: Option<String>,
+    /// 网关声明的网络暴露等级（0 互联网 / 1 办公网 / 2 受限内网 / 3 隔离）；未配置 = None。
+    pub network_exposure_level: Option<u8>,
     /// 仅 `exposure` 的 `exposure.listeners` 节用：从**完整扫描集合**算出的可测监听端口
     /// （TCP IPv4、非 loopback、去重），不受 `rows` 展示截断（`top`）影响；
     /// 不参与报告 JSON，只供灯塔探测通道把“发现的端口”提交给灯塔。
@@ -482,6 +493,8 @@ impl Finding {
             rows: Vec::new(),
             coverage: Coverage::default(),
             limits: Vec::new(),
+            threat_level: None,
+            network_exposure_level: None,
             discovered_ports: Vec::new(),
         }
     }
@@ -677,6 +690,20 @@ impl<'a> ReportDoc<'a> {
                             "skipped": finding.coverage.skipped,
                         }),
                     );
+                }
+                if let Some(object) = value.as_object_mut() {
+                    if let Some(threat_level) = finding.threat_level.as_deref() {
+                        object.insert(
+                            "threat_level".to_string(),
+                            serde_json::Value::String(threat_level.to_string()),
+                        );
+                    }
+                    if let Some(level) = finding.network_exposure_level {
+                        object.insert(
+                            "network_exposure_level".to_string(),
+                            serde_json::json!(level),
+                        );
+                    }
                 }
                 value
             })
@@ -1496,6 +1523,44 @@ mod tests {
                 "must reject {bad}"
             );
         }
+    }
+
+    #[test]
+    fn network_exposure_level_is_clamped_to_known_levels_and_exposure_only() {
+        // 网关声明的网络暴露等级：0..=3 接受；越界/负数/字符串/布尔一律忽略（None）。
+        for (raw, expected) in [
+            (r#"0"#, Some(0)),
+            (r#"1"#, Some(1)),
+            (r#"2"#, Some(2)),
+            (r#"3"#, Some(3)),
+            (r#"4"#, None),
+            (r#"-1"#, None),
+            (r#""1""#, None),
+            (r#"true"#, None),
+            (r#"null"#, None),
+        ] {
+            let params = format!(
+                r#"{{"topic":"exposure","probe_id":"prb_1","probe_token":"plt_1","network_exposure_level":{raw}}}"#
+            );
+            let request = InvestigateRequest::from_params(&params).expect("params");
+            let probe = request.probe.expect("probe task");
+            assert_eq!(
+                probe.network_exposure_level, expected,
+                "network_exposure_level={raw}"
+            );
+        }
+
+        // 没有探针任务时不会生成 `exposure.reachability`，等级也就不该被读入。
+        let request =
+            InvestigateRequest::from_params(r#"{"topic":"exposure","network_exposure_level":1}"#)
+                .expect("exposure without probe");
+        assert!(request.probe.is_none());
+
+        // 非 exposure 题目带这个字段也不认（未知字段被忽略，不报错也不生效）。
+        let request =
+            InvestigateRequest::from_params(r#"{"topic":"disk","network_exposure_level":1}"#)
+                .expect("disk with unknown field");
+        assert!(request.probe.is_none());
     }
 
     #[test]

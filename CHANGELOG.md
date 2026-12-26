@@ -7,6 +7,12 @@
 
 ### 新增
 
+- 暴露面报告带网关声明的网络威胁等级：`exposure` 调查参数支持可选
+  `network_exposure_level`（0 互联网 / 1 办公网 / 2 受限内网 / 3 隔离，由网关配置注入，
+  调用方不能自报；宽容解析，越界/非数字忽略）；每条 `exposure.reachability` finding 写
+  `network_exposure_level` 与声明映射的 `threat_level`（`0→high` / `1→medium` / `2→low` /
+  `3→none` / 未配置 `unknown`），`detail` 末尾追加「网络暴露等级 Lx（zone，网关声明）；
+  威胁等级 <threat>」。主机暴露节 `exposure.listeners` 不挂该标签，旧报告形状不变。
 - 暴露面外部可达性实测（`exposure.reachability`）：`exposure` 调查命令可带 `probe_token` +
   `lighthouses: [{lighthouse_id, vantage_id, kind, endpoint, probe_id, ca_pem?}]`（旧单灯塔
   `probe_id` + `probe_token` 形态仍可用，灯塔地址/信任锚回落 `[light].endpoint` /`ca_file`）；
@@ -35,6 +41,10 @@
 
 ### 测试
 
+- 新增网络暴露等级单测：参数解析（0..=3 接受，越界/负数/字符串/布尔忽略；非 exposure 或
+  无探针任务时不生效）、等级→zone/threat 映射四态 + unknown、报告 JSON 字段与 `detail`
+  后缀、未发现端口节带标签；脱敏策略放行新 key；e2e 验证网关配 `network_level = 1`
+  时报告 `threat_level = medium`、未配置时 `unknown`。
 - 新增 reachability / 发现端口 / 监听扫描状态 / `[light]` 配置解析与 https-only 校验单测；
   覆盖发现端口集合不受 `rows` 截断、0 端口不认领、认领失败写 `unknown`、单灯失败不影响
   其他 vantage、取件号不入报告与 Debug 脱敏等。
