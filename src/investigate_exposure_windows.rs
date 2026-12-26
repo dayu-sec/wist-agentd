@@ -600,7 +600,8 @@ mod tests {
             top: 10,
             ..InvestigateRequest::default()
         };
-        let findings = investigate(&request, None).expect("exposure");
+        let outcome = investigate(&request, None).expect("exposure");
+        let findings = outcome.findings;
         assert_eq!(findings.len(), 3);
         assert_eq!(findings[0].id, "exposure.listeners");
         assert_eq!(findings[1].id, "exposure.firewall");
