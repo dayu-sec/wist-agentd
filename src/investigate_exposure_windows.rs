@@ -13,6 +13,8 @@
 //! - 只看本机；容器/嵌套命名空间不在本报告；
 //! - SMB 共享只列本机共享配置；不读取共享中的文件内容；
 
+use std::net::Ipv4Addr;
+
 use crate::discovery::endpoint::ObservedServiceEndpoint;
 use crate::doctor::Status;
 use crate::investigate::{Coverage, Finding, InvestigateRequest, Row};
@@ -86,6 +88,23 @@ fn listeners_finding_from(mut endpoints: Vec<ObservedServiceEndpoint>, limit: us
         })
         .collect();
     let hidden = total.saturating_sub(rows.len());
+    // 发现到的可测端口：从**完整**监听集合算（不受 `limit` 展示截断影响）。
+    let discovered_ports: Vec<u16> = {
+        let mut ports: Vec<u16> = Vec::new();
+        for endpoint in &endpoints {
+            if !endpoint.protocol.eq_ignore_ascii_case("tcp") {
+                continue;
+            }
+            let Ok(ip) = endpoint.local_ip.parse::<Ipv4Addr>() else {
+                continue;
+            };
+            if ip.is_loopback() || endpoint.local_port == 0 || ports.contains(&endpoint.local_port) {
+                continue;
+            }
+            ports.push(endpoint.local_port);
+        }
+        ports
+    };
 
     let mut finding = Finding::new(
         "exposure.listeners",
@@ -98,6 +117,7 @@ fn listeners_finding_from(mut endpoints: Vec<ObservedServiceEndpoint>, limit: us
         format!("共 {total} 个监听端点（最多列 {limit} 条）"),
     )
     .rows(rows)
+    .with_discovered_ports(discovered_ports)
     .coverage(Coverage::new(total, 0, 0))
     .limit("这是一次快照：生命周期短于一次枚举的连接不会出现在报告里")
     .limit("只覆盖本机；容器或嵌套命名空间里的监听端口不在本报告里")

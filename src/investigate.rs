@@ -144,6 +144,8 @@ pub struct InvestigateRequest {
     pub limit: usize,
     /// 只看来源命中的记录：IP 或 CIDR（`logins` 用）。
     pub source: Option<String>,
+    /// 暴露面灯塔取件号（仅 `exposure`）：由中心登记后随命令下发。
+    pub probe: Option<crate::investigate_reachability::ProbeTask>,
 }
 
 /// 调查的扫描路径是否绝对：Unix 的 `/...` 与 Windows 的 `C:\...`/UNC 都算。
@@ -166,6 +168,7 @@ impl Default for InvestigateRequest {
             since: None,
             limit: DEFAULT_LIMIT,
             source: None,
+            probe: None,
         }
     }
 }
@@ -252,9 +255,117 @@ impl InvestigateRequest {
             request.source =
                 Some(wist_contracts::investigation::normalize_investigation_source(source)?);
         }
+        let probe_id = object
+            .get("probe_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let probe_token = object
+            .get("probe_token")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let has_lighthouses = object
+            .get("lighthouses")
+            .is_some_and(|value| !value.is_null());
+        if probe_id.is_some() || probe_token.is_some() || has_lighthouses {
+            if request.topic != TOPIC_EXPOSURE {
+                return Err("probe_id/probe_token/lighthouses 只适用于 exposure 调查".to_string());
+            }
+            let probe_token = probe_token.ok_or_else(|| {
+                "probe_token 必填（与 lighthouses 或 probe_id 一起出现）".to_string()
+            })?;
+            if probe_token.len() > 512 {
+                return Err("probe_token 过长（上限 512 字节）".to_string());
+            }
+            let mut lighthouses = Vec::new();
+            match object.get("lighthouses") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::Array(items)) => {
+                    if items.is_empty() {
+                        return Err("lighthouses 不能为空数组".to_string());
+                    }
+                    for item in items {
+                        lighthouses.push(parse_probe_lighthouse(item)?);
+                    }
+                }
+                Some(_) => return Err("lighthouses 必须是数组".to_string()),
+            }
+            if lighthouses.is_empty() {
+                // 旧单灯塔形态：`probe_id` + `probe_token`；地址/信任锚回落配置 `[light]`。
+                let probe_id = probe_id.ok_or_else(|| {
+                    "probe_id 与 probe_token 必须成对出现（或给 lighthouses）".to_string()
+                })?;
+                if probe_id.len() > 512 {
+                    return Err("probe_id 过长（上限 512 字节）".to_string());
+                }
+                lighthouses.push(crate::investigate_reachability::ProbeLighthouse {
+                    lighthouse_id: String::new(),
+                    vantage_id: String::new(),
+                    kind: String::new(),
+                    endpoint: String::new(),
+                    probe_id: probe_id.to_string(),
+                    ca_pem: None,
+                });
+            }
+            request.probe = Some(crate::investigate_reachability::ProbeTask {
+                probe_token: probe_token.to_string(),
+                lighthouses,
+            });
+        }
         request.normalize();
         Ok(request)
     }
+}
+
+/// 解析中心/网关下发的 `lighthouses[]` 单项（与 center/gateway 同口径；多餘字段忽略）。
+fn parse_probe_lighthouse(
+    value: &serde_json::Value,
+) -> Result<crate::investigate_reachability::ProbeLighthouse, String> {
+    use crate::investigate_reachability::ProbeLighthouse;
+    let Some(object) = value.as_object() else {
+        return Err("lighthouses[] 必须是对象".to_string());
+    };
+    let bounded = |key: &str, label: &str, max: usize| -> Result<String, String> {
+        let raw = object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if raw.is_empty() || raw.len() > max {
+            return Err(format!("{label} 必须是非空字符串（上限 {max} 字节）"));
+        }
+        Ok(raw.to_string())
+    };
+    let lighthouse_id = bounded("lighthouse_id", "lighthouses[].lighthouse_id", 128)?;
+    let vantage_id = bounded("vantage_id", "lighthouses[].vantage_id", 128)?;
+    let probe_id = bounded("probe_id", "lighthouses[].probe_id", 512)?;
+    let kind = bounded("kind", "lighthouses[].kind", 32)?;
+    if kind != "internet" && kind != "internal" {
+        return Err("lighthouses[].kind 只能是 internet 或 internal".to_string());
+    }
+    let endpoint = bounded("endpoint", "lighthouses[].endpoint", 512)?;
+    if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
+        return Err("lighthouses[].endpoint 必须以 http:// 或 https:// 开头".to_string());
+    }
+    let ca_pem = match object.get("ca_pem") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(pem)) => {
+            if pem.len() > 32 * 1024 {
+                return Err("lighthouses[].ca_pem 过长".to_string());
+            }
+            Some(pem.clone())
+        }
+        Some(_) => return Err("lighthouses[].ca_pem 必须是字符串".to_string()),
+    };
+    Ok(ProbeLighthouse {
+        lighthouse_id,
+        vantage_id,
+        kind,
+        endpoint,
+        probe_id,
+        ca_pem,
+    })
 }
 
 /// 证据表里的一行：`label` 是路径 / 挂载点，`value` 是体量，`note` 是补充（占比、inode…）。
@@ -349,6 +460,10 @@ pub struct Finding {
     pub coverage: Coverage,
     /// 这一节的能力边界（人话）。报告级 `limits` 是各节并集，去重保序。
     pub limits: Vec<String>,
+    /// 仅 `exposure` 的 `exposure.listeners` 节用：从**完整扫描集合**算出的可测监听端口
+    /// （TCP IPv4、非 loopback、去重），不受 `rows` 展示截断（`top`）影响；
+    /// 不参与报告 JSON，只供灯塔探测通道把“发现的端口”提交给灯塔。
+    pub discovered_ports: Vec<u16>,
 }
 
 impl Finding {
@@ -367,7 +482,14 @@ impl Finding {
             rows: Vec::new(),
             coverage: Coverage::default(),
             limits: Vec::new(),
+            discovered_ports: Vec::new(),
         }
+    }
+
+    /// 附上本次暴露面调查发现到的可测端口（不序列化，仅内部传给灯塔探测通道）。
+    pub fn with_discovered_ports(mut self, ports: Vec<u16>) -> Self {
+        self.discovered_ports = ports;
+        self
     }
 
     pub fn ok(id: &'static str, title: impl Into<String>, detail: impl Into<String>) -> Self {
@@ -867,11 +989,13 @@ pub async fn execute(
     let mut request = request.clone();
     request.normalize();
     let topic = request.topic.clone();
+    let probe = request.probe.clone();
     let config_for_task = config.cloned();
+    let config_for_claim = config.cloned();
     // 扫描是**同步阻塞**的（目录遍历 + stat），而守护进程跑在同一套 tokio 运行时上：
     // 留在 async 线程里会把 3s 的心跳/上报一起拖住。丢到 blocking 池，tick 照常走。
     let topic_for_task = topic.clone();
-    let findings = tokio::task::spawn_blocking(move || match topic_for_task.as_str() {
+    let mut findings = tokio::task::spawn_blocking(move || match topic_for_task.as_str() {
         TOPIC_DISK => crate::investigate_disk::investigate(&request, config_for_task.as_ref()),
         TOPIC_LOAD => crate::investigate_load::investigate(&request, config_for_task.as_ref()),
         TOPIC_ACCOUNTS => {
@@ -902,7 +1026,11 @@ pub async fn execute(
             {
                 crate::investigate_exposure_windows::investigate(&request, config_for_task.as_ref())
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                crate::investigate_exposure_macos::investigate(&request, config_for_task.as_ref())
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 crate::investigate_exposure::investigate(&request, config_for_task.as_ref())
             }
@@ -924,6 +1052,29 @@ pub async fn execute(
     })
     .await
     .map_err(|err| format!("调查任务执行失败：{err}"))??;
+    // `exposure.reachability` 是可选节：只有命令里带了灯塔取件号才执行/上报（D16）。
+    // 每台灯塔各自成一节（按 vantage 分栏）；认领失败的那台落成 `unknown`，不影响其它 vantage
+    // 与本机调查（D8）。
+    if let Some(probe) = probe
+        && crate::investigate_reachability::supports_topic(&topic)
+    {
+        // 灯塔要探测的端口就是本次调查**发现到**的监听端口（完整扫描结果，不受 rows 截断影响）。
+        let discovered_ports =
+            crate::investigate_reachability::discovered_listener_ports(&findings);
+        // 监听扫描是否可用（status=Ok）：读不到/非 root 不完整时不能把“没发现”当成“没有”。
+        let listener_scan_ok = findings
+            .iter()
+            .any(|finding| finding.id == "exposure.listeners" && finding.status == Status::Ok);
+        findings.extend(
+            crate::investigate_reachability::investigate(
+                config_for_claim.as_ref(),
+                &probe,
+                &discovered_ports,
+                listener_scan_ok,
+            )
+            .await,
+        );
+    }
     Ok(Report {
         topic,
         observed_at: now_rfc3339(),
@@ -1020,10 +1171,15 @@ pub(crate) fn topic_supported_here(topic: &str) -> bool {
     if LINUX_ONLY.contains(&topic) {
         return cfg!(target_os = "linux");
     }
-    // accounts / exposure / logins：Windows 版走 Win32（NetUserEnum / GetExtendedTcpTable /
-    // Security 通道），Linux 版是原有实现；macOS 仍未实现。
-    if [TOPIC_ACCOUNTS, TOPIC_EXPOSURE, TOPIC_LOGINS].contains(&topic) {
+    // accounts / logins：Windows 版走 Win32（NetUserEnum / 安全通道），Linux 版是原有实现；
+    // macOS 仍未实现。exposure 已补齐 macOS 版（libproc 逐进程枚举监听 socket）。
+    if [TOPIC_ACCOUNTS, TOPIC_LOGINS].contains(&topic) {
         return cfg!(target_os = "linux") || cfg!(target_os = "windows");
+    }
+    if topic == TOPIC_EXPOSURE {
+        return cfg!(target_os = "linux")
+            || cfg!(target_os = "windows")
+            || cfg!(target_os = "macos");
     }
     // persistence 两平台各有实现：Linux 看 systemd/cron，Windows 看注册表/计划任务/服务。
     if topic == TOPIC_PERSISTENCE {
@@ -1244,12 +1400,102 @@ mod tests {
     }
 
     #[test]
+    fn exposure_probe_fields_bound_sizes_and_prefer_lighthouses() {
+        // 极长 token 超过上限。
+        let long_token = "t".repeat(513);
+        let raw = serde_json::json!({
+            "topic": "exposure",
+            "probe_token": long_token,
+            "probe_id": "prb_1",
+        })
+        .to_string();
+        let err = InvestigateRequest::from_params(&raw).expect_err("long token");
+        assert!(err.contains("512"), "{err}");
+
+        // 极长 ca_pem 超过上限。
+        let long_ca = "A".repeat(32 * 1024 + 1);
+        let raw = serde_json::json!({
+            "topic": "exposure",
+            "probe_token": "plt_1",
+            "lighthouses": [{
+                "lighthouse_id": "internal-X4",
+                "vantage_id": "internal-X4",
+                "kind": "internal",
+                "endpoint": "https://internal.example:19600",
+                "probe_id": "prb_1",
+                "ca_pem": long_ca,
+            }],
+        })
+        .to_string();
+        assert!(InvestigateRequest::from_params(&raw).is_err());
+
+        // 同时给了旧 `probe_id` 与 `lighthouses`：以 lighthouses 为准（不丢新协议）。
+        let raw = r#"{"topic":"exposure","probe_token":"plt_1","probe_id":"prb_legacy","lighthouses":[{"lighthouse_id":"internet","vantage_id":"internet","kind":"internet","endpoint":"https://light.example","probe_id":"prb_new"}]}"#;
+        let request = InvestigateRequest::from_params(raw).expect("both fields");
+        let probe = request.probe.expect("probe task");
+        assert_eq!(probe.lighthouses.len(), 1);
+        assert_eq!(probe.lighthouses[0].probe_id, "prb_new");
+    }
+
+    #[test]
     fn params_default_to_a_disk_investigation() {
         let request = InvestigateRequest::from_params("").expect("default");
         assert_eq!(request, InvestigateRequest::default());
         let request = InvestigateRequest::from_params("{}").expect("empty object");
         assert_eq!(request.topic, TOPIC_DISK);
         assert!(request.path.is_none());
+    }
+
+    #[test]
+    fn exposure_probe_fields_are_parsed_only_for_exposure_and_as_a_pair() {
+        // 旧单灯塔形态：`probe_id` + `probe_token`（地址/信任锚回落配置 `[light]`）。
+        let request = InvestigateRequest::from_params(
+            r#"{"topic":"exposure","probe_id":" prb_1 ","probe_token":" plt_1 "}"#,
+        )
+        .expect("probe params");
+        assert_eq!(request.topic, TOPIC_EXPOSURE);
+        let probe = request.probe.expect("probe task");
+        assert_eq!(probe.probe_token, "plt_1");
+        assert_eq!(probe.lighthouses.len(), 1);
+        assert_eq!(probe.lighthouses[0].probe_id, "prb_1");
+        assert!(probe.lighthouses[0].endpoint.is_empty());
+
+        let unpaired =
+            InvestigateRequest::from_params(r#"{"topic":"exposure","probe_id":"prb_1"}"#)
+                .expect_err("probe fields must be paired");
+        assert!(unpaired.contains("probe_token"), "{unpaired}");
+
+        let wrong_topic = InvestigateRequest::from_params(
+            r#"{"topic":"disk","probe_id":"prb_1","probe_token":"plt_1"}"#,
+        )
+        .expect_err("probe fields are exposure-only");
+        assert!(wrong_topic.contains("exposure"), "{wrong_topic}");
+
+        // 多灯塔形态：共用 `probe_token` + `lighthouses[]`。
+        let multi = InvestigateRequest::from_params(
+            r#"{"topic":"exposure","probe_token":"plt_1","lighthouses":[{"lighthouse_id":"internal-X4","vantage_id":"internal-X4","kind":"internal","endpoint":"https://internal.example:19600","probe_id":"prb_1","ca_pem":"PEM"},{"lighthouse_id":"internet","vantage_id":"internet","kind":"internet","endpoint":"https://light.example","probe_id":"prb_2"}]}"#,
+        )
+        .expect("multi lighthouse params");
+        let probe = multi.probe.expect("probe task");
+        assert_eq!(probe.probe_token, "plt_1");
+        assert_eq!(probe.lighthouses.len(), 2);
+        assert_eq!(probe.lighthouses[0].lighthouse_id, "internal-X4");
+        assert_eq!(probe.lighthouses[0].kind, "internal");
+        assert_eq!(probe.lighthouses[0].ca_pem.as_deref(), Some("PEM"));
+        assert_eq!(probe.lighthouses[1].endpoint, "https://light.example");
+
+        // 缺 probe_token / 空列表 / 非法 kind / 非 http(s) endpoint → 都得拒。
+        for bad in [
+            r#"{"topic":"exposure","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"internal","endpoint":"https://e","probe_id":"p"}]}"#,
+            r#"{"topic":"exposure","probe_token":"t","lighthouses":[]}"#,
+            r#"{"topic":"exposure","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"weird","endpoint":"https://e","probe_id":"p"}]}"#,
+            r#"{"topic":"exposure","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"internal","endpoint":"ftp://e","probe_id":"p"}]}"#,
+        ] {
+            assert!(
+                InvestigateRequest::from_params(bad).is_err(),
+                "must reject {bad}"
+            );
+        }
     }
 
     #[test]
@@ -1770,15 +2016,18 @@ mod tests {
             TOPIC_EXPOSURE,
             TOPIC_LOGINS,
         ] {
-            // persistence / accounts / exposure / logins 两平台各有实现（Linux + Windows）
-            let supported = if topic == TOPIC_PERSISTENCE
-                || topic == TOPIC_ACCOUNTS
-                || topic == TOPIC_EXPOSURE
-                || topic == TOPIC_LOGINS
-            {
-                cfg!(target_os = "linux") || cfg!(target_os = "windows")
-            } else {
-                cfg!(target_os = "linux")
+            // persistence / accounts / exposure / logins 各平台实现情况：
+            // exposure：Linux + Windows + macOS；其余三题：Linux + Windows。
+            let supported = match topic {
+                TOPIC_PERSISTENCE | TOPIC_ACCOUNTS | TOPIC_LOGINS => {
+                    cfg!(target_os = "linux") || cfg!(target_os = "windows")
+                }
+                TOPIC_EXPOSURE => {
+                    cfg!(target_os = "linux")
+                        || cfg!(target_os = "windows")
+                        || cfg!(target_os = "macos")
+                }
+                _ => cfg!(target_os = "linux"),
             };
             assert_eq!(
                 surfaces.iter().any(|surface| surface == topic),

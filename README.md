@@ -148,7 +148,7 @@ wist-agentd investigate load --top 20 --json           # 列前 20 个进程，�
 其它平台按可执行名聚合（报告会说明这是下界）。
 报告**不放进程 argv**（常有密码/令牌），只给 pid + 进程名，要看自己 `ps`。
 
-**安全向题目（Linux 与 Windows）**：
+**安全向题目（Linux 与 Windows；`exposure` 也支持 macOS）**：
 
 ```bash
 wist-agentd investigate accounts        # 谁能在本机登录、谁能提权（uid 0 别名 / 空口令 / sudo NOPASSWD / authorized_keys / sshd）
@@ -177,7 +177,8 @@ spool 积压、输出闸门与全局 seq 高水位。静默 ≥15 分钟 WARN、
 不需要守护进程在跑、读不到配置也能用。详见
 [`docs/design/agentd-investigation.md`](docs/design/agentd-investigation.md)。
 平台支持：`disk` / `load` / `telemetry-health` 支持 Linux 与 macOS；
-`accounts` / `persistence` / `exposure` / `logins` 支持 Linux 与 Windows。
+`accounts` / `persistence` / `logins` 支持 Linux 与 Windows；
+`exposure` 支持 Linux、Windows 与 macOS（macOS 走 libproc 逐进程读监听 socket）。
 
 Linux 上的真机验收（root + non-root 两轮，含“假阴性防线”与脱敏）：
 

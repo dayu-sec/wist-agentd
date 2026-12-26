@@ -58,6 +58,14 @@ snapshot_uplink_interval_seconds = 3600
 # tls_mode = "https"
 # trust_bundle = ""
 #
+# 可选：暴露面外部可达性实测（灯塔 `wist-light`）。
+# 只有中心下发带灯塔取件号的 `exposure` 调查时才会连它；不配则仍做纯本机只读快照。
+# agentd 用既有客户端证书（mTLS）认领任务，不新增长期凭据。
+# [light]
+# endpoint = "https://light.example.com"
+# ca_file = "/etc/wist-agentd/light-ca.pem"   # 灯塔服务端信任锚（缺省系统根）
+# timeout_seconds = 15
+#
 # 注册 token（一次性）不写配置，装的时候传一次就行（不落盘）：
 #   sudo wist-agentd service install --enrollment-token <token>
 # 已装好但还没注册，也可以单独补注册：
@@ -117,6 +125,8 @@ pub(super) fn expand_env_contract(mut config: AgentConfig) -> Result<AgentConfig
     config.control_plane.tls_mode = expand_optional(config.control_plane.tls_mode)?;
     config.control_plane.trust_bundle = expand_optional(config.control_plane.trust_bundle)?;
     config.control_plane.auth_mode = expand_optional(config.control_plane.auth_mode)?;
+    config.light.endpoint = expand_optional(config.light.endpoint)?;
+    config.light.ca_file = expand_optional(config.light.ca_file)?;
     config.paths.root_dir = expand_string(config.paths.root_dir)?;
     config.paths.run_dir = expand_string(config.paths.run_dir)?;
     config.paths.state_dir = expand_string(config.paths.state_dir)?;
@@ -265,6 +275,9 @@ pub(super) fn resolve_paths(mut config: AgentConfig, config_path: &Path) -> Agen
             input
         })
         .collect();
+    if let Some(ca_file) = config.light.ca_file.take() {
+        config.light.ca_file = Some(absolutize(config_dir, &ca_file).display().to_string());
+    }
     config
 }
 

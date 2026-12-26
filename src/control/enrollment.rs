@@ -751,7 +751,7 @@ fn build_enrollment_http_client(config: &AgentConfig) -> Result<reqwest::Client,
 ///
 /// 已过期也**不出示**：rustls 会把过期证书当作握手失败，那样连「重新注册」都到不了服务端，
 /// 只能人工删文件（见 `docs/design/agent-identity-mtls.md` §4.2 无宽限 / §5.4）。
-fn local_client_identity(config: &AgentConfig) -> Option<reqwest::Identity> {
+pub(crate) fn local_client_identity(config: &AgentConfig) -> Option<reqwest::Identity> {
     let state_dir = PathBuf::from(&config.paths.state_dir);
     let paths = state_store::client_identity::ClientIdentityPaths::under(&state_dir);
     match state_store::client_identity::client_certificate_status(&paths) {

@@ -53,6 +53,9 @@ pub struct AgentConfig {
     /// 与 `max_running_actions` 这类执行调优旋钮不是一件事；改它意味着换信任锚。
     #[serde(default)]
     pub attestation: AttestationSection,
+    /// 暴露面外部可达性实测（`[light]`）：agentd 用既有客户端证书去灯塔认领任务。
+    #[serde(default)]
+    pub light: LightSection,
 }
 
 impl AgentConfig {
@@ -77,6 +80,7 @@ impl AgentConfig {
             doris: PgSection::default(),
             log: wist_log::LogSection::default(),
             attestation: AttestationSection::default(),
+            light: LightSection::default(),
         }
     }
 
@@ -382,6 +386,44 @@ pub struct AttestationSection {
     /// 两边都没有 ⇒ 所有 R2/R3 计划会被拒（`unknown_signing_key`），doctor 会报出来。
     #[serde(default)]
     pub trusted_keys: Vec<AttestationKeySection>,
+}
+
+/// 暴露面实测灯塔客户端（`[light]`）。
+///
+/// 只用于 `exposure` 调查带灯塔取件号时的认领：agentd 用**既有**客户端证书（mTLS）
+/// 连灯塔，不新增长期凭据。未配置 `endpoint` 时不发起任何网络请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ::jumo_derive::Jumo)]
+#[jumo(kind = "struct", domain = "Discovery", module = "Discovery.Config")]
+#[serde(deny_unknown_fields)]
+pub struct LightSection {
+    /// 灯塔入口（如 `https://light.example.com`）；`None` / 空 = 未启用。
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// 灯塔服务端证书信任锚（PEM，相对路径按配置目录解析）；缺省 = 系统根。
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    /// 单次认领请求超时（秒），默认 15。
+    #[serde(default = "default_light_timeout_seconds")]
+    pub timeout_seconds: u64,
+    /// 开发开关：允许明文 `http://` 灯塔地址（默认 `false`，只收 `https://`）。
+    /// 取件号与发现端口会走这条连接，生产不得开启。
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+}
+
+impl Default for LightSection {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            ca_file: None,
+            timeout_seconds: default_light_timeout_seconds(),
+            allow_insecure_http: false,
+        }
+    }
+}
+
+fn default_light_timeout_seconds() -> u64 {
+    15
 }
 
 /// 一把可信的公钥。
@@ -1059,6 +1101,26 @@ mod tests {
         let off: DiscoverySection =
             serde_json::from_str(r#"{"snapshot_uplink_enabled": false}"#).expect("decode");
         assert!(!off.snapshot_uplink_enabled);
+    }
+
+    #[test]
+    fn light_section_defaults_off_and_decodes_endpoint() {
+        assert_eq!(LightSection::default().endpoint, None);
+        assert_eq!(LightSection::default().timeout_seconds, 15);
+        assert!(!LightSection::default().allow_insecure_http);
+        let section: LightSection = serde_json::from_str(
+            r#"{"endpoint":"https://light.example","ca_file":"/etc/wist-agentd/light-ca.pem","timeout_seconds":5}"#,
+        )
+        .expect("decode");
+        assert_eq!(section.endpoint.as_deref(), Some("https://light.example"));
+        assert_eq!(section.timeout_seconds, 5);
+        assert!(!section.allow_insecure_http);
+        let insecure: LightSection = serde_json::from_str(
+            r#"{"endpoint":"http://127.0.0.1:19500","allow_insecure_http":true}"#,
+        )
+        .expect("decode");
+        assert!(insecure.allow_insecure_http);
+        assert!(serde_json::from_str::<LightSection>(r#"{"nope":1}"#).is_err());
     }
 
     #[test]

@@ -3,6 +3,35 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- 暴露面外部可达性实测（`exposure.reachability`）：`exposure` 调查命令可带 `probe_token` +
+  `lighthouses: [{lighthouse_id, vantage_id, kind, endpoint, probe_id, ca_pem?}]`（旧单灯塔
+  `probe_id` + `probe_token` 形态仍可用，灯塔地址/信任锚回落 `[light].endpoint` /`ca_file`）；
+  agentd 用既有客户端证书（mTLS）逐灯塔认领 `POST /api/v1/agent/probe-tasks:claim` 并上报结果，
+  每台灯塔一节、按 vantage 分栏；某台灯塔不可达 / 认领失败 / 未配置 `[light]` 只把该 vantage
+  记 `unknown`，不影响其它 vantage、本机 `exposure.listeners` 与 `judged=false`。
+- 端口发现式提交（路线 A）：从本次暴露面调查的完整监听集合提取可测端口（TCP IPv4、非 loopback、
+  去重保序，不受 `top` 展示截断影响），随认领提交 `ports`；0 个发现端口时不认领并写明确
+  `unknown`（“未发现非回环 TCP IPv4 监听端口”）；`discovered_ports` 不进入报告 JSON。
+- `exposure` 调查支持 macOS：通过 libproc 逐进程读取监听 socket（只取 LISTEN / 已绑定 UDP）。
+- 新增 `[light]` 配置段（`endpoint` / `ca_file` / `timeout_seconds` / `allow_insecure_http`）；
+  灯塔地址默认只接受 `https://`，明文 `http://` 需显式开发开关。
+
+### 修复
+
+- 监听扫描不完整时不再当作完整结果认领灯塔：Linux 套接字表部分来源不可读 / 解析失败、
+  macOS 非 root 枚举时 `exposure.listeners` 降级为 `unknown`，`exposure.reachability`
+  记“监听扫描不可用或不完整”并跳过认领，避免低估暴露面。
+
+### 测试
+
+- 新增 reachability / 发现端口 / 监听扫描状态 / `[light]` 配置解析与 https-only 校验单测；
+  覆盖发现端口集合不受 `rows` 截断、0 端口不认领、认领失败写 `unknown`、单灯失败不影响
+  其他 vantage、取件号不入报告与 Debug 脱敏等。
+
 ## [0.79.1-alpha] - 2026-12-25
 
 ### 修复

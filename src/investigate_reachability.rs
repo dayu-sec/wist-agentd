@@ -1,0 +1,942 @@
+//! 暴露面外部可达性实测（`exposure.reachability`）：认领灯塔任务并把结果写进调查报告。
+//!
+//! 设计：`wist-design/doc/design/center/exposure-reachability-lighthouse.md`（D15/D16/D17）。
+//!
+//! ## 角色
+//!
+//! 灯塔（`wist-light-ctrl`）才是**发起回连探测**的一方；agentd 只做三件事：
+//! 1. 用既有客户端证书（mTLS）去灯塔 `POST /api/v1/agent/probe-tasks:claim` 认领；
+//! 2. 把灯塔返回的逐目标结果作为报告的可选节 `exposure.reachability` 上报；
+//! 3. 认领失败 / 灯塔不可达 / 未配置时写 `unknown` 证据节 —— **不是「未暴露」**。
+//!
+//! 目标地址由灯塔取认证会话观测到的源 IP；范围只在灯塔登记记录里，agentd 不能扩大。
+//! 本模块不在本机扫描、不触碰目标端口，也不新增第二套长期凭据。
+
+use std::fs;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::config::agent_config::AgentConfig;
+use crate::doctor::Status;
+use crate::investigate::{Coverage, Finding, Row, TOPIC_EXPOSURE};
+
+/// 中心随 `exposure` 调查命令下发的灯塔通道信息：一次调查共用一个取件号，
+/// 每个目标灯塔各自一个取件号（`lighthouses[]`）。
+///
+/// 取件号不承载范围；范围在中心队列里签发给各灯塔的许可中。
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProbeTask {
+    pub probe_token: String,
+    pub lighthouses: Vec<ProbeLighthouse>,
+}
+
+impl std::fmt::Debug for ProbeTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProbeTask")
+            .field("probe_token", &"<redacted>")
+            .field("lighthouses", &self.lighthouses)
+            .finish()
+    }
+}
+
+/// 一台要关联的灯塔（互联网灯塔 / 办公灯塔）。
+///
+/// `endpoint` / `ca_pem` 为空时回落配置 `[light].endpoint` / `[light].ca_file`
+/// （兼容旧版「单灯塔 + 中心只下发 probe_id/probe_token」的命令）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeLighthouse {
+    /// 灯塔节点 id（旧单灯塔兼容为空）。
+    pub lighthouse_id: String,
+    /// vantage 标识（`internet` / `internal-<gateway_id>`）；旧单灯塔兼容为空。
+    pub vantage_id: String,
+    /// vantage 类型：`internet` / `internal`；旧单灯塔兼容为空。
+    pub kind: String,
+    /// 灯塔 API 基址（`https://host:port`）；空 = 用配置 `[light].endpoint`。
+    pub endpoint: String,
+    pub probe_id: String,
+    /// 灯塔服务端信任锚 PEM（可选）；空 = 用配置 `[light].ca_file`。
+    pub ca_pem: Option<String>,
+}
+
+/// 灯塔 `ProbeResult` 的最小投影（只取报告需要的字段；新增字段不影响解析）。
+#[derive(Debug, Clone, Deserialize)]
+struct LightProbeResult {
+    probe_id: String,
+    #[serde(default)]
+    tenant_id: String,
+    #[serde(default)]
+    env_id: String,
+    #[serde(default)]
+    agent_id: String,
+    vantage_id: String,
+    #[serde(default)]
+    mode: String,
+    observed_source_ip: String,
+    #[serde(default)]
+    targets: Vec<LightTargetResult>,
+    started_at: String,
+    finished_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LightTargetResult {
+    #[serde(default)]
+    proto: String,
+    #[serde(default)]
+    family: String,
+    port: u16,
+    outcome: String,
+    #[serde(default)]
+    latency_ms: u64,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+/// 跑一次外部可达性认领：**不返回 `Err`** —— 每台灯塔各自成一节 `exposure.reachability`
+/// （按 vantage 分栏）：成功写实测 rows；失败 / 不可达 / 未配置落 `unknown` 证据节，
+/// 不影响其它 vantage 与本机 `listeners` 节（D8：失败/未测 ≠ 未暴露）。
+pub async fn investigate(
+    config: Option<&AgentConfig>,
+    task: &ProbeTask,
+    discovered_ports: &[u16],
+    listener_scan_ok: bool,
+) -> Vec<Finding> {
+    if discovered_ports.is_empty() {
+        // 没发现可测监听端口：不向灯塔认领（不能把“没东西可测”做成“认领失败”）。
+        // 扫描本身不可用/不完整时不能说“未发现端口”，要写“无法判定/未执行”。
+        return task
+            .lighthouses
+            .iter()
+            .map(|lighthouse| {
+                if listener_scan_ok {
+                    no_listener_ports_finding(lighthouse)
+                } else {
+                    listener_scan_unavailable_finding(lighthouse)
+                }
+            })
+            .collect();
+    }
+    let mut findings = Vec::with_capacity(task.lighthouses.len());
+    for lighthouse in &task.lighthouses {
+        let finding = match claim(config, lighthouse, &task.probe_token, discovered_ports).await {
+            Ok(result) => finding_from_result(lighthouse, &result),
+            Err(detail) => unavailable_finding(lighthouse, &detail),
+        };
+        findings.push(finding);
+    }
+    findings
+}
+
+/// 灯塔标签（报告人话用）：优先 vantage_id，其次 lighthouse_id，旧单灯塔兼容两者为空。
+fn lighthouse_label(lighthouse: &ProbeLighthouse) -> &str {
+    let vantage = lighthouse.vantage_id.trim();
+    if !vantage.is_empty() {
+        return vantage;
+    }
+    let id = lighthouse.lighthouse_id.trim();
+    if !id.is_empty() {
+        return id;
+    }
+    "unknown"
+}
+
+/// 向一台灯塔认领并执行探测（取件号 + 灯塔地址/信任锚）。
+async fn claim(
+    config: Option<&AgentConfig>,
+    lighthouse: &ProbeLighthouse,
+    probe_token: &str,
+    discovered_ports: &[u16],
+) -> Result<LightProbeResult, String> {
+    let Some(config) = config else {
+        return Err("没有加载到 agentd 配置，无法识别 [light]".to_string());
+    };
+    // 灯塔地址：任务/命令里的优先（多灯塔），否则回落配置 `[light].endpoint`（旧单灯塔）。
+    let endpoint = if lighthouse.endpoint.trim().is_empty() {
+        config
+            .light
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "任务未带灯塔地址，且未配置 [light].endpoint".to_string())?
+            .to_string()
+    } else {
+        lighthouse.endpoint.trim().to_string()
+    };
+    if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
+        return Err(format!(
+            "灯塔地址必须以 http:// 或 https:// 开头：{endpoint}"
+        ));
+    }
+    if endpoint.starts_with("http://") && !config.light.allow_insecure_http {
+        return Err(format!(
+            "灯塔地址必须使用 https://（明文 http:// 仅在 [light].allow_insecure_http = true 时允许）：{endpoint}"
+        ));
+    }
+    let endpoint = endpoint.trim_end_matches('/');
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(config.light.timeout_seconds.max(1)))
+        .connect_timeout(Duration::from_secs(3))
+        // 灯塔响应不应把取件号 / 客户端证书带到另一个地址：不跟随重定向。
+        .redirect(reqwest::redirect::Policy::none());
+    // 信任锚：任务下发的 `ca_pem` 优先，否则配置 `[light].ca_file`。
+    let ca_pem_from_task = lighthouse
+        .ca_pem
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(ca_pem) = ca_pem_from_task {
+        for cert in split_pem_certificates(ca_pem) {
+            let certificate = reqwest::Certificate::from_pem(cert.as_bytes())
+                .map_err(|err| format!("解析任务下发的灯塔信任锚失败：{err}"))?;
+            builder = builder.add_root_certificate(certificate);
+        }
+    } else if let Some(ca_file) = config.light.ca_file.as_deref() {
+        let pem = fs::read(ca_file)
+            .map_err(|err| format!("读取 [light].ca_file {ca_file} 失败：{err}"))?;
+        let certificate = reqwest::Certificate::from_pem(&pem)
+            .map_err(|err| format!("解析 [light].ca_file 失败：{err}"))?;
+        builder = builder.add_root_certificate(certificate);
+    }
+    // 既有身份体系：有本地客户端证书就出示（灯塔按 URI SAN 核对登记对象 == 认领人）。
+    if let Some(identity) = crate::control::enrollment::local_client_identity(config) {
+        builder = builder.identity(identity);
+    }
+    let http = builder
+        .build()
+        .map_err(|err| format!("construct light http client failed: {err}"))?;
+    let url = format!("{endpoint}/api/v1/agent/probe-tasks:claim");
+    let mut claim_body = serde_json::json!({
+        "probe_id": lighthouse.probe_id,
+        "token": probe_token,
+    });
+    // 端口是本次暴露面调查发现的：非空时随认领提交（许可没有预置目标端口时灯塔只探测这些）。
+    // 空数组不发送，保留与旧版灯塔的兼容（旧版 `ClaimRequest` 是 deny_unknown_fields）。
+    if !discovered_ports.is_empty() {
+        claim_body["ports"] = serde_json::json!(discovered_ports);
+    }
+    let response = http
+        .post(url)
+        .json(&claim_body)
+        .send()
+        .await
+        .map_err(|err| format!("灯塔认领请求失败：{err}"))?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|value| {
+                let code = value.pointer("/error/code").and_then(|v| v.as_str());
+                let message = value.pointer("/error/message").and_then(|v| v.as_str());
+                match (code, message) {
+                    (Some(code), Some(message)) => Some(format!("{code}: {message}")),
+                    (None, Some(message)) => Some(message.to_string()),
+                    (Some(code), None) => Some(code.to_string()),
+                    (None, None) => None,
+                }
+            })
+            .unwrap_or_else(|| text.trim().to_string());
+        return Err(format!(
+            "灯塔拒绝认领（HTTP {}）：{}",
+            status.as_u16(),
+            if detail.is_empty() {
+                "no body"
+            } else {
+                &detail
+            }
+        ));
+    }
+    let result = serde_json::from_str::<LightProbeResult>(&text)
+        .map_err(|err| format!("灯塔认领响应解析失败：{err}"))?;
+    validate_probe_result(config, lighthouse, &result)?;
+    Ok(result)
+}
+
+/// 灯塔响应的身份字段必须与本次请求对齐（防错配 / 冒充其他灯塔或别的 agent 的结果）。
+fn validate_probe_result(
+    config: &AgentConfig,
+    lighthouse: &ProbeLighthouse,
+    result: &LightProbeResult,
+) -> Result<(), String> {
+    let expected_probe = lighthouse.probe_id.trim();
+    if !expected_probe.is_empty() && result.probe_id.trim() != expected_probe {
+        return Err(format!(
+            "灯塔响应 probe_id 不匹配：期望 {expected_probe}，收到 {}",
+            result.probe_id
+        ));
+    }
+    let expected_vantage = lighthouse.vantage_id.trim();
+    if !expected_vantage.is_empty() && result.vantage_id.trim() != expected_vantage {
+        return Err(format!(
+            "灯塔响应 vantage_id 不匹配：期望 {expected_vantage}，收到 {}",
+            result.vantage_id
+        ));
+    }
+    if let Some(expected_agent) = config
+        .agent
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && result.agent_id.trim() != expected_agent
+    {
+        return Err(format!(
+            "灯塔响应 agent_id 不匹配：期望 {expected_agent}，收到 {}",
+            result.agent_id
+        ));
+    }
+    if let Some(expected_env) = config
+        .agent
+        .environment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && result.env_id.trim() != expected_env
+    {
+        return Err(format!(
+            "灯塔响应 env_id 不匹配：期望 {expected_env}，收到 {}",
+            result.env_id
+        ));
+    }
+    Ok(())
+}
+
+/// 把 PEM bundle 拆成单个证书（每段保留 BEGIN/END）。
+fn split_pem_certificates(pem: &str) -> Vec<String> {
+    let mut certs = Vec::new();
+    for chunk in pem.split("-----END CERTIFICATE-----") {
+        let chunk = chunk.trim();
+        if chunk.is_empty() {
+            continue;
+        }
+        // 前一段的尾噪（注释/空行）不保留：从 BEGIN 起重新拼。
+        if let Some(start) = chunk.find("-----BEGIN CERTIFICATE-----") {
+            certs.push(format!("{}\n-----END CERTIFICATE-----\n", &chunk[start..]));
+        }
+    }
+    certs
+}
+
+fn finding_from_result(lighthouse: &ProbeLighthouse, result: &LightProbeResult) -> Finding {
+    let mut rows: Vec<Row> = Vec::with_capacity(result.targets.len());
+    let mut reachable = 0usize;
+    let vantage_kind = lighthouse.kind.trim();
+    for target in &result.targets {
+        if target.outcome == "reachable" {
+            reachable += 1;
+        }
+        let proto = if target.proto.is_empty() {
+            "tcp"
+        } else {
+            &target.proto
+        };
+        let family = if target.family.is_empty() {
+            "v4"
+        } else {
+            &target.family
+        };
+        let mut note = format!(
+            "terminated_at_host=unconfirmed; side_effect=tcp_handshake_only; vantage={};",
+            result.vantage_id
+        );
+        if !vantage_kind.is_empty() {
+            note.push_str(&format!(" vantage_kind={vantage_kind};"));
+        }
+        if !lighthouse.lighthouse_id.trim().is_empty() {
+            note.push_str(&format!(
+                " lighthouse_id={};",
+                lighthouse.lighthouse_id.trim()
+            ));
+        }
+        note.push_str(&format!(
+            " observed_source_ip={}; started_at={}; finished_at={}; latency_ms={}",
+            result.observed_source_ip, result.started_at, result.finished_at, target.latency_ms,
+        ));
+        if let Some(detail) = target.detail.as_deref().filter(|value| !value.is_empty()) {
+            note.push_str("; detail=");
+            note.push_str(detail);
+        }
+        rows.push(Row::new(
+            format!("{proto}/{family}/{}", target.port),
+            target.outcome.clone(),
+            note,
+        ));
+    }
+    let kind_prefix = if vantage_kind.is_empty() {
+        String::new()
+    } else {
+        format!("kind={vantage_kind}, ")
+    };
+    let detail = format!(
+        "probe_id={} 灯塔 {}（{kind_prefix}mode={}）回连实测 {} 个目标：reachable {}；观测源 IP {}；窗口 {} .. {}",
+        result.probe_id,
+        result.vantage_id,
+        result.mode,
+        result.targets.len(),
+        reachable,
+        result.observed_source_ip,
+        result.started_at,
+        result.finished_at,
+    );
+    let _ = (&result.tenant_id, &result.env_id, &result.agent_id);
+    let mut finding = Finding::new(
+        "exposure.reachability",
+        Status::Ok,
+        "外部可达性实测已记录",
+        detail,
+    )
+    .rows(rows)
+    .coverage(Coverage::new(result.targets.len(), 0, 0))
+    .limit("只测 TCP IPv4；单 vantage 的单次测量，结论有有效期")
+    .limit("只有 `reachable` 是暴露证据；refused/timeout/unreachable/unknown 不得读成「未暴露」")
+    .limit(
+        "terminated_at_host=unconfirmed：握手成功不等于终止在本机服务（可能 LB/反代/NAT/hairpin）",
+    )
+    .limit("side_effect=tcp_handshake_only：只做 TCP 握手即关闭，不发送应用层数据")
+    .hint("外部可达性要结合本机监听快照、云侧入口与入站流联合判断；本报告只出证据，不做安全判定");
+    if result.targets.is_empty() {
+        finding = Finding::new(
+            "exposure.reachability",
+            Status::Unknown,
+            "外部可达性实测无目标结果",
+            format!("灯塔 {} 返回了空目标列表", result.vantage_id),
+        )
+        .limit("空结果不是「未暴露」");
+    }
+    finding
+}
+
+fn unavailable_finding(lighthouse: &ProbeLighthouse, detail: &str) -> Finding {
+    let label = lighthouse_label(lighthouse);
+    let kind_note = if lighthouse.kind.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" kind={}", lighthouse.kind.trim())
+    };
+    Finding::new(
+        "exposure.reachability",
+        Status::Unknown,
+        "外部可达性实测未完成",
+        format!(
+            "灯塔 {}{} probe_id={} 认领失败：{detail}",
+            label, kind_note, lighthouse.probe_id
+        ),
+    )
+    .limit("未测 / 失败记为 unknown，不是「未暴露」")
+    .limit("原因可能是灯塔不可达、任务已过期/撤销、身份不匹配或本机未配置 [light]")
+}
+
+/// 该模块只服务 `exposure` 题面（与 `investigate` 的题面词表保持一致）。
+pub fn supports_topic(topic: &str) -> bool {
+    topic == TOPIC_EXPOSURE
+}
+
+/// 从本次暴露面调查的发现结果中取出可做外部可达性实测的端口。
+///
+/// 端口来自 `exposure.listeners` 节在**完整监听集合**上算出的 `discovered_ports`
+/// （TCP IPv4、非 loopback、去重），不受报告 `rows` 展示截断（`top`）影响。
+pub fn discovered_listener_ports(findings: &[Finding]) -> Vec<u16> {
+    let mut ports: Vec<u16> = Vec::new();
+    for finding in findings {
+        if finding.id != "exposure.listeners" {
+            continue;
+        }
+        for port in &finding.discovered_ports {
+            if *port == 0 || ports.contains(port) {
+                continue;
+            }
+            ports.push(*port);
+        }
+    }
+    ports
+}
+
+/// 本次调查未发现可测监听端口：不认领灯塔任务，也不写“未暴露”。
+fn no_listener_ports_finding(lighthouse: &ProbeLighthouse) -> Finding {
+    let label = lighthouse_label(lighthouse);
+    let kind_note = if lighthouse.kind.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" kind={}", lighthouse.kind.trim())
+    };
+    Finding::new(
+        "exposure.reachability",
+        Status::Unknown,
+        "外部可达性实测未执行",
+        format!(
+            "未发现非回环 TCP IPv4 监听端口，没有可测目标；灯塔 {}{} probe_id={} 未认领",
+            label, kind_note, lighthouse.probe_id
+        ),
+    )
+    .limit("没有可测端口不是「未暴露」；外部可达性未被证明")
+    .limit("端口由本次暴露面调查的本机监听发现而来；UDP 与 IPv6 不在 v1 范围")
+}
+
+/// 监听扫描不可用/不完整（无法判定是否有可测端口）：不认领灯塔，写“未执行”而不是“没有端口”。
+fn listener_scan_unavailable_finding(lighthouse: &ProbeLighthouse) -> Finding {
+    let label = lighthouse_label(lighthouse);
+    let kind_note = if lighthouse.kind.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" kind={}", lighthouse.kind.trim())
+    };
+    Finding::new(
+        "exposure.reachability",
+        Status::Unknown,
+        "外部可达性实测未执行",
+        format!(
+            "监听扫描不可用或不完整（exposure.listeners 无法判定），不能确定可测端口；灯塔 {}{} probe_id={} 未认领",
+            label, kind_note, lighthouse.probe_id
+        ),
+    )
+    .limit("扫描失败/不完整不是「未暴露」；外部可达性未被证明")
+    .limit("端口由本次暴露面调查的本机监听发现而来；需先让监听扫描可用（如以 root 重跑）")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result() -> LightProbeResult {
+        LightProbeResult {
+            probe_id: "prb_1".into(),
+            tenant_id: "tenant-a".into(),
+            env_id: "env-dev".into(),
+            agent_id: "agent-1".into(),
+            vantage_id: "vantage-1".into(),
+            mode: "existing_listener".into(),
+            observed_source_ip: "203.0.113.10".into(),
+            targets: vec![
+                LightTargetResult {
+                    proto: "tcp".into(),
+                    family: "v4".into(),
+                    port: 443,
+                    outcome: "reachable".into(),
+                    latency_ms: 12,
+                    detail: None,
+                },
+                LightTargetResult {
+                    proto: "tcp".into(),
+                    family: "v4".into(),
+                    port: 8080,
+                    outcome: "timeout".into(),
+                    latency_ms: 2000,
+                    detail: Some("connect timed out".into()),
+                },
+            ],
+            started_at: "2026-12-25T00:00:00Z".into(),
+            finished_at: "2026-12-25T00:00:02Z".into(),
+        }
+    }
+
+    fn light(
+        lighthouse_id: &str,
+        vantage_id: &str,
+        kind: &str,
+        endpoint: &str,
+        probe_id: &str,
+    ) -> ProbeLighthouse {
+        ProbeLighthouse {
+            lighthouse_id: lighthouse_id.into(),
+            vantage_id: vantage_id.into(),
+            kind: kind.into(),
+            endpoint: endpoint.into(),
+            probe_id: probe_id.into(),
+            ca_pem: None,
+        }
+    }
+
+    fn task(lighthouses: Vec<ProbeLighthouse>) -> ProbeTask {
+        ProbeTask {
+            probe_token: "plt_secret".into(),
+            lighthouses,
+        }
+    }
+
+    #[test]
+    fn successful_probe_becomes_reachability_evidence_section() {
+        let finding = finding_from_result(
+            &light("internet", "vantage-1", "internet", "", "prb_1"),
+            &result(),
+        );
+        assert_eq!(finding.id, "exposure.reachability");
+        assert_eq!(finding.status, Status::Ok);
+        assert_eq!(finding.rows.len(), 2);
+        assert_eq!(finding.rows[0].label, "tcp/v4/443");
+        assert_eq!(finding.rows[0].value, "reachable");
+        assert!(
+            finding.rows[0]
+                .note
+                .contains("terminated_at_host=unconfirmed")
+        );
+        assert!(
+            finding.rows[0]
+                .note
+                .contains("side_effect=tcp_handshake_only")
+        );
+        assert!(finding.rows[0].note.contains("vantage_kind=internet"));
+        assert_eq!(finding.rows[1].label, "tcp/v4/8080");
+        assert_eq!(finding.rows[1].value, "timeout");
+        assert!(finding.limits.iter().any(|limit| limit.contains("未暴露")));
+        // token 不能进报告。
+        assert!(!finding.detail.contains("plt_secret"));
+        assert!(
+            finding
+                .rows
+                .iter()
+                .all(|row| !row.note.contains("plt_secret"))
+        );
+    }
+
+    #[test]
+    fn claim_failure_is_unknown_not_not_exposed() {
+        let light = light("internal-X4", "internal-X4", "internal", "", "prb_1");
+        let finding = unavailable_finding(&light, "灯塔认领请求失败：connect refused");
+        assert_eq!(finding.id, "exposure.reachability");
+        assert_eq!(finding.status, Status::Unknown);
+        assert!(finding.detail.contains("internal-X4"), "{}", finding.detail);
+        assert!(
+            finding
+                .limits
+                .iter()
+                .any(|limit| limit.contains("不是「未暴露」"))
+        );
+        assert!(!finding.detail.contains("plt_secret"));
+    }
+
+    #[test]
+    fn split_pem_certificates_keeps_each_block() {
+        let bundle = "comment\n-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nBBB\n-----END CERTIFICATE-----\n";
+        let certs = split_pem_certificates(bundle);
+        assert_eq!(certs.len(), 2);
+        assert!(certs[0].starts_with("-----BEGIN CERTIFICATE-----\nAAA"));
+        assert!(certs[1].contains("BBB"));
+        assert!(split_pem_certificates("not a pem").is_empty());
+    }
+
+    fn test_config(endpoint: String) -> AgentConfig {
+        let mut config = AgentConfig::new(
+            crate::config::agent_config::AgentSection::default(),
+            crate::config::agent_config::ControlPlaneSection::default(),
+            crate::config::agent_config::PathsSection::default(),
+            crate::config::agent_config::ExecutionSection::default(),
+        );
+        config.light.endpoint = Some(endpoint);
+        config.light.timeout_seconds = 5;
+        // 测试里的本地 mock 灯塔是明文 http；显式开启开发开关。
+        config.light.allow_insecure_http = true;
+        config
+    }
+
+    /// 认领请求带 `probe_id` / `token`，成功结果转成 `exposure.reachability` 证据节。
+    #[tokio::test]
+    async fn claim_round_trips_against_a_light_http_mock() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = vec![0u8; 8 * 1024];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buffer[..read]).to_string());
+                let body = r#"{"probe_id":"prb_1","tenant_id":"tenant-a","env_id":"env-dev","agent_id":"agent-1","vantage_id":"vantage-1","mode":"existing_listener","observed_source_ip":"203.0.113.10","targets":[{"proto":"tcp","family":"v4","port":443,"outcome":"reachable","latency_ms":12}],"started_at":"2026-12-25T00:00:00Z","finished_at":"2026-12-25T00:00:01Z"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+        let config = test_config(format!("http://{addr}"));
+        // 旧单灯塔形态：任务不带地址，回落 `[light].endpoint`。
+        let task = task(vec![light("", "", "", "", "prb_1")]);
+        let findings = investigate(Some(&config), &task, &[443], true).await;
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding.id, "exposure.reachability");
+        assert_eq!(finding.status, Status::Ok);
+        assert_eq!(finding.rows[0].label, "tcp/v4/443");
+        assert_eq!(finding.rows[0].value, "reachable");
+        let request = rx.await.expect("request captured");
+        assert!(
+            request.starts_with("POST /api/v1/agent/probe-tasks:claim "),
+            "{request}"
+        );
+        assert!(request.contains("\"probe_id\":\"prb_1\""), "{request}");
+        assert!(request.contains("\"token\":\"plt_secret\""), "{request}");
+        assert!(
+            request.contains("\"ports\":[443]"),
+            "发现到的端口要随认领提交：{request}"
+        );
+        assert!(!format!("{finding:?}").contains("plt_secret"));
+    }
+
+    /// 灯塔不可达 / 拒绝认领：落 `unknown` 证据节，不把整份 exposure 报告打失败。
+    #[tokio::test]
+    async fn claim_rejection_becomes_unknown_evidence() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let body = r#"{"error":{"code":"task_expired","message":"task expired"}}"#;
+                let response = format!(
+                    "HTTP/1.1 409 Conflict\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+        let config = test_config(String::new());
+        let task = task(vec![light(
+            "internal-X4",
+            "internal-X4",
+            "internal",
+            &format!("http://{addr}"),
+            "prb_1",
+        )]);
+        let findings = investigate(Some(&config), &task, &[443], true).await;
+        let finding = &findings[0];
+        assert_eq!(finding.id, "exposure.reachability");
+        assert_eq!(finding.status, Status::Unknown);
+        assert!(
+            finding.detail.contains("task_expired"),
+            "{}",
+            finding.detail
+        );
+        assert!(!finding.detail.contains("plt_secret"));
+    }
+
+    #[tokio::test]
+    async fn missing_light_endpoint_is_unknown_not_panic() {
+        let task = task(vec![light("", "", "", "", "prb_1")]);
+        let findings = investigate(None, &task, &[443], true).await;
+        let finding = &findings[0];
+        assert_eq!(finding.status, Status::Unknown);
+        assert!(finding.detail.contains("[light]"), "{}", finding.detail);
+    }
+
+    /// 多灯塔：一台失败不影响另一台；各自一节 `exposure.reachability`（按 vantage 分栏）。
+    #[tokio::test]
+    async fn multiple_lighthouses_produce_one_section_per_vantage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buffer = vec![0u8; 8 * 1024];
+                    let _ = socket.read(&mut buffer).await;
+                    let body = r#"{"probe_id":"prb_1","tenant_id":"tenant-a","env_id":"env-dev","agent_id":"agent-1","vantage_id":"internal-X4","mode":"existing_listener","observed_source_ip":"203.0.113.10","targets":[{"proto":"tcp","family":"v4","port":443,"outcome":"reachable","latency_ms":12}],"started_at":"2026-12-25T00:00:00Z","finished_at":"2026-12-25T00:00:01Z"}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                }
+            }
+        });
+        // 另一个端口立刻关掉：保证拒绝连接（失败那一台）。
+        let dead = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let config = test_config(String::new());
+        let task = task(vec![
+            light(
+                "internal-X4",
+                "internal-X4",
+                "internal",
+                &format!("http://{addr}"),
+                "prb_1",
+            ),
+            light(
+                "internet",
+                "internet",
+                "internet",
+                &format!("http://{dead}"),
+                "prb_2",
+            ),
+        ]);
+        let findings = investigate(Some(&config), &task, &[443], true).await;
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().all(|f| f.id == "exposure.reachability"));
+        assert_eq!(findings[0].status, Status::Ok);
+        assert!(findings[0].detail.contains("internal-X4"));
+        assert_eq!(findings[1].status, Status::Unknown);
+        assert!(findings[1].detail.contains("internet"));
+    }
+
+    /// 灯塔响应里的身份字段必须与请求对齐：错配落 `unknown`，不得写进报告。
+    #[test]
+    fn mismatched_claim_response_identity_is_rejected() {
+        let config = test_config(String::new());
+        let expected = light(
+            "internal-X4",
+            "vantage-1",
+            "internal",
+            "https://l",
+            "prb_1",
+        );
+        let mut outcome = result();
+        assert!(validate_probe_result(&config, &expected, &outcome).is_ok());
+
+        outcome.probe_id = "prb_other".into();
+        assert!(
+            validate_probe_result(&config, &expected, &outcome)
+                .expect_err("probe_id mismatch")
+                .contains("probe_id")
+        );
+
+        let mut outcome = result();
+        outcome.vantage_id = "internet".into();
+        assert!(
+            validate_probe_result(&config, &expected, &outcome)
+                .expect_err("vantage mismatch")
+                .contains("vantage_id")
+        );
+
+        let mut outcome = result();
+        let mut with_agent = test_config(String::new());
+        with_agent.agent.agent_id = Some("agent-1".into());
+        outcome.agent_id = "agent-other".into();
+        assert!(
+            validate_probe_result(&with_agent, &expected, &outcome)
+                .expect_err("agent mismatch")
+                .contains("agent_id")
+        );
+    }
+
+    #[test]
+    fn probe_task_debug_never_prints_the_token() {
+        let task = task(vec![light("", "", "", "", "prb_1")]);
+        let debug = format!("{task:?}");
+        assert!(!debug.contains("plt_secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
+    /// 灯塔返回重定向时不能跟随（取件号 / 客户端证书不得带到另一个地址）。
+    #[tokio::test]
+    async fn claim_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let redirect_to = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind target")
+            .local_addr()
+            .expect("target addr");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nlocation: http://{redirect_to}/steal\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+        let config = test_config(String::new());
+        let task = task(vec![light(
+            "internal-X4",
+            "internal-X4",
+            "internal",
+            &format!("http://{addr}"),
+            "prb_1",
+        )]);
+        let findings = investigate(Some(&config), &task, &[443], true).await;
+        let finding = &findings[0];
+        assert_eq!(finding.status, Status::Unknown);
+        assert!(finding.detail.contains("302"), "{}", finding.detail);
+    }
+
+    /// 发现的端口来自本次 exposure.listeners 的发现行：TCP IPv4 非 loopback、去重保序。
+    #[test]
+    fn discovered_listener_ports_come_from_full_exposure_scan() {
+        // 展示行只列了 1 条，但完整扫描发现 2 个端口：以 discovered_ports 为准。
+        let listeners = Finding::new("exposure.listeners", Status::Ok, "监听端口已列出", "d")
+            .rows(vec![Row::new("0.0.0.0:443", "tcp / uid 0", "all")])
+            .with_discovered_ports(vec![443, 22, 443]);
+        let other = Finding::new("exposure.firewall", Status::Ok, "t", "d").rows(vec![
+            Row::new("0.0.0.0:9999", "tcp", "not listeners"),
+        ]);
+        assert_eq!(
+            discovered_listener_ports(&[other, listeners]),
+            vec![443, 22]
+        );
+    }
+
+    #[tokio::test]
+    async fn no_discovered_ports_does_not_claim_lighthouse() {
+        let config = test_config("http://127.0.0.1:1".to_string());
+        let task = task(vec![light(
+            "internal-X4",
+            "internal-X4",
+            "internal",
+            "http://127.0.0.1:1",
+            "prb_1",
+        )]);
+        let findings = investigate(Some(&config), &task, &[], true).await;
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding.id, "exposure.reachability");
+        assert_eq!(finding.status, Status::Unknown);
+        assert_eq!(finding.title, "外部可达性实测未执行");
+        assert!(finding.detail.contains("未发现非回环 TCP IPv4 监听端口"));
+        assert!(!finding.detail.contains("认领失败"));
+    }
+
+    /// 默认只收 `https://`：明文 http 灯塔地址必须在配置里显式开 dev 开关。
+    #[tokio::test]
+    async fn plaintext_http_endpoint_is_rejected_unless_explicitly_allowed() {
+        let mut config = test_config("http://127.0.0.1:1".to_string());
+        config.light.allow_insecure_http = false;
+        let task = task(vec![light(
+            "internal-X4",
+            "internal-X4",
+            "internal",
+            "http://127.0.0.1:1",
+            "prb_1",
+        )]);
+        let findings = investigate(Some(&config), &task, &[443], true).await;
+        let finding = &findings[0];
+        assert_eq!(finding.status, Status::Unknown);
+        assert!(finding.detail.contains("https://"), "{}", finding.detail);
+    }
+
+    #[tokio::test]
+    async fn unavailable_listener_scan_does_not_claim_or_claim_no_ports() {
+        let config = test_config("http://127.0.0.1:1".to_string());
+        let task = task(vec![light(
+            "internal-X4",
+            "internal-X4",
+            "internal",
+            "http://127.0.0.1:1",
+            "prb_1",
+        )]);
+        let findings = investigate(Some(&config), &task, &[], false).await;
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding.status, Status::Unknown);
+        assert_eq!(finding.title, "外部可达性实测未执行");
+        assert!(finding.detail.contains("监听扫描不可用或不完整"));
+        assert!(!finding.detail.contains("未发现非回环 TCP IPv4 监听端口"));
+    }
+}

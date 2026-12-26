@@ -15,6 +15,7 @@
 //!    否则"没看到 8080"会被读成"容器没开 8080"。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 use crate::config::agent_config::AgentConfig;
@@ -41,6 +42,34 @@ struct Listener {
     uid: u32,
     pids: BTreeSet<u32>,
     names: BTreeSet<String>,
+}
+
+/// 监听扫描是否完整：任一来源读不到，或套接字表有行解析失败，
+/// 都不能把「没看到」当成「没有」；reachability 层据此跳过灯塔认领（写 `unknown`）。
+fn listener_scan_status(unreadable: usize, unparsable: usize) -> (Status, &'static str) {
+    if unreadable > 0 || unparsable > 0 {
+        (Status::Unknown, "监听端口可能不完整")
+    } else {
+        (Status::Ok, "监听端口已列出")
+    }
+}
+
+/// 从完整监听集合里取可测端口：TCP IPv4、非 loopback、去重保序。
+fn discovered_tcp_ports(listeners: &[Listener]) -> Vec<u16> {
+    let mut ports: Vec<u16> = Vec::new();
+    for listener in listeners {
+        if !listener.proto.eq_ignore_ascii_case("tcp") {
+            continue;
+        }
+        let Ok(ip) = listener.addr.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if ip.is_loopback() || listener.port == 0 || ports.contains(&listener.port) {
+            continue;
+        }
+        ports.push(listener.port);
+    }
+    ports
 }
 
 fn listeners_finding(top: usize) -> Finding {
@@ -122,6 +151,8 @@ fn listeners_finding(top: usize) -> Finding {
         )
     });
 
+    // 发现到的可测端口：从**完整**监听集合算（不受 `top` 展示截断影响）。
+    let discovered_ports = discovered_tcp_ports(&listeners);
     let mut public = 0usize;
     let mut rows: Vec<Row> = Vec::new();
     for listener in &listeners {
@@ -175,8 +206,10 @@ fn listeners_finding(top: usize) -> Finding {
         if root { 0 } else { 1 },
         skipped + tally.skipped + usize::from(owners_truncated),
     );
-    let mut finding = Finding::new("exposure.listeners", Status::Ok, "监听端口已列出", detail)
+    let (status, title) = listener_scan_status(unreadable, unparsable);
+    let mut finding = Finding::new("exposure.listeners", status, title, detail)
         .rows(rows)
+        .with_discovered_ports(discovered_ports)
         .coverage(coverage)
         .limit("这是一次快照：生命周期短于一次读取的连接不会出现在报告里")
         .limit("只覆盖 agent 所在 netns；容器里的监听端口不在本报告里");
@@ -204,4 +237,16 @@ fn listeners_finding(top: usize) -> Finding {
             finding.limit("本机有容器运行时：宿主 netns 之外的端口需要另行检查（container 题）");
     }
     finding.hint("绑定 `0.0.0.0` / `::` 只说明本机在听；是否真的对外取决于反代、安全组与拓扑")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_socket_table_marks_listeners_unknown() {
+        assert_eq!(listener_scan_status(0, 0), (Status::Ok, "监听端口已列出"));
+        assert_eq!(listener_scan_status(1, 0).0, Status::Unknown);
+        assert_eq!(listener_scan_status(0, 1).0, Status::Unknown);
+    }
 }

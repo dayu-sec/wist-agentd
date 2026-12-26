@@ -19,6 +19,8 @@ pub(crate) mod investigate_diagnose;
 pub(crate) mod investigate_disk;
 /// 暴露面（谁在听）。只出证据，不做安全判定。
 pub(crate) mod investigate_exposure;
+#[cfg(target_os = "macos")]
+pub(crate) mod investigate_exposure_macos;
 #[cfg(windows)]
 pub(crate) mod investigate_exposure_windows;
 pub(crate) mod investigate_load;
@@ -33,6 +35,8 @@ pub(crate) mod investigate_persistence_windows;
 pub(crate) mod investigate_probe;
 /// 进程面（调查任务产出扩展事实 `wist.extfact.process/v1`）。
 pub(crate) mod investigate_process;
+/// 暴露面外部可达性实测（向灯塔认领任务并把结果写成 `exposure.reachability` 节）。
+pub(crate) mod investigate_reachability;
 /// 调查报告的出口脱敏与结构校验（策略：`investigation/redaction-policy.toml`）。
 pub mod investigate_safety;
 /// 遥测健康（我们瞎了多久）：源还在产出吗、积压送得出去吗。

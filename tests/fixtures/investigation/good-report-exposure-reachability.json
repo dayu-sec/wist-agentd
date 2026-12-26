@@ -1,0 +1,53 @@
+{
+  "command": "investigate",
+  "topic": "exposure",
+  "report_schema": "wist.investigation.exposure/v1",
+  "version": "0.79.1",
+  "observed_at": "2026-12-25T00:00:02Z",
+  "command_id": "cmd-exposure-reachability",
+  "judged": false,
+  "limits": [
+    "这是一次快照：生命周期短于一次读取的连接不会出现在报告里",
+    "只覆盖 agent 所在 netns；容器里的监听端口不在本报告里",
+    "只测 TCP IPv4；单 vantage 的单次测量，结论有有效期",
+    "只有 `reachable` 是暴露证据；refused/timeout/unreachable/unknown 不得读成「未暴露」",
+    "terminated_at_host=unconfirmed：握手成功不等于终止在本机服务（可能 LB/反代/NAT/hairpin）",
+    "side_effect=tcp_handshake_only：只做 TCP 握手即关闭，不发送应用层数据"
+  ],
+  "findings": [
+    {
+      "id": "exposure.listeners",
+      "status": "ok",
+      "title": "监听端口已列出",
+      "detail": "监听套接字 2 个；绑定全部地址（0.0.0.0 / ::）1 个",
+      "hint": "绑定 `0.0.0.0` / `::` 只说明本机在听；是否真的对外取决于反代、安全组与拓扑",
+      "rows": [
+        { "label": "0.0.0.0:443", "value": "tcp / uid 0", "note": "all；nginx" },
+        { "label": "127.0.0.1:5432", "value": "tcp / uid 105", "note": "loopback；postgres" }
+      ],
+      "coverage": { "checked": 4, "denied": 0, "skipped": 0 }
+    },
+    {
+      "id": "exposure.reachability",
+      "status": "ok",
+      "title": "外部可达性实测已记录",
+      "detail": "灯塔 vantage-1（mode=existing_listener）回连实测 2 个目标：reachable 1；观测源 IP 203.0.113.10；窗口 2026-12-25T00:00:00Z .. 2026-12-25T00:00:02Z",
+      "hint": "外部可达性要结合本机监听快照、云侧入口与入站流联合判断；本报告只出证据，不做安全判定",
+      "rows": [
+        {
+          "label": "tcp/v4/443",
+          "value": "reachable",
+          "note": "terminated_at_host=unconfirmed; side_effect=tcp_handshake_only; vantage=vantage-1; observed_source_ip=203.0.113.10; started_at=2026-12-25T00:00:00Z; finished_at=2026-12-25T00:00:02Z; latency_ms=12"
+        },
+        {
+          "label": "tcp/v4/8080",
+          "value": "timeout",
+          "note": "terminated_at_host=unconfirmed; side_effect=tcp_handshake_only; vantage=vantage-1; observed_source_ip=203.0.113.10; started_at=2026-12-25T00:00:00Z; finished_at=2026-12-25T00:00:02Z; latency_ms=2000; detail=connect timed out"
+        }
+      ],
+      "coverage": { "checked": 2, "denied": 0, "skipped": 0 }
+    }
+  ],
+  "summary": { "ok": 2, "warn": 0, "fail": 0, "unknown": 0, "overall": "ok" },
+  "verdict": "2 项证据（本调查不做安全判定）"
+}

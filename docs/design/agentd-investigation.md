@@ -421,7 +421,7 @@ launchd 域与 `netstat` 走的是另一套“只读查询命令白名单”，�
 | --- | --- | --- |
 | `accounts` | 谁能在本机登录、谁能提权 | `/etc/passwd`、`/etc/shadow`、`/etc/sudoers{,.d}`、`~/.ssh/authorized_keys`、`sshd_config`（含 `Include`） |
 | `persistence` | 重启后还有什么会自己跑 | `/etc/systemd/system/*.wants`、cron/at、`ld.so.preload`、`rc.local`、`profile.d`、登录账号家目录的 shell rc 文件 |
-| `exposure` | 谁在听、绑在哪 | `/proc/net/{tcp,tcp6,udp,udp6}` + `/proc/<pid>/fd` |
+| `exposure` | 谁在听、绑在哪 | Linux `/proc/net/{tcp,tcp6,udp,udp6}` + `/proc/<pid>/fd`；Windows `GetExtendedTcpTable` + 防火墙/SMB 共享；macOS libproc 逐进程读 socket fd（`discovery::endpoint`，只取 LISTEN / 已绑定 UDP） |
 
 ### 10.2 三条契约（跨题，且对所有题成立）
 
@@ -469,6 +469,16 @@ agentd 整机提成 root，二选一即可：
 
 **`exposure`**：`listeners`（`bind_scope` 分 `all` / `specific` / `loopback`）。
 它是 `EVIDENCE_ONLY_TOPICS` 里唯一的题：`0.0.0.0` 是好是坏取决于拓扑与漏洞，主机答不了。
+
+可选节 **`exposure.reachability`**（D16）：只有 center 随命令下发了灯塔通道字段时才执行：
+中心下发 `probe_token` + `lighthouses: [{lighthouse_id, vantage_id, kind, endpoint, probe_id, ca_pem?}]`
+（旧单灯塔形态 `probe_id` + `probe_token` 兼容：地址/信任锚回落 `[light].endpoint` / `[light].ca_file`）。
+agentd 用既有客户端证书（mTLS）逐台向 `endpoint` 的 `POST /api/v1/agent/probe-tasks:claim`
+认领（`{probe_id, token}`），把逐目标 `(协议, 地址族, 端口)` × vantage × 时刻结果写进报告；
+**每台灯塔各自一节** `exposure.reachability`（按 vantage 分栏）。某台灯塔不可达 / 认领失败 /
+未配置 `[light]` 只把该 vantage 记 `unknown`（**不是「未暴露」**），不影响其它 vantage、
+本机 `listeners` 节与 `judged=false`。目标地址由灯塔取认证会话观测到的源 IP，agentd 不扫端口、
+不能扩大范围。
 
 ### 10.4 只读与预算
 
