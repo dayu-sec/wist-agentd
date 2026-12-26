@@ -289,22 +289,38 @@ fn process_ops_name_the_exe_and_flag_a_deleted_binary() {
             .mode();
         assert!(mode & 0o111 != 0, "复制出来的二进制不可执行：{mode:o}");
     }
-    let mut child = Command::new(&binary)
-        .arg("60")
-        .stdout(Stdio::null())
-        // stderr 落盘：子进程要是提前退了，没这句话就只能看到「exe 是 null」的哑谜。
-        .stderr(Stdio::from(
-            fs::File::create(dir.join("child-stderr.log")).expect("create stderr log"),
-        ))
-        .spawn()
-        .expect("spawn the copied binary");
+    let stderr_path = dir.join("child-stderr.log");
+    let mut child = {
+        let mut attempts = 0;
+        loop {
+            match Command::new(&binary)
+                .arg("60")
+                .stdout(Stdio::null())
+                // stderr 落盘：子进程要是提前退了，没这句话就只能看到「exe 是 null」的哑谜。
+                .stderr(Stdio::from(
+                    fs::File::create(&stderr_path).expect("create stderr log"),
+                ))
+                .spawn()
+            {
+                Ok(child) => break child,
+                // 刚复制完的二进制偶尔会被判定 `ExecutableFileBusy`（ETXTBSY），稍等重试。
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => panic!("spawn the copied binary: {err}"),
+            }
+        }
+    };
     let path = binary.to_string_lossy().to_string();
 
     // 子进程要是提前退了，「exe 是 null」会变成一个看不懂的哑谜（僵尸进程读不到 exe）。
     // 先把退出状态和它自己的 stderr 说出来。
     let ensure_alive = |child: &mut std::process::Child| {
         if let Some(status) = child.try_wait().expect("try_wait") {
-            let stderr = fs::read_to_string(dir.join("child-stderr.log")).unwrap_or_default();
+            let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
             let size = fs::metadata(&binary).map(|meta| meta.len()).unwrap_or(0);
             panic!(
                 "复制出来的二进制提前退出了：{status}（没有 wait，不可能是我们自己杀的）；\
