@@ -1029,10 +1029,12 @@ mod tests {
 
     #[test]
     fn probe_task_debug_never_prints_the_token() {
-        let task = task(vec![light("", "", "", "", "prb_1")]);
+        let mut task = task(vec![light("", "", "", "", "prb_1")]);
+        task.network_exposure_level = Some(2);
         let debug = format!("{task:?}");
         assert!(!debug.contains("plt_secret"), "{debug}");
         assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.contains("network_exposure_level: Some(2)"), "{debug}");
     }
 
     /// 灯塔返回重定向时不能跟随（取件号 / 客户端证书不得带到另一个地址）。
@@ -1299,5 +1301,148 @@ mod tests {
             "{}",
             finding.detail
         );
+    }
+
+    #[test]
+    fn tagging_maps_every_declared_level_to_expected_threat() {
+        for (level, zone, threat) in [
+            (0u8, "internet", "high"),
+            (1, "office", "medium"),
+            (2, "restricted", "low"),
+            (3, "isolated", "none"),
+        ] {
+            let tagged = tag_network_exposure(
+                Finding::new("exposure.reachability", Status::Unknown, "t", "d"),
+                Some(level),
+            );
+            assert_eq!(tagged.network_exposure_level, Some(level));
+            assert_eq!(tagged.threat_level.as_deref(), Some(threat));
+            assert!(
+                tagged.detail.ends_with(&format!(
+                    "；网络暴露等级 L{level}（{zone}，网关声明）；威胁等级 {threat}"
+                )),
+                "{}",
+                tagged.detail
+            );
+        }
+    }
+
+    #[test]
+    fn tagging_preserves_rows_hint_status_and_limits() {
+        let before = finding_from_result(
+            &light("internet", "vantage-1", "internet", "", "prb_1"),
+            &result(),
+        );
+        let rows = before.rows.clone();
+        let hint = before.hint.clone();
+        let limits = before.limits.clone();
+        let title = before.title.clone();
+        let coverage = before.coverage;
+        let tagged = tag_network_exposure(before, Some(3));
+        assert_eq!(tagged.id, "exposure.reachability");
+        assert_eq!(tagged.status, Status::Ok);
+        assert_eq!(tagged.title, title);
+        assert_eq!(tagged.rows, rows);
+        assert_eq!(tagged.hint, hint);
+        assert_eq!(tagged.limits, limits);
+        assert_eq!(tagged.coverage, coverage);
+        assert!(
+            tagged.rows.iter().all(|row| !row.note.contains("威胁等级")),
+            "威胁等级只写 detail，不污染证据行"
+        );
+    }
+
+    #[tokio::test]
+    async fn listener_scan_unavailable_finding_carries_network_exposure_tag() {
+        let config = test_config("http://127.0.0.1:1".to_string());
+        let mut task = task(vec![light(
+            "internal-X4",
+            "internal-X4",
+            "internal",
+            "http://127.0.0.1:1",
+            "prb_1",
+        )]);
+        task.network_exposure_level = Some(0);
+        let findings = investigate(Some(&config), &task, &[], false).await;
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding.status, Status::Unknown);
+        assert!(finding.detail.contains("监听扫描不可用或不完整"));
+        assert_eq!(finding.threat_level.as_deref(), Some("high"));
+        assert_eq!(finding.network_exposure_level, Some(0));
+        assert!(
+            finding
+                .detail
+                .ends_with("；网络暴露等级 L0（internet，网关声明）；威胁等级 high"),
+            "{}",
+            finding.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_ports_with_unset_level_reports_unknown_threat_in_json() {
+        let config = test_config("http://127.0.0.1:1".to_string());
+        let task = task(vec![light(
+            "internal-X4",
+            "internal-X4",
+            "internal",
+            "http://127.0.0.1:1",
+            "prb_1",
+        )]);
+        let findings = investigate(Some(&config), &task, &[], true).await;
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding.status, Status::Unknown);
+        assert_eq!(finding.threat_level.as_deref(), Some("unknown"));
+        assert_eq!(finding.network_exposure_level, None);
+
+        let report = crate::investigate::Report {
+            topic: crate::investigate::TOPIC_EXPOSURE.to_string(),
+            observed_at: "t".to_string(),
+            findings,
+        };
+        let value = report.to_json();
+        assert_eq!(value["findings"][0]["threat_level"], "unknown");
+        assert!(
+            value["findings"][0].get("network_exposure_level").is_none(),
+            "未配置等级时不应出现 network_exposure_level 字段"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_lighthouse_failures_all_carry_network_exposure_tag() {
+        let mut task = task(vec![
+            light(
+                "internal-X4",
+                "internal-X4",
+                "internal",
+                "https://internal.example:19600",
+                "prb_1",
+            ),
+            light(
+                "internet",
+                "internet",
+                "internet",
+                "https://light.example",
+                "prb_2",
+            ),
+        ]);
+        task.network_exposure_level = Some(3);
+        // 没加载到配置：两台灯塔都失败，但每节都必须带上网关声明的等级。
+        let findings = investigate(None, &task, &[443], true).await;
+        assert_eq!(findings.len(), 2);
+        for finding in &findings {
+            assert_eq!(finding.id, "exposure.reachability");
+            assert_eq!(finding.status, Status::Unknown);
+            assert_eq!(finding.threat_level.as_deref(), Some("none"));
+            assert_eq!(finding.network_exposure_level, Some(3));
+            assert!(
+                finding
+                    .detail
+                    .ends_with("；网络暴露等级 L3（isolated，网关声明）；威胁等级 none"),
+                "{}",
+                finding.detail
+            );
+        }
     }
 }

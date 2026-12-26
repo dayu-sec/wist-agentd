@@ -1538,6 +1538,11 @@ mod tests {
             (r#""1""#, None),
             (r#"true"#, None),
             (r#"null"#, None),
+            // 非整数 / u8 溢出 / 数组 / 对象 一律忽略，不猜。
+            (r#"1.0"#, None),
+            (r#"4294967296"#, None),
+            (r#"[]"#, None),
+            (r#"{}"#, None),
         ] {
             let params = format!(
                 r#"{{"topic":"exposure","probe_id":"prb_1","probe_token":"plt_1","network_exposure_level":{raw}}}"#
@@ -1549,6 +1554,40 @@ mod tests {
                 "network_exposure_level={raw}"
             );
         }
+
+        // 旧网关不注入该字段：探针任务存在但等级为 None（报告里写 unknown）。
+        let legacy = InvestigateRequest::from_params(
+            r#"{"topic":"exposure","probe_id":"prb_1","probe_token":"plt_1"}"#,
+        )
+        .expect("legacy params");
+        assert_eq!(
+            legacy.probe.expect("probe task").network_exposure_level,
+            None
+        );
+
+        // 多灯塔形态同样读入等级（之前只测了旧单灯塔形态）。
+        let mut multi = InvestigateRequest::from_params(
+            r#"{"topic":"exposure","probe_token":"plt_1","network_exposure_level":3,"lighthouses":[{"lighthouse_id":"internal-X4","vantage_id":"internal-X4","kind":"internal","endpoint":"https://internal.example:19600","probe_id":"prb_1"}]}"#,
+        )
+        .expect("multi lighthouse params");
+        assert_eq!(
+            multi
+                .probe
+                .as_ref()
+                .expect("probe task")
+                .network_exposure_level,
+            Some(3)
+        );
+        // normalize() 只夹数值，不丢探针任务里的等级。
+        multi.normalize();
+        assert_eq!(
+            multi
+                .probe
+                .as_ref()
+                .expect("probe task")
+                .network_exposure_level,
+            Some(3)
+        );
 
         // 没有探针任务时不会生成 `exposure.reachability`，等级也就不该被读入。
         let request =
@@ -1905,6 +1944,87 @@ mod tests {
         assert!(text.contains("mtime 2026-12-10T04:17:59Z"), "{text}");
     }
 
+    fn network_tagged_finding() -> Finding {
+        Finding {
+            threat_level: Some("high".to_string()),
+            network_exposure_level: Some(0),
+            ..Finding::new(
+                "exposure.reachability",
+                Status::Unknown,
+                "外部可达性实测未执行",
+                "未发现端口；网络暴露等级 L0（internet，网关声明）；威胁等级 high",
+            )
+        }
+    }
+
+    #[test]
+    fn network_threat_fields_survive_report_serialization_and_scan() {
+        let report = Report {
+            topic: TOPIC_EXPOSURE.to_string(),
+            observed_at: "t".to_string(),
+            findings: vec![
+                network_tagged_finding(),
+                Finding::new("exposure.listeners", Status::Ok, "a", "b"),
+            ],
+        };
+        let value = report.to_json();
+        assert_eq!(value["findings"][0]["threat_level"], "high");
+        assert_eq!(value["findings"][0]["network_exposure_level"], 0);
+        assert!(value["findings"][1].get("threat_level").is_none());
+        assert!(value["findings"][1].get("network_exposure_level").is_none());
+
+        // 出口白名单：新增字段在 `finding_keys` 里，不得被判违规。
+        assert!(
+            investigate_safety::scan(&value).is_empty(),
+            "scan: {:?}",
+            investigate_safety::scan(&value)
+        );
+        // 兜底脱敏不能误伤常量等级值。
+        let mut clone = value.clone();
+        assert_eq!(investigate_safety::sanitize_value(&mut clone), 0);
+        assert_eq!(clone["findings"][0]["threat_level"], "high");
+
+        // 人话版报告已通过 detail 后缀带上威胁等级。
+        let text = report.render_text(false);
+        assert!(text.contains("威胁等级 high"), "{text}");
+
+        // 数据面回传正文同样带结构化字段。
+        let body = report.to_uplink_body("cmd-net");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("valid json");
+        assert_eq!(value["command_id"], "cmd-net");
+        assert_eq!(value["findings"][0]["threat_level"], "high");
+        assert_eq!(value["findings"][0]["network_exposure_level"], 0);
+    }
+
+    #[test]
+    fn oversized_exposure_uplink_body_keeps_network_threat_fields() {
+        // 超长 detail 逼出两级退化（丢 rows -> 丢 hint + 截 detail）：结构化威胁字段必须保留。
+        let report = Report {
+            topic: TOPIC_EXPOSURE.to_string(),
+            observed_at: "t".to_string(),
+            findings: vec![Finding {
+                detail: "d".repeat(70_000),
+                ..network_tagged_finding()
+            }],
+        };
+        let body = report.to_uplink_body("cmd-net-big");
+        assert!(
+            body.len() <= MAX_UPLINK_BODY_BYTES,
+            "body must stay bounded"
+        );
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("still valid json");
+        assert_eq!(value["rows_omitted"], true);
+        assert_eq!(value["findings"][0]["threat_level"], "high");
+        assert_eq!(value["findings"][0]["network_exposure_level"], 0);
+        assert!(
+            value["findings"][0]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.chars().count() <= 240),
+            "detail 应被截短: {}",
+            value["findings"][0]["detail"]
+        );
+    }
+
     #[test]
     fn the_uplink_body_carries_the_command_id_for_correlation() {
         // 报告走数据面、ack 走控制面：`command_id` 是两者唯一的关联键。
@@ -2196,6 +2316,45 @@ mod tests {
             !report.findings.iter().any(|f| f.id == "disk.agent_dirs"),
             "没有配置时不该编一节 agent 目录出来"
         );
+    }
+
+    /// 参数 → 执行 → 打标 的胶水：`exposure` 带灯塔取件号 + 网关等级时，
+    /// 只有 `exposure.reachability` 节带网络威胁等级，主机暴露与 `judged=false` 不变。
+    #[tokio::test]
+    async fn exposure_execute_tags_reachability_with_declared_network_level() {
+        let request = InvestigateRequest::from_params(
+            r#"{"topic":"exposure","probe_token":"plt_1","network_exposure_level":1,"lighthouses":[{"lighthouse_id":"internal-X4","vantage_id":"internal-X4","kind":"internal","endpoint":"https://internal.example:19600","probe_id":"prb_1"}]}"#,
+        )
+        .expect("params");
+        // 没有配置：认领失败是 `unknown`，不影响等级标签与报告结构。
+        let report = execute(&request, None).await.expect("exposure report");
+        let reachability: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|finding| finding.id == "exposure.reachability")
+            .collect();
+        assert_eq!(reachability.len(), 1);
+        assert_eq!(reachability[0].threat_level.as_deref(), Some("medium"));
+        assert_eq!(reachability[0].network_exposure_level, Some(1));
+        assert!(
+            reachability[0]
+                .detail
+                .ends_with("；网络暴露等级 L1（office，网关声明）；威胁等级 medium"),
+            "{}",
+            reachability[0].detail
+        );
+
+        // 主机暴露节不挂网络等级；`judged` 仍为 false。
+        for finding in report
+            .findings
+            .iter()
+            .filter(|finding| finding.id == "exposure.listeners")
+        {
+            assert!(finding.threat_level.is_none());
+            assert!(finding.network_exposure_level.is_none());
+        }
+        let value = report.to_json();
+        assert_eq!(value["judged"], false);
     }
 
     /// 网关下发路径的完整回路：跑完 → 完整报告落盘 → ack 里带结论与落点。

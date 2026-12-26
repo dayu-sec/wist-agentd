@@ -31,8 +31,9 @@
       "id": "exposure.reachability",
       "status": "ok",
       "title": "外部可达性实测已记录",
-      "detail": "灯塔 vantage-1（mode=existing_listener）回连实测 2 个目标：reachable 1；观测源 IP 203.0.113.10；窗口 2026-12-25T00:00:00Z .. 2026-12-25T00:00:02Z",
+      "detail": "灯塔 vantage-1（mode=existing_listener）回连实测 2 个目标：reachable 1；观测源 IP 203.0.113.10；窗口 2026-12-25T00:00:00Z .. 2026-12-25T00:00:02Z；网络暴露等级 L1（office，网关声明）；威胁等级 medium",
       "hint": "外部可达性要结合本机监听快照、云侧入口与入站流联合判断；本报告只出证据，不做安全判定",
+      "network_exposure_level": 1,
       "rows": [
         {
           "label": "tcp/v4/443",
@@ -45,7 +46,8 @@
           "note": "terminated_at_host=unconfirmed; side_effect=tcp_handshake_only; vantage=vantage-1; observed_source_ip=203.0.113.10; started_at=2026-12-25T00:00:00Z; finished_at=2026-12-25T00:00:02Z; latency_ms=2000; detail=connect timed out"
         }
       ],
-      "coverage": { "checked": 2, "denied": 0, "skipped": 0 }
+      "coverage": { "checked": 2, "denied": 0, "skipped": 0 },
+      "threat_level": "medium"
     }
   ],
   "summary": { "ok": 2, "warn": 0, "fail": 0, "unknown": 0, "overall": "ok" },
