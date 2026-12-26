@@ -3185,7 +3185,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "wist-agentd"
-version = "0.80.0"
+version = "0.81.0"
 dependencies = [
  "argon2",
  "aya",
@@ -3254,9 +3254,9 @@ dependencies = [
 
 [[package]]
 name = "wist-contracts"
-version = "0.24.3"
+version = "0.24.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa045fd369d710cecd81276f2e1cfb7d55ae298a2a7723875af8eaf7ef1d4016"
+checksum = "f95e01511b66a10aa7f13065ddc860ea89fb6f74a45a45f2c081f9d4a48bf28e"
 dependencies = [
  "jumo-derive",
  "serde",
