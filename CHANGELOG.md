@@ -3,6 +3,14 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.82.0-alpha] - 2026-12-27
+
+### 变更
+
+- 暴露面网络暴露等级扩充到 `0..=4`：新增 `2` 开发网、`3` 生产网、`4` 机密网；
+  `threat_level` 声明映射调整为 `0→high` / `1→medium` / `2,3→low` / `4→none`。
+  `exposure` 命令参数宽容解析 `0..=4`，扩展事实同步依赖 `wist-contracts 0.24.5`。
+
 ## [0.81.1-alpha] - 2026-12-27
 
 ### 修复
