@@ -130,6 +130,21 @@ pub struct ProbeLighthouse {
     pub ca_pem: Option<String>,
 }
 
+/// 生效的灯塔侧网段：仅 `internal` 灯塔展示/入库；`internet` 灯塔忽略。
+///
+/// 互联网灯塔的「侧」就是公网，宿主默认路由网卡通常是云 VPC 私网，不能代表灯塔侧网络；
+/// 旧 center 残留的 network 也不应误导报告。
+fn effective_vantage_network(lighthouse: &ProbeLighthouse) -> Option<&str> {
+    if lighthouse.kind.trim().eq_ignore_ascii_case("internet") {
+        return None;
+    }
+    lighthouse
+        .network
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 /// 认领失败的分类（写进报告 detail 的 `class=` 与 limits 的下一步提示）。
 ///
 /// 目的：reqwest 0.13 的 `Display` 只给 kind + url，DNS / 建连 / TLS / 超时
@@ -600,12 +615,7 @@ fn reachability_facts(
     let observed_source_ip = Some(result.observed_source_ip.trim())
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    let vantage_network = lighthouse
-        .network
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
+    let vantage_network = effective_vantage_network(lighthouse).map(str::to_string);
     let binding = result.binding.as_ref();
     let binding_outcome = binding.and_then(|binding| {
         let outcome = binding.outcome.trim();
@@ -693,7 +703,7 @@ fn lighthouse_direction_fact(
         vantage_id: vantage_id.to_string(),
         vantage_kind: nonempty(&lighthouse.kind),
         lighthouse_id: nonempty(&lighthouse.lighthouse_id),
-        vantage_network: lighthouse.network.as_deref().and_then(nonempty),
+        vantage_network: effective_vantage_network(lighthouse).map(str::to_string),
         direction: verdict.token().to_string(),
         observed_source_ip: observed_source_ip.and_then(nonempty),
         binding_outcome,
@@ -732,7 +742,8 @@ fn lighthouse_endpoint_display(lighthouse: &ProbeLighthouse) -> Option<&str> {
 /// 灯塔展示标签：带灯塔侧网段与本机观测源 IP，让「与某个网络之间」的方向结论能直接读懂。
 ///
 /// 优先级（用户确认的方案）：
-/// 1. 有网段：`internal-DAYU01（灯塔侧 10.168.0.0/24 → 本机 10.158.0.10）`；
+/// 1. 有网段（仅 internal 灯塔生效；internet 忽略）：
+///    `internal-DAYU01（灯塔侧 10.168.0.0/24 → 本机 10.158.0.10）`；
 /// 2. 无网段有 endpoint：`internal-DAYU01（10.168.0.193:19600 → 本机 10.158.0.10）`；
 /// 3. 两者都无：只显示 `internal-DAYU01`（旧任务兼容）。
 fn lighthouse_display_label(
@@ -744,11 +755,7 @@ fn lighthouse_display_label(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| lighthouse_label(lighthouse));
-    let network = lighthouse
-        .network
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+    let network = effective_vantage_network(lighthouse);
     let endpoint = lighthouse_endpoint_display(lighthouse);
     let ip = observed_source_ip
         .map(str::trim)
@@ -3704,6 +3711,47 @@ mod tests {
             lighthouse_display_label(&bare, None, Some("10.158.0.10")),
             "internal-DAYU01"
         );
+    }
+
+    #[test]
+    fn internet_lighthouse_ignores_vantage_network() {
+        let mut internet = light(
+            "internet",
+            "internet",
+            "internet",
+            "https://light.example:2034",
+            "prb_1",
+        );
+        internet.network = Some("10.168.0.0/24".into());
+        assert_eq!(
+            lighthouse_display_label(&internet, None, Some("1.14.157.44")),
+            "internet（light.example:2034 → 本机 1.14.157.44）"
+        );
+        let mut res = result();
+        res.vantage_id = "internet".into();
+        res.observed_source_ip = "1.14.157.44".into();
+        let finding = finding_from_result(&internet, &res, &[443]);
+        assert!(
+            finding
+                .title
+                .contains("internet（light.example:2034 → 本机 1.14.157.44）"),
+            "{}",
+            finding.title
+        );
+        let facts = reachability_facts(&internet, &res, "outbound_only");
+        assert!(!facts.is_empty());
+        assert!(facts.iter().all(|fact| fact.vantage_network.is_none()));
+        let direction = lighthouse_direction_fact(
+            &internet,
+            None,
+            DirectionVerdict::OutboundOnly,
+            Some("1.14.157.44"),
+            None,
+            None,
+        )
+        .expect("direction fact");
+        assert!(direction.vantage_network.is_none());
+        assert_eq!(direction.vantage_kind.as_deref(), Some("internet"));
     }
 
     #[test]
