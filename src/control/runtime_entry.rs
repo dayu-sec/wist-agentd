@@ -2255,7 +2255,7 @@ fn usage_message() -> &'static str {
         "                       Topics: disk (default) | load | accounts | persistence | exposure | logins | telemetry-health | weak-passwords\n",
         "                       (disk / load / telemetry-health: Linux+macOS;\n",
         "                       accounts / persistence / exposure / logins: Linux+Windows;\n",
-        "                       weak-passwords: Linux only, needs root and a gateway knowledge package).\n",
+        "                       weak-passwords: Linux only, needs root and the gateway weak-password dictionary).\n",
         "                       Exits nonzero when anything FAILs.\n",
         "  probe <domain>       Run ONE collection round and write a JSON report (no service,\n",
         "                       no enrollment, no gateway authorization needed).\n",

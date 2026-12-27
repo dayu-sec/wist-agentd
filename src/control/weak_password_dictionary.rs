@@ -487,6 +487,15 @@ async fn fetch_content_without_known(
         .json()
         .await
         .map_err(|err| format!("网关响应无法解析：{err}"))?;
+    if returned.api_version != API_VERSION_V1 || returned.kind != POLL_KIND {
+        return Err("网关响应版本/类型不符".to_string());
+    }
+    if !returned.schema.is_empty() && returned.schema != SCHEMA_V1 {
+        return Err(format!("不支持的字典契约版本 {}", returned.schema));
+    }
+    if !returned.available {
+        return Err("网关当前没有可用的弱口令字典".to_string());
+    }
     let Some(content) = returned.content else {
         return Err("网关未下发字典正文".to_string());
     };
@@ -629,6 +638,312 @@ mod tests {
         let loaded = load_cache(&state_dir).expect("cache");
         assert_eq!(loaded.version.as_deref(), Some("0.4.0"));
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            let n = socket.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(split) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..split]);
+                let content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= split + 4 + content_length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    /// 依次回给定响应的假网关（可多请求）；返回 endpoint 与已记录的请求原文。
+    async fn mock_gateway_responses(
+        responses: Vec<(u16, String)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&requests);
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let request = read_http_request(&mut socket).await;
+                recorded.lock().expect("requests").push(request);
+                let reason = if status == 200 { "OK" } else { "ERR" };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+        (format!("http://{addr}"), requests)
+    }
+
+    fn config_for(endpoint: &str, state_dir: &Path) -> AgentConfig {
+        AgentConfig::new(
+            crate::config::agent_config::AgentSection {
+                agent_id: Some("agent-1".to_string()),
+                environment_id: None,
+                instance_name: Some("inst-1".to_string()),
+            },
+            crate::config::agent_config::ControlPlaneSection {
+                enabled: true,
+                endpoint: Some(endpoint.to_string()),
+                tls_mode: Some("http".to_string()),
+                ..crate::config::agent_config::ControlPlaneSection::default()
+            },
+            crate::config::agent_config::PathsSection {
+                state_dir: state_dir.display().to_string(),
+                ..crate::config::agent_config::PathsSection::default()
+            },
+            crate::config::agent_config::ExecutionSection::default(),
+        )
+    }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wist-weak-dict-resolve-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn body_json(
+        raw: &str,
+        sha: &str,
+        version: Option<&str>,
+        available: bool,
+        unchanged: bool,
+        with_content: bool,
+    ) -> String {
+        let mut value = serde_json::json!({
+            "schema": SCHEMA_V1,
+            "api_version": API_VERSION_V1,
+            "kind": POLL_KIND,
+            "available": available,
+            "sha256": sha,
+            "entries": 2,
+            "size": raw.len(),
+            "unchanged": unchanged,
+            "returned_at": "2026-12-27T00:00:00Z",
+        });
+        if let Some(version) = version {
+            value["version"] = serde_json::Value::String(version.to_string());
+        }
+        if with_content {
+            value["content"] = serde_json::Value::String(raw.to_string());
+        }
+        value.to_string()
+    }
+
+    #[tokio::test]
+    async fn resolve_fetches_from_gateway_and_caches_with_version() {
+        let dir = scratch_dir("fetch");
+        let raw = "123456\npassword\n";
+        let sha = sha256_hex(raw.as_bytes());
+        let body = body_json(raw, &sha, Some("0.1.0"), true, false, true);
+        let (endpoint, requests) = mock_gateway_responses(vec![(200, body)]).await;
+        let config = config_for(&endpoint, &dir);
+
+        let dict = resolve(Some(&config)).await.expect("resolve");
+        assert_eq!(dict.source, "gateway");
+        assert_eq!(dict.sha256, sha);
+        assert_eq!(dict.entries, vec!["123456", "password"]);
+        assert_eq!(dict.version.as_deref(), Some("0.1.0"));
+        assert!(dict.note.is_none());
+
+        let requests = requests.lock().expect("requests");
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("POST /api/v1/agent/weak-password-dictionary:poll "),
+            "{}",
+            requests[0]
+        );
+        assert!(requests[0].contains("\"agent_id\":\"agent-1\""));
+        assert!(requests[0].contains("\"instance_id\":\"inst-1\""));
+        assert!(!requests[0].contains("known_sha256"));
+
+        let cached = load_cache(&dir).expect("cache");
+        assert_eq!(cached.sha256, sha);
+        assert_eq!(cached.entries, vec!["123456", "password"]);
+        assert_eq!(cached.version.as_deref(), Some("0.1.0"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_confirms_cached_dictionary_when_gateway_reports_unchanged() {
+        let dir = scratch_dir("unchanged");
+        let raw = "123456\npassword\n";
+        let sha = sha256_hex(raw.as_bytes());
+        let first = body_json(raw, &sha, Some("0.1.0"), true, false, true);
+        let second = body_json(raw, &sha, Some("0.2.0"), true, true, false);
+        let (endpoint, requests) = mock_gateway_responses(vec![(200, first), (200, second)]).await;
+        let config = config_for(&endpoint, &dir);
+
+        resolve(Some(&config)).await.expect("first fetch");
+        let dict = resolve(Some(&config)).await.expect("confirm");
+        assert_eq!(dict.source, "cache");
+        assert_eq!(dict.version.as_deref(), Some("0.2.0"));
+        assert_eq!(dict.note.as_deref(), Some("已与网关核对为最新"));
+
+        let requests = requests.lock().expect("requests");
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].contains(&format!("\"known_sha256\":\"{sha}\"")),
+            "{}",
+            requests[1]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_refetches_content_when_gateway_says_unchanged_without_cache() {
+        let dir = scratch_dir("unchanged-no-cache");
+        let raw = "123456\npassword\n";
+        let sha = sha256_hex(raw.as_bytes());
+        let first = body_json(raw, &sha, Some("0.1.0"), true, true, false);
+        let second = body_json(raw, &sha, Some("0.1.0"), true, false, true);
+        let (endpoint, requests) = mock_gateway_responses(vec![(200, first), (200, second)]).await;
+        let config = config_for(&endpoint, &dir);
+
+        let dict = resolve(Some(&config)).await.expect("refetch");
+        assert_eq!(dict.source, "gateway");
+        assert_eq!(dict.sha256, sha);
+        assert_eq!(dict.entries, vec!["123456", "password"]);
+        assert!(load_cache(&dir).is_some());
+
+        let requests = requests.lock().expect("requests");
+        assert_eq!(requests.len(), 2);
+        assert!(
+            !requests[1].contains("known_sha256"),
+            "second request must drop known_sha256: {}",
+            requests[1]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_falls_back_to_cache_on_gateway_failure() {
+        let dir = scratch_dir("fallback");
+        let raw = "123456\npassword\n";
+        let sha = sha256_hex(raw.as_bytes());
+        let entries = parse_dictionary(raw).expect("entries");
+        store_cache(&dir, &sha, raw, &entries, Some("0.1.0"))
+            .await
+            .expect("seed cache");
+        let (endpoint, _requests) = mock_gateway_responses(vec![
+            (404, "not found".to_string()),
+            (401, "unauthorized".to_string()),
+            (500, "boom".to_string()),
+            (200, "not json".to_string()),
+        ])
+        .await;
+        let config = config_for(&endpoint, &dir);
+
+        for (expected, label) in [
+            ("旧网关", "404"),
+            ("HTTP 401", "401"),
+            ("HTTP 500", "500"),
+            ("网关响应无法解析", "bad json"),
+        ] {
+            let dict = resolve(Some(&config))
+                .await
+                .unwrap_or_else(|err| panic!("{label}: {err}"));
+            assert_eq!(dict.source, "cache", "{label}");
+            assert_eq!(dict.sha256, sha, "{label}");
+            assert_eq!(dict.version.as_deref(), Some("0.1.0"), "{label}");
+            let note = dict.note.unwrap_or_default();
+            assert!(note.contains(expected), "{label}: {note}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_keeps_cache_when_gateway_has_no_dictionary_or_bad_digest() {
+        let dir = scratch_dir("bad-payload");
+        let raw = "123456\npassword\n";
+        let sha = sha256_hex(raw.as_bytes());
+        let entries = parse_dictionary(raw).expect("entries");
+        store_cache(&dir, &sha, raw, &entries, Some("0.1.0"))
+            .await
+            .expect("seed cache");
+        let other = "different\n";
+        let bad_digest = body_json(other, &sha, Some("9.9.9"), true, false, true);
+        let (endpoint, _requests) = mock_gateway_responses(vec![
+            (200, body_json(raw, &sha, None, false, false, false)),
+            (200, bad_digest),
+        ])
+        .await;
+        let config = config_for(&endpoint, &dir);
+
+        let dict = resolve(Some(&config)).await.expect("unavailable fallback");
+        assert_eq!(dict.source, "cache");
+        assert!(
+            dict.note
+                .as_deref()
+                .is_some_and(|note| note.contains("没有可用的弱口令字典")),
+            "{:?}",
+            dict.note
+        );
+        let dict = resolve(Some(&config)).await.expect("digest fallback");
+        assert_eq!(dict.source, "cache");
+        assert_eq!(dict.version.as_deref(), Some("0.1.0"));
+        assert!(
+            dict.note
+                .as_deref()
+                .is_some_and(|note| note.contains("字典摘要不符")),
+            "{:?}",
+            dict.note
+        );
+        assert_eq!(
+            load_cache(&dir).expect("cache").version.as_deref(),
+            Some("0.1.0")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_without_config_or_cache_fails_loudly() {
+        let err = resolve(None).await.expect_err("no config");
+        assert!(err.contains("缺少 agent 配置"), "{err}");
+
+        let dir = scratch_dir("no-cache");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let config = config_for(&format!("http://{addr}"), &dir);
+        let err = resolve(Some(&config)).await.expect_err("unreachable");
+        assert!(err.contains("请求网关失败"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

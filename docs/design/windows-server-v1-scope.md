@@ -1,8 +1,9 @@
 # Windows Server v1 采集范围与能力清单
 
-> 文档状态：**范围稿（scope）**，2026-12-12。
+> 文档状态：**范围稿（scope）**，2026-12-12（现状列 2026-12-27 按 `0.81.1-alpha` 复核）。
 > 定位：这份文档只回答两件事——**v1 采什么**、**达成它需要哪些能力（OS 权限 + 客户侧前提 + 产品能力位）**。
-> 不回答"怎么实现"。实现难点与取舍见 [windows-support-assessment.md](./windows-support-assessment.md)。
+> 不回答"怎么实现"。实现难点与取舍见 [windows-support-assessment.md](./windows-support-assessment.md)；
+> 运行态能力对比与验收差异以 [platform-collection-capabilities.md](./platform-collection-capabilities.md) 为准。
 > 标 `[已实测]` 的结论在本机 Windows x64 + MSVC 上验证过；标 `[待验证]` 的需实机确认。
 
 ## 1. 结论
@@ -15,23 +16,27 @@
 
 ## 2. 采集面清单（v1 范围）
 
-「现状」列指向本仓当前实现，用来判断是"换事实来源"还是"从零加"。
+「现状」列已按当前实现（`0.81.1-alpha`）刷新；早期“从零加/恒空”的盘点结论不再适用。
 
 | # | 采集面 | v1 采什么 | OS 能力 | 需要的权限 | 客户侧前提 | 现状 |
 |---|---|---|---|---|---|---|
-| 1 | 主机资产 | OS 名称/版本/build、域/工作组、时区、机型、SMBIOS 序列号、系统 UUID、开机时间 | `GetSystemFirmwareTable('RSMB')`、注册表、`sysinfo` | 无 | 无 | `src/discovery/host.rs` 仅覆盖通用事实，需补 Windows 键 |
-| 2 | 卷与容量 | 每个卷：卷 GUID、卷序列号、文件系统、容量/可用、类型（固定/网络/可移动）、BitLocker 状态 | `GetVolumeInformation`、`GetDiskFreeSpaceEx`、`Win32_EncryptableVolume` | 容量无需权限；BitLocker 状态需管理员 | 无 | `runtime/host.rs::collect_primary_disk_usage` 只找 `/` 挂载点，Windows 上**恒无容量** `[已核对：代码路径]` |
-| 3 | 网络库存 | 每网卡：interface GUID、别名、MAC、MTU、状态、IPv4/IPv6 + 前缀、默认路由、DNS | `GetAdaptersAddresses`、`GetIpForwardTable2` | 无 | 无 | `discovery/network.rs` 非 unix 分支直接 `Ok(Vec::new())` → 注册上报的 `ip_addresses` **恒空** |
-| 4 | 主机指标 | CPU 总体 + 每核、内存（Working Set / Commit 口径写明）、各卷容量与 IO、网卡计数 | `GetSystemTimes`、`NtQuerySystemInformation(SystemProcessorPerformanceInformation)`、`GetPerformanceInfo`、`GetIfTable2` | 无 | 无 | **已实现**：`metrics/cpu.rs` 逐核 user/system/idle（100ns → 秒，`KernelTime` 含 `IdleTime` 先减后为 `system`）；`host.rs` 内存/开机时长（sysinfo）与卷容量（`windows_disks`）；单元 `windows-host-metrics` 已入 `windows-base`（knowledge catalog 44）；负载均值在 Windows 不产出（非内核概念） |
-| 5 | 进程表 | pid、ppid、name、exe 路径、命令行、SID、CPU 时间、RSS、状态、启动时间令牌 | `NtQuerySystemInformation(SystemProcessInformation)` 一次全表 + `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` | 基础信息无需权限；**命令行需 `SeDebugPrivilege`**；PPL 进程一律读不到（预期，不是故障） | 无 | `sys_proc.rs` 的 `not(unix)` 分支诚实报 `process table unsupported`（样板） |
-| 6 | 服务清单 | 服务名、显示名、启动类型、运行账号、状态、可执行路径、依赖 | `EnumServicesStatusEx` + `QueryServiceConfig`（`SC_MANAGER_ENUMERATE_SERVICE`） | 无需特权（部分配置项需 `SERVICE_QUERY_CONFIG`） | 无 | 无（从零加） |
-| 7 | 事件日志 System / Application | 事件 ID、级别、Provider、时间（UTC + 本地）、RecordId、参数 | `EvtQuery` / `EvtSubscribe`（wevtapi） | 无需特权 | 无 | `telemetry/exporters.rs` 只有 `journalctl-*` 外部进程形态 |
-| 8 | 事件日志 Security | 登录成功/失败、提权、服务安装、账户与组变更、日志清除、显式凭据 | 同上 | **`SeSecurityPrivilege`**（LocalSystem 默认具备） | **审计策略必须先开**；客户用 WEC 集中收 Security 时本项关闭（§4.6） | 同上，无 Windows 通道 |
-| 9 | 审计基线体检 | `auditpol` 各子类当前设置（成功/失败/未开）；通道是否启用；是否 WEC 转发主机 | `AuditQuerySystemPolicy` / `EvtGetChannelConfigProperty` | 读策略无需特权 | 无 | 无（从零加，**必须先于 #8**） |
-| 10 | 文件日志（显式路径） | 按配置的日志文件：增量读、checkpoint、轮转识别、CRLF、编码 | 共享模式打开 + `GetFileInformationByHandle`（卷序列号+文件索引） | 读 ACL；跨用户目录需 `SeBackupPrivilege` | 路径显式配置（**不做自发现**） | `telemetry/logs/files/` 的 `fs_ident` 在非 unix 返回 `None`，句柄缓存 100% 未命中 |
-| 11 | 监听端点 | 端口、协议、地址、PID、归属置信度、`shared_socket` | `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` / UDP 同理 | 无需特权 | 无 | `discovery/endpoint.rs` 非 linux/macos **返回空表**（比报 unsupported 更危险） || 12 | 软件与补丁 | 卸载项（名称/版本/发布者/安装时间）、KB 列表、OS 补丁级别 | 注册表 `...\Uninstall`（含 `WOW6432Node`）+ `Win32_QuickFixEngineering` | 无 | 无 | 无（从零加） |
+| 1 | 主机资产 | OS 名称/版本/build、域/工作组、时区、机型、SMBIOS 序列号、系统 UUID、开机时间 | `GetSystemFirmwareTable('RSMB')`、注册表、`sysinfo` | 无 | 无 | ✅ 已实现：`discovery/host.rs` + `host_windows.rs`（SMBIOS/UUID/机型、`MachineGuid`、BitLocker、域/租户加入、AV、审计基线、Sysmon 基线、Secure Boot/TPM/Defender/Update/防火墙合规事实） |
+| 2 | 卷与容量 | 每个卷：卷 GUID、卷序列号、文件系统、容量/可用、类型（固定/网络/可移动）、BitLocker 状态 | `GetVolumeInformation`、`GetDiskFreeSpaceEx`、`Win32_EncryptableVolume` | 容量无需权限；BitLocker 状态需管理员 | 无 | ✅ 已实现：固定卷枚举输出容量/文件系统/卷 GUID/`disk_kind`（`system_filesystem_info`）；BitLocker 状态见 `host.encryption.*`；无 inode（Windows 无此概念） |
+| 3 | 网络库存 | 每网卡：interface GUID、别名、MAC、MTU、状态、IPv4/IPv6 + 前缀、默认路由、DNS | `GetAdaptersAddresses`、`GetIpForwardTable2` | 无 | 无 | ✅ 已实现：`discovery/network.rs` 用 `GetAdaptersAddresses`（GUID 稳定键、MAC/MTU/状态/地址/前缀/默认路由/DNS/DHCPv4/接口类型）；DNS/DHCP 读不到不伪造 |
+| 4 | 主机指标 | CPU 总体 + 每核、内存（Working Set / Commit 口径写明）、各卷容量与 IO、网卡计数 | `GetSystemTimes`、`NtQuerySystemInformation(SystemProcessorPerformanceInformation)`、`GetPerformanceInfo`、`GetIfTable2` | 无 | 无 | ✅ 已实现：逐核 user/system/idle（100ns → 秒，`KernelTime` 含 `IdleTime`）、内存/启动时长（sysinfo）、逐固定卷容量/文件系统/介质、整盘 `IOCTL_DISK_PERFORMANCE` I/O + 60s IOPS、NIC 累计计数 `system_network_nic_*`、`sys_proc` 进程指标（sysinfo 快照）；**无 load average / inode / 容器/DB/MQ 指标** |
+| 5 | 进程表 | pid、ppid、name、exe 路径、命令行、SID、CPU 时间、RSS、状态、启动时间令牌 | `NtQuerySystemInformation(SystemProcessInformation)` 一次全表 + `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` | 基础信息无需权限；**命令行需 `SeDebugPrivilege`**；PPL 进程一律读不到（预期，不是故障） | 无 | ✅ 已实现：`sys_proc::snapshot` 用 sysinfo 进程表（pid/RSS/累计 CPU/start_time/exe，`process_probe_mode=sysinfo`；状态不可靠时 `process.state=unknown`）；SID/命令行（1024 截断，需权限）；受保护/打不开的进程记 unreadable，不伪造 0 |
+| 6 | 服务清单 | 服务名、显示名、启动类型、运行账号、状态、可执行路径、依赖 | `EnumServicesStatusEx` + `QueryServiceConfig`（`SC_MANAGER_ENUMERATE_SERVICE`） | 无需特权（部分配置项需 `SERVICE_QUERY_CONFIG`） | 无 | ✅ 已实现：SCM 枚举 + 启动类型/路径/账户/PID；`service.account.sid`（`LookupAccountNameW` + well-known SID）与 `sid_status`（`ok`/`denied`/`failed`，仅缓存成功）；共享 `svchost` 按 PID 聚合 |
+| 7 | 事件日志 System / Application | 事件 ID、级别、Provider、时间（UTC + 本地）、RecordId、参数 | `EvtQuery` / `EvtSubscribe`（wevtapi） | 无需特权 | 无 | ✅ 已实现：进程内 EvtApi（`win-evtx-system`/`win-evtx-application`/`win-evtx-channel:<通道>`）；`event_filter` include/exclude Event ID 下推到 `EvtQuery`；记录体 `wist.windows_event/v1`；支持附加通道与 `ForwardedEvents` 显式配置 |
+| 8 | 事件日志 Security | 登录成功/失败、提权、服务安装、账户与组变更、日志清除、显式凭据 | 同上 | **`SeSecurityPrivilege`**（LocalSystem 默认具备） | **审计策略必须先开**；客户用 WEC 集中收 Security 时本项关闭（§4.6） | ✅ 已实现：同上（`win-evtx-channel:Security`）；权限/通道缺失/通道禁用/审计策略未开各自成码，过滤后空批不误报 `audit_policy_off`；真实 WEC 链路仍待实机验收（issue #80） |
+| 9 | 审计基线体检 | `auditpol` 各子类当前设置（成功/失败/未开）；通道是否启用；是否 WEC 转发主机 | `AuditQuerySystemPolicy` / `EvtGetChannelConfigProperty` | 读策略无需特权 | 无 | ✅ 已实现：`host.audit.{logon,process_creation,account_management}`（`auditpol /get /category:* /r`，GUID + 数字列，支持引号字段/OEM 代码页/全角逗号）；非提权 1314/解析失败不当作未开启；`diagnose` 的 `windows.audit` 用新鲜探测并保留失败原因 |
+| 10 | 文件日志（显式路径） | 按配置的日志文件：增量读、checkpoint、轮转识别、CRLF、编码 | 共享模式打开 + `GetFileInformationByHandle`（卷序列号+文件索引） | 读 ACL；跨用户目录需 `SeBackupPrivilege` | 路径显式配置（**不做自发现**） | ✅ 已实现：Windows 文件身份 `(卷序列号, 文件索引)`、UTF-16LE/BE/GBK 解码、CRLF 归一、盘符/UNC/`\\?\` 路径与大小写不敏感 glob；共享冲突与权限不足分码；候选日志源模板见 `windows-file-log-templates.md`（尚未入 knowledge） |
+| 11 | 监听端点 | 端口、协议、地址、PID、归属置信度、`shared_socket` | `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` / UDP 同理 | 无需特权 | 无 | ✅ 已实现：`discovery/endpoint.rs` 用 `GetExtendedTcpTable` + UDP 表（PID/进程身份/`shared_socket`）；调查 `exposure` 另补 SMB 共享只读枚举 |
+| 12 | 软件与补丁 | 卸载项（名称/版本/发布者/安装时间）、KB 列表、OS 补丁级别 | 注册表 `...\Uninstall`（含 `WOW6432Node`）+ `Win32_QuickFixEngineering` | 无 | 无 | ✅ 已实现：Uninstall 注册表（含 WOW6432Node/当前用户）+ Appx + `Get-HotFix` + OS build/UBR；明细上限 1000 条与 `truncated`；**未做**分页取全量与 Win32 Authenticode 签名（issue #84） |
 
 **v1 不做**：日志目录自发现、流量（ETW/WFP）、PDH 性能计数器库、角色专用通道（AD DS / DNS / DHCP / Hyper-V / IIS）、容器、数据库自探、`investigate_*`、任何 `exec` op。
+
+> 注：这是 v1 原始范围；当前 agentd 已在 v1 之外补齐 `investigate_*` 调查面、Sysmon flow、合规/审计事实等，
+> 实际能力以 [platform-collection-capabilities.md](./platform-collection-capabilities.md) 为准；Windows `exec` 仍按决策为空。
 
 不做这些的理由不是"难"，而是**它们都需要一个 v1 还不具备的前提**：自发现要 ETW FileIO（会与 EDR 抢会话）、流量要全机单例的 `NT Kernel Logger`、角色通道要客户侧先装角色、执行面要先有审批链与回滚路径。先把"能诚实上报"的五类做齐，判断力才有依据。
 
@@ -130,6 +135,7 @@ Windows 没有 musl（musl 是 Linux 的 libc），对应物是 **MSVC + `-C tar
 2. PAC/WPAD 用 WinHTTP 两个 API 补（读配置 + 解析 PAC 得到 `proxy:port`），成本约 2~3 天，进 v2。
 3. **407（NTLM/Negotiate）不建议自己做**：需要 SSPI + TLS-in-TLS，工作量大且难测。建议客户侧为服务账号开一条免认证出口，或提供 Basic 凭据的代理账号。
 4. 与运维相关的一个观察：本机 SChannel 已坏（cargo / curl / PowerShell 全部 TLS 失败），而 rustls 客户端正常 200 —— **agent 自身上行不受 SChannel 影响**；但安装器若用 PowerShell 下载会踩到，因此安装包必须自带二进制，不依赖联网下载。
+5. 2026-12-23 更新：`diagnose` 已增加 `windows.proxy`（显式环境变量 / HKCU WinINet / PAC 是否配置的只读、脱敏展示；HKCU 失败报 Warn 而非当作未启用）；它只做配置可观测性，**不代表 HTTP 客户端会自动采用 PAC**，WinHTTP 也不继承 WinINET/HKCU。
 
 ### 4.6 WEC（事件转发）——网关侧已覆盖，agent 侧只留开关
 
@@ -415,10 +421,9 @@ B 类残下的 log 测试是**测试夹具**问题：它们用"第二个 process
 
 探针：`OpenSCManagerW` → `EnumServicesStatusExW`（名字/显示名/运行状态）→
 逐个 `QueryServiceConfigW`（启动类型/可执行路径/服务账户）。属性键：
-`service.name` / `.display_name` / `.state` / `.start_type` / `.executable.path` / `.account`。
-
-已知限制：服务账户记的是**名字**（`LocalSystem` / `NT AUTHORITY\NetworkService`），
-不是 SID——按名反查 SID 需要 `LookupAccountNameW`，留到需要"服务账户与进程账户对账"时再加。
+`service.name` / `.display_name` / `.state` / `.start_type` / `.executable.path` / `.account`，
+2026-12-23 起另补 `service.pid`、`service.account.sid`（well-known SID + `LookupAccountNameW`，
+只缓存成功结果）与 `service.account.sid_status`（`ok`/`denied`/`failed`）；共享 `svchost` 按 PID 聚合。
 
 ## 9. 验收反例（server 侧，Linux 上写不出来）
 

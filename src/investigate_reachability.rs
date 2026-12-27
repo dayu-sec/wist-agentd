@@ -105,6 +105,213 @@ pub struct ProbeLighthouse {
     pub ca_pem: Option<String>,
 }
 
+/// 认领失败的分类（写进报告 detail 的 `class=` 与 limits 的下一步提示）。
+///
+/// 目的：reqwest 0.13 的 `Display` 只给 kind + url，DNS / 建连 / TLS / 超时
+/// 原本长得一模一样；把分类写进报告，现场不用重跑也能看出断在哪一层。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimFailureKind {
+    /// 本机配置 / 命令参数问题（未配 `[light]`、地址非法、信任锚不可读等）。
+    Config,
+    /// 域名解析失败。
+    Dns,
+    /// TCP 连不上（拒绝 / 路由不通 / 被策略丢弃）。
+    Connect,
+    /// 请求超时。
+    Timeout,
+    /// TLS / 证书阶段失败（服务端信任锚、主机名、客户端身份、时钟）。
+    Tls,
+    /// 灯塔明确拒绝认领（HTTP 非 2xx，如任务过期 / 身份不符）。
+    Rejected,
+    /// 灯塔响应解析或身份字段校验失败。
+    Response,
+    /// 其它传输失败。
+    Other,
+}
+
+impl ClaimFailureKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Dns => "dns",
+            Self::Connect => "connect",
+            Self::Timeout => "timeout",
+            Self::Tls => "tls",
+            Self::Rejected => "http_rejected",
+            Self::Response => "response",
+            Self::Other => "other",
+        }
+    }
+
+    /// 报告给人看的一句「下一步查什么」（不是安全判定）。
+    fn next_step(self) -> &'static str {
+        match self {
+            Self::Config => {
+                "检查 `[light]` 配置与任务下发的灯塔地址（endpoint / ca_pem）；明文 http 需 `[light].allow_insecure_http = true`"
+            }
+            Self::Dns => {
+                "域名解析失败：检查本机 DNS / hosts 能否解析该灯塔域名（可与能认领成功的灯塔地址对照）"
+            }
+            Self::Connect => {
+                "TCP 连不上灯塔：检查本机出向策略 / 路由 / 云安全组 ACL 是否放行到灯塔 endpoint 的端口"
+            }
+            Self::Timeout => "请求超时：检查到灯塔的延迟 / 丢包与 `[light].timeout_seconds`",
+            Self::Tls => {
+                "TLS / 证书阶段失败：核对任务下发的 ca_pem 或 `[light].ca_file` 是否该灯塔信任锚、服务端证书 SAN 与有效期、本机客户端证书（<state_dir>/identity/client.crt.pem）是否存在且未过期、本机时钟"
+            }
+            Self::Rejected => {
+                "灯塔明确拒绝认领：核对取件号/任务是否过期或撤销、客户端证书身份与 probe_id/vantage_id 是否匹配"
+            }
+            Self::Response => {
+                "灯塔响应解析或身份校验失败：核对灯塔与 agentd 协议版本、响应里的 probe_id / vantage_id / agent_id / env_id"
+            }
+            Self::Other => "查看 detail 里的错误链，并对照灯塔侧日志",
+        }
+    }
+}
+
+/// 认领失败：分类 + 人可读 detail（含 reqwest 的 `source()` 链）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaimError {
+    kind: ClaimFailureKind,
+    detail: String,
+}
+
+impl ClaimError {
+    fn new(kind: ClaimFailureKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    /// `reqwest::Error` → 保留 `source()` 链并分类。
+    fn transport(err: &reqwest::Error) -> Self {
+        Self::transport_with("灯塔认领请求失败", err)
+    }
+
+    /// 同 [`Self::transport`]，带自定义动作前缀（如读取响应体失败）。
+    fn transport_with(prefix: &str, err: &reqwest::Error) -> Self {
+        Self {
+            kind: classify_reqwest_error(err),
+            detail: format!("{prefix}：{}", describe_error_chain(err)),
+        }
+    }
+}
+
+/// 按 reqwest 错误分类：先看 `source()` 链，再看 reqwest 自带的 kind 提示。
+///
+/// 分类只看 `source()` 链（不含最外层带 URL 的 Display，避免 hostname 里的字面量误判）。
+fn classify_reqwest_error(err: &reqwest::Error) -> ClaimFailureKind {
+    let kind = classify_transport_failure(&error_source_chain(err));
+    if kind != ClaimFailureKind::Other {
+        return kind;
+    }
+    if err.is_dns() {
+        ClaimFailureKind::Dns
+    } else if err.is_timeout() {
+        ClaimFailureKind::Timeout
+    } else if err.is_connect() {
+        ClaimFailureKind::Connect
+    } else {
+        ClaimFailureKind::Other
+    }
+}
+
+/// 日志用的 `detail`：过调查脱敏策略 + 折成单行 + 限长，避免把灯塔响应原文整段抬进日志。
+const MAX_LOG_DETAIL_CHARS: usize = 512;
+
+fn log_safe_detail(detail: &str) -> String {
+    let sanitized = crate::investigate_safety::sanitize_owned(detail.to_string());
+    let single = sanitized.replace(['\n', '\r', '\t'], " ");
+    if single.chars().count() > MAX_LOG_DETAIL_CHARS {
+        let mut out: String = single.chars().take(MAX_LOG_DETAIL_CHARS).collect();
+        out.push('…');
+        out
+    } else {
+        single
+    }
+}
+
+/// `source()` 原因链最多展开层数（防自引用/超长链把调查卡住）。
+const MAX_ERROR_CHAIN_DEPTH: usize = 16;
+
+/// 沿 `source()` 展开错误原因（去空串、去重复片段，深度封顶）。
+fn error_chain_segments(err: &(dyn std::error::Error + 'static)) -> Vec<String> {
+    let mut segments: Vec<String> = Vec::new();
+    let mut cause = std::error::Error::source(err);
+    while let Some(current) = cause {
+        if segments.len() >= MAX_ERROR_CHAIN_DEPTH {
+            break;
+        }
+        let detail = current.to_string();
+        if !detail.is_empty() && !segments.contains(&detail) {
+            segments.push(detail);
+        }
+        cause = std::error::Error::source(current);
+    }
+    segments
+}
+
+/// 把错误连同 `source()` 链写成一串。
+///
+/// reqwest 0.13 的 `Display` **只给 kind + url**，不带底层原因 —— DNS / 建连 / TLS /
+/// 超时全长得一模一样（同 `wist-artifact/src/source.rs` 的 `describe_chain`）。
+/// 原因链本来就在 `source()` 里，这里补出来；重复片段不重复拼。
+fn describe_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = err.to_string();
+    for detail in error_chain_segments(err) {
+        if !text.contains(&detail) {
+            text.push_str(" -> ");
+            text.push_str(&detail);
+        }
+    }
+    text
+}
+
+/// 只拼 `source()` 链（不含最外层消息）：给失败分类用，避免把 URL / hostname 当关键词。
+fn error_source_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    error_chain_segments(err).join(" -> ")
+}
+
+/// 按 `source()` 链文本判定失败阶段（纯函数，便于单测）。
+fn classify_transport_failure(source_chain: &str) -> ClaimFailureKind {
+    let lower = source_chain.to_lowercase();
+    if lower.contains("dns error")
+        || lower.contains("failed to lookup address")
+        || lower.contains("name or service not known")
+        || lower.contains("nodename nor servname")
+        || lower.contains("no such host")
+        || lower.contains("temporary failure in name resolution")
+    {
+        return ClaimFailureKind::Dns;
+    }
+    if lower.contains("certificate")
+        || lower.contains("handshake")
+        || lower.contains("fatal alert")
+        || lower.contains("rustls")
+        || lower.contains("unknown ca")
+        || lower.contains("tls error")
+        || lower.contains("tls alert")
+        || lower.contains("tls connection")
+    {
+        return ClaimFailureKind::Tls;
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return ClaimFailureKind::Timeout;
+    }
+    if lower.contains("tcp connect")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("connect error")
+    {
+        return ClaimFailureKind::Connect;
+    }
+    ClaimFailureKind::Other
+}
+
 /// 灯塔 `ProbeResult` 的最小投影（只取报告需要的字段；新增字段不影响解析）。
 #[derive(Debug, Clone, Deserialize)]
 struct LightProbeResult {
@@ -135,6 +342,7 @@ struct LightBindingResult {
     #[serde(default)]
     outcome: String,
     #[serde(default)]
+    #[allow(dead_code)] // 灯塔响应的路径绑定说明；报告当前只用 port/outcome。
     detail: Option<String>,
 }
 
@@ -155,6 +363,7 @@ struct LightTargetResult {
 /// 跑一次外部可达性认领：**不返回 `Err`** —— 每台灯塔各自成一节 `exposure.reachability`
 /// （按 vantage 分栏）：成功写实测 rows；失败 / 不可达 / 未配置落 `unknown` 证据节，
 /// 不影响其它 vantage 与本机 `listeners` 节（D8：失败/未测 ≠ 未暴露）。
+#[cfg(test)]
 pub async fn investigate(
     config: Option<&AgentConfig>,
     task: &ProbeTask,
@@ -229,10 +438,20 @@ pub(crate) async fn investigate_with_facts(
         .await
         {
             Ok(result) => (
-                finding_from_result(lighthouse, &result),
+                finding_from_result(lighthouse, &result, discovered_ports),
                 reachability_facts(lighthouse, &result),
             ),
-            Err(detail) => (unavailable_finding(lighthouse, &detail), Vec::new()),
+            Err(error) => {
+                log::warn!(
+                    "event=LightClaimFailed lighthouse={} kind={} probe_id={} class={} detail={}",
+                    lighthouse_label(lighthouse),
+                    lighthouse.kind.trim(),
+                    lighthouse.probe_id,
+                    error.kind.as_str(),
+                    log_safe_detail(&error.detail),
+                );
+                (unavailable_finding(lighthouse, &error), Vec::new())
+            }
         };
         facts.extend(target_facts);
         findings.push(tag_network_exposure(finding, task.network_exposure_level));
@@ -341,9 +560,12 @@ async fn claim(
     probe_token: &str,
     discovered_ports: &[u16],
     binding_listener: Option<&investigate_binding::BindingListener>,
-) -> Result<LightProbeResult, String> {
+) -> Result<LightProbeResult, ClaimError> {
     let Some(config) = config else {
-        return Err("没有加载到 agentd 配置，无法识别 [light]".to_string());
+        return Err(ClaimError::new(
+            ClaimFailureKind::Config,
+            "没有加载到 agentd 配置，无法识别 [light]",
+        ));
     };
     // 灯塔地址：任务/命令里的优先（多灯塔），否则回落配置 `[light].endpoint`（旧单灯塔）。
     let endpoint = if lighthouse.endpoint.trim().is_empty() {
@@ -353,19 +575,28 @@ async fn claim(
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| "任务未带灯塔地址，且未配置 [light].endpoint".to_string())?
+            .ok_or_else(|| {
+                ClaimError::new(
+                    ClaimFailureKind::Config,
+                    "任务未带灯塔地址，且未配置 [light].endpoint",
+                )
+            })?
             .to_string()
     } else {
         lighthouse.endpoint.trim().to_string()
     };
     if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
-        return Err(format!(
-            "灯塔地址必须以 http:// 或 https:// 开头：{endpoint}"
+        return Err(ClaimError::new(
+            ClaimFailureKind::Config,
+            format!("灯塔地址必须以 http:// 或 https:// 开头：{endpoint}"),
         ));
     }
     if endpoint.starts_with("http://") && !config.light.allow_insecure_http {
-        return Err(format!(
-            "灯塔地址必须使用 https://（明文 http:// 仅在 [light].allow_insecure_http = true 时允许）：{endpoint}"
+        return Err(ClaimError::new(
+            ClaimFailureKind::Config,
+            format!(
+                "灯塔地址必须使用 https://（明文 http:// 仅在 [light].allow_insecure_http = true 时允许）：{endpoint}"
+            ),
         ));
     }
     let endpoint = endpoint.trim_end_matches('/');
@@ -382,24 +613,39 @@ async fn claim(
         .filter(|value| !value.is_empty());
     if let Some(ca_pem) = ca_pem_from_task {
         for cert in split_pem_certificates(ca_pem) {
-            let certificate = reqwest::Certificate::from_pem(cert.as_bytes())
-                .map_err(|err| format!("解析任务下发的灯塔信任锚失败：{err}"))?;
+            let certificate = reqwest::Certificate::from_pem(cert.as_bytes()).map_err(|err| {
+                ClaimError::new(
+                    ClaimFailureKind::Config,
+                    format!("解析任务下发的灯塔信任锚失败：{err}"),
+                )
+            })?;
             builder = builder.add_root_certificate(certificate);
         }
     } else if let Some(ca_file) = config.light.ca_file.as_deref() {
-        let pem = fs::read(ca_file)
-            .map_err(|err| format!("读取 [light].ca_file {ca_file} 失败：{err}"))?;
-        let certificate = reqwest::Certificate::from_pem(&pem)
-            .map_err(|err| format!("解析 [light].ca_file 失败：{err}"))?;
+        let pem = fs::read(ca_file).map_err(|err| {
+            ClaimError::new(
+                ClaimFailureKind::Config,
+                format!("读取 [light].ca_file {ca_file} 失败：{err}"),
+            )
+        })?;
+        let certificate = reqwest::Certificate::from_pem(&pem).map_err(|err| {
+            ClaimError::new(
+                ClaimFailureKind::Config,
+                format!("解析 [light].ca_file 失败：{err}"),
+            )
+        })?;
         builder = builder.add_root_certificate(certificate);
     }
     // 既有身份体系：有本地客户端证书就出示（灯塔按 URI SAN 核对登记对象 == 认领人）。
     if let Some(identity) = crate::control::enrollment::local_client_identity(config) {
         builder = builder.identity(identity);
     }
-    let http = builder
-        .build()
-        .map_err(|err| format!("construct light http client failed: {err}"))?;
+    let http = builder.build().map_err(|err| {
+        ClaimError::new(
+            ClaimFailureKind::Other,
+            format!("construct light http client failed: {err}"),
+        )
+    })?;
     let url = format!("{endpoint}/api/v1/agent/probe-tasks:claim");
     let mut claim_body = serde_json::json!({
         "probe_id": lighthouse.probe_id,
@@ -421,9 +667,12 @@ async fn claim(
         .json(&claim_body)
         .send()
         .await
-        .map_err(|err| format!("灯塔认领请求失败：{err}"))?;
+        .map_err(|err| ClaimError::transport(&err))?;
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    let text = response
+        .text()
+        .await
+        .map_err(|err| ClaimError::transport_with("读取灯塔响应失败", &err))?;
     if !status.is_success() {
         let detail = serde_json::from_str::<serde_json::Value>(&text)
             .ok()
@@ -438,19 +687,27 @@ async fn claim(
                 }
             })
             .unwrap_or_else(|| text.trim().to_string());
-        return Err(format!(
-            "灯塔拒绝认领（HTTP {}）：{}",
-            status.as_u16(),
-            if detail.is_empty() {
-                "no body"
-            } else {
-                &detail
-            }
+        return Err(ClaimError::new(
+            ClaimFailureKind::Rejected,
+            format!(
+                "灯塔拒绝认领（HTTP {}）：{}",
+                status.as_u16(),
+                if detail.is_empty() {
+                    "no body"
+                } else {
+                    &detail
+                }
+            ),
         ));
     }
-    let result = serde_json::from_str::<LightProbeResult>(&text)
-        .map_err(|err| format!("灯塔认领响应解析失败：{err}"))?;
-    validate_probe_result(config, lighthouse, &result)?;
+    let result = serde_json::from_str::<LightProbeResult>(&text).map_err(|err| {
+        ClaimError::new(
+            ClaimFailureKind::Response,
+            format!("灯塔认领响应解析失败：{err}"),
+        )
+    })?;
+    validate_probe_result(config, lighthouse, &result)
+        .map_err(|detail| ClaimError::new(ClaimFailureKind::Response, detail))?;
     Ok(result)
 }
 
@@ -550,7 +807,11 @@ fn classify_attribution(
     }
 }
 
-fn finding_from_result(lighthouse: &ProbeLighthouse, result: &LightProbeResult) -> Finding {
+fn finding_from_result(
+    lighthouse: &ProbeLighthouse,
+    result: &LightProbeResult,
+    discovered_ports: &[u16],
+) -> Finding {
     let local_ipv4 = local_ipv4_addresses();
     let attribution = classify_attribution(
         &result.observed_source_ip,
@@ -564,15 +825,15 @@ fn finding_from_result(lighthouse: &ProbeLighthouse, result: &LightProbeResult) 
         if target.outcome == "reachable" {
             reachable += 1;
         }
-        let proto = if target.proto.is_empty() {
+        let proto = if target.proto.trim().is_empty() {
             "tcp"
         } else {
-            &target.proto
+            target.proto.trim()
         };
-        let family = if target.family.is_empty() {
+        let family = if target.family.trim().is_empty() {
             "v4"
         } else {
-            &target.family
+            target.family.trim()
         };
         let mut note = format!(
             "terminated_at_host=unconfirmed; side_effect=tcp_handshake_only; vantage={};",
@@ -592,6 +853,18 @@ fn finding_from_result(lighthouse: &ProbeLighthouse, result: &LightProbeResult) 
             result.observed_source_ip, result.started_at, result.finished_at, target.latency_ms,
         ));
         note.push_str(&format!(" egress_attribution={attribution};"));
+        // 本机侧佐证：目标端口是否来自本次 exposure.listeners 的 LISTEN 快照（区分服务未启动）。
+        // `discovered_ports` 只含 TCP IPv4 非 loopback（v1 范围），其他协议/地址族标 unscoped。
+        let local_listener = if proto == "tcp" && family == "v4" {
+            if discovered_ports.contains(&target.port) {
+                "listen_at_scan"
+            } else {
+                "not_in_scan"
+            }
+        } else {
+            "unscoped"
+        };
+        note.push_str(&format!(" local_listener={local_listener};"));
         if let Some(binding) = result.binding.as_ref() {
             note.push_str(&format!(
                 " binding_port={}; binding_outcome={};",
@@ -620,8 +893,13 @@ fn finding_from_result(lighthouse: &ProbeLighthouse, result: &LightProbeResult) 
         ),
         None => "；路径绑定未执行".to_string(),
     };
+    let local_analysis = local_timeout_analysis(result, discovered_ports);
+    let analysis_note = match local_analysis.as_deref() {
+        Some(analysis) => format!("；{analysis}"),
+        None => String::new(),
+    };
     let detail = format!(
-        "probe_id={} 灯塔 {}（{kind_prefix}mode={}）回连实测 {} 个目标：reachable {}；观测源 IP {}；出口归属 {}；窗口 {} .. {}{}",
+        "probe_id={} 灯塔 {}（{kind_prefix}mode={}）回连实测 {} 个目标：reachable {}；观测源 IP {}；出口归属 {}；窗口 {} .. {}{}{}",
         result.probe_id,
         result.vantage_id,
         result.mode,
@@ -632,6 +910,7 @@ fn finding_from_result(lighthouse: &ProbeLighthouse, result: &LightProbeResult) 
         result.started_at,
         result.finished_at,
         binding_note,
+        analysis_note,
     );
     let _ = (&result.tenant_id, &result.env_id, &result.agent_id);
     let mut finding = Finding::new(
@@ -650,8 +929,19 @@ fn finding_from_result(lighthouse: &ProbeLighthouse, result: &LightProbeResult) 
     .limit(
         "出口归属 egress_attribution：direct_interface=源 IP 在本机地址；verified_path=验证端口挑战成功（仅证明该端口路径）；reachable_but_unauthenticated=A 上另有服务；egress_only=仅有出站观测，主机归属未验证",
     )
-    .limit("side_effect=tcp_handshake_only：只做 TCP 握手即关闭，不发送应用层数据")
-    .hint("外部可达性要结合本机监听快照、云侧入口与入站流联合判断；本报告只出证据，不做安全判定");
+    .limit("side_effect=tcp_handshake_only：只做 TCP 握手即关闭，不发送应用层数据");
+    if result
+        .targets
+        .iter()
+        .any(|target| target.outcome == "timeout")
+    {
+        finding = finding.limit(
+            "本机侧判断依据：目标端口来自本次 exposure.listeners 的 LISTEN 快照（local_listener=listen_at_scan）；验证端口由 agentd 临时监听（0.0.0.0）；只区分「本机服务未启动 / 主机级入向不通 / 逐端口过滤」，不区分云安全组与中间防火墙",
+        );
+    }
+    finding = finding.hint(
+        "外部可达性要结合本机监听快照、云侧入口与入站流联合判断；本报告只出证据，不做安全判定",
+    );
     if result.targets.is_empty() {
         finding = Finding::new(
             "exposure.reachability",
@@ -664,7 +954,125 @@ fn finding_from_result(lighthouse: &ProbeLighthouse, result: &LightProbeResult) 
     finding
 }
 
-fn unavailable_finding(lighthouse: &ProbeLighthouse, detail: &str) -> Finding {
+/// 本机侧对 `timeout` 的佐证分析（不是安全判定，也不能推出「未暴露」）。
+///
+/// 用两件 agentd 自己能确认的事：
+/// - 超时目标是否在本次 `exposure.listeners` 的 LISTEN 快照中（在 → 快照时服务在监听，不是端口没监听）；
+/// - 临时验证端口（agentd 自己绑定、必在 LISTEN）在灯塔侧的绑定结果：
+///   它也 timeout/unreachable 且本次无其他目标收到响应 → 主机级入向路径被挡；
+///   它 verified → 入向能到达 agentd，更像逐端口过滤。
+fn local_timeout_analysis(result: &LightProbeResult, discovered_ports: &[u16]) -> Option<String> {
+    let timeouts: Vec<&LightTargetResult> = result
+        .targets
+        .iter()
+        .filter(|target| target.outcome == "timeout")
+        .collect();
+    if timeouts.is_empty() {
+        return None;
+    }
+    let format_ports = |ports: &[u16]| {
+        ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut listening: Vec<u16> = Vec::new();
+    let mut unknown: Vec<u16> = Vec::new();
+    let mut unscoped: Vec<u16> = Vec::new();
+    for target in &timeouts {
+        let proto = if target.proto.trim().is_empty() {
+            "tcp"
+        } else {
+            target.proto.trim()
+        };
+        let family = if target.family.trim().is_empty() {
+            "v4"
+        } else {
+            target.family.trim()
+        };
+        if proto != "tcp" || family != "v4" {
+            unscoped.push(target.port);
+        } else if discovered_ports.contains(&target.port) {
+            listening.push(target.port);
+        } else {
+            unknown.push(target.port);
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    // 已有目标收到响应（reachable / refused 都证明到主机的 TCP 路径通）：
+    // 此时不可能是“主机级入向全不通”，只能按端口差异归因。
+    let host_answered = result
+        .targets
+        .iter()
+        .any(|target| matches!(target.outcome.as_str(), "reachable" | "refused"));
+    let head = if unknown.is_empty() && unscoped.is_empty() {
+        format!(
+            "本机侧判断：超时目标 {} 均在本次本机 LISTEN 快照中（快照时服务在监听，非端口未监听）",
+            format_ports(&listening)
+        )
+    } else if listening.is_empty() && !unknown.is_empty() && unscoped.is_empty() {
+        format!(
+            "本机侧判断：超时目标 {} 不在本次本机监听发现里（服务是否在听无法证实）",
+            format_ports(&unknown)
+        )
+    } else {
+        let mut observations: Vec<String> = Vec::new();
+        if !listening.is_empty() {
+            observations.push(format!(
+                "{} 在本次本机 LISTEN 快照中",
+                format_ports(&listening)
+            ));
+        }
+        if !unknown.is_empty() {
+            observations.push(format!("{} 不在本次本机监听发现里", format_ports(&unknown)));
+        }
+        if !unscoped.is_empty() {
+            observations.push(format!(
+                "{} 不在本机监听发现范围（仅 TCP IPv4）",
+                format_ports(&unscoped)
+            ));
+        }
+        format!("本机侧判断：超时目标 {}", observations.join("，"))
+    };
+    parts.push(head);
+    match result.binding.as_ref() {
+        Some(binding) if binding.outcome == "timeout" && host_answered => parts.push(format!(
+            "agentd 自身的临时验证端口 {} 也被灯塔回连 timeout，但本次已有目标收到响应（reachable/refused）→ 入向按端口差异（{} 被过滤/映射差异），非主机级入向全不通",
+            binding.port, binding.port
+        )),
+        Some(binding) if binding.outcome == "timeout" => parts.push(format!(
+            "agentd 自身的临时验证端口 {} 也被灯塔回连 timeout → 主机级入向路径不通（防火墙/安全组/路由丢弃）比单个服务未启动更可能",
+            binding.port
+        )),
+        Some(binding) if binding.outcome == "verified" => parts.push(format!(
+            "验证端口 {} 从灯塔侧挑战成功（入向能到达 agentd），超时目标更像逐端口过滤，而非主机级入向不可达",
+            binding.port
+        )),
+        Some(binding) if binding.outcome == "unauthenticated" => parts.push(format!(
+            "验证端口 {} 在灯塔侧可达但不是 agentd（可能到达 NAT/其它服务），超时目标无法据此归因",
+            binding.port
+        )),
+        Some(binding) if binding.outcome == "unreachable" && host_answered => parts.push(format!(
+            "验证端口 {} 在灯塔侧不可达，但本次已有目标收到响应（reachable/refused）→ 入向按端口差异（{} 被过滤/映射差异）",
+            binding.port, binding.port
+        )),
+        Some(binding) if binding.outcome == "unreachable" => parts.push(format!(
+            "验证端口 {} 在灯塔侧不可达 → 更像本机入向路径被挡（路由/防火墙/安全组）",
+            binding.port
+        )),
+        Some(binding) => parts.push(format!(
+            "验证端口 {} 结果 {}，回程路径未验证",
+            binding.port, binding.outcome
+        )),
+        None => parts.push(
+            "未执行路径绑定验证，回程路径未验证；timeout 仍不等于「未暴露」".to_string(),
+        ),
+    }
+    Some(parts.join("；"))
+}
+
+fn unavailable_finding(lighthouse: &ProbeLighthouse, error: &ClaimError) -> Finding {
     let label = lighthouse_label(lighthouse);
     let kind_note = if lighthouse.kind.trim().is_empty() {
         String::new()
@@ -676,12 +1084,21 @@ fn unavailable_finding(lighthouse: &ProbeLighthouse, detail: &str) -> Finding {
         Status::Unknown,
         "外部可达性实测未完成",
         format!(
-            "灯塔 {}{} probe_id={} 认领失败：{detail}",
-            label, kind_note, lighthouse.probe_id
+            "灯塔 {}{} probe_id={} 认领失败（class={}）：{}",
+            label,
+            kind_note,
+            lighthouse.probe_id,
+            error.kind.as_str(),
+            error.detail
         ),
     )
     .limit("未测 / 失败记为 unknown，不是「未暴露」")
     .limit("原因可能是灯塔不可达、任务已过期/撤销、身份不匹配或本机未配置 [light]")
+    .limit(format!(
+        "失败分类 {}：{}",
+        error.kind.as_str(),
+        error.kind.next_step()
+    ))
 }
 
 /// 该模块只服务 `exposure` 题面（与 `investigate` 的题面词表保持一致）。
@@ -818,6 +1235,7 @@ mod tests {
         let finding = finding_from_result(
             &light("internet", "vantage-1", "internet", "", "prb_1"),
             &result(),
+            &[443, 8080],
         );
         assert_eq!(finding.id, "exposure.reachability");
         assert_eq!(finding.status, Status::Ok);
@@ -849,19 +1267,439 @@ mod tests {
     }
 
     #[test]
+    fn timeout_analysis_distinguishes_local_service_states_via_binding() {
+        let light = light(
+            "internal-DAYU01",
+            "internal-DAYU01",
+            "internal",
+            "",
+            "prb_1",
+        );
+        let mut timed_out = result();
+        timed_out.targets = vec![
+            LightTargetResult {
+                proto: "tcp".into(),
+                family: "v4".into(),
+                port: 22,
+                outcome: "timeout".into(),
+                latency_ms: 2000,
+                detail: Some("connect timed out".into()),
+            },
+            LightTargetResult {
+                proto: "tcp".into(),
+                family: "v4".into(),
+                port: 2379,
+                outcome: "timeout".into(),
+                latency_ms: 2000,
+                detail: Some("connect timed out".into()),
+            },
+        ];
+        timed_out.binding = Some(LightBindingResult {
+            port: 8443,
+            outcome: "timeout".into(),
+            detail: None,
+        });
+        let finding = finding_from_result(&light, &timed_out, &[22, 2379, 2380]);
+        assert!(finding.detail.contains("本机侧判断"), "{}", finding.detail);
+        assert!(
+            finding.detail.contains("均在本次本机 LISTEN 快照中"),
+            "{}",
+            finding.detail
+        );
+        assert!(
+            finding.detail.contains("主机级入向路径不通"),
+            "{}",
+            finding.detail
+        );
+        assert!(
+            finding
+                .rows
+                .iter()
+                .all(|row| row.note.contains("local_listener=listen_at_scan"))
+        );
+
+        // 同一结果里已有 reachable 目标：不能归因为主机级入向全不通，应归为端口差异。
+        let mut mixed = timed_out.clone();
+        mixed.targets.push(LightTargetResult {
+            proto: "tcp".into(),
+            family: "v4".into(),
+            port: 2380,
+            outcome: "reachable".into(),
+            latency_ms: 12,
+            detail: None,
+        });
+        let finding = finding_from_result(&light, &mixed, &[22, 2379, 2380]);
+        assert!(
+            finding.detail.contains("入向按端口差异"),
+            "{}",
+            finding.detail
+        );
+        assert!(
+            !finding.detail.contains("主机级入向路径不通"),
+            "{}",
+            finding.detail
+        );
+
+        // 验证端口验证成功：入向能到 agentd，更像逐端口过滤。
+        timed_out.binding = Some(LightBindingResult {
+            port: 8443,
+            outcome: "verified".into(),
+            detail: None,
+        });
+        let finding = finding_from_result(&light, &timed_out, &[22, 2379, 2380]);
+        assert!(finding.detail.contains("逐端口过滤"), "{}", finding.detail);
+
+        // 端口不在本次本机监听快照里：不声称「服务已启动」。
+        let finding = finding_from_result(&light, &timed_out, &[22]);
+        assert!(
+            finding.detail.contains("不在本次本机监听发现里"),
+            "{}",
+            finding.detail
+        );
+        assert!(finding.rows[1].note.contains("local_listener=not_in_scan"));
+    }
+
+    #[test]
+    fn reachable_only_result_has_no_timeout_analysis() {
+        let mut ok = result();
+        ok.targets.retain(|target| target.outcome == "reachable");
+        let finding = finding_from_result(
+            &light("internet", "vantage-1", "internet", "", "prb_1"),
+            &ok,
+            &[443],
+        );
+        assert!(!finding.detail.contains("本机侧判断"), "{}", finding.detail);
+        assert!(
+            finding
+                .limits
+                .iter()
+                .all(|limit| !limit.contains("本机侧判断依据")),
+            "{:?}",
+            finding.limits
+        );
+    }
+
+    /// `refused`（主机回 RST）同样证明到主机的 TCP 路径可达：不能算“主机级入向全不通”。
+    #[test]
+    fn timeout_analysis_treats_refused_as_host_answered() {
+        let light = light(
+            "internal-DAYU01",
+            "internal-DAYU01",
+            "internal",
+            "",
+            "prb_1",
+        );
+        let mut mixed = result();
+        mixed.targets = vec![
+            LightTargetResult {
+                proto: "tcp".into(),
+                family: "v4".into(),
+                port: 22,
+                outcome: "timeout".into(),
+                latency_ms: 2000,
+                detail: Some("connect timed out".into()),
+            },
+            LightTargetResult {
+                proto: "tcp".into(),
+                family: "v4".into(),
+                port: 2379,
+                outcome: "refused".into(),
+                latency_ms: 3,
+                detail: Some("connection refused".into()),
+            },
+        ];
+        mixed.binding = Some(LightBindingResult {
+            port: 8443,
+            outcome: "timeout".into(),
+            detail: None,
+        });
+        let finding = finding_from_result(&light, &mixed, &[22, 2379]);
+        assert!(
+            finding.detail.contains("入向按端口差异"),
+            "{}",
+            finding.detail
+        );
+        assert!(
+            !finding.detail.contains("主机级入向路径不通"),
+            "{}",
+            finding.detail
+        );
+    }
+
+    /// 非 TCP IPv4 目标不在 `discovered_ports` 的覆盖范围：不能声称“listen_at_scan”。
+    #[test]
+    fn timeout_analysis_labels_non_tcp_v4_targets_as_unscoped() {
+        let light = light(
+            "internal-DAYU01",
+            "internal-DAYU01",
+            "internal",
+            "",
+            "prb_1",
+        );
+        let mut result = result();
+        result.targets = vec![LightTargetResult {
+            proto: "tcp".into(),
+            family: "v6".into(),
+            port: 22,
+            outcome: "timeout".into(),
+            latency_ms: 2000,
+            detail: None,
+        }];
+        let finding = finding_from_result(&light, &result, &[22]);
+        assert!(
+            finding.rows[0].note.contains("local_listener=unscoped"),
+            "{}",
+            finding.rows[0].note
+        );
+        assert!(
+            finding
+                .detail
+                .contains("不在本机监听发现范围（仅 TCP IPv4）"),
+            "{}",
+            finding.detail
+        );
+    }
+
+    #[test]
+    fn log_safe_detail_folds_newlines_and_caps_length() {
+        let text = format!("line1\nline2\r\n{}", "x".repeat(2000));
+        let safe = log_safe_detail(&text);
+        assert!(!safe.contains('\n'), "{safe}");
+        assert!(!safe.contains('\r'), "{safe}");
+        assert_eq!(safe.chars().count(), MAX_LOG_DETAIL_CHARS + 1);
+        assert!(safe.ends_with('…'), "{safe}");
+        assert_eq!(log_safe_detail("plain detail"), "plain detail");
+    }
+
+    #[test]
+    fn claim_failure_kinds_have_unique_tokens_and_next_steps() {
+        let kinds = [
+            ClaimFailureKind::Config,
+            ClaimFailureKind::Dns,
+            ClaimFailureKind::Connect,
+            ClaimFailureKind::Timeout,
+            ClaimFailureKind::Tls,
+            ClaimFailureKind::Rejected,
+            ClaimFailureKind::Response,
+            ClaimFailureKind::Other,
+        ];
+        let mut tokens = std::collections::BTreeSet::new();
+        for kind in kinds {
+            assert!(
+                tokens.insert(kind.as_str()),
+                "duplicate token {}",
+                kind.as_str()
+            );
+            assert!(
+                !kind.next_step().is_empty(),
+                "{} has no next_step",
+                kind.as_str()
+            );
+        }
+        assert_eq!(tokens.len(), kinds.len());
+    }
+
+    #[test]
     fn claim_failure_is_unknown_not_not_exposed() {
         let light = light("internal-X4", "internal-X4", "internal", "", "prb_1");
-        let finding = unavailable_finding(&light, "灯塔认领请求失败：connect refused");
+        let error = ClaimError::new(
+            ClaimFailureKind::Connect,
+            "灯塔认领请求失败：connect refused",
+        );
+        let finding = unavailable_finding(&light, &error);
         assert_eq!(finding.id, "exposure.reachability");
         assert_eq!(finding.status, Status::Unknown);
         assert!(finding.detail.contains("internal-X4"), "{}", finding.detail);
+        assert!(
+            finding.detail.contains("class=connect"),
+            "{}",
+            finding.detail
+        );
         assert!(
             finding
                 .limits
                 .iter()
                 .any(|limit| limit.contains("不是「未暴露」"))
         );
+        assert!(
+            finding
+                .limits
+                .iter()
+                .any(|limit| limit.contains("失败分类 connect")),
+            "{:?}",
+            finding.limits
+        );
         assert!(!finding.detail.contains("plt_secret"));
+    }
+
+    #[test]
+    fn describe_error_chain_appends_sources_without_duplicates() {
+        #[derive(Debug)]
+        struct Inner(String);
+        impl std::fmt::Display for Inner {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for Inner {}
+
+        #[derive(Debug)]
+        struct Outer(String, Inner);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.1)
+            }
+        }
+
+        let err = Outer(
+            "error sending request".into(),
+            Inner("dns error: failed to lookup address information".into()),
+        );
+        let text = describe_error_chain(&err);
+        assert_eq!(
+            text,
+            "error sending request -> dns error: failed to lookup address information"
+        );
+
+        // 原因碎片已经在头部文本里时不再重复拼。
+        let dup = Outer("outer mentions dns error".into(), Inner("dns error".into()));
+        assert_eq!(describe_error_chain(&dup), "outer mentions dns error");
+
+        // 分类只用 source() 链：外层 URL 里的 dns / tls 字面量不参与。
+        let url = Outer(
+            "error sending request for url (https://dns.tls.example:19600/api)".into(),
+            Inner("tcp connect error: Connection refused".into()),
+        );
+        assert_eq!(
+            error_source_chain(&url),
+            "tcp connect error: Connection refused"
+        );
+        assert_eq!(
+            classify_transport_failure(&error_source_chain(&url)),
+            ClaimFailureKind::Connect
+        );
+    }
+
+    /// 超长 source() 链深度封顶，不会无限展开。
+    #[test]
+    fn error_chain_depth_is_bounded() {
+        #[derive(Debug)]
+        struct Layer {
+            level: usize,
+            next: Option<Box<Layer>>,
+        }
+        impl std::fmt::Display for Layer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "layer {}", self.level)
+            }
+        }
+        impl std::error::Error for Layer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.next
+                    .as_deref()
+                    .map(|next| next as &(dyn std::error::Error + 'static))
+            }
+        }
+        let mut layer = Layer {
+            level: 0,
+            next: None,
+        };
+        for level in 1..=32 {
+            layer = Layer {
+                level,
+                next: Some(Box::new(layer)),
+            };
+        }
+        let chain = error_source_chain(&layer);
+        let segments = chain.split(" -> ").count();
+        assert_eq!(segments, MAX_ERROR_CHAIN_DEPTH);
+        let described = describe_error_chain(&layer);
+        assert_eq!(described.matches(" -> ").count() + 1, segments + 1);
+    }
+
+    #[test]
+    fn transport_failure_classification_covers_stages() {
+        assert_eq!(
+            classify_transport_failure(
+                "error sending request for url (https://l:1) -> dns error: failed to lookup address information: nodename nor servname provided"
+            ),
+            ClaimFailureKind::Dns
+        );
+        assert_eq!(
+            classify_transport_failure(
+                "error sending request -> client error (Connect) -> invalid peer certificate: UnknownIssuer"
+            ),
+            ClaimFailureKind::Tls
+        );
+        assert_eq!(
+            classify_transport_failure(
+                "error sending request -> client error (Connect) -> connection error -> received fatal alert: CertificateUnknown"
+            ),
+            ClaimFailureKind::Tls
+        );
+        assert_eq!(
+            classify_transport_failure(
+                "error sending request -> operation timed out -> connect timed out"
+            ),
+            ClaimFailureKind::Timeout
+        );
+        assert_eq!(
+            classify_transport_failure(
+                "error sending request -> client error (Connect) -> tcp connect error: Connection refused (os error 111)"
+            ),
+            ClaimFailureKind::Connect
+        );
+        assert_eq!(
+            classify_transport_failure("error sending request for url (https://l:1)"),
+            ClaimFailureKind::Other
+        );
+        // URL / hostname 里的 dns / tls 字面量不应误分类（分类只看 source() 链，且关键词收紧）。
+        assert_eq!(
+            classify_transport_failure("tcp connect error: Connection refused (dns.example:19600)"),
+            ClaimFailureKind::Connect
+        );
+        assert_eq!(
+            classify_transport_failure("connection error: Connection refused to tls.example:19600"),
+            ClaimFailureKind::Connect
+        );
+    }
+
+    /// 连死口得到的失败节带失败分类（connect），不是只有一句 `unknown`。
+    #[tokio::test]
+    async fn connection_failure_reports_failure_class_in_finding() {
+        let dead = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let config = test_config(String::new());
+        let task = task(vec![light(
+            "internal-X4",
+            "internal-X4",
+            "internal",
+            &format!("http://{dead}"),
+            "prb_1",
+        )]);
+        let findings = investigate(Some(&config), &task, &[443], true).await;
+        let finding = &findings[0];
+        assert_eq!(finding.status, Status::Unknown);
+        assert!(
+            finding.detail.contains("class=connect"),
+            "{}",
+            finding.detail
+        );
+        assert!(
+            finding
+                .limits
+                .iter()
+                .any(|limit| limit.contains("失败分类 connect")),
+            "{:?}",
+            finding.limits
+        );
     }
 
     #[test]
@@ -976,7 +1814,56 @@ mod tests {
             "{}",
             finding.detail
         );
+        assert!(
+            finding.detail.contains("class=http_rejected"),
+            "{}",
+            finding.detail
+        );
         assert!(!finding.detail.contains("plt_secret"));
+    }
+
+    /// 灯塔返回的 probe_id 与预期不一致：落 `unknown`，分类为 response（响应校验失败）。
+    #[tokio::test]
+    async fn mismatched_claim_response_reports_response_class() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let body = r#"{"probe_id":"prb_other","vantage_id":"internal-X4","observed_source_ip":"203.0.113.10","targets":[{"proto":"tcp","family":"v4","port":443,"outcome":"timeout","latency_ms":2000}],"started_at":"2026-12-25T00:00:00Z","finished_at":"2026-12-25T00:00:02Z"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+        let config = test_config(String::new());
+        let task = task(vec![light(
+            "internal-X4",
+            "internal-X4",
+            "internal",
+            &format!("http://{addr}"),
+            "prb_1",
+        )]);
+        let findings = investigate(Some(&config), &task, &[443], true).await;
+        let finding = &findings[0];
+        assert_eq!(finding.status, Status::Unknown);
+        assert!(
+            finding.detail.contains("class=response"),
+            "{}",
+            finding.detail
+        );
+        assert!(
+            finding.detail.contains("probe_id 不匹配"),
+            "{}",
+            finding.detail
+        );
     }
 
     #[tokio::test]
@@ -986,6 +1873,11 @@ mod tests {
         let finding = &findings[0];
         assert_eq!(finding.status, Status::Unknown);
         assert!(finding.detail.contains("[light]"), "{}", finding.detail);
+        assert!(
+            finding.detail.contains("class=config"),
+            "{}",
+            finding.detail
+        );
     }
 
     /// 多灯塔：一台失败不影响另一台；各自一节 `exposure.reachability`（按 vantage 分栏）。
@@ -1077,6 +1969,7 @@ mod tests {
         let finding = finding_from_result(
             &light("internet", "vantage-1", "internet", "", "prb_1"),
             &with_binding,
+            &[443, 8080],
         );
         assert!(
             finding.detail.contains("verified_path"),
@@ -1232,6 +2125,11 @@ mod tests {
         let finding = &findings[0];
         assert_eq!(finding.status, Status::Unknown);
         assert!(finding.detail.contains("https://"), "{}", finding.detail);
+        assert!(
+            finding.detail.contains("class=config"),
+            "{}",
+            finding.detail
+        );
     }
 
     /// 认领请求带上临时验证端口的 `binding{port,nonce}`；响应里的路径绑定结果写进报告归属。
@@ -1334,6 +2232,7 @@ mod tests {
             finding_from_result(
                 &light("internet", "vantage-1", "internet", "", "prb_1"),
                 &result(),
+                &[443, 8080],
             ),
             Some(1),
         );
@@ -1368,7 +2267,10 @@ mod tests {
         let tagged = tag_network_exposure(
             unavailable_finding(
                 &light("internal-X4", "internal-X4", "internal", "", "prb_1"),
-                "灯塔认领请求失败：connect refused",
+                &ClaimError::new(
+                    ClaimFailureKind::Connect,
+                    "灯塔认领请求失败：connect refused",
+                ),
             ),
             None,
         );
@@ -1438,6 +2340,7 @@ mod tests {
         let before = finding_from_result(
             &light("internet", "vantage-1", "internet", "", "prb_1"),
             &result(),
+            &[443, 8080],
         );
         let rows = before.rows.clone();
         let hint = before.hint.clone();

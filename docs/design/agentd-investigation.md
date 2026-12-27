@@ -480,6 +480,29 @@ agentd 用既有客户端证书（mTLS）逐台向 `endpoint` 的 `POST /api/v1/
 本机 `listeners` 节与 `judged=false`。目标地址由灯塔取认证会话观测到的源 IP，agentd 不扫端口、
 不能扩大范围。
 
+**认领失败分类（2026-12-27）**：认领失败时 findings 的 `detail` 写成
+`灯塔 <vantage> [kind=…] probe_id=… 认领失败（class=<分类>）：<错误链>`，并追加一条
+`失败分类 <分类>：<下一步查什么>` 的 limit。分类固定为
+`config` / `dns` / `connect` / `timeout` / `tls` / `http_rejected` / `response` / `other`。
+错误链补齐 reqwest 的 `source()`（reqwest 0.13 的 `Display` 只给 kind + url，DNS / 建连 /
+TLS / 超时原本长得一模一样）；同一次失败还会打 `event=LightClaimFailed lighthouse=…
+probe_id=… class=… detail=…` 的 warn 日志（detail 过调查脱敏策略、折单行、限 512 字符）；
+分类只影响可诊断性，**不改变** `unknown` 口径（失败/未测仍不是「未暴露」，`judged` 仍为 `false`）。
+
+**timeout 本机侧判断（2026-12-27）**：`exposure.reachability` 的每条目标 row 标
+`local_listener=listen_at_scan|not_in_scan`（目标端口是否在本次 `exposure.listeners` 的
+LISTEN 快照中）；存在 `timeout` 目标时，finding `detail` 追加「本机侧判断」：
+- 全部 timeout 目标在 LISTEN 快照中 → 快照时服务在监听（非端口未监听）；
+- 临时验证端口（agentd 自己监听）也 `timeout` / `unreachable`，且本次尚无目标收到响应
+  （`reachable` / `refused` 都算收到响应）→ 主机级入向路径不通（防火墙/安全组/路由）
+  比单服务未启动更可能；
+- 已有目标收到响应时，验证端口 timeout/unreachable → 入向按端口差异归因，不归主机级全不通；
+- 验证端口 `verified` → 入向能到达 agentd，更像逐端口过滤；
+- 非 TCP IPv4 的超时目标不在本机发现范围，标 `local_listener=unscoped`，不声称“listen_at_scan”。
+
+这是对已观测事实的归因提示，不是安全判定；`timeout` 仍不得读成「未暴露」，且不区分
+云安全组与中间防火墙（那需要主机/网络侧抓包或灯塔侧观测）。
+
 **网络暴露等级（2026-12-26）**：`exposure` 命令参数可选 `network_exposure_level`（0 互联网 /
 1 办公网 / 2 开发网 / 3 生产网 / 4 机密网，由网关管理面设置并随调查命令注入，调用方不能自报；agentd
 宽容解析，越界或非数字忽略）。带该参数时每条 `exposure.reachability` finding 额外写 `network_exposure_level`

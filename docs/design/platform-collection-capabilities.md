@@ -9,7 +9,7 @@
 > [`windows-exec-v1-decision.md`](./windows-exec-v1-decision.md)、
 > [`windows-sysmon-flow-design.md`](./windows-sysmon-flow-design.md)。
 >
-> **最近核对基线（2026-12-23）**：`wist-agentd` `0.77.1-alpha`（工作区 HEAD `f714455`，含 #72–#86 及 #86 缓存/排除项修正）；
+> **最近核对基线（2026-12-27）**：`wist-agentd` `0.81.1-alpha`（`5cacfab`，含 #72–#89 相关实现与 0.79–0.81 调查/指标扩展（#89 实机验收未闭环））；
 > `wist-knowledge` `0.26.0-alpha`（`0d735f7`，`catalog_version = 45`）已发布并安装到本地
 > WSL 验收网关；按内容面拆分的 Windows 事件日志新单元已生效。
 
@@ -47,12 +47,12 @@
 
 | 维度 | Linux | Windows |
 |---|---|---|
-| 定位 | 全能力采集：指标最深、日志/流最全、执行面可用 | Server v1 形态：资产/发现面齐全 + 原生事件日志 + 基础主机指标 + 可选 Sysmon flow |
+| 定位 | 全能力采集：指标最深、日志/流最全、执行面可用 | Server v1 + 终端形态：资产/发现面齐全 + 原生事件日志 + 主机/进程指标 + 可选 Sysmon flow + 合规事实 |
 | 发现面 | 容器、systemd/cgroup 归属、endpoint 强；`package` 仅安全相关共享库白名单（`ldconfig -p` + `/proc/*/maps`），全量包清单未实现；服务/会话/自启动/外设显式 `unobserved` | 服务/会话/自启动/外设/软件/补丁五面为 Windows 独有实现；缺容器（不适用） |
 | 指标 | 逐核全 mode CPU、逐挂载点文件系统、块设备 I/O / IOPS、eBPF 流量、进程/容器/DB/MQ 指标 | 逐核 `user/system/idle` CPU、内存、逐固定卷容量/文件系统/设备/介质、整盘块设备 I/O / IOPS、网卡累计计数（`system_network_nic_*`）、uptime、进程指标（`sys_proc` sysinfo 快照）；**无 load average、无 inode、无 eBPF `internet_*` / `interface_*` 流指标、无容器/DB/MQ 指标** |
 | 日志 | 文件日志 + journald/audit/dmesg/smartctl 等预置单元 | 文件日志（显式路径为主）+ 进程内 EvtApi 事件日志（System/Application/Security/Sysmon/附加通道） |
 | 流 | eBPF `host_flow/v2` / `nic_flow/v2`（含 packets/bytes） + `InternalFlow` + `watch_flow` | Sysmon Event ID 3 → `wist.sysmon_flow/v1` 连接事件（无 bytes/packets，依赖 Sysmon）；无 `watch_flow` |
-| 调查 / 执行 | 7/7 调查题；执行面有生产 op | 7/7 调查题（局部边界）；执行面按决策为空（不下发） |
+| 调查 / 执行 | 7/7 调查题 + `weak-passwords`（仅 Linux）；`exposure` 支持外部可达性实测与扩展事实；执行面有生产 op | 7/7 调查题（无 `weak-passwords`，执行面按决策为空）；`exposure` 产出扩展事实并支持可达性（需灯塔）；提权令牌识别准确 |
 | 权限模型 | root / CAP_BPF / 文件 ACL | LocalSystem / `SeSecurityPrivilege` / `SeDebugPrivilege` / `SeBackupPrivilege`；Security 依赖审计策略，Sysmon 需客户自行安装 |
 
 ## 2. 发现面（Discovery）
@@ -64,7 +64,7 @@
 | process | ✅ | ✅ | Linux 有 cgroup/container id/systemd unit/JVM main+jar；Windows 有 SID、exe、命令行、ppid、启动时间 |
 | service | ⚠️ 无独立探针 | ✅ SCM | Linux 服务归属挂在 `process.service_unit`（systemd 单元）；Windows 输出 `service.pid`、`service.account.sid`（成功）/`service.account.sid_status`（`ok`/`denied`/`failed`），并按 PID→services 聚合（共享 `svchost` 不覆盖） |
 | session | ❌ 显式 `unobserved` | ✅ WTS | Windows 可列控制台/RDP 会话，含客户端名、`session.client.address`（同义 `session.client_ip`）、`session.logon_time`（WTSINFOEX FILETIME → UTC RFC3339）；解析失败省略 |
-| autostart | ❌ 显式 `unobserved` | ✅ | 注册表 Run / 计划任务 / 服务 |
+| autostart | ❌ 显式 `unobserved` | ✅ | 注册表 Run / 计划任务 / 服务 + 启动文件夹 `.lnk` 解析（目标/参数/工作目录）+ IFEO `Debugger`；`shortcut_unobserved` 如实标注读不到/解析失败 |
 | device | ❌ 显式 `unobserved` | ✅ | USBSTOR + SetupAPI |
 | endpoint | ✅ | ✅ | Linux 跨网络命名空间读 `/proc/<pid>/net/*` + socket inode 反查；Windows `GetExtendedTcpTable` + UDP 表，带 PID/进程身份与 `shared_socket` |
 | package | ⚠️ 仅安全相关共享库白名单（`kind = library`） | ✅ | Windows 采 Uninstall 注册表（含 WOW6432Node）+ Appx + 热修复；明细上限 1000，摘要完整。Linux 侧的 `package` 面当前不采全量包清单，只采安全相关共享库（见 §2.1） |
@@ -88,6 +88,11 @@ Windows `host` 上的安全合规事实（只加发现快照属性键，不改 c
 PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`，不把未知写成 `off`；发现 tick 不直接起长期外部进程。
 
 实机记录（2026-12-22，Windows 11 中文，非管理员）：Secure Boot `enabled=true` / `firmware=uefi`、三段防火墙均 `enabled`、Update `pending_reboot=true` + 最近热修复、Defender `realtime=off` / `tamper=on`；TPM 与 Defender 排除项因非管理员分别返回 `permission`。管理员下 TPM 读到存在且版本 `2.0`、Defender 排除项可读（本机为空数组）。
+
+Windows 审计基线体检（`src/telemetry/audit_policy_windows.rs`）：`auditpol /get /category:* /r` 解析
+`host.audit.{logon,process_creation,account_management}`（GUID + 数字列，不依赖本地化文本）；
+支持引号字段、OEM 代码页（如中文 CP936）与全角逗号；非提权（1314）/读取失败不当作“未开启”，
+结果缓存成功 1h、含 Unknown/失败 5min；`diagnose` 的 `windows.audit` 用新鲜探测并保留失败原因。
 
 ### 2.1 安全相关共享库（Linux，`package` 面内 `kind = library`）
 
@@ -118,6 +123,7 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 | 容器指标 | ✅ 容器运行时 + cgroup | ❌ 不适用 |
 | 数据库 / 消息队列指标 | PostgreSQL / MySQL / Doris / Kafka（Linux/macOS，需凭据） | ❌ 暂无 |
 | 关键进程指标 | ✅（Linux） | ✅ `exe:` / `port:` 可用（完整 Windows 路径按 basename 匹配）；`cmdline:` 明确不支持（仅 Linux `/proc/<pid>/cmdline`） |
+| 自定义文件指标来源 | ✅（`FileMetrics` jsonl 增量读取） | ✅ 同左（显式绝对路径，受敏感路径硬黑名单与契约 `validate()` 保护；`tail`/`head` + checkpoint） |
 
 ## 4. 日志采集
 
@@ -148,6 +154,10 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 - **过滤后空批语义**：带 `event_filter` 的 Security 空批可能只是白名单未命中，采集器不在这里推断
   `audit_policy_off`；只有无过滤的 Security 空批才结合审计策略体检给出该原因。`investigate logins`
   自己按所需审计子类另行检查。
+- **WEC / `ForwardedEvents`**：`parse_event_xml` 原样保留 `<Computer>`（来源主机）并在记录体带 `computer`，
+  而 `host_ip` 是采集端（收集器）地址；`win-evtx-channel:ForwardedEvents` 可作为显式自定义通道采集，
+  默认不分配置单元。真实 WEC 链路（多源 RecordID/Channel 语义、重复转发、清空、与本地 Security 重复）
+  仍待实机验收（issue #80）；WEC 配置建议与边界暂见 issue 分析与 `windows-server-v1-scope.md` §4.6。
 
 ### 4.3 知识库侧内容单元
 
@@ -171,7 +181,9 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 
 | 能力 | Linux | Windows |
 |---|---|---|
-| 调查 7 题 | 7/7（disk/load/accounts/persistence/exposure/logins/telemetry-health） | 7/7；差异：disk 用固定盘卷枚举、默认扫描系统盘（支持 `--path C:\...`），无 Linux 的「已删除仍打开」一节；load 没有 load average，改用 CPU 使用率/每核占用/PDH 处理器队列与上下文切换，服务按 SCM 映射；exposure 新增 SMB 共享只读枚举（`NetShareEnum` level 2，权限不足与无共享可区分），防火墙仍只报三 profile 开关、不含规则明细；persistence 解析启动文件夹 `.lnk` 目标/参数/工作目录并新增 IFEO `Debugger` 来源，WMI 永久事件订阅未实现；logins 依赖 Security 4624/4625 + 审计策略，EventID 与 `since` 时间窗下推到 EvtQuery（单批最多 500 条） |
+| 调查题 | 7/7（disk/load/accounts/persistence/exposure/logins/telemetry-health）+ `weak-passwords`（仅 Linux） | 7/7（无 `weak-passwords`）；差异：disk 用固定盘卷枚举、默认扫描系统盘（支持 `--path C:\...`），无 Linux 的「已删除仍打开」一节；load 没有 load average，改用 CPU 使用率/每核占用/PDH 处理器队列与上下文切换，服务按 SCM 映射；exposure 新增 SMB 共享只读枚举（`NetShareEnum` level 2，权限不足与无共享可区分），防火墙仍只报三 profile 开关、不含规则明细；persistence 解析启动文件夹 `.lnk` 目标/参数/工作目录并新增 IFEO `Debugger` 来源，WMI 永久事件订阅未实现；logins 依赖 Security 4624/4625 + 审计策略，EventID 与 `since` 时间窗下推到 EvtQuery（单批最多 500 条） |
+| `exposure` 扩展事实 / 可达性 | 7/7 均支持；`exposure` 产出 `wist.extfact.exposure/v1` 扩展事实（完整监听集合 + 可达性 + 声明等级映射） | ✅ 支持（监听集合来自 Windows 端点枚举、SMB 共享节已补）；外部可达性实测需网关配置灯塔；`exposure.reachability` 可达性结果随报告/扩展事实上报 |
+| Windows 调查权限判定 | — | `running_as_root()` 用 `TokenElevation` 区分真正提权（管理员提权运行 / LocalSystem 服务）；UAC 下仅属 Administrators 组的非提权进程报 `privileged=false`（正确），不再把已提权进程误报为非提权（0.79.1 修复） |
 | `extract_fact process` | ✅ | ✅（Windows 用启动时间令牌 + SID） |
 | `watch_flow` | ✅ | ❌ 仅 Linux |
 | 执行面 `exec` | ✅ 有生产 op | ❌ 按决策完全为空：`current_platform()` 返回 `None`，capabilities 为空，网关排活前拒绝 |
@@ -191,6 +203,8 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 | 权限/前提缺失的表达 | `permission` / `missing_tool` / `unsupported` 等闭集原因 | `permission` / `audit_policy_off` / `channel_missing` / `channel_disabled` / `protected_process` / `sharing_violation` 等闭集原因 |
 
 - Secure Boot / 防火墙 / Update 通常普通用户可读；TPM（WMI）与 Defender 排除项需要管理员（服务以 LocalSystem 运行时满足）；失败原因分别写在对应 `host.*.unobserved` / `exclusions_unobserved`。
+- Windows 调查与事实抽取的权限判定用 `TokenElevation`（管理员提权 / 系统服务）；非提权但属于管理员组的进程不当作已提权。
+- Windows `diagnose` 的 `windows.audit` 使用新鲜 `auditpol` 探测并保留失败原因（如 1314 `privilege_not_held`）；审计策略解析支持引号字段、OEM 代码页与中文全角逗号。
 
 ## 8. 已知差距与建议优先级
 
@@ -201,8 +215,10 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 3. **容器 / 数据库 / 消息队列指标**：Windows 无容器指标与 DB/MQ 指标。进程指标已通过 sysinfo 快照补齐（`process_metrics`，关键进程 `exe:`/`port:` 可用；`cmdline:` 不支持）。
 4. **日志自动发现与预置基线**：Windows 无 Linux 同等的预置 FileGlob 基线单元（本轮只给候选模板，尚未入 wist-knowledge），也不做日志目录自发现。
 5. **执行面**：按决策为空；如要做需单独立项并更新范围文档。
-6. **事件日志内容跟版**：0.76.0 已支持 `event_filter` 与记录 schema；`wist-knowledge 0.26.0-alpha` 已跟版并安装到 WSL 验收网关。System / PowerShell / RDP 通道的真实查询测试通过；Security / Sysmon 需要管理员权限，Windows Server 2016 中英文实机仍待验收。
+6. **事件日志内容跟版**：0.76.0 已支持 `event_filter` 与记录 schema；`wist-knowledge 0.26.0-alpha` 已跟版并安装到 WSL 验收网关。System / PowerShell / RDP 通道的真实查询测试通过；Security / Sysmon 需要管理员权限，Windows Server 2016 中英文实机仍待验收；WEC / `ForwardedEvents` 真实链路仍未验收（#80，见 §4.2）。
 7. **合规事实边界**：Secure Boot 只报 UEFI 是否启用，不校验启动链签名；Windows Update 只报最近热修复 / 待重启，不查询在线待装更新；Defender 排除项与 TPM 需要管理员；第三方 AV 的 WSC/策略基线仍属后续。
+8. **软件清单与验收矩阵**：`package` 明细上限 1000 条（摘要完整、`truncated` 准确）、无分页取全量入口与 Authenticode 签名状态（#84）；管理员 SCM 生命周期、真实自升级、Server 2016–2025 中英文、干净机与代码签名仍待实机验收（#89，记录见 `docs/usage/windows-acceptance-record.md`）。
+9. **调查/指标边界**：`weak-passwords` 仅 Linux（`/etc/shadow` 与 Linux 口令哈希）；Windows 无容器/DB/MQ 指标、无 `cmdline:` 关键进程签名、无 inode；文件日志候选模板尚未入 knowledge。
 
 ### Windows 相比 Linux 的优势
 
@@ -243,9 +259,12 @@ PowerShell 单次超时 8s 并 kill 子进程；读不到写对应 `unobserved`�
 | 2026-12-22 | agentd `0.77.1-alpha`（工作区含 #86） | Windows 主机发现新增 Secure Boot / TPM / Defender 实时与排除项 / Update / 防火墙合规事实；失败带 unobserved 原因，PowerShell/WMI 结果缓存；补纯映射、缓存与真机管理员验证 |
 | 2026-12-23 | agentd `0.77.1-alpha`（`f714455`） | 合规事实缓存按结果降级（任一 `unobserved` 5min、成功 1h）；Defender 非管理员伪排除项标记在 Rust 侧识别为 `exclusions_unobserved = permission`；补 truncation / partial firewall / 失败 TTL 测试；同步 §2 口径 |
 | 2026-12-23 | agentd `0.77.1-alpha`（`92766c2`） | Windows 自升级修复：服务模式重启改为 SCM 停→等 `SERVICE_STOPPED`→起（修复 1056）；回滚/安装不再依赖 `install` / `mv`；补 §6 自升级口径与非服务模式限制 |
-| 2026-12-23 | agentd `0.78.0-alpha`（含 #78） | Windows 进程指标：`sys_proc::snapshot` 用 sysinfo 快照（`process_probe_mode=sysinfo`），打通 `process_metrics` facts 与 `exe:`/`port:` 关键进程签名（`cmdline:` 明确不支持）；受保护进程 unreadable 不伪造，补 Windows 单测与真机验证 |
-| 2026-12-23 | agentd `0.78.0-alpha`（含 #82） | Windows 发现面增强：`GetAdaptersAddresses` 补 DNS 服务器/DHCPv4/接口类型；服务补 `service.pid` 与账户 SID/解析状态（well-known SID + LookupAccountNameW，仅缓存成功结果）；WTS 会话补客户端 IP 与 UTC 登录时间，并同步 `investigate logins` 会话备注；补 Windows 真机/解码测试 |
-| 2026-12-23 | agentd `0.78.0-alpha`（含 #81） | Windows 文件日志路径边界：UNC/`\\?\` 不再被 glob 拆分折成单斜杠，扩展前缀的 `?` 不再当通配符；Windows glob 大小写不敏感；`wist-contracts 0.24.2` 已发布并接受盘符/UNC/扩展绝对路径（网关需升级到同版），agentd 改用统一契约判定；新增常见日志源候选模板文档（未入 knowledge） |
-| 2026-12-23 | agentd `0.78.0-alpha`（含 #87） | Windows `diagnose` 新增 `windows.eventlog`（System/Application/Security 可按 EventID/时间过滤只读查询，区分 permission/channel_disabled/channel_missing/run_failed）、`windows.audit`（部分未知不报 Ok）、`windows.service`（SCM 注册/状态/启动类型/PID/路径）、`windows.proxy`（显式/WinINET-HKCU 来源、PAC、代理脱敏、读取失败不伪装未启用；出口看 uplink）；补 Windows 测试与部署指南自检表 |
-| 2026-12-23 | agentd `0.78.0-alpha`（含 #85） | `investigate exposure` 新增 `exposure.smb_shares`（`NetShareEnum` level 2，只读、类型/使用数、limit 与失败边界；Windows 不支持 share-level security，不把 `shi2_permissions` 当有效权限）；`investigate persistence` 的启动文件夹 `.lnk` 解析本地目标/参数/工作目录（Unicode LinkInfo 优先、CommonPathSuffix 按规范字面追加、ANSI 按系统代码页解码、失败标 `shortcut_unobserved`），新增 IFEO `Debugger` 持久化来源；未做防火墙规则明细/WMI 永久订阅 |
-| 2026-12-23 | agentd `0.78.0-alpha`（含 #89 部分） | 新增管理员 SCM 生命周期验收脚本 `dev/verify-windows-lifecycle.ps1`（install/start/stop/uninstall、失败动作 5s/30s/60s、三轮 crash 重启；仅语法校验，未在管理员环境执行）、验收记录模板 `docs/usage/windows-acceptance-record.md` 与新版发布清单；当前非管理员 Windows 11 无法验证 SCM/真自升级/Server 矩阵/代理/签名，全部如实标未执行，issue 不宣称闭环 |
+| 2026-12-23 | agentd `0.79.0-alpha`（含 #78） | Windows 进程指标：`sys_proc::snapshot` 用 sysinfo 快照（`process_probe_mode=sysinfo`），打通 `process_metrics` facts 与 `exe:`/`port:` 关键进程签名（`cmdline:` 明确不支持）；受保护进程 unreadable 不伪造，补 Windows 单测与真机验证 |
+| 2026-12-23 | agentd `0.79.0-alpha`（含 #82） | Windows 发现面增强：`GetAdaptersAddresses` 补 DNS 服务器/DHCPv4/接口类型；服务补 `service.pid` 与账户 SID/解析状态（well-known SID + LookupAccountNameW，仅缓存成功结果）；WTS 会话补客户端 IP 与 UTC 登录时间，并同步 `investigate logins` 会话备注；补 Windows 真机/解码测试 |
+| 2026-12-23 | agentd `0.79.0-alpha`（含 #81） | Windows 文件日志路径边界：UNC/`\\?\` 不再被 glob 拆分折成单斜杠，扩展前缀的 `?` 不再当通配符；Windows glob 大小写不敏感；`wist-contracts 0.24.2` 已发布并接受盘符/UNC/扩展绝对路径（网关需升级到同版），agentd 改用统一契约判定；新增常见日志源候选模板文档（未入 knowledge） |
+| 2026-12-23 | agentd `0.79.0-alpha`（含 #87） | Windows `diagnose` 新增 `windows.eventlog`（System/Application/Security 可按 EventID/时间过滤只读查询，区分 permission/channel_disabled/channel_missing/run_failed）、`windows.audit`（部分未知不报 Ok）、`windows.service`（SCM 注册/状态/启动类型/PID/路径）、`windows.proxy`（显式/WinINET-HKCU 来源、PAC、代理脱敏、读取失败不伪装未启用；出口看 uplink）；补 Windows 测试与部署指南自检表 |
+| 2026-12-23 | agentd `0.79.0-alpha`（含 #85） | `investigate exposure` 新增 `exposure.smb_shares`（`NetShareEnum` level 2，只读、类型/使用数、limit 与失败边界；Windows 不支持 share-level security，不把 `shi2_permissions` 当有效权限）；`investigate persistence` 的启动文件夹 `.lnk` 解析本地目标/参数/工作目录（Unicode LinkInfo 优先、CommonPathSuffix 按规范字面追加、ANSI 按系统代码页解码、失败标 `shortcut_unobserved`），新增 IFEO `Debugger` 持久化来源；未做防火墙规则明细/WMI 永久订阅 |
+| 2026-12-23 | agentd `0.79.0-alpha`（含 #89 部分） | 新增管理员 SCM 生命周期验收脚本 `dev/verify-windows-lifecycle.ps1`（install/start/stop/uninstall、失败动作 5s/30s/60s、三轮 crash 重启；仅语法校验，未在管理员环境执行）、验收记录模板 `docs/usage/windows-acceptance-record.md` 与新版发布清单；当前非管理员 Windows 11 无法验证 SCM/真自升级/Server 矩阵/代理/签名，全部如实标未执行，issue 不宣称闭环 |
+| 2026-12-27 | agentd `0.79.0-alpha`（`e27c716`） | 数据面上送默认 TLS/mTLS（9443 优先、回退 9000）；`Sysmon ID 3` 实机映射回归测试；auditpol 解析支持引号字段、OEM 代码页（CP936）与全角逗号，`windows.audit` 用新鲜探测并保留失败原因（1314 `privilege_not_held`） |
+| 2026-12-27 | agentd `0.79.1-alpha`（`863e17c`） | Windows 调查提权判定改用 `TokenElevation`（真正管理员提权/系统服务），不再误报 `privileged=false`；`windows.audit` 解析失败附带首条数据行；新建本地客户端身份密钥改用 ECDSA P-384 |
+| 2026-12-27 | agentd `0.80.0-alpha` / `0.81.x`（`c57cd6c`/`5cacfab`） | 调查面新增 `weak-passwords`（仅 Linux，独立字典库下发 + 本机哈希比对）；`exposure` 增加外部可达性实测、路径绑定验证与 `wist.extfact.exposure/v1` 扩展事实（Windows 产出监听集合与 SMB 节，可达性需灯塔）；新增跨平台 `FileMetrics` jsonl 文件指标来源；字典升级 SecLists 10k + yescrypt/bcrypt/argon2（0.81.0）与 CLI 身份注入修复（0.81.1） |

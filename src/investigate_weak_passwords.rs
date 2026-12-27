@@ -115,7 +115,7 @@ fn dictionary_finding(dictionary: &Result<ResolvedDictionary, String>) -> Findin
                 Row::new("entries", dict.entries.len().to_string(), "有效候选口令数"),
             ];
             if let Some(note) = &dict.note {
-                rows.push(Row::new("note", "note", note.clone()));
+                rows.push(Row::new("note", note.clone(), ""));
             }
             Finding::new(
                 "weak-passwords.dictionary",
@@ -1282,6 +1282,22 @@ mod tests {
         assert_eq!(argon_rows.len(), 1, "{scan:?}");
         assert_eq!(argon_rows[0].value, "2");
         assert!(argon_rows[0].note.contains("无法校验"), "{scan:?}");
+    }
+
+    #[test]
+    fn dictionary_finding_shows_note_as_row_value() {
+        let mut dict = dict(&["123456"]);
+        if let Ok(dict) = &mut dict {
+            dict.note = Some("网关不可达；使用本地缓存".to_string());
+        }
+        let finding = dictionary_finding(&dict);
+        let row = finding
+            .rows
+            .iter()
+            .find(|row| row.label == "note")
+            .expect("note row");
+        assert_eq!(row.value, "网关不可达；使用本地缓存");
+        assert!(row.note.is_empty(), "{}", row.note);
     }
 
     #[test]
