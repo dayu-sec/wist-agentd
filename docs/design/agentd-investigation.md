@@ -471,8 +471,9 @@ agentd 整机提成 root，二选一即可：
 它是 `EVIDENCE_ONLY_TOPICS` 里唯一的题：`0.0.0.0` 是好是坏取决于拓扑与漏洞，主机答不了。
 
 可选节 **`exposure.reachability`**（D16）：只有 center 随命令下发了灯塔通道字段时才执行：
-中心下发 `probe_token` + `lighthouses: [{lighthouse_id, vantage_id, kind, endpoint, probe_id, ca_pem?}]`
-（旧单灯塔形态 `probe_id` + `probe_token` 兼容：地址/信任锚回落 `[light].endpoint` / `[light].ca_file`）。
+中心下发 `probe_token` + `lighthouses: [{lighthouse_id, vantage_id, kind, endpoint, probe_id, network?, ca_pem?}]`
+（`network` 为可选灯塔侧网段 CIDR，必须合法；旧中心不带时省略。旧单灯塔形态 `probe_id` +
+`probe_token` 兼容：地址/信任锚回落 `[light].endpoint` / `[light].ca_file`）。
 agentd 用既有客户端证书（mTLS）逐台向 `endpoint` 的 `POST /api/v1/agent/probe-tasks:claim`
 认领（`{probe_id, token}`），把逐目标 `(协议, 地址族, 端口)` × vantage × 时刻结果写进报告；
 **每台灯塔各自一节** `exposure.reachability`（按 vantage 分栏）。某台灯塔不可达 / 认领失败 /
@@ -522,6 +523,19 @@ probe_id=… class=… detail=…` 的 warn 日志（detail 过调查脱敏策�
 方向结论只归纳本次两条流的观测，不改变 `judged=false`、不把 `timeout` 读成「未暴露」，
 也不区分云安全组与中间防火墙。
 
+**灯塔侧网段展示（2026-12-27）**：报告标签优先带灯塔侧网段与本机观测源 IP：
+`internal-DAYU01（灯塔侧 10.168.0.0/24 → 本机 10.158.0.10）`；无网段时回落
+`internal-DAYU01（10.168.0.193:19600 → 本机 10.158.0.10）`（endpoint 去 scheme / 末尾 `/`）；
+两者都无时只显示 vantage id（旧任务兼容）。认领失败没有观测源 IP 时显示
+`internal-DAYU01（灯塔侧 10.168.0.0/24）`。`network` 非法（非 CIDR / 超长 / 非字符串）会让命令参数解析拒绝。
+
+**方向结论进扩展事实（v2）**：`wist.extfact.exposure/v2` 的 `reachability[]` 每行带 `vantage_network?` 与
+`direction?`（稳定 token：`bidirectional` / `outbound_only` / `outbound_partial_inbound` /
+`outbound_inbound_unconfirmed` / `outbound_inbound_unmeasured` / `outbound_blocked` /
+`outbound_tls_failed` / `unknown`）；顶层 `reachability_directions[]` 每台灯塔一条（含认领失败 /
+无目标灯塔，带 `observed_source_ip?` / `binding_outcome?` / `binding_port?` / `failure_class?`），
+保证即使没有逐端口行也能在 Atlas 回答「与哪个网络之间可出/可入」。值域向闭集收口，脏值不漏进契约。
+
 **timeout 本机侧判断（2026-12-27）**：`exposure.reachability` 的每条目标 row 标
 `local_listener=listen_at_scan|not_in_scan`（目标端口是否在本次 `exposure.listeners` 的
 LISTEN 快照中）；存在 `timeout` 目标时，finding `detail` 追加「本机侧判断」：
@@ -544,13 +558,15 @@ LISTEN 快照中）；存在 `timeout` 目标时，finding `detail` 追加「本
 威胁等级 <threat>`。这只是**声明映射**，不是实测危险判定（`judged` 仍为 `false`）；主机暴露节
 `exposure.listeners` 不变，旧报告形状不变。
 
-**暴露面扩展事实（`wist.extfact.exposure/v1`）**：`exposure` 调查结束后，除 `IVSREP` 报告外再向
+**暴露面扩展事实（`wist.extfact.exposure/v2`）**：`exposure` 调查结束后，除 `IVSREP` 报告外再向
 数据面发一帧扩展事实（` DSNAP: ` 信封，`schema=atlas.in.extfact.v1`，topic `exposure`，与报告
 共用 seq/sink），供 Atlas 入库并在主机视图展示。正文见 `wist-contracts` 的
 `ExposureExtendedFact`：`host`、`network_exposure_level?`、`threat_level`、
 `listeners[]`（本次扫描的**完整**监听集合，不受报告 `top` 截断）、`reachability[]`
 （每个 vantage 的 `(proto, family, port)` 可达性结果，含 `egress_attribution` 与
-`binding_outcome`/`binding_port`；缺省/越界值收敛到闭集）。扩展事实是**观测快照**，
+`binding_outcome`/`binding_port`，v2 另带 `vantage_network?` / `direction?`；缺省/越界值收敛到闭集）、
+`reachability_directions[]`（逐灯塔方向结论，含认领失败 / 无目标灯塔）。旧消费方仍可按 v1 读取旧事实；
+消费方必须同时接受 v1 / v2。扩展事实是**观测快照**，
 不改变报告本身的形状与判定；发送失败只记 detail，不回滚已生成的报告。
 
 ### 10.4 只读与预算

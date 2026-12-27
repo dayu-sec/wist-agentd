@@ -7,7 +7,7 @@ pub mod discovery;
 pub(crate) mod doctor;
 pub mod error;
 pub mod exec;
-/// 暴露面扩展事实草稿（`wist.extfact.exposure/v1`）。
+/// 暴露面扩展事实草稿（`wist.extfact.exposure/v2`）。
 pub(crate) mod exposure_extended_fact;
 /// 事实抽取通道（`command_kind=extract_fact`，首期 `fact_kind=process`）。
 pub(crate) mod extract_fact;

@@ -1,15 +1,16 @@
-//! 暴露面扩展事实草稿（`wist.extfact.exposure/v1`）。
+//! 暴露面扩展事实草稿（`wist.extfact.exposure/v2`）。
 //!
 //! 设计见 `wist-design/doc/design/center/exposure-reachability-lighthouse.md` §14：
 //! `exposure` 调查任务完成时，除 `IVSREP` 调查报告外，再产出一份结构化资产事实
-//! （主机监听 + 网络可达性 + 网关声明的网络暴露等级/威胁等级），经数据面
-//! ` DSNAP: `（信封 `schema=atlas.in.extfact.v1`）进 Atlas。
+//! （主机监听 + 网络可达性 + 方向结论/灯塔侧网段 + 网关声明的网络暴露等级/威胁等级），
+//! 经数据面 ` DSNAP: `（信封 `schema=atlas.in.extfact.v1`）进 Atlas。
 //!
 //! 草稿在执行调查时产出；`command_id` 与 `observed_at` 在 daemon 收尾回传时注入。
 
 use wist_contracts::extended_fact::{
-    EXTFACT_EXPOSURE_SCHEMA_V1, ExposureExtendedFact, ExposureListenerFact,
-    ExposureReachabilityFact, ExtendedFactHost, TOPIC_EXPOSURE as EXTFACT_TOPIC_EXPOSURE,
+    EXTFACT_EXPOSURE_SCHEMA_V2, ExposureExtendedFact, ExposureListenerFact,
+    ExposureReachabilityDirectionFact, ExposureReachabilityFact, ExtendedFactHost,
+    TOPIC_EXPOSURE as EXTFACT_TOPIC_EXPOSURE,
 };
 
 /// 暴露面调查的本地扫描结果：报告 finding + 供扩展事实的结构化监听列表。
@@ -27,13 +28,14 @@ pub(crate) struct ExposureExtendedFactDraft {
     pub threat_level: String,
     pub listeners: Vec<ExposureListenerFact>,
     pub reachability: Vec<ExposureReachabilityFact>,
+    pub reachability_directions: Vec<ExposureReachabilityDirectionFact>,
 }
 
 impl ExposureExtendedFactDraft {
-    /// 注入命令 id 与观测时刻，得到可校验/可上行的 `wist.extfact.exposure/v1`。
+    /// 注入命令 id 与观测时刻，得到可校验/可上行的 `wist.extfact.exposure/v2`。
     pub(crate) fn into_fact(self, command_id: &str, observed_at: &str) -> ExposureExtendedFact {
         ExposureExtendedFact {
-            schema: EXTFACT_EXPOSURE_SCHEMA_V1.to_string(),
+            schema: EXTFACT_EXPOSURE_SCHEMA_V2.to_string(),
             observed_at: observed_at.to_string(),
             command_id: command_id.to_string(),
             topic: EXTFACT_TOPIC_EXPOSURE.to_string(),
@@ -42,6 +44,7 @@ impl ExposureExtendedFactDraft {
             threat_level: self.threat_level,
             listeners: self.listeners,
             reachability: self.reachability,
+            reachability_directions: self.reachability_directions,
         }
     }
 }
@@ -49,7 +52,24 @@ impl ExposureExtendedFactDraft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wist_contracts::extended_fact::network_exposure_threat_level;
+    use wist_contracts::extended_fact::{
+        DIRECTION_BIDIRECTIONAL, DIRECTION_OUTBOUND_BLOCKED, FAILURE_CLASS_TIMEOUT,
+        network_exposure_threat_level,
+    };
+
+    fn sample_direction() -> ExposureReachabilityDirectionFact {
+        ExposureReachabilityDirectionFact {
+            vantage_id: "internal-X4".into(),
+            vantage_kind: Some("internal".into()),
+            lighthouse_id: Some("internal-X4".into()),
+            vantage_network: Some("10.168.0.0/24".into()),
+            direction: DIRECTION_BIDIRECTIONAL.into(),
+            observed_source_ip: Some("192.168.97.1".into()),
+            binding_outcome: Some("verified".into()),
+            binding_port: Some(18443),
+            failure_class: None,
+        }
+    }
 
     #[test]
     fn draft_becomes_a_valid_exposure_extended_fact() {
@@ -81,14 +101,18 @@ mod tests {
                 egress_attribution: Some("direct_interface".into()),
                 binding_outcome: Some("verified".into()),
                 binding_port: Some(18443),
+                vantage_network: Some("10.168.0.0/24".into()),
+                direction: Some(DIRECTION_BIDIRECTIONAL.into()),
             }],
+            reachability_directions: vec![sample_direction()],
         };
         let fact = draft.into_fact("cmd-exposure-1", "2026-12-26T06:13:37Z");
         fact.validate().expect("draft fact must be contract-valid");
-        assert_eq!(fact.schema, EXTFACT_EXPOSURE_SCHEMA_V1);
+        assert_eq!(fact.schema, EXTFACT_EXPOSURE_SCHEMA_V2);
         assert_eq!(fact.topic, "exposure");
         assert_eq!(fact.command_id, "cmd-exposure-1");
         assert_eq!(fact.threat_level, "medium");
+        assert_eq!(fact.reachability_directions.len(), 1);
     }
 
     #[test]
@@ -102,10 +126,22 @@ mod tests {
             threat_level: network_exposure_threat_level(None).to_string(),
             listeners: Vec::new(),
             reachability: Vec::new(),
+            reachability_directions: vec![ExposureReachabilityDirectionFact {
+                vantage_id: "internal-dysec-hk".into(),
+                vantage_kind: Some("internal".into()),
+                lighthouse_id: Some("internal-dysec-hk".into()),
+                vantage_network: None,
+                direction: DIRECTION_OUTBOUND_BLOCKED.into(),
+                observed_source_ip: None,
+                binding_outcome: None,
+                binding_port: None,
+                failure_class: Some(FAILURE_CLASS_TIMEOUT.into()),
+            }],
         };
         let fact = draft.into_fact("cmd-exposure-2", "2026-12-26T06:13:37Z");
         fact.validate().expect("unset exposure fact valid");
         assert_eq!(fact.threat_level, "unknown");
         assert!(fact.network_exposure_level.is_none());
+        assert_eq!(fact.reachability_directions.len(), 1);
     }
 }

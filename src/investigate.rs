@@ -305,6 +305,7 @@ impl InvestigateRequest {
                     lighthouse_id: String::new(),
                     vantage_id: String::new(),
                     kind: String::new(),
+                    network: None,
                     endpoint: String::new(),
                     probe_id: probe_id.to_string(),
                     ca_pem: None,
@@ -366,14 +367,49 @@ fn parse_probe_lighthouse(
         }
         Some(_) => return Err("lighthouses[].ca_pem 必须是字符串".to_string()),
     };
+    let network = match object.get("network") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("lighthouses[].network 不能为空字符串".to_string());
+            }
+            if trimmed.len() > 128 || !valid_cidr(trimmed) {
+                return Err("lighthouses[].network 必须是合法 CIDR（如 10.0.0.0/24）".to_string());
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => return Err("lighthouses[].network 必须是字符串".to_string()),
+    };
     Ok(ProbeLighthouse {
         lighthouse_id,
         vantage_id,
         kind,
+        network,
         endpoint,
         probe_id,
         ca_pem,
     })
+}
+
+fn valid_cidr(value: &str) -> bool {
+    if value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((addr, prefix)) = value.split_once('/') else {
+        return false;
+    };
+    let Ok(ip) = addr.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    let max = match ip {
+        std::net::IpAddr::V4(_) => 32,
+        std::net::IpAddr::V6(_) => 128,
+    };
+    prefix <= max
 }
 
 /// 证据表里的一行：`label` 是路径 / 挂载点，`value` 是体量，`note` 是补充（占比、inode…）。
@@ -1151,6 +1187,7 @@ pub(crate) async fn execute_with_extended_fact(
         .as_ref()
         .and_then(|probe| probe.network_exposure_level);
     let mut reachability_facts = Vec::new();
+    let mut reachability_directions = Vec::new();
     // `exposure.reachability` 是可选节：只有命令里带了灯塔取件号才执行/上报（D16）。
     // 每台灯塔各自成一节（按 vantage 分栏）；认领失败的那台落成 `unknown`，不影响其它 vantage
     // 与本机调查（D8）。
@@ -1164,7 +1201,7 @@ pub(crate) async fn execute_with_extended_fact(
         let listener_scan_ok = findings
             .iter()
             .any(|finding| finding.id == "exposure.listeners" && finding.status == Status::Ok);
-        let (reachability_findings, facts) =
+        let (reachability_findings, facts, directions) =
             crate::investigate_reachability::investigate_with_facts(
                 config_for_claim.as_ref(),
                 &probe,
@@ -1174,6 +1211,7 @@ pub(crate) async fn execute_with_extended_fact(
             .await;
         findings.extend(reachability_findings);
         reachability_facts = facts;
+        reachability_directions = directions;
     }
     let observed_at = now_rfc3339();
     let extended_fact = (topic == TOPIC_EXPOSURE).then(|| {
@@ -1186,6 +1224,7 @@ pub(crate) async fn execute_with_extended_fact(
             .to_string(),
             listeners: exposure_listeners,
             reachability: reachability_facts,
+            reachability_directions,
         }
     });
     Ok((
@@ -1645,7 +1684,7 @@ mod tests {
 
         // 多灯塔形态：共用 `probe_token` + `lighthouses[]`。
         let multi = InvestigateRequest::from_params(
-            r#"{"topic":"exposure","probe_token":"plt_1","lighthouses":[{"lighthouse_id":"internal-X4","vantage_id":"internal-X4","kind":"internal","endpoint":"https://internal.example:19600","probe_id":"prb_1","ca_pem":"PEM"},{"lighthouse_id":"internet","vantage_id":"internet","kind":"internet","endpoint":"https://light.example","probe_id":"prb_2"}]}"#,
+            r#"{"topic":"exposure","probe_token":"plt_1","lighthouses":[{"lighthouse_id":"internal-X4","vantage_id":"internal-X4","kind":"internal","endpoint":"https://internal.example:19600","probe_id":"prb_1","network":"10.168.0.0/24","ca_pem":"PEM"},{"lighthouse_id":"internet","vantage_id":"internet","kind":"internet","endpoint":"https://light.example","probe_id":"prb_2"}]}"#,
         )
         .expect("multi lighthouse params");
         let probe = multi.probe.expect("probe task");
@@ -1653,8 +1692,13 @@ mod tests {
         assert_eq!(probe.lighthouses.len(), 2);
         assert_eq!(probe.lighthouses[0].lighthouse_id, "internal-X4");
         assert_eq!(probe.lighthouses[0].kind, "internal");
+        assert_eq!(
+            probe.lighthouses[0].network.as_deref(),
+            Some("10.168.0.0/24")
+        );
         assert_eq!(probe.lighthouses[0].ca_pem.as_deref(), Some("PEM"));
         assert_eq!(probe.lighthouses[1].endpoint, "https://light.example");
+        assert!(probe.lighthouses[1].network.is_none());
 
         // 缺 probe_token / 空列表 / 非法 kind / 非 http(s) endpoint → 都得拒。
         for bad in [
@@ -1662,6 +1706,8 @@ mod tests {
             r#"{"topic":"exposure","probe_token":"t","lighthouses":[]}"#,
             r#"{"topic":"exposure","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"weird","endpoint":"https://e","probe_id":"p"}]}"#,
             r#"{"topic":"exposure","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"internal","endpoint":"ftp://e","probe_id":"p"}]}"#,
+            r#"{"topic":"exposure","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"internal","endpoint":"https://e","probe_id":"p","network":"bad"}]}"#,
+            r#"{"topic":"exposure","probe_token":"t","lighthouses":[{"lighthouse_id":"l","vantage_id":"v","kind":"internal","endpoint":"https://e","probe_id":"p","network":123}]}"#,
         ] {
             assert!(
                 InvestigateRequest::from_params(bad).is_err(),
@@ -2521,7 +2567,7 @@ mod tests {
         let fact = draft.into_fact("cmd-exposure-extfact", &report.observed_at);
         fact.validate()
             .expect("extended fact must be contract-valid");
-        assert_eq!(fact.schema, "wist.extfact.exposure/v1");
+        assert_eq!(fact.schema, "wist.extfact.exposure/v2");
         assert_eq!(fact.topic, "exposure");
         assert_eq!(fact.command_id, "cmd-exposure-extfact");
     }

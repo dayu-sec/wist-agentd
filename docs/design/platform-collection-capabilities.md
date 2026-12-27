@@ -182,7 +182,7 @@ Windows 审计基线体检（`src/telemetry/audit_policy_windows.rs`）：`audit
 | 能力 | Linux | Windows |
 |---|---|---|
 | 调查题 | 7/7（disk/load/accounts/persistence/exposure/logins/telemetry-health）+ `weak-passwords`（仅 Linux） | 7/7（无 `weak-passwords`）；差异：disk 用固定盘卷枚举、默认扫描系统盘（支持 `--path C:\...`），无 Linux 的「已删除仍打开」一节；load 没有 load average，改用 CPU 使用率/每核占用/PDH 处理器队列与上下文切换，服务按 SCM 映射；exposure 新增 SMB 共享只读枚举（`NetShareEnum` level 2，权限不足与无共享可区分），防火墙仍只报三 profile 开关、不含规则明细；persistence 解析启动文件夹 `.lnk` 目标/参数/工作目录并新增 IFEO `Debugger` 来源，WMI 永久事件订阅未实现；logins 依赖 Security 4624/4625 + 审计策略，EventID 与 `since` 时间窗下推到 EvtQuery（单批最多 500 条） |
-| `exposure` 扩展事实 / 可达性 | 7/7 均支持；`exposure` 产出 `wist.extfact.exposure/v1` 扩展事实（完整监听集合 + 可达性 + 声明等级映射） | ✅ 支持（监听集合来自 Windows 端点枚举、SMB 共享节已补）；外部可达性实测需网关配置灯塔；`exposure.reachability` 可达性结果随报告/扩展事实上报 |
+| `exposure` 扩展事实 / 可达性 | 7/7 均支持；`exposure` 产出 `wist.extfact.exposure/v2` 扩展事实（完整监听集合 + 可达性 + 方向结论/灯塔侧网段 + 声明等级映射；消费方兼容 v1） | ✅ 支持（监听集合来自 Windows 端点枚举、SMB 共享节已补）；外部可达性实测需网关配置灯塔；`exposure.reachability` 可达性结果随报告/扩展事实上报 |
 | Windows 调查权限判定 | — | `running_as_root()` 用 `TokenElevation` 区分真正提权（管理员提权运行 / LocalSystem 服务）；UAC 下仅属 Administrators 组的非提权进程报 `privileged=false`（正确），不再把已提权进程误报为非提权（0.79.1 修复） |
 | `extract_fact process` | ✅ | ✅（Windows 用启动时间令牌 + SID） |
 | `watch_flow` | ✅ | ❌ 仅 Linux |

@@ -121,6 +121,8 @@ pub struct ProbeLighthouse {
     pub vantage_id: String,
     /// vantage 类型：`internet` / `internal`；旧单灯塔兼容为空。
     pub kind: String,
+    /// 灯塔侧所在网段 CIDR（如 `10.168.0.0/24`）；旧中心/旧灯塔兼容为空。
+    pub network: Option<String>,
     /// 灯塔 API 基址（`https://host:port`）；空 = 用配置 `[light].endpoint`。
     pub endpoint: String,
     pub probe_id: String,
@@ -421,6 +423,7 @@ pub(crate) async fn investigate_with_facts(
 ) -> (
     Vec<Finding>,
     Vec<wist_contracts::extended_fact::ExposureReachabilityFact>,
+    Vec<wist_contracts::extended_fact::ExposureReachabilityDirectionFact>,
 ) {
     // 监听扫描不完整（读不到 / 非 root / 部分行解析失败）：不能拿部分发现的端口去认领，
     // 也不能写成“没有端口”；按设计统一写未执行 + unknown。
@@ -435,7 +438,7 @@ pub(crate) async fn investigate_with_facts(
                 )
             })
             .collect();
-        return (findings, Vec::new());
+        return (findings, Vec::new(), Vec::new());
     }
 
     let (submitted_ports, unique_port_count) = bounded_submitted_ports(discovered_ports);
@@ -451,7 +454,7 @@ pub(crate) async fn investigate_with_facts(
                 )
             })
             .collect();
-        return (findings, Vec::new());
+        return (findings, Vec::new(), Vec::new());
     }
     let truncated_ports = unique_port_count.saturating_sub(submitted_ports.len());
     // 一次调查只开一个临时验证监听（同端口 + 同 nonce），所有灯塔认领共用；
@@ -479,8 +482,9 @@ pub(crate) async fn investigate_with_facts(
     };
     let mut findings = Vec::with_capacity(task.lighthouses.len());
     let mut facts = Vec::new();
+    let mut directions = Vec::new();
     for lighthouse in &task.lighthouses {
-        let (finding, target_facts) = match claim(
+        let (finding, target_facts, direction_fact) = match claim(
             config,
             lighthouse,
             &task.probe_token,
@@ -507,7 +511,18 @@ pub(crate) async fn investigate_with_facts(
                         result.targets.len()
                     ));
                 }
-                (finding, reachability_facts(lighthouse, &result))
+                let tally = outcome_tally(&result);
+                let verdict = direction_conclusion(&result, &tally).verdict;
+                let target_facts = reachability_facts(lighthouse, &result, verdict.token());
+                let direction = lighthouse_direction_fact(
+                    lighthouse,
+                    Some(result.vantage_id.as_str()),
+                    verdict,
+                    Some(result.observed_source_ip.as_str()),
+                    result.binding.as_ref(),
+                    None,
+                );
+                (finding, target_facts, direction)
             }
             Err(error) => {
                 log::warn!(
@@ -518,10 +533,26 @@ pub(crate) async fn investigate_with_facts(
                     error.kind.as_str(),
                     log_safe_detail(&error.detail),
                 );
-                (unavailable_finding(lighthouse, &error), Vec::new())
+                let verdict = claim_failure_direction(&error).verdict;
+                let direction = lighthouse_direction_fact(
+                    lighthouse,
+                    None,
+                    verdict,
+                    None,
+                    None,
+                    Some(error.kind.as_str()),
+                );
+                (
+                    unavailable_finding(lighthouse, &error),
+                    Vec::new(),
+                    direction,
+                )
             }
         };
         facts.extend(target_facts);
+        if let Some(direction) = direction_fact {
+            directions.push(direction);
+        }
         let mut finding = tag_network_exposure(finding, task.network_exposure_level);
         if truncated_ports > 0 {
             finding = finding.limit(format!(
@@ -531,7 +562,7 @@ pub(crate) async fn investigate_with_facts(
         }
         findings.push(finding);
     }
-    (findings, facts)
+    (findings, facts, directions)
 }
 
 /// 把一次灯塔实测结果转成结构化可达性事实（逐目标）。
@@ -541,6 +572,7 @@ pub(crate) async fn investigate_with_facts(
 fn reachability_facts(
     lighthouse: &ProbeLighthouse,
     result: &LightProbeResult,
+    direction: &str,
 ) -> Vec<wist_contracts::extended_fact::ExposureReachabilityFact> {
     use wist_contracts::extended_fact::{
         BINDING_OUTCOMES, ExposureReachabilityFact, REACHABILITY_OUTCOMES,
@@ -566,6 +598,12 @@ fn reachability_facts(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     let observed_source_ip = Some(result.observed_source_ip.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let vantage_network = lighthouse
+        .network
+        .as_deref()
+        .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     let binding = result.binding.as_ref();
@@ -610,9 +648,58 @@ fn reachability_facts(
                 egress_attribution: Some(attribution.to_string()),
                 binding_outcome: binding_outcome.clone(),
                 binding_port,
+                vantage_network: vantage_network.clone(),
+                direction: Some(direction.to_string()),
             })
         })
         .collect()
+}
+
+/// 逐灯塔方向结论事实（认领成功、认领失败都产；无 vantage 标识时跳过）。
+fn lighthouse_direction_fact(
+    lighthouse: &ProbeLighthouse,
+    vantage_override: Option<&str>,
+    verdict: DirectionVerdict,
+    observed_source_ip: Option<&str>,
+    binding: Option<&LightBindingResult>,
+    failure_class: Option<&str>,
+) -> Option<wist_contracts::extended_fact::ExposureReachabilityDirectionFact> {
+    use wist_contracts::extended_fact::{
+        BINDING_OUTCOMES, ExposureReachabilityDirectionFact, FAILURE_CLASSES,
+    };
+    let vantage_id = vantage_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| lighthouse.vantage_id.trim());
+    if vantage_id.is_empty() {
+        return None;
+    }
+    let nonempty = |value: &str| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    let binding_outcome = binding.and_then(|binding| {
+        let outcome = binding.outcome.trim();
+        BINDING_OUTCOMES
+            .contains(&outcome)
+            .then(|| outcome.to_string())
+    });
+    let binding_port = binding.map(|binding| binding.port).filter(|port| *port > 0);
+    let failure_class = failure_class
+        .map(str::trim)
+        .filter(|value| FAILURE_CLASSES.contains(value))
+        .map(str::to_string);
+    Some(ExposureReachabilityDirectionFact {
+        vantage_id: vantage_id.to_string(),
+        vantage_kind: nonempty(&lighthouse.kind),
+        lighthouse_id: nonempty(&lighthouse.lighthouse_id),
+        vantage_network: lighthouse.network.as_deref().and_then(nonempty),
+        direction: verdict.token().to_string(),
+        observed_source_ip: observed_source_ip.and_then(nonempty),
+        binding_outcome,
+        binding_port,
+        failure_class,
+    })
 }
 
 /// 灯塔标签（报告人话用）：优先 vantage_id，其次 lighthouse_id，旧单灯塔兼容两者为空。
@@ -626,6 +713,53 @@ fn lighthouse_label(lighthouse: &ProbeLighthouse) -> &str {
         return id;
     }
     "unknown"
+}
+
+/// 报告展示用 endpoint：去掉 scheme 与末尾 `/`（如 `https://10.168.0.193:19600` → `10.168.0.193:19600`）。
+fn lighthouse_endpoint_display(lighthouse: &ProbeLighthouse) -> Option<&str> {
+    let trimmed = lighthouse.endpoint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let trimmed = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// 灯塔展示标签：带灯塔侧网段与本机观测源 IP，让「与某个网络之间」的方向结论能直接读懂。
+///
+/// 优先级（用户确认的方案）：
+/// 1. 有网段：`internal-DAYU01（灯塔侧 10.168.0.0/24 → 本机 10.158.0.10）`；
+/// 2. 无网段有 endpoint：`internal-DAYU01（10.168.0.193:19600 → 本机 10.158.0.10）`；
+/// 3. 两者都无：只显示 `internal-DAYU01`（旧任务兼容）。
+fn lighthouse_display_label(
+    lighthouse: &ProbeLighthouse,
+    vantage_override: Option<&str>,
+    observed_source_ip: Option<&str>,
+) -> String {
+    let base = vantage_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| lighthouse_label(lighthouse));
+    let network = lighthouse
+        .network
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let endpoint = lighthouse_endpoint_display(lighthouse);
+    let ip = observed_source_ip
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match (network, endpoint, ip) {
+        (Some(network), _, Some(ip)) => format!("{base}（灯塔侧 {network} → 本机 {ip}）"),
+        (Some(network), _, None) => format!("{base}（灯塔侧 {network}）"),
+        (None, Some(endpoint), Some(ip)) => format!("{base}（{endpoint} → 本机 {ip}）"),
+        (None, Some(endpoint), None) => format!("{base}（{endpoint}）"),
+        (None, None, _) => base.to_string(),
+    }
 }
 
 /// 向一台灯塔认领并执行探测（取件号 + 灯塔地址/信任锚）。
@@ -964,6 +1098,26 @@ impl DirectionVerdict {
             Self::Unknown => "方向未确认",
         }
     }
+
+    /// 写入结构化扩展事实的稳定 token。
+    fn token(self) -> &'static str {
+        use wist_contracts::extended_fact::{
+            DIRECTION_BIDIRECTIONAL, DIRECTION_OUTBOUND_BLOCKED,
+            DIRECTION_OUTBOUND_INBOUND_UNCONFIRMED, DIRECTION_OUTBOUND_INBOUND_UNMEASURED,
+            DIRECTION_OUTBOUND_ONLY, DIRECTION_OUTBOUND_PARTIAL_INBOUND,
+            DIRECTION_OUTBOUND_TLS_FAILED, DIRECTION_UNKNOWN,
+        };
+        match self {
+            Self::Bidirectional => DIRECTION_BIDIRECTIONAL,
+            Self::OutboundOnly => DIRECTION_OUTBOUND_ONLY,
+            Self::OutboundPartialInbound => DIRECTION_OUTBOUND_PARTIAL_INBOUND,
+            Self::OutboundInboundUnconfirmed => DIRECTION_OUTBOUND_INBOUND_UNCONFIRMED,
+            Self::OutboundInboundUnmeasured => DIRECTION_OUTBOUND_INBOUND_UNMEASURED,
+            Self::OutboundBlocked => DIRECTION_OUTBOUND_BLOCKED,
+            Self::OutboundTlsFailed => DIRECTION_OUTBOUND_TLS_FAILED,
+            Self::Unknown => DIRECTION_UNKNOWN,
+        }
+    }
 }
 
 /// 方向结论：判定 + 一句依据（写进 `结论：` 行）。
@@ -975,8 +1129,10 @@ struct DirectionConclusion {
 
 impl DirectionConclusion {
     fn render(&self, network: &str) -> String {
+        // 带括号补充（如 `internal-DAYU01（灯塔侧 … → 本机 …）`）时不再额外插空格。
+        let space = if network.ends_with('）') { "" } else { " " };
         format!(
-            "与 {network} 网络：{} —— {}",
+            "与 {network}{space}网络：{} —— {}",
             self.verdict.label(),
             self.detail
         )
@@ -1262,15 +1418,15 @@ fn finding_from_result(
         format!("kind={vantage_kind}, ")
     };
     let tally = outcome_tally(result);
-    let network = if result.vantage_id.trim().is_empty() {
-        lighthouse_label(lighthouse)
-    } else {
-        result.vantage_id.trim()
-    };
+    let network = lighthouse_display_label(
+        lighthouse,
+        Some(result.vantage_id.as_str()),
+        Some(result.observed_source_ip.as_str()),
+    );
     let direction = direction_conclusion(result, &tally);
     let conclusion = format!(
         "{}。{}",
-        direction.render(network),
+        direction.render(&network),
         result_conclusion(result, &tally)
     );
     let binding_note = match result.binding.as_ref() {
@@ -1331,7 +1487,7 @@ fn finding_from_result(
     let mut finding = Finding::new(
         "exposure.reachability",
         Status::Ok,
-        result_title(&tally, direction.verdict, network),
+        result_title(&tally, direction.verdict, &network),
         detail,
     )
     .rows(rows)
@@ -1493,7 +1649,7 @@ fn local_timeout_analysis(result: &LightProbeResult, discovered_ports: &[u16]) -
 }
 
 fn unavailable_finding(lighthouse: &ProbeLighthouse, error: &ClaimError) -> Finding {
-    let label = lighthouse_label(lighthouse);
+    let label = lighthouse_display_label(lighthouse, None, None);
     let kind_note = if lighthouse.kind.trim().is_empty() {
         String::new()
     } else {
@@ -1510,7 +1666,7 @@ fn unavailable_finding(lighthouse: &ProbeLighthouse, error: &ClaimError) -> Find
         ),
         format!(
             "结论：{}。灯塔 {label}{kind_note}{summary}，本次未完成外部可达性实测（class={}）。\n原因：probe_id={} {}",
-            direction.render(label),
+            direction.render(&label),
             error.kind.as_str(),
             lighthouse.probe_id,
             error.detail
@@ -1552,7 +1708,7 @@ pub fn discovered_listener_ports(findings: &[Finding]) -> Vec<u16> {
 
 /// 本次调查未发现可测监听端口：不认领灯塔任务，也不写“未暴露”。
 fn no_listener_ports_finding(lighthouse: &ProbeLighthouse) -> Finding {
-    let label = lighthouse_label(lighthouse);
+    let label = lighthouse_display_label(lighthouse, None, None);
     let kind_note = if lighthouse.kind.trim().is_empty() {
         String::new()
     } else {
@@ -1573,7 +1729,7 @@ fn no_listener_ports_finding(lighthouse: &ProbeLighthouse) -> Finding {
 
 /// 监听扫描不可用/不完整（无法判定是否有可测端口）：不认领灯塔，写“未执行”而不是“没有端口”。
 fn listener_scan_unavailable_finding(lighthouse: &ProbeLighthouse) -> Finding {
-    let label = lighthouse_label(lighthouse);
+    let label = lighthouse_display_label(lighthouse, None, None);
     let kind_note = if lighthouse.kind.trim().is_empty() {
         String::new()
     } else {
@@ -1643,6 +1799,7 @@ mod tests {
             endpoint: endpoint.into(),
             probe_id: probe_id.into(),
             ca_pem: None,
+            network: None,
         }
     }
 
@@ -3277,8 +3434,9 @@ mod tests {
 
     #[test]
     fn reachability_facts_map_targets_and_clamp_closed_sets() {
-        let light = light("internal-X4", "vantage-1", "internal", "", "prb_1");
-        let facts = reachability_facts(&light, &result());
+        let mut light = light("internal-X4", "vantage-1", "internal", "", "prb_1");
+        light.network = Some("10.168.0.0/24".into());
+        let facts = reachability_facts(&light, &result(), "outbound_partial_inbound");
         assert_eq!(facts.len(), 2);
         assert_eq!(facts[0].vantage_id, "vantage-1");
         assert_eq!(facts[0].vantage_kind.as_deref(), Some("internal"));
@@ -3289,6 +3447,11 @@ mod tests {
         assert_eq!(facts[0].outcome, "reachable");
         assert_eq!(facts[0].observed_source_ip.as_deref(), Some("203.0.113.10"));
         assert_eq!(facts[0].egress_attribution.as_deref(), Some("egress_only"));
+        assert_eq!(facts[0].vantage_network.as_deref(), Some("10.168.0.0/24"));
+        assert_eq!(
+            facts[0].direction.as_deref(),
+            Some("outbound_partial_inbound")
+        );
         assert_eq!(facts[1].port, 8080);
         assert_eq!(facts[1].outcome, "timeout");
 
@@ -3315,7 +3478,7 @@ mod tests {
             outcome: "weird".into(),
             detail: None,
         });
-        let facts = reachability_facts(&light, &odd);
+        let facts = reachability_facts(&light, &odd, "outbound_inbound_unconfirmed");
         assert_eq!(facts.len(), 3, "port 0 entry is skipped");
         let mapped = facts.last().expect("mapped target");
         assert_eq!(mapped.proto, "tcp");
@@ -3336,8 +3499,296 @@ mod tests {
             "http://127.0.0.1:1",
             "prb_1",
         )]);
-        let (findings, facts) = investigate_with_facts(Some(&config), &task, &[], true).await;
+        let (findings, facts, directions) =
+            investigate_with_facts(Some(&config), &task, &[], true).await;
         assert_eq!(findings.len(), 1);
         assert!(facts.is_empty());
+        assert!(directions.is_empty());
+    }
+
+    #[test]
+    fn direction_tokens_cover_every_verdict_and_stay_in_contract_vocabulary() {
+        use wist_contracts::extended_fact::DIRECTION_VERDICTS;
+        let cases = [
+            (DirectionVerdict::Bidirectional, "bidirectional"),
+            (DirectionVerdict::OutboundOnly, "outbound_only"),
+            (
+                DirectionVerdict::OutboundPartialInbound,
+                "outbound_partial_inbound",
+            ),
+            (
+                DirectionVerdict::OutboundInboundUnconfirmed,
+                "outbound_inbound_unconfirmed",
+            ),
+            (
+                DirectionVerdict::OutboundInboundUnmeasured,
+                "outbound_inbound_unmeasured",
+            ),
+            (DirectionVerdict::OutboundBlocked, "outbound_blocked"),
+            (DirectionVerdict::OutboundTlsFailed, "outbound_tls_failed"),
+            (DirectionVerdict::Unknown, "unknown"),
+        ];
+        for (verdict, token) in cases {
+            assert_eq!(verdict.token(), token);
+            assert!(DIRECTION_VERDICTS.contains(&token), "{token}");
+        }
+        // 认领失败分类的 token 也必须在契约闭集内。
+        use wist_contracts::extended_fact::FAILURE_CLASSES;
+        for kind in [
+            ClaimFailureKind::Config,
+            ClaimFailureKind::Dns,
+            ClaimFailureKind::Connect,
+            ClaimFailureKind::Timeout,
+            ClaimFailureKind::Tls,
+            ClaimFailureKind::Rejected,
+            ClaimFailureKind::Response,
+            ClaimFailureKind::Other,
+        ] {
+            assert!(
+                FAILURE_CLASSES.contains(&kind.as_str()),
+                "{:?} -> {}",
+                kind,
+                kind.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn finding_and_unavailable_report_show_lighthouse_network_label() {
+        let mut light = light(
+            "internal-DAYU01",
+            "internal-DAYU01",
+            "internal",
+            "https://10.168.0.193:19600",
+            "prb_1",
+        );
+        light.network = Some("10.168.0.0/24".into());
+        let mut blocked = result();
+        blocked.vantage_id = "internal-DAYU01".into();
+        blocked.observed_source_ip = "10.158.0.10".into();
+        blocked.targets = vec![target(22, "timeout"), target(2379, "timeout")];
+        blocked.binding = Some(binding(8443, "timeout"));
+        let finding = finding_from_result(&light, &blocked, &[22, 2379]);
+        assert!(
+            finding.title.starts_with(
+                "外部可达性实测（internal-DAYU01（灯塔侧 10.168.0.0/24 → 本机 10.158.0.10））：可出不可入"
+            ),
+            "{}",
+            finding.title
+        );
+        assert!(
+            finding.detail.starts_with(
+                "结论：与 internal-DAYU01（灯塔侧 10.168.0.0/24 → 本机 10.158.0.10）网络：可出不可入"
+            ),
+            "{}",
+            finding.detail
+        );
+
+        // 缺网段时回落 endpoint（去 scheme），再缺只显示标签。
+        light.network = None;
+        let finding = finding_from_result(&light, &blocked, &[22, 2379]);
+        assert!(
+            finding.detail.starts_with(
+                "结论：与 internal-DAYU01（10.168.0.193:19600 → 本机 10.158.0.10）网络：可出不可入"
+            ),
+            "{}",
+            finding.detail
+        );
+        light.endpoint.clear();
+        let finding = finding_from_result(&light, &blocked, &[22, 2379]);
+        assert!(
+            finding
+                .detail
+                .starts_with("结论：与 internal-DAYU01 网络：可出不可入"),
+            "{}",
+            finding.detail
+        );
+
+        // 认领失败：无观测源 IP，仍带灯塔侧网段。
+        light.network = Some("10.168.0.0/24".into());
+        let unavailable =
+            unavailable_finding(&light, &ClaimError::new(ClaimFailureKind::Timeout, "t"));
+        assert!(
+            unavailable.detail.starts_with(
+                "结论：与 internal-DAYU01（灯塔侧 10.168.0.0/24）网络：不可出，入向未测"
+            ),
+            "{}",
+            unavailable.detail
+        );
+    }
+
+    #[test]
+    fn investigate_with_facts_emits_row_and_direction_facts_on_success() {
+        // 使用最小 HTTP mock 验证成功路径同时产出逐目标行与逐灯塔方向事实。
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buffer = [0u8; 4096];
+                    let _ = socket.read(&mut buffer).await;
+                    let body = r#"{"probe_id":"prb_1","tenant_id":"tenant-a","env_id":"env-dev","agent_id":"agent-1","vantage_id":"internal-DAYU01","mode":"existing_listener","observed_source_ip":"10.158.0.10","targets":[{"proto":"tcp","family":"v4","port":22,"outcome":"timeout","latency_ms":2000}],"binding":{"port":8443,"outcome":"timeout"},"started_at":"2026-12-25T00:00:00Z","finished_at":"2026-12-25T00:00:02Z"}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                }
+            });
+            let config = test_config(String::new());
+            let mut labeled = light(
+                "internal-DAYU01",
+                "internal-DAYU01",
+                "internal",
+                &format!("http://{addr}"),
+                "prb_1",
+            );
+            labeled.network = Some("10.168.0.0/24".into());
+            let task = task(vec![labeled]);
+            let (findings, rows, directions) =
+                investigate_with_facts(Some(&config), &task, &[22], true).await;
+            assert_eq!(findings.len(), 1);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].port, 22);
+            assert_eq!(rows[0].outcome, "timeout");
+            assert_eq!(rows[0].vantage_network.as_deref(), Some("10.168.0.0/24"));
+            assert_eq!(rows[0].direction.as_deref(), Some("outbound_only"));
+            assert_eq!(directions.len(), 1);
+            assert_eq!(directions[0].vantage_id, "internal-DAYU01");
+            assert_eq!(directions[0].direction, "outbound_only");
+            assert_eq!(directions[0].observed_source_ip.as_deref(), Some("10.158.0.10"));
+            assert_eq!(directions[0].binding_outcome.as_deref(), Some("timeout"));
+            assert_eq!(directions[0].binding_port, Some(8443));
+        });
+    }
+
+    #[test]
+    fn display_label_prefers_network_then_endpoint_then_bare_id() {
+        let mut labeled = light(
+            "internal-DAYU01",
+            "internal-DAYU01",
+            "internal",
+            "https://10.168.0.193:19600",
+            "prb_1",
+        );
+        // 无网段 → 回落 endpoint
+        assert_eq!(
+            lighthouse_display_label(&labeled, None, Some("10.158.0.10")),
+            "internal-DAYU01（10.168.0.193:19600 → 本机 10.158.0.10）"
+        );
+        // 有网段 → 网段优先
+        labeled.network = Some("10.168.0.0/24".into());
+        assert_eq!(
+            lighthouse_display_label(&labeled, None, Some("10.158.0.10")),
+            "internal-DAYU01（灯塔侧 10.168.0.0/24 → 本机 10.158.0.10）"
+        );
+        // 认领失败没有观测源 IP
+        assert_eq!(
+            lighthouse_display_label(&labeled, None, None),
+            "internal-DAYU01（灯塔侧 10.168.0.0/24）"
+        );
+        // 网段与 endpoint 都没有 → 裸标签（旧任务兼容）
+        let bare = light(
+            "internal-DAYU01",
+            "internal-DAYU01",
+            "internal",
+            "",
+            "prb_1",
+        );
+        assert_eq!(
+            lighthouse_display_label(&bare, None, Some("10.158.0.10")),
+            "internal-DAYU01"
+        );
+    }
+
+    #[test]
+    fn direction_fact_tokens_and_failure_class_are_capped_to_contract() {
+        let mut labeled = light(
+            "internal-DAYU01",
+            "internal-DAYU01",
+            "internal",
+            "https://10.168.0.193:19600",
+            "prb_1",
+        );
+        labeled.network = Some(" 10.168.0.0/24 ".into());
+        let fact = lighthouse_direction_fact(
+            &labeled,
+            Some("internal-DAYU01"),
+            DirectionVerdict::OutboundBlocked,
+            None,
+            None,
+            Some("timeout"),
+        )
+        .expect("direction fact");
+        assert_eq!(fact.vantage_id, "internal-DAYU01");
+        assert_eq!(fact.direction, "outbound_blocked");
+        assert_eq!(fact.vantage_network.as_deref(), Some("10.168.0.0/24"));
+        assert_eq!(fact.failure_class.as_deref(), Some("timeout"));
+
+        let success = lighthouse_direction_fact(
+            &labeled,
+            Some("internal-DAYU01"),
+            DirectionVerdict::OutboundOnly,
+            Some("10.158.0.10"),
+            Some(&LightBindingResult {
+                port: 8443,
+                outcome: "timeout".into(),
+                detail: None,
+            }),
+            None,
+        )
+        .expect("direction fact");
+        assert_eq!(success.direction, "outbound_only");
+        assert_eq!(success.observed_source_ip.as_deref(), Some("10.158.0.10"));
+        assert_eq!(success.binding_outcome.as_deref(), Some("timeout"));
+        assert_eq!(success.binding_port, Some(8443));
+        assert!(success.failure_class.is_none());
+
+        // 非法 failure_class / 空 vantage 不产出。
+        let odd = lighthouse_direction_fact(
+            &labeled,
+            None,
+            DirectionVerdict::Unknown,
+            None,
+            None,
+            Some("weird"),
+        )
+        .expect("direction fact");
+        assert!(odd.failure_class.is_none());
+        let empty = light("", "", "", "", "prb_1");
+        assert!(
+            lighthouse_direction_fact(&empty, None, DirectionVerdict::Unknown, None, None, None)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn investigate_with_facts_emits_direction_facts_even_on_claim_failure() {
+        let config = test_config("http://127.0.0.1:1".to_string());
+        let mut labeled = light(
+            "internal-dysec-hk",
+            "internal-dysec-hk",
+            "internal",
+            "http://127.0.0.1:1",
+            "prb_1",
+        );
+        labeled.network = Some("10.11.0.0/24".into());
+        let task = task(vec![labeled]);
+        let (findings, rows, directions) =
+            investigate_with_facts(Some(&config), &task, &[443], true).await;
+        assert_eq!(findings.len(), 1);
+        assert!(rows.is_empty());
+        assert_eq!(directions.len(), 1);
+        assert_eq!(directions[0].vantage_id, "internal-dysec-hk");
+        assert_eq!(
+            directions[0].vantage_network.as_deref(),
+            Some("10.11.0.0/24")
+        );
+        assert!(directions[0].failure_class.is_some());
     }
 }
