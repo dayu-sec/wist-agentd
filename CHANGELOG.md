@@ -3,6 +3,18 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.81.1-alpha] - 2026-12-27
+
+### 修复
+
+- `investigate weak-passwords` 的 CLI 路径补上运行时身份注入（与守护进程 / `diagnose` / 升级器同口径）：
+  从 state 注入 `agent_id` 与凭据身份；此前请求体 `agent_id` 为空，会被网关 mTLS 证书认证拒成
+  `401 certificate_mismatch`（首次运行报“弱口令字典不可用”，仅在本地已有缓存时才能回退成功）。
+
+### 测试
+
+- 新增 `load_optional_config_restores_runtime_identity_from_state` 单测，钉住 CLI 读取配置时注入 state 身份。
+
 ## [0.81.0-alpha] - 2026-12-27
 
 ### 变更

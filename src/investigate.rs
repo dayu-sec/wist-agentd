@@ -1353,9 +1353,16 @@ pub(crate) fn running_as_root() -> bool {
 }
 
 /// 读配置；**读不到不是错误**：磁盘调查不依赖 agentd 配置，只是少一节「agent 自己占多少」。
+///
+/// 同时像守护进程 / `diagnose` / 升级器那样从 state 注入运行时身份（`agent_id` + 凭据）。
+/// 身份从不写进 `agentd.toml`；不注入时 `weak-passwords` 向网关 `:poll` 的请求体
+/// `agent_id` 为空，会被 mTLS 证书认证拒成 401（工具与进程口径不一致）。
 fn load_optional_config(config_root: &Path) -> Option<AgentConfig> {
     let path = crate::config_runtime::resolve_config_path(config_root);
-    crate::config_runtime::load_from_path(&path).ok()
+    let mut config = crate::config_runtime::load_from_path(&path).ok()?;
+    let state_dir = PathBuf::from(&config.paths.state_dir);
+    let _ = crate::enrollment::restore_runtime_identity(&mut config, &state_dir);
+    Some(config)
 }
 
 /// 本机这次开机的唯一标识（Linux 从 `/proc` 读；其它平台没有同语义的稳定值，返回 `None`）。
@@ -1516,6 +1523,46 @@ mod tests {
         let err = InvestigateRequest::for_topic("memory").expect_err("unknown topic");
         assert!(err.contains("memory"), "{err}");
         assert!(err.contains(TOPIC_DISK), "{err}");
+    }
+
+    /// CLI 调查必须先注入 state 里的身份：否则 `weak-passwords` 向网关 `:poll`
+    /// 时 `agent_id` 为空，会撞上证书认证的 `certificate_mismatch`（401）。
+    #[test]
+    fn load_optional_config_restores_runtime_identity_from_state() {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("wist-agentd-investigate-cfg-{suffix}"));
+        let config_root = root.join("conf");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&config_root).expect("config dir");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        std::fs::write(
+            config_root.join("agentd.toml"),
+            format!(
+                "schema_version = \"v1\"\n[paths]\nstate_dir = \"{}\"\n",
+                state_dir.display()
+            ),
+        )
+        .expect("write config");
+        let runtime = wist_contracts::agent_state::AgentRuntimeState::new(
+            "agent-state".to_string(),
+            "instance-state".to_string(),
+            "0.1.0".to_string(),
+            wist_contracts::agent_state::RuntimeMode::Normal,
+            "2026-07-27T00:00:00Z".to_string(),
+        );
+        let runtime_path = crate::state_store::agent_runtime::path_for(&state_dir);
+        crate::state_store::agent_runtime::store(&runtime_path, &runtime).expect("store state");
+
+        let config = load_optional_config(&config_root).expect("config");
+        assert_eq!(config.agent.agent_id.as_deref(), Some("agent-state"));
+        assert_eq!(
+            config.agent.instance_name.as_deref(),
+            Some("instance-state")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
