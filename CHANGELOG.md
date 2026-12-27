@@ -3,6 +3,27 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.84.0-alpha] - 2026-12-27
+
+### 变更
+
+- `exposure.reachability` 报告直接给出方向结论：title 与 `结论：` 首句写「与 <灯塔> 网络：
+  可出不可入 / 可出可入 / 可出，入向部分可达 / 不可出，入向未测 / 出向网络可达但 TLS 失败」
+  等，并分别列明出向（认领请求）与入向（回连 + 验证端口）依据；认领失败同样先给方向结论。
+- 单次调查单任务最多提交 **256** 个监听端口（与 light-ctrl 默认上限对齐，认领请求体不超 8KB）；
+  超出时在 `limits` 写未探测数量；灯塔按许可 `max_targets` 返回不足时记 `coverage.skipped` 与
+  未测说明；目标数 > 32 时 `detail` 附带紧凑 `端口结果：...` 行，上行 64KiB 退化去掉 rows 后
+  仍保留完整端口清单。
+
+### 修复
+
+- 监听扫描不完整（`exposure.listeners` 非 OK）时不再拿部分发现的端口去认领灯塔，统一写
+  `外部可达性实测未执行` + `unknown`。
+- 校验灯塔响应里的目标端口必须属于本次提交集合；返回未提交端口按 `class=response` 落
+  `unknown`，不写进报告（防扩大探测范围）。
+- Windows 补齐本机 IPv4 地址枚举，`egress_attribution=direct_interface` 不再永远缺失。
+- outcome 比较统一去首尾空白，与 tally 口径一致。
+
 ## [0.83.1-alpha] - 2026-12-27
 
 ### 修复
