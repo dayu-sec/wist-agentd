@@ -30,8 +30,8 @@
     {
       "id": "exposure.reachability",
       "status": "ok",
-      "title": "外部可达性实测已记录",
-      "detail": "灯塔 vantage-1（mode=existing_listener）回连实测 2 个目标：reachable 1；观测源 IP 203.0.113.10；窗口 2026-12-25T00:00:00Z .. 2026-12-25T00:00:02Z；网络暴露等级 L1（office，网关声明）；威胁等级 medium",
+      "title": "外部可达性实测：1/2 个目标可达",
+      "detail": "结论：2 个目标中 1 个可达、1 个未建立连接；入向并非全不通，更像逐端口过滤或对应服务未监听。\n观测：灯塔 vantage-1（mode=existing_listener）probe_id=prb_1\n目标：2 个 → 可达 1 / 超时 1 / 拒绝 0 / 其它 0；观测源 IP 203.0.113.10（出口归属 egress_only）；路径绑定未执行；窗口 2026-12-25T00:00:00Z .. 2026-12-25T00:00:02Z\n本机侧判断：超时目标 8080 在本次本机 LISTEN 快照中；未执行路径绑定验证，回程路径未验证；timeout 仍不等于「未暴露」\n声明：网络暴露等级 L1（office，网关声明）；威胁等级 medium",
       "hint": "外部可达性要结合本机监听快照、云侧入口与入站流联合判断；本报告只出证据，不做安全判定",
       "network_exposure_level": 1,
       "rows": [

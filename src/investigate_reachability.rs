@@ -74,9 +74,10 @@ fn tag_network_exposure(mut finding: Finding, level: Option<u8>) -> Finding {
     let zone = network_zone(level);
     finding.threat_level = Some(threat.to_string());
     finding.network_exposure_level = level;
+    // 声明单独成行：它是网关配置的映射，不是本次观测的证据，别混进结论/观测行里。
     finding.detail = format!(
-        "{}；网络暴露等级 {}（{}，网关声明）；威胁等级 {}",
-        finding.detail,
+        "{}\n声明：网络暴露等级 {}（{}，网关声明）；威胁等级 {}",
+        finding.detail.trim_end(),
         level
             .map(|value| format!("L{value}"))
             .unwrap_or_else(|| "未配置".to_string()),
@@ -140,6 +141,20 @@ impl ClaimFailureKind {
             Self::Rejected => "http_rejected",
             Self::Response => "response",
             Self::Other => "other",
+        }
+    }
+
+    /// 报告结论里的一短语（人话；详细原因与下一步见 detail / limit）。
+    fn summary(self) -> &'static str {
+        match self {
+            Self::Config => "灯塔配置或地址不可用",
+            Self::Dns => "域名解析失败",
+            Self::Connect => "TCP 连接被拒绝或不可达",
+            Self::Timeout => "请求超时",
+            Self::Tls => "TLS 握手失败",
+            Self::Rejected => "认领被灯塔拒绝",
+            Self::Response => "响应解析或身份校验失败",
+            Self::Other => "请求失败",
         }
     }
 
@@ -807,6 +822,107 @@ fn classify_attribution(
     }
 }
 
+/// 逐目标结果计数（灯塔返回的 `outcome` 闭集：reachable / refused / timeout / unreachable / unknown）。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct OutcomeTally {
+    total: usize,
+    reachable: usize,
+    timeout: usize,
+    refused: usize,
+    other: usize,
+}
+
+fn outcome_tally(result: &LightProbeResult) -> OutcomeTally {
+    let mut tally = OutcomeTally {
+        total: result.targets.len(),
+        ..OutcomeTally::default()
+    };
+    for target in &result.targets {
+        match target.outcome.trim() {
+            "reachable" => tally.reachable += 1,
+            "timeout" => tally.timeout += 1,
+            "refused" => tally.refused += 1,
+            _ => tally.other += 1,
+        }
+    }
+    tally
+}
+
+/// 这次回连的**结论**（一句话，写在 detail 第一行）：先说看到了什么，再给归因提示。
+///
+/// 不往前写安全判定（`judged=false`）：“全部超时”不等于“未暴露”，只是本次没建立连接。
+fn result_conclusion(result: &LightProbeResult, tally: &OutcomeTally) -> String {
+    if tally.total == 0 {
+        return "灯塔返回空目标列表，本次无可达性结论".to_string();
+    }
+    if tally.reachable == tally.total {
+        return format!("本次回连的 {} 个目标全部可达。", tally.total);
+    }
+    if tally.reachable > 0 {
+        return format!(
+            "{} 个目标中 {} 个可达、{} 个未建立连接；入向并非全不通，更像逐端口过滤或对应服务未监听。",
+            tally.total,
+            tally.reachable,
+            tally.total - tally.reachable
+        );
+    }
+    if tally.timeout == tally.total {
+        return match result
+            .binding
+            .as_ref()
+            .map(|binding| binding.outcome.trim())
+        {
+            Some("timeout") | Some("unreachable") => format!(
+                "全部 {} 个目标均超时，且 agentd 自身验证端口也被挡：更像主机级入向路径不通（防火墙/安全组/路由），而不是单个服务未启动。",
+                tally.total
+            ),
+            Some("verified") => format!(
+                "全部 {} 个目标均超时，但验证端口从灯塔侧可到达 agentd：更像逐端口过滤，不是主机级入向不可达。",
+                tally.total
+            ),
+            Some("unauthenticated") => format!(
+                "全部 {} 个目标均超时；验证端口可达但不是 agentd，无法据此归因。",
+                tally.total
+            ),
+            _ => format!(
+                "全部 {} 个目标均超时，未执行路径验证：入向是否被挡尚未确认。",
+                tally.total
+            ),
+        };
+    }
+    if tally.refused > 0 {
+        return format!(
+            "{} 个目标均未建立可达连接：超时 {} 个、拒绝 {} 个（拒绝说明能到主机，端口未监听或被拒）。",
+            tally.total, tally.timeout, tally.refused
+        );
+    }
+    format!(
+        "{} 个目标均未建立可达连接：超时 {} 个、其它 {} 个。",
+        tally.total, tally.timeout, tally.other
+    )
+}
+
+/// title 也写结论（页面上标题比 detail 更先被扫到），不用「已记录」这种空话。
+fn result_title(tally: &OutcomeTally) -> String {
+    if tally.total == 0 {
+        return "外部可达性实测无目标结果".to_string();
+    }
+    if tally.reachable == tally.total {
+        format!("外部可达性实测：{} 个目标可达", tally.total)
+    } else if tally.reachable > 0 {
+        format!(
+            "外部可达性实测：{}/{} 个目标可达",
+            tally.reachable, tally.total
+        )
+    } else if tally.timeout == tally.total {
+        format!("外部可达性实测：{} 个目标均超时", tally.total)
+    } else if tally.refused == tally.total {
+        format!("外部可达性实测：{} 个目标均被拒绝", tally.total)
+    } else {
+        format!("外部可达性实测：{} 个目标均未建立连接", tally.total)
+    }
+}
+
 fn finding_from_result(
     lighthouse: &ProbeLighthouse,
     result: &LightProbeResult,
@@ -819,12 +935,8 @@ fn finding_from_result(
         result.binding.as_ref(),
     );
     let mut rows: Vec<Row> = Vec::with_capacity(result.targets.len());
-    let mut reachable = 0usize;
     let vantage_kind = lighthouse.kind.trim();
     for target in &result.targets {
-        if target.outcome == "reachable" {
-            reachable += 1;
-        }
         let proto = if target.proto.trim().is_empty() {
             "tcp"
         } else {
@@ -836,23 +948,23 @@ fn finding_from_result(
             target.family.trim()
         };
         let mut note = format!(
-            "terminated_at_host=unconfirmed; side_effect=tcp_handshake_only; vantage={};",
+            "terminated_at_host=unconfirmed; side_effect=tcp_handshake_only; vantage={}",
             result.vantage_id
         );
         if !vantage_kind.is_empty() {
-            note.push_str(&format!(" vantage_kind={vantage_kind};"));
+            note.push_str(&format!("; vantage_kind={vantage_kind}"));
         }
         if !lighthouse.lighthouse_id.trim().is_empty() {
             note.push_str(&format!(
-                " lighthouse_id={};",
+                "; lighthouse_id={}",
                 lighthouse.lighthouse_id.trim()
             ));
         }
         note.push_str(&format!(
-            " observed_source_ip={}; started_at={}; finished_at={}; latency_ms={}",
+            "; observed_source_ip={}; started_at={}; finished_at={}; latency_ms={}",
             result.observed_source_ip, result.started_at, result.finished_at, target.latency_ms,
         ));
-        note.push_str(&format!(" egress_attribution={attribution};"));
+        note.push_str(&format!("; egress_attribution={attribution}"));
         // 本机侧佐证：目标端口是否来自本次 exposure.listeners 的 LISTEN 快照（区分服务未启动）。
         // `discovered_ports` 只含 TCP IPv4 非 loopback（v1 范围），其他协议/地址族标 unscoped。
         let local_listener = if proto == "tcp" && family == "v4" {
@@ -864,16 +976,15 @@ fn finding_from_result(
         } else {
             "unscoped"
         };
-        note.push_str(&format!(" local_listener={local_listener};"));
+        note.push_str(&format!("; local_listener={local_listener}"));
         if let Some(binding) = result.binding.as_ref() {
             note.push_str(&format!(
-                " binding_port={}; binding_outcome={};",
+                "; binding_port={}; binding_outcome={}",
                 binding.port, binding.outcome
             ));
         }
         if let Some(detail) = target.detail.as_deref().filter(|value| !value.is_empty()) {
-            note.push_str("; detail=");
-            note.push_str(detail);
+            note.push_str(&format!("; detail={detail}"));
         }
         rows.push(Row::new(
             format!("{proto}/{family}/{}", target.port),
@@ -886,37 +997,40 @@ fn finding_from_result(
     } else {
         format!("kind={vantage_kind}, ")
     };
+    let tally = outcome_tally(result);
+    let conclusion = result_conclusion(result, &tally);
     let binding_note = match result.binding.as_ref() {
-        Some(binding) => format!(
-            "；路径绑定 {}（验证端口 {}）",
-            binding.outcome, binding.port
-        ),
-        None => "；路径绑定未执行".to_string(),
+        Some(binding) => format!("路径绑定 {}（验证端口 {}）", binding.outcome, binding.port),
+        None => "路径绑定未执行".to_string(),
     };
     let local_analysis = local_timeout_analysis(result, discovered_ports);
-    let analysis_note = match local_analysis.as_deref() {
-        Some(analysis) => format!("；{analysis}"),
-        None => String::new(),
-    };
-    let detail = format!(
-        "probe_id={} 灯塔 {}（{kind_prefix}mode={}）回连实测 {} 个目标：reachable {}；观测源 IP {}；出口归属 {}；窗口 {} .. {}{}{}",
-        result.probe_id,
+    // 结论先行：第一行必须能单独读懂；观测/本机侧判断/声明各占一行，
+    // 超长上行被截断时（`to_uplink_body`）也能保住结论。
+    let mut detail = format!(
+        "结论：{conclusion}\n观测：灯塔 {}（{kind_prefix}mode={}）probe_id={}\n目标：{} 个 → 可达 {} / 超时 {} / 拒绝 {} / 其它 {}；观测源 IP {}（出口归属 {}）；{}；窗口 {} .. {}",
         result.vantage_id,
         result.mode,
-        result.targets.len(),
-        reachable,
+        result.probe_id,
+        tally.total,
+        tally.reachable,
+        tally.timeout,
+        tally.refused,
+        tally.other,
         result.observed_source_ip,
         attribution,
+        binding_note,
         result.started_at,
         result.finished_at,
-        binding_note,
-        analysis_note,
     );
+    if let Some(analysis) = local_analysis.as_deref() {
+        detail.push('\n');
+        detail.push_str(analysis);
+    }
     let _ = (&result.tenant_id, &result.env_id, &result.agent_id);
     let mut finding = Finding::new(
         "exposure.reachability",
         Status::Ok,
-        "外部可达性实测已记录",
+        result_title(&tally),
         detail,
     )
     .rows(rows)
@@ -1077,18 +1191,17 @@ fn unavailable_finding(lighthouse: &ProbeLighthouse, error: &ClaimError) -> Find
     let kind_note = if lighthouse.kind.trim().is_empty() {
         String::new()
     } else {
-        format!(" kind={}", lighthouse.kind.trim())
+        format!("（kind={}）", lighthouse.kind.trim())
     };
+    let summary = error.kind.summary();
     Finding::new(
         "exposure.reachability",
         Status::Unknown,
-        "外部可达性实测未完成",
+        format!("外部可达性实测未完成：{summary}"),
         format!(
-            "灯塔 {}{} probe_id={} 认领失败（class={}）：{}",
-            label,
-            kind_note,
-            lighthouse.probe_id,
+            "结论：灯塔 {label}{kind_note}{summary}，本次未完成外部可达性实测（class={}）。\n原因：probe_id={} {}",
             error.kind.as_str(),
+            lighthouse.probe_id,
             error.detail
         ),
     )
@@ -1139,7 +1252,7 @@ fn no_listener_ports_finding(lighthouse: &ProbeLighthouse) -> Finding {
         Status::Unknown,
         "外部可达性实测未执行",
         format!(
-            "未发现非回环 TCP IPv4 监听端口，没有可测目标；灯塔 {}{} probe_id={} 未认领",
+            "结论：未发现非回环 TCP IPv4 监听端口，没有可测目标；灯塔 {}{} probe_id={} 未认领",
             label, kind_note, lighthouse.probe_id
         ),
     )
@@ -1160,7 +1273,7 @@ fn listener_scan_unavailable_finding(lighthouse: &ProbeLighthouse) -> Finding {
         Status::Unknown,
         "外部可达性实测未执行",
         format!(
-            "监听扫描不可用或不完整（exposure.listeners 无法判定），不能确定可测端口；灯塔 {}{} probe_id={} 未认领",
+            "结论：监听扫描不可用或不完整（exposure.listeners 无法判定），不能确定可测端口；灯塔 {}{} probe_id={} 未认领",
             label, kind_note, lighthouse.probe_id
         ),
     )
@@ -1263,6 +1376,38 @@ mod tests {
                 .rows
                 .iter()
                 .all(|row| !row.note.contains("plt_secret"))
+        );
+    }
+
+    #[test]
+    fn result_detail_leads_with_a_conclusion_and_readable_lines() {
+        let finding = finding_from_result(
+            &light("internet", "vantage-1", "internet", "", "prb_1"),
+            &result(),
+            &[443, 8080],
+        );
+        let lines: Vec<&str> = finding.detail.lines().collect();
+        assert!(lines[0].starts_with("结论："), "{:?}", lines);
+        assert!(lines[0].contains("2 个目标中 1 个可达"), "{:?}", lines);
+        assert!(
+            lines.iter().any(|line| line.starts_with("观测：")),
+            "{:?}",
+            lines
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("目标：")),
+            "{:?}",
+            lines
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("本机侧判断：")),
+            "{:?}",
+            lines
+        );
+        assert!(
+            finding.title.contains("1/2 个目标可达"),
+            "{}",
+            finding.title
         );
     }
 
@@ -1509,6 +1654,12 @@ mod tests {
         let finding = unavailable_finding(&light, &error);
         assert_eq!(finding.id, "exposure.reachability");
         assert_eq!(finding.status, Status::Unknown);
+        assert!(
+            finding.title.starts_with("外部可达性实测未完成："),
+            "{}",
+            finding.title
+        );
+        assert!(finding.detail.starts_with("结论："), "{}", finding.detail);
         assert!(finding.detail.contains("internal-X4"), "{}", finding.detail);
         assert!(
             finding.detail.contains("class=connect"),
@@ -2241,7 +2392,7 @@ mod tests {
         assert!(
             tagged
                 .detail
-                .ends_with("；网络暴露等级 L1（office，网关声明）；威胁等级 medium"),
+                .ends_with("声明：网络暴露等级 L1（office，网关声明）；威胁等级 medium"),
             "{}",
             tagged.detail
         );
@@ -2279,7 +2430,7 @@ mod tests {
         assert!(
             tagged
                 .detail
-                .ends_with("；网络暴露等级 未配置（unknown，网关声明）；威胁等级 unknown"),
+                .ends_with("声明：网络暴露等级 未配置（unknown，网关声明）；威胁等级 unknown"),
             "{}",
             tagged.detail
         );
@@ -2304,7 +2455,7 @@ mod tests {
         assert!(
             finding
                 .detail
-                .ends_with("；网络暴露等级 L2（dev，网关声明）；威胁等级 low"),
+                .ends_with("声明：网络暴露等级 L2（dev，网关声明）；威胁等级 low"),
             "{}",
             finding.detail
         );
@@ -2327,7 +2478,7 @@ mod tests {
             assert_eq!(tagged.threat_level.as_deref(), Some(threat));
             assert!(
                 tagged.detail.ends_with(&format!(
-                    "；网络暴露等级 L{level}（{zone}，网关声明）；威胁等级 {threat}"
+                    "声明：网络暴露等级 L{level}（{zone}，网关声明）；威胁等级 {threat}"
                 )),
                 "{}",
                 tagged.detail
@@ -2382,7 +2533,7 @@ mod tests {
         assert!(
             finding
                 .detail
-                .ends_with("；网络暴露等级 L0（internet，网关声明）；威胁等级 high"),
+                .ends_with("声明：网络暴露等级 L0（internet，网关声明）；威胁等级 high"),
             "{}",
             finding.detail
         );
@@ -2448,7 +2599,7 @@ mod tests {
             assert!(
                 finding
                     .detail
-                    .ends_with("；网络暴露等级 L3（prod，网关声明）；威胁等级 low"),
+                    .ends_with("声明：网络暴露等级 L3（prod，网关声明）；威胁等级 low"),
                 "{}",
                 finding.detail
             );

@@ -864,7 +864,8 @@ impl Report {
         let mut out = format!("{} 调查：{}", self.topic, self.verdict());
         for finding in &self.findings {
             if finding.status != Status::Ok {
-                let _ = write!(out, "；{}（{}）", finding.title, finding.detail);
+                let detail = finding.detail.replace(['\n', '\r'], " ");
+                let _ = write!(out, "；{}（{}）", finding.title, detail);
             }
         }
         if let Some(finding) = self.evidence() {
@@ -926,7 +927,10 @@ impl Report {
                 finding.status.tag(),
             );
             let title = paint(BOLD, &finding.title);
-            let _ = writeln!(out, "{tag} {title}\n       {}", finding.detail);
+            let _ = writeln!(out, "{tag} {title}");
+            for line in finding.detail.lines() {
+                let _ = writeln!(out, "       {line}");
+            }
             for row in &finding.rows {
                 // 绝对时间跟随在行尾：JSON 里它是独立字段，人读输出也得看得到。
                 let stamp = row
@@ -2482,7 +2486,7 @@ mod tests {
         assert!(
             reachability[0]
                 .detail
-                .ends_with("；网络暴露等级 L1（office，网关声明）；威胁等级 medium"),
+                .ends_with("声明：网络暴露等级 L1（office，网关声明）；威胁等级 medium"),
             "{}",
             reachability[0].detail
         );

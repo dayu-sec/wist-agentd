@@ -480,14 +480,24 @@ agentd 用既有客户端证书（mTLS）逐台向 `endpoint` 的 `POST /api/v1/
 本机 `listeners` 节与 `judged=false`。目标地址由灯塔取认证会话观测到的源 IP，agentd 不扫端口、
 不能扩大范围。
 
-**认领失败分类（2026-12-27）**：认领失败时 findings 的 `detail` 写成
-`灯塔 <vantage> [kind=…] probe_id=… 认领失败（class=<分类>）：<错误链>`，并追加一条
-`失败分类 <分类>：<下一步查什么>` 的 limit。分类固定为
+**认领失败分类（2026-12-27）**：认领失败时 findings 的 `title` 写成
+`外部可达性实测未完成：<人话摘要>`，`detail` 写成
+`结论：灯塔 <vantage>（kind=…）<人话摘要>，本次未完成外部可达性实测（class=<分类>）。` +
+`\n原因：probe_id=… <错误链>`，并追加一条 `失败分类 <分类>：<下一步查什么>` 的 limit。分类固定为
 `config` / `dns` / `connect` / `timeout` / `tls` / `http_rejected` / `response` / `other`。
 错误链补齐 reqwest 的 `source()`（reqwest 0.13 的 `Display` 只给 kind + url，DNS / 建连 /
 TLS / 超时原本长得一模一样）；同一次失败还会打 `event=LightClaimFailed lighthouse=…
 probe_id=… class=… detail=…` 的 warn 日志（detail 过调查脱敏策略、折单行、限 512 字符）；
 分类只影响可诊断性，**不改变** `unknown` 口径（失败/未测仍不是「未暴露」，`judged` 仍为 `false`）。
+
+**结论先行（2026-12-27）**：成功实测的 `exposure.reachability` 以**结论**作为 `title`
+（如 `外部可达性实测：3 个目标均超时`），`detail` 改成多行可读结构：
+`结论：…` / `观测：…` / `目标：N 个 → 可达 X / 超时 Y / 拒绝 Z / 其它 W；…` /
+`本机侧判断：…`（有 timeout 时）/ `声明：网络暴露等级 …；威胁等级 …`（有声明等级时）。
+`结论` 第一行单独可读，且超长上行退化（`to_uplink_body` 截 `detail`）时仍先保住它；
+`Report::render_text` 逐行缩进，`Report::summary` 折成单行。
+行级证据 `note` 保持 `key=value; …` 机器串（旧消费者与测试不变），网关前端按 key 拆成
+中文标签展示。上述格式不改变 `judged=false` 与「失败/未测 ≠ 未暴露」的口径。
 
 **timeout 本机侧判断（2026-12-27）**：`exposure.reachability` 的每条目标 row 标
 `local_listener=listen_at_scan|not_in_scan`（目标端口是否在本次 `exposure.listeners` 的
@@ -507,8 +517,8 @@ LISTEN 快照中）；存在 `timeout` 目标时，finding `detail` 追加「本
 1 办公网 / 2 开发网 / 3 生产网 / 4 机密网，由网关管理面设置并随调查命令注入，调用方不能自报；agentd
 宽容解析，越界或非数字忽略）。带该参数时每条 `exposure.reachability` finding 额外写 `network_exposure_level`
 与声明映射的 `threat_level`（`0→high` / `1→medium` / `2,3→low` / `4→none`；未配置 = `unknown`
-且不写 `network_exposure_level`），`detail` 末尾追加「网络暴露等级 Lx（zone，网关声明）；
-威胁等级 <threat>」。这只是**声明映射**，不是实测危险判定（`judged` 仍为 `false`）；主机暴露节
+且不写 `network_exposure_level`），`detail` 另起一行追加 `声明：网络暴露等级 Lx（zone，网关声明）；
+威胁等级 <threat>`。这只是**声明映射**，不是实测危险判定（`judged` 仍为 `false`）；主机暴露节
 `exposure.listeners` 不变，旧报告形状不变。
 
 **暴露面扩展事实（`wist.extfact.exposure/v1`）**：`exposure` 调查结束后，除 `IVSREP` 报告外再向
