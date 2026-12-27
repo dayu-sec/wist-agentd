@@ -132,7 +132,7 @@ POST /api/v1/admin/agents/{agent_id}/refresh
 wist-agentd refresh --all                    # facts, policies, work, metrics-labels
 wist-agentd refresh --only policies,work,facts,metrics-labels
 wist-agentd refresh --only uplink            # 只能显式指定
-wist-agentd refresh --only credentials       # 排障：立刻尝试续期
+wist-agentd refresh --only credentials       # 排障：强制续期（不看续期窗 / 补中间 CA 链）
 wist-agentd refresh --all --wait 30          # 等结果（默认 15s，最长 120s）
 wist-agentd metrics-labels show|refresh|clear-cache
 ```

@@ -3,6 +3,18 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.83.1-alpha] - 2026-12-27
+
+### 修复
+
+- 客户端证书缺中间 CA 链时自动补链续期：网关自 0.32.0 起才会把中心 CA-G 签发的
+  agent CA 中间证书拼进 `client.crt.pem`，存量旧证书只有 leaf，而共享互联网灯塔只信
+  中心 CA-G 根，mTLS 认领会报 `UnknownCA` / `UnknownIssuer`。agentd 现在读到「有效期还长
+  但只有 leaf」的证书时会主动续期一次拿带链证书；同一张证书只试一次 —— 对端网关仍回
+  leaf-only 时把该证书的 `not_after` 记进续期台账（`renewal.json`），换证书前不重复续期。
+- `refresh --only credentials` 改为**强制续期**：不看剩余有效期，立刻续一张新证书
+  （过期 / 无本地证书仍按终态 `needs_reinstall` 处理）。供网关管理面对存量 agent 批量补链。
+
 ## [0.83.0-alpha] - 2026-12-27
 
 ### 变更

@@ -3995,6 +3995,7 @@ mod tests {
                 // 冒出一个“裸 `->` 行”和一个开头的 `；`。
                 detail: "http\n  -> Info: enrollment http error".to_string(),
                 not_after: String::new(),
+                leaf_only_repair_not_after: None,
             },
         )
         .expect("store renewal ledger");

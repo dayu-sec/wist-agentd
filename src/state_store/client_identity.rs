@@ -116,6 +116,12 @@ pub struct ClientCertificateStatus {
     pub not_after: String,
     pub remaining_seconds: i64,
     pub validity: CertificateValidity,
+    /// PEM 里是否带中间 CA 链（至少两张证书：leaf + 中间证书）。
+    ///
+    /// 网关自 0.32.0 起才会把中心 CA-G 签发的 agent CA 中间证书拼进
+    /// `client.crt.pem`；更早签出的存量证书只有 leaf。共享互联网灯塔只信中心
+    /// CA-G 根，会以 `UnknownIssuer` 拒收 leaf-only —— 缺链的旧证书需要补链续期。
+    pub has_chain: bool,
 }
 
 /// 读回本地客户端证书 PEM；还没注册时是 `None`。
@@ -165,6 +171,11 @@ pub struct RenewalLedger {
     pub detail: String,
     /// 最近一次已知的证书到期时间（RFC3339）；没有证书时为空串。
     pub not_after: String,
+    /// 「缺链补链」只对同一张证书试一次：若续期回来的新证书仍然只有 leaf
+    /// （旧网关 / 未配 `[agent].ca_chain_file`），把新证书的 `not_after` 记在这里，
+    /// 换新证书前不再按缺链重复续期（避免对不会签链的网关每个周期空转）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_only_repair_not_after: Option<String>,
 }
 
 pub fn store_renewal_ledger(paths: &ClientIdentityPaths, ledger: &RenewalLedger) -> io::Result<()> {
@@ -210,6 +221,7 @@ fn certificate_status_from_pem(
         .map_err(|err| invalid_data(format!("failed to parse local client certificate: {err}")))?;
     let not_after_unix = certificate.validity().not_after.timestamp();
     let remaining_seconds = not_after_unix - now_unix;
+    let has_chain = certificate_chain_length(certificate_pem) >= 2;
     let validity = if remaining_seconds <= 0 {
         CertificateValidity::Expired
     } else if remaining_seconds <= RENEWAL_LEAD_SECONDS {
@@ -221,7 +233,16 @@ fn certificate_status_from_pem(
         not_after: format_rfc3339(not_after_unix),
         remaining_seconds,
         validity,
+        has_chain,
     })
+}
+
+/// PEM 里可解析的 `CERTIFICATE` 块数量（leaf-only = 1；带中间 CA 链 ≥ 2）。
+fn certificate_chain_length(certificate_pem: &str) -> usize {
+    x509_parser::pem::Pem::iter_from_buffer(certificate_pem.as_bytes())
+        .filter_map(|entry| entry.ok())
+        .filter(|pem| pem.label == "CERTIFICATE")
+        .count()
 }
 
 fn format_rfc3339(unix_seconds: i64) -> String {
@@ -394,9 +415,39 @@ mod tests {
             outcome: "renewed".to_string(),
             detail: "renewed until 2026-11-04T00:00:00+00:00".to_string(),
             not_after: "2026-11-04T00:00:00+00:00".to_string(),
+            leaf_only_repair_not_after: Some("2026-11-04T00:00:00+00:00".to_string()),
         };
         store_renewal_ledger(&paths, &ledger).expect("store");
         assert_eq!(read_renewal_ledger(&paths).expect("read"), Some(ledger));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 旧版台账 JSON 没有 `leaf_only_repair_not_after` 字段，反序列化必须仍然成功（默认 `None`）。
+    #[test]
+    fn renewal_ledger_without_the_chain_marker_still_deserializes() {
+        let ledger: RenewalLedger = serde_json::from_str(
+            r#"{"checked_at":"2026-09-28T00:00:00+00:00","outcome":"not_due","detail":"credential is not due for renewal","not_after":"2026-11-04T00:00:00+00:00"}"#,
+        )
+        .expect("deserialize legacy ledger");
+        assert_eq!(ledger.leaf_only_repair_not_after, None);
+    }
+
+    /// 只有 leaf 的证书 `has_chain=false`；拼上第二张证书后 `has_chain=true`。
+    #[test]
+    fn detects_leaf_only_versus_chained_certificate() {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let leaf = certificate_pem(-1, 37);
+        let intermediate = certificate_pem(-1, 365);
+
+        let leaf_only = certificate_status_from_pem(&leaf, now).expect("leaf-only status");
+        assert!(!leaf_only.has_chain, "single certificate must be leaf-only");
+
+        let chained = certificate_status_from_pem(&format!("{leaf}\n{intermediate}\n"), now)
+            .expect("chained status");
+        assert!(
+            chained.has_chain,
+            "leaf + intermediate must count as a chain"
+        );
+        assert_eq!(chained.not_after, leaf_only.not_after);
     }
 }

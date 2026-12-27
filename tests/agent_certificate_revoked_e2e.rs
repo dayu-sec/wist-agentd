@@ -125,9 +125,11 @@ fn seed_registered_identity(state_dir: &Path) {
     write_json_atomic(&path, &state).expect("seed runtime identity");
 }
 
-/// 种一张自签客户端证书（`not_after = 现在 + days`）+ 私钥 —— 这就是「有客户端证书」的 case。
+/// 种一张自签客户端证书链（leaf + 中间证书；`not_after = 现在 + days`）+ 私钥 —— 即「有客户端证书」的 case。
 ///
-/// `days` 决定走哪条发现路径：≤ 30 天落在续期窗内（启动即续期），> 30 天仍有效（靠状态上报发现）。
+/// 带中间 CA 链才是「已补链」的正常形态：只有 leaf 的旧证书会被 `renewal_decision`
+/// 当作缺链而触发补链续期（见 `control::enrollment`）。`days` 决定走哪条发现路径：≤ 30 天
+/// 落在续期窗内（启动即续期），> 30 天仍有效（靠状态上报发现）。
 fn seed_client_certificate(state_dir: &Path, days: i64) {
     let paths = ClientIdentityPaths::under(state_dir);
     let key = rcgen::KeyPair::generate().expect("client key");
@@ -138,9 +140,19 @@ fn seed_client_certificate(state_dir: &Path, days: i64) {
         .self_signed(&key)
         .expect("self-signed client certificate");
 
+    // 中间证书：让 PEM 是 leaf + 中间证书（否则 37 天的 leaf-only 会被当作缺链去续期）。
+    let intermediate_key = rcgen::KeyPair::generate().expect("intermediate key");
+    let mut intermediate_params = rcgen::CertificateParams::default();
+    intermediate_params.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+    intermediate_params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(400);
+    let intermediate = intermediate_params
+        .self_signed(&intermediate_key)
+        .expect("self-signed intermediate certificate");
+    let chained = format!("{}\n{}\n", certificate.pem(), intermediate.pem());
+
     std::fs::create_dir_all(paths.cert_file.parent().expect("identity dir")).expect("identity dir");
     std::fs::write(&paths.key_file, key.serialize_pem()).expect("write client key");
-    std::fs::write(&paths.cert_file, certificate.pem()).expect("write client certificate");
+    std::fs::write(&paths.cert_file, chained).expect("write client certificate");
 }
 
 /// 起真 agentd，stderr 落到文件（结尾要按它断言 `event=AgentAuthTerminal`）。

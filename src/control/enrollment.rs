@@ -463,19 +463,41 @@ impl RenewalDecision {
     }
 }
 
-/// 到期就续期；由**启动路径**与**守护进程的周期检查**共同调用（issue #15）。
+/// 什么理由触发这一次续期判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenewalTrigger {
+    /// 常规周期检查：进续期窗才续；另外对「只有 leaf、缺中间 CA 链」的存量证书补一次链。
+    Due,
+    /// 排障 `refresh --only credentials`：证书还有效也立刻续（过期 / 无证书仍走终态）。
+    Forced,
+}
+
+/// 到期就续期（并在缺中间 CA 链时补链）；由**启动路径**与**守护进程的周期检查**共同调用（issue #15）。
 ///
 /// 判定与结果都落台账（`identity/renewal.json`）：续签是后台动作，不记录就等于又变成静默。
 pub async fn renew_credential_if_due(
     config: &mut AgentConfig,
     state_dir: &Path,
 ) -> RenewalDecision {
-    let decision = renewal_decision(config, state_dir).await;
+    let decision = renewal_decision(config, state_dir, RenewalTrigger::Due).await;
     record_renewal_ledger(state_dir, &decision);
     decision
 }
 
-async fn renewal_decision(config: &mut AgentConfig, state_dir: &Path) -> RenewalDecision {
+/// 排障用：**不看剩余有效期**，立刻续一张新的客户端证书（`refresh --only credentials`）。
+///
+/// 过期 / 无本地证书仍按终态返回（证书过不了 mTLS 握手，续期请求也发不出去）。
+pub async fn renew_credential_now(config: &mut AgentConfig, state_dir: &Path) -> RenewalDecision {
+    let decision = renewal_decision(config, state_dir, RenewalTrigger::Forced).await;
+    record_renewal_ledger(state_dir, &decision);
+    decision
+}
+
+async fn renewal_decision(
+    config: &mut AgentConfig,
+    state_dir: &Path,
+    trigger: RenewalTrigger,
+) -> RenewalDecision {
     use state_store::client_identity::CertificateValidity;
 
     let paths = state_store::client_identity::ClientIdentityPaths::under(state_dir);
@@ -489,7 +511,20 @@ async fn renewal_decision(config: &mut AgentConfig, state_dir: &Path) -> Renewal
                 );
                 return RenewalDecision::NeedsReinstall;
             }
-            CertificateValidity::Valid => return RenewalDecision::NotDue,
+            CertificateValidity::Valid => {
+                // 有效期内只有两种理由会主动续：
+                // · 排障强制（`refresh --only credentials`）；
+                // · 缺中间 CA 链（网关 ≥0.32.0 才会拼链；存量 leaf-only 证书在只信中心
+                //   CA-G 根的共享互联网灯塔会 UnknownCA）。同一张证书只试一次，防止对
+                //   不会签链的旧网关每个周期都空转。
+                let forced = trigger == RenewalTrigger::Forced;
+                let chain_repair = trigger == RenewalTrigger::Due
+                    && !status.has_chain
+                    && !chain_repair_already_attempted(&paths, &status.not_after);
+                if !forced && !chain_repair {
+                    return RenewalDecision::NotDue;
+                }
+            }
             CertificateValidity::RenewDue => {}
         },
         // 没有本地客户端证书：mTLS 是唯一凭据路径，此刻这台机器**没有任何可用身份**
@@ -507,6 +542,18 @@ async fn renewal_decision(config: &mut AgentConfig, state_dir: &Path) -> Renewal
         }
     }
     renew_now(config, state_dir).await
+}
+
+/// 同一张 leaf-only 证书（按 `not_after` 识别）是否已经做过一次补链尝试。
+fn chain_repair_already_attempted(
+    paths: &state_store::client_identity::ClientIdentityPaths,
+    not_after: &str,
+) -> bool {
+    state_store::client_identity::read_renewal_ledger(paths)
+        .ok()
+        .flatten()
+        .and_then(|ledger| ledger.leaf_only_repair_not_after)
+        .is_some_and(|attempted| attempted == not_after)
 }
 
 async fn renew_now(config: &mut AgentConfig, state_dir: &Path) -> RenewalDecision {
@@ -535,16 +582,32 @@ async fn renew_state_credential_if_needed(config: &mut AgentConfig, state_dir: &
 /// 把判定结果写到台账；写不动只记一行，**不影响**续期本身。
 fn record_renewal_ledger(state_dir: &Path, decision: &RenewalDecision) {
     let paths = state_store::client_identity::ClientIdentityPaths::under(state_dir);
-    let not_after = state_store::client_identity::client_certificate_status(&paths)
+    let status = state_store::client_identity::client_certificate_status(&paths)
         .ok()
-        .flatten()
-        .map(|status| status.not_after)
+        .flatten();
+    let not_after = status
+        .as_ref()
+        .map(|status| status.not_after.clone())
         .unwrap_or_default();
+    // 补链防抖标记：`Renewed` 后看新证书是否仍缺链（缺 → 记下新证书的 not_after；
+    // 带链了 → 清掉）；非 `Renewed` 的判定必须原样保留上一次的标记，否则 `NotDue`
+    // 的每次巡检都会把防抖抹掉。
+    let leaf_only_repair_not_after = match decision {
+        RenewalDecision::Renewed => status
+            .as_ref()
+            .filter(|status| !status.has_chain)
+            .map(|status| status.not_after.clone()),
+        _ => state_store::client_identity::read_renewal_ledger(&paths)
+            .ok()
+            .flatten()
+            .and_then(|ledger| ledger.leaf_only_repair_not_after),
+    };
     let ledger = state_store::client_identity::RenewalLedger {
         checked_at: now_rfc3339(),
         outcome: decision.ledger_outcome().to_string(),
         detail: decision.ledger_detail(),
         not_after,
+        leaf_only_repair_not_after,
     };
     if let Err(err) = state_store::client_identity::store_renewal_ledger(&paths, &ledger) {
         eprintln!("wist-agentd cannot record the renewal ledger: {err}");
@@ -1581,7 +1644,8 @@ state_dir = "state"
         let mut config = config();
         config.paths.state_dir = state_dir.display().to_string();
         let paths = crate::state_store::client_identity::ClientIdentityPaths::under(&state_dir);
-        let (certificate_pem, key_pem) = self_signed_identity_pem(37);
+        // 带中间 CA 链的证书才符合“什么都不做”；leaf-only 即使很新也要补链（见下面的用例）。
+        let (certificate_pem, key_pem) = self_signed_identity_pem_with_chain(37);
         fs::create_dir_all(paths.key_file.parent().expect("parent")).expect("key dir");
         fs::write(&paths.key_file, &key_pem).expect("write key");
         crate::state_store::client_identity::store_client_certificate(&paths, &certificate_pem)
@@ -1594,6 +1658,197 @@ state_dir = "state"
             .expect("ledger written");
         assert_eq!(ledger.outcome, "not_due");
         let _ = fs::remove_dir_all(state_dir);
+    }
+
+    /// 有效期内但只有 leaf（缺中间 CA 链）→ 仍触发一次续期；续回来的带链证书落盘。
+    #[tokio::test]
+    async fn leaf_only_certificate_is_repaired_even_when_not_near_expiry() {
+        let state_dir = temp_dir("renewal-chain-repair");
+        let mut config = config();
+        config.paths.state_dir = state_dir.display().to_string();
+        config.agent.agent_id = Some("agent-x".to_string());
+        let paths = crate::state_store::client_identity::ClientIdentityPaths::under(&state_dir);
+        let (leaf_only_pem, key_pem) = self_signed_identity_pem(37);
+        fs::create_dir_all(paths.key_file.parent().expect("parent")).expect("key dir");
+        fs::write(&paths.key_file, &key_pem).expect("write key");
+        crate::state_store::client_identity::store_client_certificate(&paths, &leaf_only_pem)
+            .expect("store certificate");
+        let before = crate::state_store::client_identity::client_certificate_status(&paths)
+            .expect("status")
+            .expect("cert");
+        assert_eq!(
+            before.validity,
+            crate::state_store::client_identity::CertificateValidity::Valid
+        );
+        assert!(!before.has_chain);
+
+        let (repaired_pem, _) = self_signed_identity_pem_with_chain(37);
+        let (endpoint, server) = spawn_renew_gateway(repaired_pem).await;
+        config.control_plane.endpoint = Some(endpoint);
+
+        let decision = super::renew_credential_if_due(&mut config, &state_dir).await;
+        server.await.expect("server task");
+        assert_eq!(decision, super::RenewalDecision::Renewed);
+
+        let after = crate::state_store::client_identity::client_certificate_status(&paths)
+            .expect("status")
+            .expect("cert");
+        assert!(
+            after.has_chain,
+            "renewed certificate must carry the intermediate chain"
+        );
+        let ledger = crate::state_store::client_identity::read_renewal_ledger(&paths)
+            .expect("read ledger")
+            .expect("ledger");
+        assert_eq!(ledger.outcome, "renewed");
+        assert_eq!(ledger.leaf_only_repair_not_after, None);
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    /// 旧网关（续回来的仍只有 leaf）：补链只试一次 —— 下一轮直接 `NotDue`，不重复打网关。
+    #[tokio::test]
+    async fn leaf_only_repair_is_attempted_once_when_gateway_still_returns_leaf_only() {
+        let state_dir = temp_dir("renewal-chain-repair-once");
+        let mut config = config();
+        config.paths.state_dir = state_dir.display().to_string();
+        config.agent.agent_id = Some("agent-x".to_string());
+        let paths = crate::state_store::client_identity::ClientIdentityPaths::under(&state_dir);
+        let (leaf_only_pem, key_pem) = self_signed_identity_pem(37);
+        fs::create_dir_all(paths.key_file.parent().expect("parent")).expect("key dir");
+        fs::write(&paths.key_file, &key_pem).expect("write key");
+        crate::state_store::client_identity::store_client_certificate(&paths, &leaf_only_pem)
+            .expect("store certificate");
+
+        // 假网关续出来的仍是 leaf-only（老网关 / 没配 ca_chain_file）。
+        let (still_leaf_only_pem, _) = self_signed_identity_pem(37);
+        let (endpoint, server) = spawn_renew_gateway(still_leaf_only_pem).await;
+        config.control_plane.endpoint = Some(endpoint);
+
+        let first = super::renew_credential_if_due(&mut config, &state_dir).await;
+        server.await.expect("server task");
+        assert_eq!(first, super::RenewalDecision::Renewed);
+
+        let after_first = crate::state_store::client_identity::client_certificate_status(&paths)
+            .expect("status")
+            .expect("cert");
+        assert!(!after_first.has_chain);
+        let ledger = crate::state_store::client_identity::read_renewal_ledger(&paths)
+            .expect("read ledger")
+            .expect("ledger");
+        assert_eq!(
+            ledger.leaf_only_repair_not_after.as_deref(),
+            Some(after_first.not_after.as_str())
+        );
+
+        // 第二轮：同一张 leaf-only 证书不再触发补链续期（假网关只收一次，若再连会 Failed）。
+        let second = super::renew_credential_if_due(&mut config, &state_dir).await;
+        assert_eq!(second, super::RenewalDecision::NotDue);
+        let ledger = crate::state_store::client_identity::read_renewal_ledger(&paths)
+            .expect("read ledger")
+            .expect("ledger");
+        assert_eq!(
+            ledger.leaf_only_repair_not_after.as_deref(),
+            Some(after_first.not_after.as_str()),
+            "NotDue 巡检必须保留补链防抖标记"
+        );
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    /// `refresh --only credentials`（forced）：有效期还长也立刻续；无证书 / 过期仍为终态。
+    #[tokio::test]
+    async fn forced_renewal_renews_a_valid_chained_certificate_immediately() {
+        let state_dir = temp_dir("renewal-forced");
+        let mut config = config();
+        config.paths.state_dir = state_dir.display().to_string();
+        config.agent.agent_id = Some("agent-x".to_string());
+        let paths = crate::state_store::client_identity::ClientIdentityPaths::under(&state_dir);
+        let (chained_pem, key_pem) = self_signed_identity_pem_with_chain(37);
+        fs::create_dir_all(paths.key_file.parent().expect("parent")).expect("key dir");
+        fs::write(&paths.key_file, &key_pem).expect("write key");
+        crate::state_store::client_identity::store_client_certificate(&paths, &chained_pem)
+            .expect("store certificate");
+
+        let (replacement_pem, _) = self_signed_identity_pem_with_chain(37);
+        let (endpoint, server) = spawn_renew_gateway(replacement_pem).await;
+        config.control_plane.endpoint = Some(endpoint);
+
+        let decision = super::renew_credential_now(&mut config, &state_dir).await;
+        server.await.expect("server task");
+        assert_eq!(decision, super::RenewalDecision::Renewed);
+        let ledger = crate::state_store::client_identity::read_renewal_ledger(&paths)
+            .expect("read ledger")
+            .expect("ledger");
+        assert_eq!(ledger.outcome, "renewed");
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[tokio::test]
+    async fn forced_renewal_without_usable_certificate_requires_reinstall() {
+        let state_dir = temp_dir("renewal-forced-no-cert");
+        let mut config = config();
+        config.paths.state_dir = state_dir.display().to_string();
+        config.agent.agent_id = Some("agent-x".to_string());
+        let decision = super::renew_credential_now(&mut config, &state_dir).await;
+        assert_eq!(decision, super::RenewalDecision::NeedsReinstall);
+
+        // 过期也同样是终态（mTLS 握手过不去，续期请求发不出去）。
+        let paths = crate::state_store::client_identity::ClientIdentityPaths::under(&state_dir);
+        let (expired_pem, expired_key_pem) = self_signed_identity_pem(-1);
+        fs::create_dir_all(paths.key_file.parent().expect("parent")).expect("key dir");
+        fs::write(&paths.key_file, &expired_key_pem).expect("write key");
+        crate::state_store::client_identity::store_client_certificate(&paths, &expired_pem)
+            .expect("store certificate");
+        let decision = super::renew_credential_now(&mut config, &state_dir).await;
+        assert_eq!(decision, super::RenewalDecision::NeedsReinstall);
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    /// 起一个只应答一次 `credentials:renew` 的假网关，返回 (endpoint, JoinHandle)。
+    ///
+    /// 响应里的证书用调用方给的 PEM；若调用方给的是 leaf-only 这就是「旧网关」的场景。
+    async fn spawn_renew_gateway(certificate_pem: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request_bytes = Vec::new();
+            loop {
+                let mut chunk = [0u8; 2048];
+                let read = socket.read(&mut chunk).await.expect("read");
+                if read == 0 {
+                    break;
+                }
+                request_bytes.extend_from_slice(&chunk[..read]);
+                if request_is_complete(&request_bytes) {
+                    break;
+                }
+            }
+            assert!(
+                String::from_utf8_lossy(&request_bytes).contains("credentials:renew"),
+                "expected credentials:renew request"
+            );
+            let body = serde_json::json!({
+                "credential_bundle": {
+                    "credential_id": "cred-new",
+                    "agent_id": "agent-x",
+                    "instance_id": "host-a",
+                    "certificate": certificate_pem,
+                    "private_key_ref": null,
+                    "ca_bundle": null,
+                    "issued_at": "2026-12-28T00:00:00Z",
+                    "not_before": "2026-12-28T00:00:00Z",
+                    "not_after": "2027-02-03T00:00:00Z"
+                }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.expect("write");
+        });
+        (endpoint, server)
     }
 
     /// 证书已过期：**不再重试**，记 `needs_reinstall`（即使端点可用也不试 —— 见 §4.2 无宽限）。
@@ -1742,6 +1997,13 @@ state_dir = "state"
         (certificate.pem(), key.serialize_pem())
     }
 
+    /// 带中间 CA 链的本地证书（leaf + 一张中间证书）：不触发「缺链补链」的正常形态。
+    fn self_signed_identity_pem_with_chain(days: i64) -> (String, String) {
+        let (leaf_pem, key_pem) = self_signed_identity_pem(days);
+        let (intermediate_pem, _) = self_signed_identity_pem(days + 365);
+        (format!("{leaf_pem}\n{intermediate_pem}\n"), key_pem)
+    }
+
     /// `--force` 不把「state 里已有身份」当成可以跳过的理由 —— 它真会重新注册。
     #[tokio::test]
     async fn forced_enrollment_does_not_skip_an_existing_identity() {
@@ -1808,6 +2070,7 @@ state_dir = "state"
                 outcome: "renewed".to_string(),
                 detail: String::new(),
                 not_after: String::new(),
+                leaf_only_repair_not_after: None,
             },
         )
         .expect("ledger");

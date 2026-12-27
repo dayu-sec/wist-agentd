@@ -3337,15 +3337,20 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
             }
         }
         // 续期检查**放在建本轮 loop_ctx 之前**：要可变借用 `runtime_config`。
-        // `refresh --only credentials` 只是把这一拍提前（不改任何持久状态）。
+        // 常规周期检查按续期窗判定；`refresh --only credentials` 是排障动作，
+        // **不看剩余有效期，立即续期**（`renew_credential_now`），便于网关管理面
+        // 批量给存量 agent 补链（旧证书只有 leaf，共享灯塔 mTLS 会 UnknownCA）。
         let mut credential_refresh: Option<SourceRefresh> = None;
         if force_credentials
             || last_renewal_check.is_none_or(|at| at.elapsed() >= RENEWAL_CHECK_INTERVAL)
         {
             last_renewal_check = Some(Instant::now());
             let state_dir = std::path::PathBuf::from(&runtime_config.paths.state_dir);
-            let decision =
-                crate::enrollment::renew_credential_if_due(&mut runtime_config, &state_dir).await;
+            let decision = if force_credentials {
+                crate::enrollment::renew_credential_now(&mut runtime_config, &state_dir).await
+            } else {
+                crate::enrollment::renew_credential_if_due(&mut runtime_config, &state_dir).await
+            };
             match &decision {
                 crate::enrollment::RenewalDecision::NotDue => {}
                 crate::enrollment::RenewalDecision::Renewed => {
@@ -5595,6 +5600,7 @@ mod tests {
                 outcome: "renewed".to_string(),
                 detail: "credential renewed".to_string(),
                 not_after: "2026-11-04T00:00:00Z".to_string(),
+                leaf_only_repair_not_after: None,
             },
         )
         .expect("store renewal ledger");
