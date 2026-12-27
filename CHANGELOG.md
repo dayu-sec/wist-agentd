@@ -3,6 +3,14 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.86.0-alpha] - 2026-12-28
+
+### 修复
+
+- 互联网灯塔（`kind = "internet"`）忽略灯塔侧网段：报告标题/标签、扩展事实 `vantage_network`
+  与 `reachability_directions[]` 都不再使用 `network`（回落灯塔 endpoint），避免旧 center
+  残留的 VPC 私网被展示成 `internet（灯塔侧 10.168.0.0/24 → 本机 …）`。
+
 ## [0.85.0-alpha] - 2026-12-28
 
 ### 新增
