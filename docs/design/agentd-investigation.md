@@ -499,6 +499,29 @@ probe_id=… class=… detail=…` 的 warn 日志（detail 过调查脱敏策�
 行级证据 `note` 保持 `key=value; …` 机器串（旧消费者与测试不变），网关前端按 key 拆成
 中文标签展示。上述格式不改变 `judged=false` 与「失败/未测 ≠ 未暴露」的口径。
 
+**端口提交上限（2026-12-27）**：agentd 对完整 LISTEN 集合去重后最多提交前 256 个端口
+（与 light-ctrl 输入上限 / 默认 `max_targets_per_task` 对齐，同时保证认领请求体不超灯塔 8KB）；
+超出时在 `exposure.reachability` 的 `limits` 里写明未探测数量，不静默丢端口。
+目标数超过 32 时 `detail` 另给一行紧凑的 `端口结果：port=outcome,...`：256 行完整 `rows` 会超
+单帧 64 KiB 上限（上行退化去掉 `rows` 标 `rows_omitted`），紧凑行保证退化后仍有完整端口清单。
+监听扫描不完整（`exposure.listeners` 非 `OK`）时不向灯塔认领；灯塔响应里的目标端口必须落在
+本次提交的端口集合内，否则按 `class=response` 落 `unknown`、不写进报告。
+
+**方向性结论（2026-12-27）**：成功实测与认领失败的 `exposure.reachability` 都在 `title` 与
+`结论：` 首句先给「与 <vantage> 网络：可出/可入」的方向判断：
+
+- 出向（`agentd → 灯塔`）：`probe-tasks:claim` 认领请求本身就走这条流，认领成功即「可出」；
+  认领失败按 `class` 区分——`dns`/`connect`/`timeout` → 不可出（入向未测）；`tls` →
+  出向网络可达但 TLS/证书校验失败（入向未测）；`http_rejected`/`response` → 已收到灯塔 HTTP 响应
+  （可出，入向未测）；`config`/`other` → 方向未确认；
+- 入向（`灯塔 → agentd`）：`reachable`/`refused` 都证明包能到主机；全 timeout 且验证端口也为
+  `timeout`/`unreachable` → 入向不可达；验证端口 `verified` → 仅该端口入向可达（部分可达）；
+  已有目标收到响应 → 按端口差异归因（部分可达）；未做路径绑定验证 → 入向未确认（不断言
+  主机级不可入）。
+
+方向结论只归纳本次两条流的观测，不改变 `judged=false`、不把 `timeout` 读成「未暴露」，
+也不区分云安全组与中间防火墙。
+
 **timeout 本机侧判断（2026-12-27）**：`exposure.reachability` 的每条目标 row 标
 `local_listener=listen_at_scan|not_in_scan`（目标端口是否在本次 `exposure.listeners` 的
 LISTEN 快照中）；存在 `timeout` 目标时，finding `detail` 追加「本机侧判断」：

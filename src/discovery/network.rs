@@ -352,7 +352,7 @@ pub(crate) fn is_virtual_interface(name: &str) -> bool {
 /// 滤掉 IPv6 链路本地（`fe80::/10`，每张网卡都有一条）、回环与 IPv4 自分配（`169.254.0.0/16`）——
 /// 一台多网卡主机否则会带上十几条这种噪声，把管理面的「这是哪台机器」淹掉。格式与事实摘要的
 /// `network_addresses` 一致（`iface cidr`）；采不到就返回空表 —— 这是展示信息，不该影响上报本身。
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn local_ip_addresses() -> Vec<String> {
     let Ok(interfaces) = discover_network_inventory() else {
         return Vec::new();
@@ -399,7 +399,7 @@ pub(crate) fn is_meaningless_address_spec(spec: &str) -> bool {
     is_meaningless_address(spec.split('/').next().unwrap_or(spec))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn local_ip_addresses() -> Vec<String> {
     Vec::new()
 }
