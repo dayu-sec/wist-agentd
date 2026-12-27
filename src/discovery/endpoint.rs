@@ -1,6 +1,8 @@
 //! Runtime service endpoint discovery probe.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(any(windows, test))]
+use std::collections::BTreeSet;
 
 #[cfg(target_os = "linux")]
 mod endpoint_linux;

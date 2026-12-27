@@ -14,6 +14,8 @@
 //! 3. **容器 netns 不覆盖**：宿主只看得见自己的 netns；有容器运行时就把这条认知写出来，
 //!    否则"没看到 8080"会被读成"容器没开 8080"。
 
+#![cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::Path;

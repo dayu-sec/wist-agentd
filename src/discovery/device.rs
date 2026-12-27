@@ -6,11 +6,13 @@
 //! 当前状态：与 [`super::autostart`] 一样——**探针已注册、采集未实现**，
 //! 显式返回 `unobserved` + 原因，让"未实现 / 读不到 / 确实没有"三种结论可区分。
 
+#[cfg(windows)]
 use std::collections::BTreeMap;
 
 use wist_contracts::discovery::DiscoveryOrigin;
 use wist_shared::time::now_rfc3339;
 
+#[cfg(windows)]
 use super::host::default_host_id;
 use super::{DiscoveryError, DiscoveryProbe, DiscoverySourceKind, ProbeOutput, UnobservedSource};
 
@@ -34,13 +36,14 @@ impl DiscoveryProbe for DeviceDiscoveryProbe {
     fn refresh(&self, _now: std::time::SystemTime) -> Result<ProbeOutput, DiscoveryError> {
         let now = now_rfc3339();
         let source = self.source();
+        #[cfg(windows)]
         let host_id = default_host_id();
 
         #[cfg(windows)]
         let entries = super::device_windows::collect();
         #[cfg(not(windows))]
         {
-            return Ok(ProbeOutput {
+            Ok(ProbeOutput {
                 probe: self.name().to_string(),
                 source,
                 refreshed_at: now.clone(),
@@ -57,7 +60,7 @@ impl DiscoveryProbe for DeviceDiscoveryProbe {
                     location: String::new(),
                     detail: "device discovery is not implemented on this platform yet".to_string(),
                 }],
-            });
+            })
         }
 
         #[cfg(windows)]

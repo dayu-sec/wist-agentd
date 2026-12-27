@@ -629,6 +629,7 @@ fn scm_services_by_pid() -> ScmServiceMap {
 
 /// 一个 PID 可能承载多个 SCM 服务（典型是 `svchost.exe`）：把它们合并成一行，
 /// 同时把服务名写进标签，避免所有 svchost 都归到同一个 `svchost.exe`。
+#[cfg_attr(not(windows), allow(dead_code))]
 fn scm_service_label(process_name: &str, services: &[String]) -> String {
     let mut names = services.to_vec();
     names.sort();

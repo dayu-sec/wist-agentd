@@ -619,7 +619,10 @@ pub fn is_windows_file_target(target: &str) -> bool {
         if normalized.starts_with("///") || normalized.starts_with("//./") {
             return false;
         }
-        let mut parts = normalized[2..].split('/');
+        let Some(rest) = normalized.strip_prefix("//") else {
+            return false;
+        };
+        let mut parts = rest.split('/');
         let server = parts.next().unwrap_or_default();
         let share = parts.next().unwrap_or_default();
         return !invalid_name(server) && !invalid_name(share);

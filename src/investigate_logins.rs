@@ -177,8 +177,10 @@ fn parse_utmp_record(raw: &[u8]) -> Option<UtmpRecord> {
 
 fn parse_utmp_records(bytes: &[u8]) -> Vec<UtmpRecord> {
     bytes
-        .chunks_exact(UTMP_RECORD_SIZE)
-        .filter_map(parse_utmp_record)
+        .as_chunks::<UTMP_RECORD_SIZE>()
+        .0
+        .iter()
+        .filter_map(|record| parse_utmp_record(record))
         .collect()
 }
 
@@ -536,7 +538,7 @@ fn recent_finding(
         .iter()
         .filter(|event| apply_filters(event.login_at, event.ip, since, filter))
         .collect();
-    matched.sort_by(|left, right| right.login_at.cmp(&left.login_at));
+    matched.sort_by_key(|event| std::cmp::Reverse(event.login_at));
 
     let total = matched.len();
     let limit = request.limit;
@@ -624,7 +626,7 @@ fn failed_finding(
         .filter(|record| matches!(record.kind, UT_TYPE_USER_PROCESS | UT_TYPE_LOGIN_PROCESS))
         .filter(|record| apply_filters(record.time, record.ip, since, filter))
         .collect();
-    matched.sort_by(|left, right| right.time.cmp(&left.time));
+    matched.sort_by_key(|record| std::cmp::Reverse(record.time));
     let recent: Vec<&UtmpRecord> = matched.iter().copied().take(request.limit).collect();
 
     let mut aggregates: BTreeMap<String, FailedAggregate> = BTreeMap::new();
@@ -1086,7 +1088,7 @@ fn sessions_finding(
         .filter(|record| record.kind == UT_TYPE_USER_PROCESS)
         .filter(|record| apply_filters(record.time, record.ip, since, filter))
         .collect();
-    sessions.sort_by(|left, right| right.time.cmp(&left.time));
+    sessions.sort_by_key(|record| std::cmp::Reverse(record.time));
 
     let total = sessions.len();
     let limit = request.limit;
@@ -1103,7 +1105,7 @@ fn sessions_finding(
             session.line.as_str()
         };
         let idle = idle_seconds(line)
-            .map(|seconds| format_idle(seconds))
+            .map(format_idle)
             .unwrap_or_else(|| "unknown".to_string());
         let note = format!(
             "from {} · tty {line} · idle {idle} · pid {}",

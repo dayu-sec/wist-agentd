@@ -23,6 +23,7 @@ pub enum LogEncoding {
 }
 
 impl LogEncoding {
+    #[allow(dead_code)]
     pub fn as_str(self) -> &'static str {
         match self {
             LogEncoding::Utf8 => "utf-8",
@@ -114,12 +115,11 @@ pub fn decode_line(bytes: &[u8], encoding: LogEncoding) -> String {
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
     let mut units: Vec<u16> = Vec::with_capacity(bytes.len() / 2);
-    let mut chunks = bytes.chunks_exact(2);
-    for pair in &mut chunks {
+    for pair in bytes.as_chunks::<2>().0 {
         units.push(if little_endian {
-            u16::from_le_bytes([pair[0], pair[1]])
+            u16::from_le_bytes(*pair)
         } else {
-            u16::from_be_bytes([pair[0], pair[1]])
+            u16::from_be_bytes(*pair)
         });
     }
     // 末尾落单的半个码元：丢弃（它本来就不构成字符，且下一轮会从行首重读）。

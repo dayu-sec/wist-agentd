@@ -45,6 +45,7 @@ impl ResumeDetector {
         }
     }
 
+    #[cfg(test)]
     fn with_clock(threshold: Duration, wall: SystemTime, mono: Instant) -> Self {
         Self {
             threshold,

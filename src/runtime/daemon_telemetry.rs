@@ -36,6 +36,7 @@ use support::{
 // `pub(crate)` 也让 `doctor` 复用同一套判定（工具说一套、进程做一套是没有意义的）。
 pub(crate) use support::effective_output;
 /// 供采集失败分类复用（测试也从这里取，避免两处各判一次）。
+#[cfg(all(test, windows))]
 pub(crate) use support::io_failure_kind;
 /// 调查（`telemetry-health`）复用同一条 spool 路径：两处各写一份迟早会漂。
 pub(crate) use support::spool_path_for_id;

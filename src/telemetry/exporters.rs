@@ -179,6 +179,7 @@ pub fn in_process_channel<'a>(id: &str, arg: Option<&'a str>) -> Option<&'a str>
 ///
 /// 拒绝通配（`*` / `?`）：一条 `*` 等于把整机所有通道灌进网关，而且会随软件安装悄悄变多。
 /// 拒绝 `:`：那是 `exporter:arg` 的分隔符，出现它说明这条 work 本身写坏了。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn validate_channel_name(name: &str) -> Result<&str, String> {
     let name = name.trim();
     if name.is_empty() {
@@ -617,6 +618,7 @@ fn decode_dropping_invalid(bytes: &[u8]) -> String {
 /// `journald_json` 为真时，成帧前把 journald 的字节数组字段解码成字符串（见
 /// [`normalize_journald_json_line`]）；调用方用 [`emits_journald_json`] 判定。
 #[allow(clippy::too_many_arguments)] // 参数都是「一条记录的组成部分」，拆成结构体只会多一层包装
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn records_from_output(
     agent_id: &str,
     input_id: &str,
@@ -761,6 +763,7 @@ pub fn should_reset_cursor(cursor: Option<&str>, err: &io::Error) -> bool {
 /// 所以这条回退覆盖的是「异常形态」；「旧游标导致的无界重读」由调用方用超时 +
 /// [`should_reset_cursor`] 处理（`--since` 与 `--after-cursor` 不能同时给，
 /// 无法在命令行上给重读加窗口上限）。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub async fn run_with_cursor_fallback(
     id: &str,
     arg: Option<&str>,
@@ -774,6 +777,7 @@ pub async fn run_with_cursor_fallback(
 ///
 /// 过滤是**来源参数**（见 `WorkSpec` 的 `Exporter` 来源）；只交给进程内 EvtApi 实现，
 /// 外部命令导出器不需要也不认识它。
+#[cfg_attr(not(windows), allow(unused_variables))]
 pub async fn run_with_cursor_fallback_filtered(
     id: &str,
     arg: Option<&str>,

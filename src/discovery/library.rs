@@ -1143,14 +1143,14 @@ mod tests {
             output
                 .resources
                 .iter()
-                .filter(|resource| resource.attributes.get("library.kind").is_none())
+                .filter(|resource| !resource.attributes.contains_key("library.kind"))
                 .count(),
             MAX_LIBRARY_RESOURCES
         );
         let first = output
             .resources
             .iter()
-            .find(|resource| resource.attributes.get("library.kind").is_none())
+            .find(|resource| !resource.attributes.contains_key("library.kind"))
             .expect("detail resource");
         assert_eq!(first.kind, "library");
         assert_eq!(first.attributes["library.version_source"], "package");
@@ -1170,7 +1170,7 @@ mod tests {
         let summary = output
             .resources
             .iter()
-            .find(|resource| resource.attributes.get("library.summary_kind").is_some())
+            .find(|resource| resource.attributes.contains_key("library.summary_kind"))
             .expect("zero summary");
         assert_eq!(summary.attributes["library.count"], "0");
         assert_eq!(summary.attributes["library.truncated"], "false");
@@ -1199,7 +1199,7 @@ mod tests {
         let summary = output
             .resources
             .iter()
-            .find(|resource| resource.attributes.get("library.summary_kind").is_some())
+            .find(|resource| resource.attributes.contains_key("library.summary_kind"))
             .expect("summary");
         assert_eq!(
             summary.attributes["library.count"],
@@ -1224,7 +1224,7 @@ mod tests {
         let detail = output
             .resources
             .iter()
-            .find(|resource| resource.attributes.get("library.kind").is_none())
+            .find(|resource| !resource.attributes.contains_key("library.kind"))
             .expect("detail resource");
         assert_eq!(detail.attributes["library.loaded"], "true");
         assert_eq!(detail.attributes["library.loaded_process_count"], "2");
@@ -1247,7 +1247,7 @@ mod tests {
         let detail = output
             .resources
             .iter()
-            .find(|resource| resource.attributes.get("library.kind").is_none())
+            .find(|resource| !resource.attributes.contains_key("library.kind"))
             .expect("detail resource");
         assert_eq!(detail.attributes["library.loaded_process_count"], "10");
         assert_eq!(
@@ -1298,7 +1298,7 @@ mod tests {
         let ids: BTreeSet<&str> = output
             .resources
             .iter()
-            .filter(|resource| resource.attributes.get("library.kind").is_none())
+            .filter(|resource| !resource.attributes.contains_key("library.kind"))
             .map(|resource| resource.resource_id.as_str())
             .collect();
         assert_eq!(ids.len(), 2);
@@ -1315,7 +1315,7 @@ mod tests {
             })
             .resources
             .into_iter()
-            .find(|resource| resource.attributes.get("library.kind").is_none())
+            .find(|resource| !resource.attributes.contains_key("library.kind"))
             .expect("detail")
             .resource_id
         };
@@ -1363,7 +1363,7 @@ mod tests {
             let detail = output
                 .resources
                 .iter()
-                .find(|resource| resource.attributes.get("library.kind").is_none())
+                .find(|resource| !resource.attributes.contains_key("library.kind"))
                 .expect("detail resource");
             assert_eq!(detail.attributes["library.loaded"], expected, "{status}");
         }
@@ -1399,7 +1399,7 @@ mod tests {
         let detail = output
             .resources
             .iter()
-            .find(|resource| resource.attributes.get("library.kind").is_none())
+            .find(|resource| !resource.attributes.contains_key("library.kind"))
             .expect("loaded entry still reported");
         assert_eq!(detail.attributes["library.loaded"], "true");
         let summary = output
@@ -1452,7 +1452,7 @@ mod tests {
         let detail = output
             .resources
             .iter()
-            .find(|resource| resource.attributes.get("library.kind").is_none())
+            .find(|resource| !resource.attributes.contains_key("library.kind"))
             .expect("detail resource");
         assert_eq!(detail.attributes["library.version_source"], "unknown");
         assert_eq!(detail.attributes["library.loaded"], "unknown");

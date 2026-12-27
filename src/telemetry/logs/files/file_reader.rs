@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use tokio::fs::File;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 
-use super::fs_ident::{identity_from_file, identity_from_path};
+#[cfg(windows)]
+use super::fs_ident::identity_from_file;
+use super::fs_ident::identity_from_path;
 
 pub const CHECKPOINT_PROBE_BYTES: usize = 16;
 
@@ -175,7 +177,7 @@ pub async fn inspect_open_full_async(
     let metadata = file.file.metadata().await?;
     let prefix = read_prefix_async(&mut file.file).await?;
     let looks_binary = prefix_looks_binary(&prefix);
-    let encoding = crate::telemetry::logs::files::decoding::detect(&prefix);
+    let _encoding = crate::telemetry::logs::files::decoding::detect(&prefix);
     let mut identity = identity_from_metadata(&metadata, prefix);
     // Windows 的 `metadata()` 拿不到卷序列号/文件索引，但**句柄**拿得到。
     // 轮转识别完全依赖这对值：没有它只能退化成内容指纹，而"旧文件被追加一段"

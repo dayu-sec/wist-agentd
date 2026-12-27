@@ -45,6 +45,7 @@ const DEFAULT_SUBTREE_DEPTH: usize = 4;
 const DEFAULT_SUBTREE_LIMIT: usize = 100;
 const MAX_FD_ENTRIES: usize = 200_000;
 /// 命令行输出上限：超出截断并标 `cmdline_truncated`。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const MAX_CMDLINE_BYTES: usize = 4 * 1024;
 
 pub const LIST_SPEC: OpSpec = OpSpec {
@@ -112,7 +113,7 @@ pub(crate) fn account_value(kind: &'static str, id: Option<String>, name: Option
 fn row_account(process: &ProcessSample) -> Value {
     #[cfg(unix)]
     {
-        return account_value("unix-uid", process.uid.map(|uid| uid.to_string()), None);
+        account_value("unix-uid", process.uid.map(|uid| uid.to_string()), None)
     }
     #[cfg(not(unix))]
     {
@@ -162,6 +163,7 @@ fn read_process_cmdline(pid: u32) -> ProcessCmdline {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn cmdline_from_read(mut bytes: Vec<u8>) -> ProcessCmdline {
     let truncated = bytes.len() > MAX_CMDLINE_BYTES;
     if truncated {
@@ -174,6 +176,7 @@ fn cmdline_from_read(mut bytes: Vec<u8>) -> ProcessCmdline {
 }
 
 /// `/proc/<pid>/cmdline` 是 NUL 分隔的字节串：内核线程 / 僵尸为空文件 → `None`。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_cmdline_bytes(bytes: &[u8]) -> Option<String> {
     let argv: Vec<String> = bytes
         .split(|byte| *byte == 0)

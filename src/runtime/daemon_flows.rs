@@ -448,6 +448,7 @@ impl FlowRuntime {
     }
 
     /// 某个限时观测是否还在跑（网关每 3s 重发命令时据此回 `accepted`）。
+    #[cfg(test)]
     pub(super) fn temp_watch_remaining(&self, command_id: &str) -> Option<Duration> {
         self.temp_watch
             .iter()
@@ -1256,6 +1257,7 @@ impl FlowRuntime {
     }
 
     /// 停采：把**所有**桶（含在途窗口）取出上送并标记截断原因，然后卸掉 filter。
+    #[allow(clippy::too_many_arguments)]
     async fn stop(
         &mut self,
         reason: PartialReason,
@@ -1740,7 +1742,9 @@ impl FlowRuntime {
             report.flushed += internal_records.len();
             let origins: Vec<Option<UnitOriginMeta>> = internal_records
                 .iter()
-                .map(|record| work.and_then(|work| work.watch_origin(&[record.rule_id.clone()])))
+                .map(|record| {
+                    work.and_then(|work| work.watch_origin(std::slice::from_ref(&record.rule_id)))
+                })
                 .collect();
             match encode_flow_frames(
                 host.agent_id,
@@ -2011,8 +2015,7 @@ fn temp_watch_rules(temp: &[TempWatchFlow]) -> Vec<InternalRule> {
 /// 总上限 `MAX_INTERNAL_RULES`）。
 fn combined_internal_rules(work: &AppliedWorkGrant, temp: &[TempWatchFlow]) -> Vec<InternalRule> {
     let mut rules = internal_rules_from(work);
-    let mut added_temp = 0usize;
-    for item in temp {
+    for (added_temp, item) in temp.iter().enumerate() {
         if rules.len() >= MAX_INTERNAL_RULES as usize || added_temp >= MAX_TEMP_WATCH_RULES as usize
         {
             break;
@@ -2025,7 +2028,6 @@ fn combined_internal_rules(work: &AppliedWorkGrant, temp: &[TempWatchFlow]) -> V
             ports: item.rule.ports.clone(),
             ifname: item.rule.ifname.clone(),
         });
-        added_temp += 1;
     }
     rules
 }
@@ -2038,6 +2040,7 @@ fn combined_internal_rules(work: &AppliedWorkGrant, temp: &[TempWatchFlow]) -> V
 /// - 同一张卡两边都要 → **一个采集单元、多个面**：每个包只解析一次，记录逐字同源。
 ///
 /// 按 `ifindex` 归并（不是名字）：`ifindex` 才是内核侧的身份。
+#[cfg(test)]
 fn plan_captures(
     scope: FlowScope,
     work: &AppliedWorkGrant,
@@ -2586,7 +2589,7 @@ mod tests {
         let work = grant_with(&refs);
         let rules = internal_rules_from(&work);
         assert_eq!(rules.len(), MAX_RESIDENT_INTERNAL_RULES as usize);
-        assert!(MAX_RESIDENT_INTERNAL_RULES + MAX_TEMP_WATCH_RULES == MAX_INTERNAL_RULES);
+        const { assert!(MAX_RESIDENT_INTERNAL_RULES + MAX_TEMP_WATCH_RULES == MAX_INTERNAL_RULES) };
         for (index, rule) in rules.iter().enumerate() {
             assert_eq!(rule.index, index as u32);
             assert_eq!(rule.rule_id, format!("r{index}"));

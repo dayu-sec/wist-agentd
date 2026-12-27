@@ -10,11 +10,13 @@
 //!   3. 实现了、读到了、确实没有自启动项。
 //! 只有第三种可以显示成"没有"。
 
+#[cfg(windows)]
 use std::collections::BTreeMap;
 
 use wist_contracts::discovery::DiscoveryOrigin;
 use wist_shared::time::now_rfc3339;
 
+#[cfg(windows)]
 use super::host::default_host_id;
 use super::{DiscoveryError, DiscoveryProbe, DiscoverySourceKind, ProbeOutput, UnobservedSource};
 
@@ -39,13 +41,14 @@ impl DiscoveryProbe for AutostartDiscoveryProbe {
     fn refresh(&self, _now: std::time::SystemTime) -> Result<ProbeOutput, DiscoveryError> {
         let now = now_rfc3339();
         let source = self.source();
+        #[cfg(windows)]
         let host_id = default_host_id();
 
         #[cfg(windows)]
         let entries = super::autostart_windows::collect();
         #[cfg(not(windows))]
         {
-            return Ok(ProbeOutput {
+            Ok(ProbeOutput {
                 probe: self.name().to_string(),
                 source,
                 refreshed_at: now.clone(),
@@ -63,7 +66,7 @@ impl DiscoveryProbe for AutostartDiscoveryProbe {
                     detail: "autostart discovery is not implemented on this platform yet"
                         .to_string(),
                 }],
-            });
+            })
         }
 
         #[cfg(windows)]

@@ -1228,6 +1228,7 @@ impl AppliedWorkGrant {
     }
 
     /// Sysmon 网络连接面的有效来源/策略元数据（多个单元贡献同一面时取最严档）。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn sysmon_origin(&self) -> Option<UnitOriginMeta> {
         let mut chosen: Option<UnitOriginMeta> = None;
         for grant in self.sysmon_flow_grants() {

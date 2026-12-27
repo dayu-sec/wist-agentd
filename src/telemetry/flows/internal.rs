@@ -319,8 +319,6 @@ pub(crate) fn record_from_session(
     let port_unavailable = session.port_unavailable;
     let (srcport, dstport) = if has_ports && !port_unavailable {
         (src_port.to_string(), dst_port.to_string())
-    } else if has_ports {
-        ("0".to_string(), "0".to_string())
     } else {
         ("0".to_string(), "0".to_string())
     };

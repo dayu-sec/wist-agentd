@@ -6,9 +6,10 @@
 //! - 证据产物 `kind = watch_flow_report`；流量记录继续走既有流通道；
 //! - 不做安全判定（不能把「采到 N 条」说成“健康”）。
 
+use wist_contracts::agent_channel::{WATCH_FLOW_DEFAULT_CIDRS, WATCH_FLOW_DEFAULT_PORTS};
+#[cfg(test)]
 use wist_contracts::agent_channel::{
-    WATCH_FLOW_DEFAULT_CIDRS, WATCH_FLOW_DEFAULT_DURATION_SECONDS, WATCH_FLOW_DEFAULT_PORTS,
-    WATCH_FLOW_MAX_DURATION_SECONDS,
+    WATCH_FLOW_DEFAULT_DURATION_SECONDS, WATCH_FLOW_MAX_DURATION_SECONDS,
 };
 use wist_contracts::investigation::WATCH_FLOW_REPORT_SCHEMA_V1;
 use wist_shared::time::now_rfc3339;

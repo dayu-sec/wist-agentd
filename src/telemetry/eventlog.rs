@@ -6,6 +6,8 @@
 //!
 //! 设计见 `docs/design/windows-event-log-exporter.md`。
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::collections::BTreeMap;
 
 /// 一个事件在被渲染成记录体之前的形状（字段与 `EvtRenderEventValues` 一一对应）。

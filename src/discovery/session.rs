@@ -11,9 +11,12 @@
 
 use std::collections::BTreeMap;
 
-use wist_contracts::discovery::{DiscoveredResource, DiscoveredTarget, DiscoveryOrigin};
+use wist_contracts::discovery::DiscoveryOrigin;
+#[cfg(windows)]
+use wist_contracts::discovery::{DiscoveredResource, DiscoveredTarget};
 use wist_shared::time::now_rfc3339;
 
+#[cfg(windows)]
 use super::host::default_host_id;
 use super::{DiscoveryError, DiscoveryProbe, DiscoverySourceKind, ProbeOutput};
 
@@ -37,24 +40,12 @@ impl DiscoveryProbe for SessionDiscoveryProbe {
 
     fn refresh(&self, _now: std::time::SystemTime) -> Result<ProbeOutput, DiscoveryError> {
         let now = now_rfc3339();
-        let host_id = default_host_id();
         let source = self.source();
 
-        #[cfg(windows)]
-        let rows = match super::session_windows::list_sessions() {
-            Ok(rows) => rows,
-            Err(err) => {
-                return Err(super::probe_failed(
-                    self.name(),
-                    source,
-                    format!("enumerate sessions: {err}"),
-                ));
-            }
-        };
         #[cfg(not(windows))]
-        let rows: Vec<SessionRow> = {
+        {
             // 明确声明"这台机器上这个面还没有实现"，而不是假装"没有会话"。
-            return Ok(ProbeOutput {
+            Ok(ProbeOutput {
                 probe: self.name().to_string(),
                 source,
                 refreshed_at: now.clone(),
@@ -71,48 +62,63 @@ impl DiscoveryProbe for SessionDiscoveryProbe {
                     location: String::new(),
                     detail: "session discovery is not implemented on this platform yet".to_string(),
                 }],
-            });
-        };
-
-        let mut resources = Vec::with_capacity(rows.len());
-        let mut targets = Vec::with_capacity(rows.len());
-        for row in rows {
-            let resource_id = format!("{host_id}:session:{}", row.id);
-            let attributes = attributes_for(&row);
-            resources.push(DiscoveredResource {
-                resource_id: resource_id.clone(),
-                kind: "session".to_string(),
-                origin_idx: 0,
-                attributes,
-                discovered_at: now.clone(),
-                last_seen_at: now.clone(),
-                health: "healthy".to_string(),
-                source: self.name().to_string(),
-            });
-            targets.push(DiscoveredTarget {
-                target_id: format!("{resource_id}:session"),
-                kind: "session".to_string(),
-                origin_idx: 0,
-                resource_ref: resource_id,
-                execution_hints: BTreeMap::new(),
-                state: "active".to_string(),
-            });
+            })
         }
 
-        Ok(ProbeOutput {
-            probe: self.name().to_string(),
-            source,
-            refreshed_at: now.clone(),
-            origin: DiscoveryOrigin {
-                origin_id: format!("{}:{}:{}", source.as_str(), self.name(), now),
+        #[cfg(windows)]
+        {
+            let host_id = default_host_id();
+            let rows = match super::session_windows::list_sessions() {
+                Ok(rows) => rows,
+                Err(err) => {
+                    return Err(super::probe_failed(
+                        self.name(),
+                        source,
+                        format!("enumerate sessions: {err}"),
+                    ));
+                }
+            };
+
+            let mut resources = Vec::with_capacity(rows.len());
+            let mut targets = Vec::with_capacity(rows.len());
+            for row in rows {
+                let resource_id = format!("{host_id}:session:{}", row.id);
+                let attributes = attributes_for(&row);
+                resources.push(DiscoveredResource {
+                    resource_id: resource_id.clone(),
+                    kind: "session".to_string(),
+                    origin_idx: 0,
+                    attributes,
+                    discovered_at: now.clone(),
+                    last_seen_at: now.clone(),
+                    health: "healthy".to_string(),
+                    source: self.name().to_string(),
+                });
+                targets.push(DiscoveredTarget {
+                    target_id: format!("{resource_id}:session"),
+                    kind: "session".to_string(),
+                    origin_idx: 0,
+                    resource_ref: resource_id,
+                    execution_hints: BTreeMap::new(),
+                    state: "active".to_string(),
+                });
+            }
+
+            Ok(ProbeOutput {
                 probe: self.name().to_string(),
-                source: source.as_str().to_string(),
-                observed_at: now,
-            },
-            resources,
-            targets,
-            unobserved: Vec::new(),
-        })
+                source,
+                refreshed_at: now.clone(),
+                origin: DiscoveryOrigin {
+                    origin_id: format!("{}:{}:{}", source.as_str(), self.name(), now),
+                    probe: self.name().to_string(),
+                    source: source.as_str().to_string(),
+                    observed_at: now,
+                },
+                resources,
+                targets,
+                unobserved: Vec::new(),
+            })
+        }
     }
 }
 
@@ -120,6 +126,7 @@ impl DiscoveryProbe for SessionDiscoveryProbe {
 ///
 /// 取值全部是**稳定 token**（不随语言变）：`state` 用 WTS 的状态语义，
 /// `user` 用 `DOMAIN\user`（读不到就不写，不写空串）。
+#[cfg_attr(not(windows), allow(dead_code))]
 fn attributes_for(row: &SessionRow) -> BTreeMap<String, String> {
     let mut attributes = BTreeMap::new();
     attributes.insert("session.id".to_string(), row.id.to_string());
@@ -145,6 +152,7 @@ fn attributes_for(row: &SessionRow) -> BTreeMap<String, String> {
 }
 
 /// 一个会话的全部事实（平台无关的中间形态，便于单测）。
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionRow {
     pub id: u32,
@@ -160,6 +168,7 @@ pub(crate) struct SessionRow {
     pub logon_time: Option<String>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl SessionRow {
     /// `DOMAIN\user`；只有用户没域时给 `user`；都没有 = `None`。
     pub(crate) fn user_name(&self) -> Option<String> {
@@ -176,6 +185,7 @@ impl SessionRow {
 /// WTS 连接状态 → 稳定 token。
 ///
 /// `WTSListen` / `WTSDown` 这类不是"有人在用"，但必须保留：它们说明"这个会话槽位存在"。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn state_token(state: i32) -> &'static str {
     match state {
         0 => "active",

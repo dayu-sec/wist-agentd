@@ -19,6 +19,7 @@ use std::path::Path;
 
 /// 从已打开的句柄取身份。
 #[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn identity_from_file(file: &fs::File) -> (Option<u64>, Option<u64>) {
     match file.metadata() {
         Ok(metadata) => identity_from_metadata(&metadata),

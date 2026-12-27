@@ -77,7 +77,7 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
         #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = host_id;
-            return Ok(ProbeOutput {
+            Ok(ProbeOutput {
                 probe: self.name().to_string(),
                 source,
                 refreshed_at: now.clone(),
@@ -94,7 +94,7 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
                     location: String::new(),
                     detail: "package discovery is not implemented on this platform yet".to_string(),
                 }],
-            });
+            })
         }
 
         #[cfg(windows)]

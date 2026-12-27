@@ -2349,7 +2349,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[test]
     /// Windows 的兄弟件是 `wist-upgrader.exe`：查找必须沿用 agentd 的扩展名，
     /// 否则文件在位也会被判"没装"。
     #[test]
@@ -2366,6 +2365,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[test]
     fn resolve_upgrader_bin_finds_the_sibling_and_reports_misses() {
         let dir = temp_dir("resolve-bin");
         let agentd = dir.join(AGENTD_BIN_NAME);
@@ -3142,7 +3142,6 @@ mod tests {
         assert_eq!(err.reason, "digest_mismatch");
     }
 
-    #[test]
     /// zip 魔数必须被认出来：认不出来它会被当成裸二进制写成 agentd，后面自报版本直接失败。
     #[test]
     fn looks_zipped_detects_the_zip_magic() {

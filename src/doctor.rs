@@ -123,6 +123,7 @@ impl Check {
     /// 任意状态的一项检查。
     ///
     /// 已知状态的自定义检查（例如按多个探针聚合得到 `Unknown`/`Warn`）。
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn new(
         id: &'static str,
         status: Status,
@@ -246,7 +247,7 @@ impl Report {
             let title = paint(BOLD, &check.title);
             // 带上检查项 id：现场排查要能 `Select-String "windows\."` 直接捞出来，
             // 文档里写的也是 id，两边对得上。
-            let id = paint(DIM, &check.id);
+            let id = paint(DIM, check.id);
             let _ = writeln!(out, "{tag} {id} {title}\n       {}", check.detail);
             if let Some(hint) = &check.hint {
                 // 提示词可能是多行的（例如「按 code 分条给处置」）—— 每行都缩进对齐，
