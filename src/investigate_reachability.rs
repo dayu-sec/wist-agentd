@@ -31,7 +31,7 @@ use crate::investigate_binding;
 pub struct ProbeTask {
     pub probe_token: String,
     pub lighthouses: Vec<ProbeLighthouse>,
-    /// 网关声明的网络暴露等级（0 互联网 / 1 办公网 / 2 受限内网 / 3 隔离）；无/未配 = `None`。
+    /// 网关声明的网络暴露等级（0 互联网 / 1 办公网 / 2 开发网 / 3 生产网 / 4 机密网）；无/未配 = `None`。
     pub network_exposure_level: Option<u8>,
 }
 
@@ -50,8 +50,9 @@ pub(crate) fn network_zone(level: Option<u8>) -> &'static str {
     match level {
         Some(0) => "internet",
         Some(1) => "office",
-        Some(2) => "restricted",
-        Some(3) => "isolated",
+        Some(2) => "dev",
+        Some(3) => "prod",
+        Some(4) => "classified",
         _ => "unknown",
     }
 }
@@ -61,8 +62,8 @@ pub(crate) fn network_threat_level(level: Option<u8>) -> &'static str {
     match level {
         Some(0) => "high",
         Some(1) => "medium",
-        Some(2) => "low",
-        Some(3) => "none",
+        Some(2) | Some(3) => "low",
+        Some(4) => "none",
         _ => "unknown",
     }
 }
@@ -1311,16 +1312,18 @@ mod tests {
     fn network_exposure_level_maps_to_zone_and_threat_level() {
         assert_eq!(network_zone(Some(0)), "internet");
         assert_eq!(network_zone(Some(1)), "office");
-        assert_eq!(network_zone(Some(2)), "restricted");
-        assert_eq!(network_zone(Some(3)), "isolated");
+        assert_eq!(network_zone(Some(2)), "dev");
+        assert_eq!(network_zone(Some(3)), "prod");
+        assert_eq!(network_zone(Some(4)), "classified");
         assert_eq!(network_zone(None), "unknown");
-        // 越界值防御性落到 unknown（网关配置校验会拒 >3）。
+        // 越界值防御性落到 unknown（网关配置校验会拒 >4）。
         assert_eq!(network_zone(Some(9)), "unknown");
 
         assert_eq!(network_threat_level(Some(0)), "high");
         assert_eq!(network_threat_level(Some(1)), "medium");
         assert_eq!(network_threat_level(Some(2)), "low");
-        assert_eq!(network_threat_level(Some(3)), "none");
+        assert_eq!(network_threat_level(Some(3)), "low");
+        assert_eq!(network_threat_level(Some(4)), "none");
         assert_eq!(network_threat_level(None), "unknown");
         assert_eq!(network_threat_level(Some(9)), "unknown");
     }
@@ -1399,7 +1402,7 @@ mod tests {
         assert!(
             finding
                 .detail
-                .ends_with("；网络暴露等级 L2（restricted，网关声明）；威胁等级 low"),
+                .ends_with("；网络暴露等级 L2（dev，网关声明）；威胁等级 low"),
             "{}",
             finding.detail
         );
@@ -1410,8 +1413,9 @@ mod tests {
         for (level, zone, threat) in [
             (0u8, "internet", "high"),
             (1, "office", "medium"),
-            (2, "restricted", "low"),
-            (3, "isolated", "none"),
+            (2, "dev", "low"),
+            (3, "prod", "low"),
+            (4, "classified", "none"),
         ] {
             let tagged = tag_network_exposure(
                 Finding::new("exposure.reachability", Status::Unknown, "t", "d"),
@@ -1536,12 +1540,12 @@ mod tests {
         for finding in &findings {
             assert_eq!(finding.id, "exposure.reachability");
             assert_eq!(finding.status, Status::Unknown);
-            assert_eq!(finding.threat_level.as_deref(), Some("none"));
+            assert_eq!(finding.threat_level.as_deref(), Some("low"));
             assert_eq!(finding.network_exposure_level, Some(3));
             assert!(
                 finding
                     .detail
-                    .ends_with("；网络暴露等级 L3（isolated，网关声明）；威胁等级 none"),
+                    .ends_with("；网络暴露等级 L3（prod，网关声明）；威胁等级 low"),
                 "{}",
                 finding.detail
             );

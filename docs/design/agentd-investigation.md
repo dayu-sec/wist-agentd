@@ -481,9 +481,9 @@ agentd 用既有客户端证书（mTLS）逐台向 `endpoint` 的 `POST /api/v1/
 不能扩大范围。
 
 **网络暴露等级（2026-12-26）**：`exposure` 命令参数可选 `network_exposure_level`（0 互联网 /
-1 办公网 / 2 受限内网 / 3 隔离，由网关管理面设置并随调查命令注入，调用方不能自报；agentd
+1 办公网 / 2 开发网 / 3 生产网 / 4 机密网，由网关管理面设置并随调查命令注入，调用方不能自报；agentd
 宽容解析，越界或非数字忽略）。带该参数时每条 `exposure.reachability` finding 额外写 `network_exposure_level`
-与声明映射的 `threat_level`（`0→high` / `1→medium` / `2→low` / `3→none`；未配置 = `unknown`
+与声明映射的 `threat_level`（`0→high` / `1→medium` / `2,3→low` / `4→none`；未配置 = `unknown`
 且不写 `network_exposure_level`），`detail` 末尾追加「网络暴露等级 Lx（zone，网关声明）；
 威胁等级 <threat>」。这只是**声明映射**，不是实测危险判定（`judged` 仍为 `false`）；主机暴露节
 `exposure.listeners` 不变，旧报告形状不变。

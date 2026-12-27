@@ -314,7 +314,7 @@ impl InvestigateRequest {
                 .get("network_exposure_level")
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|value| u8::try_from(value).ok())
-                .filter(|level| *level <= 3);
+                .filter(|level| *level <= 4);
             request.probe = Some(crate::investigate_reachability::ProbeTask {
                 probe_token: probe_token.to_string(),
                 lighthouses,
@@ -471,7 +471,7 @@ pub struct Finding {
     /// 威胁等级（由网关声明的网络暴露等级映射）：`high` / `medium` / `low` / `none` / `unknown`。
     /// 仅暴露面网络节（`exposure.reachability`）有值；不是实测危险判定。
     pub threat_level: Option<String>,
-    /// 网关声明的网络暴露等级（0 互联网 / 1 办公网 / 2 受限内网 / 3 隔离）；未配置 = None。
+    /// 网关声明的网络暴露等级（0 互联网 / 1 办公网 / 2 开发网 / 3 生产网 / 4 机密网）；未配置 = None。
     pub network_exposure_level: Option<u8>,
     /// 仅 `exposure` 的 `exposure.listeners` 节用：从**完整扫描集合**算出的可测监听端口
     /// （TCP IPv4、非 loopback、去重），不受 `rows` 展示截断（`top`）影响；
@@ -1666,13 +1666,14 @@ mod tests {
 
     #[test]
     fn network_exposure_level_is_clamped_to_known_levels_and_exposure_only() {
-        // 网关声明的网络暴露等级：0..=3 接受；越界/负数/字符串/布尔一律忽略（None）。
+        // 网关声明的网络暴露等级：0..=4 接受；越界/负数/字符串/布尔一律忽略（None）。
         for (raw, expected) in [
             (r#"0"#, Some(0)),
             (r#"1"#, Some(1)),
             (r#"2"#, Some(2)),
             (r#"3"#, Some(3)),
-            (r#"4"#, None),
+            (r#"4"#, Some(4)),
+            (r#"5"#, None),
             (r#"-1"#, None),
             (r#""1""#, None),
             (r#"true"#, None),
