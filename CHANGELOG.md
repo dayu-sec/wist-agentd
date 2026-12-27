@@ -3,6 +3,18 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.83.0-alpha] - 2026-12-27
+
+### 变更
+
+- `exposure.reachability` 报告结论先行、分段可读：`title` 写成结论（如
+  `外部可达性实测：3 个目标均超时`），`detail` 改为多行
+  `结论：` / `观测：` / `目标：` / `本机侧判断：` / `声明：`；认领失败同样先给
+  `结论：` + 人话摘要（如 `外部可达性实测未完成：请求超时`），错误链另起 `原因：` 行；
+  行级 `note` 统一 `; ` 分隔（修正 `latency_ms` 后缺分号与 `;;`）。
+  仍保持 `judged=false` 与「失败/未测 ≠ 未暴露」口径；`render_text` 逐行缩进、
+  `summary` 折成单行。
+
 ## [0.82.1-alpha] - 2026-12-27
 
 ### 修复
