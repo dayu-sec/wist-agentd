@@ -1540,13 +1540,15 @@ mod tests {
         let root = std::env::temp_dir().join(format!("wist-agentd-investigate-cfg-{suffix}"));
         let config_root = root.join("conf");
         let state_dir = root.join("state");
+        // `state_dir.display()` on Windows contains backslashes; escape them for TOML.
+        let state_dir_toml = state_dir.display().to_string().replace('\\', "\\\\");
         std::fs::create_dir_all(&config_root).expect("config dir");
         std::fs::create_dir_all(&state_dir).expect("state dir");
         std::fs::write(
             config_root.join("agentd.toml"),
             format!(
                 "schema_version = \"v1\"\n[paths]\nstate_dir = \"{}\"\n",
-                state_dir.display()
+                state_dir_toml
             ),
         )
         .expect("write config");
