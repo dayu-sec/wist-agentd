@@ -3,6 +3,27 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.82.1-alpha] - 2026-12-27
+
+### 修复
+
+- `exposure.reachability` 灯塔认领失败不再只有一句 `error sending request for url (…)`：
+  错误链补出 reqwest 的 `source()`（DNS / 建连 / TLS / 超时），报告写
+  `认领失败（class=dns|connect|timeout|tls|http_rejected|response|config|other）` 并附
+  「失败分类 <分类>：<下一步查什么>」limit，同时打 `event=LightClaimFailed` warn 日志。
+  失败/未测仍记 `unknown`（不是「未暴露」）。
+- `exposure.reachability` 对 `timeout` 目标增加 agentd 本机侧判断：每条 row 标
+  `local_listener=listen_at_scan|not_in_scan|unscoped`，`detail` 追加「本机侧判断」——
+  目标在 LISTEN 快照中说明快照时服务在监听；agentd 自身验证端口也 timeout/unreachable 且
+  尚无目标收到响应（reachable/refused）→ 主机级入向路径不通；已有目标收到响应 → 按端口
+  差异归因；验证端口 verified → 更像逐端口过滤。仍是证据与归因提示，不是安全判定。
+- `weak-passwords` 拉取网关字典时校验响应契约：`api_version` / `kind` 不符、`schema` 不认识或
+  `available=false` 时拒绝该响应并报明确原因（继续走本地缓存回退），不再把非预期响应当字典
+  内容使用；`weak-passwords.dictionary` 的 `note` 行改为在 `value` 列展示提示文本；usage
+  文案改为“gateway weak-password dictionary”。
+- 清理本地 `gx run lint` 的 clippy 告警（跨平台 `cfg_attr(allow(dead_code))`、参数与循环写法、
+  测试属性重复等），不改变运行时行为。
+
 ## [0.82.0-alpha] - 2026-12-27
 
 ### 变更
