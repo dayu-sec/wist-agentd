@@ -54,11 +54,18 @@ struct Listener {
 
 /// 监听扫描是否完整：任一来源读不到，或套接字表有行解析失败，
 /// 都不能把「没看到」当成「没有」；reachability 层据此跳过灯塔认领（写 `unknown`）。
-fn listener_scan_status(unreadable: usize, unparsable: usize) -> (Status, &'static str) {
+fn listener_scan_status(
+    unreadable: usize,
+    unparsable: usize,
+) -> (Status, &'static str, &'static str) {
     if unreadable > 0 || unparsable > 0 {
-        (Status::Unknown, "监听端口可能不完整")
+        (
+            Status::Unknown,
+            "监听端口可能不完整",
+            "Listening ports may be incomplete",
+        )
     } else {
-        (Status::Ok, "监听端口已列出")
+        (Status::Ok, "监听端口已列出", "Listening ports listed")
     }
 }
 
@@ -103,8 +110,13 @@ fn listeners_finding(top: usize) -> (Finding, Vec<ExposureListenerFact>) {
                 "无法读取套接字表",
                 "/proc/net/tcp{,6} 与 udp{,6} 都不可读",
             )
+            .title_en("Unable to read socket tables")
+            .detail_en("/proc/net/tcp{,6} and udp{,6} are both unreadable")
             .coverage(tally.coverage())
-            .limit("本机可能是受限容器（/proc/net 被隐藏）"),
+            .limit_en(
+                "本机可能是受限容器（/proc/net 被隐藏）",
+                "The host may be a restricted container (/proc/net is hidden)",
+            ),
             Vec::new(),
         );
     }
@@ -185,24 +197,30 @@ fn listeners_finding(top: usize) -> (Finding, Vec<ExposureListenerFact>) {
             public += 1;
         }
         let mut note = scope.to_string();
+        let mut note_en = scope.to_string();
         if !listener.names.is_empty() {
+            let names = listener
+                .names
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
             note.push('；');
-            note.push_str(
-                &listener
-                    .names
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
+            note.push_str(&names);
+            note_en.push_str("; ");
+            note_en.push_str(&names);
         } else if !root {
             note.push_str("；属主不可见（非 root）");
+            note_en.push_str("; owner not visible (non-root)");
         }
-        rows.push(Row::new(
-            format!("{}:{}", listener.addr, listener.port),
-            format!("{} / uid {}", listener.proto, listener.uid),
-            note,
-        ));
+        rows.push(
+            Row::new(
+                format!("{}:{}", listener.addr, listener.port),
+                format!("{} / uid {}", listener.proto, listener.uid),
+                note,
+            )
+            .note_en(note_en),
+        );
     }
     let (rows, omitted) = truncate_rows(rows, top);
 
@@ -211,17 +229,32 @@ fn listeners_finding(top: usize) -> (Finding, Vec<ExposureListenerFact>) {
         listeners.len(),
         public
     );
+    let mut detail_en = format!(
+        "{} listening sockets; {} bound to all addresses (0.0.0.0 / ::)",
+        listeners.len(),
+        public
+    );
     if omitted > 0 {
         let _ = std::fmt::Write::write_fmt(&mut detail, format_args!("；另有 {omitted} 条未列出"));
+        let _ =
+            std::fmt::Write::write_fmt(&mut detail_en, format_args!("; {omitted} more not listed"));
     }
     if unreadable > 0 {
         let _ =
             std::fmt::Write::write_fmt(&mut detail, format_args!("；{unreadable} 个来源不可读"));
+        let _ = std::fmt::Write::write_fmt(
+            &mut detail_en,
+            format_args!("; {unreadable} sources unreadable"),
+        );
     }
     if unparsable > 0 {
         let _ = std::fmt::Write::write_fmt(
             &mut detail,
             format_args!("；{unparsable} 行套接字表结构不认识"),
+        );
+        let _ = std::fmt::Write::write_fmt(
+            &mut detail_en,
+            format_args!("; {unparsable} socket table rows unrecognized"),
         );
     }
 
@@ -230,38 +263,62 @@ fn listeners_finding(top: usize) -> (Finding, Vec<ExposureListenerFact>) {
         if root { 0 } else { 1 },
         skipped + tally.skipped + usize::from(owners_truncated),
     );
-    let (status, title) = listener_scan_status(unreadable, unparsable);
+    let (status, title, title_en) = listener_scan_status(unreadable, unparsable);
     let mut finding = Finding::new("exposure.listeners", status, title, detail)
+        .title_en(title_en)
+        .detail_en(detail_en)
         .rows(rows)
         .with_discovered_ports(discovered_ports)
         .coverage(coverage)
-        .limit("这是一次快照：生命周期短于一次读取的连接不会出现在报告里")
-        .limit("只覆盖 agent 所在 netns；容器里的监听端口不在本报告里");
+        .limit_en(
+            "这是一次快照：生命周期短于一次读取的连接不会出现在报告里",
+            "This is a snapshot: connections shorter than one read may not appear in the report",
+        )
+        .limit_en(
+            "只覆盖 agent 所在 netns；容器里的监听端口不在本报告里",
+            "Covers only the netns of the agent; listening ports inside containers are not included",
+        );
 
     if !root {
-        finding =
-            finding.limit("非 root：端口可见，但属主（pid/进程名）不可见 —— 以 root 重跑才完整");
+        finding = finding.limit_en(
+            "非 root：端口可见，但属主（pid/进程名）不可见 —— 以 root 重跑才完整",
+            "Non-root: ports are visible, but owners (pid/process name) are hidden — rerun as root for the full result",
+        );
     }
     if owners_truncated {
         // “预算用完”必须说出来：否则这张表看起来像“所有端口都归好属了”。
-        finding = finding.limit(format!(
-            "进程表超过扫描预算（{} 个 fd）：部分端口没有属主",
-            sys_sockets::MAX_FDS
-        ));
+        finding = finding.limit_en(
+            format!(
+                "进程表超过扫描预算（{} 个 fd）：部分端口没有属主",
+                sys_sockets::MAX_FDS
+            ),
+            format!(
+                "Process table exceeded the scan budget ({} fds): some ports have no owner",
+                sys_sockets::MAX_FDS
+            ),
+        );
     }
     if unparsable > 0 {
-        finding = finding.limit(format!(
-            "套接字表有 {unparsable} 行结构不认识（内核格式变了？），已跳过 —— 监听端口可能不止这些"
-        ));
+        finding = finding.limit_en(
+            format!(
+                "套接字表有 {unparsable} 行结构不认识（内核格式变了？），已跳过 —— 监听端口可能不止这些"
+            ),
+            format!(
+                "Socket table has {unparsable} unrecognized rows (kernel format changed?); skipped — there may be more listening ports"
+            ),
+        );
     }
     if Path::new("/var/run/docker.sock").exists()
         || Path::new("/run/containerd/containerd.sock").exists()
     {
-        finding =
-            finding.limit("本机有容器运行时：宿主 netns 之外的端口需要另行检查（container 题）");
+        finding = finding.limit_en(
+            "本机有容器运行时：宿主 netns 之外的端口需要另行检查（container 题）",
+            "A container runtime is present on this host: ports outside the host netns must be checked separately (container topic)",
+        );
     }
-    let finding =
-        finding.hint("绑定 `0.0.0.0` / `::` 只说明本机在听；是否真的对外取决于反代、安全组与拓扑");
+    let finding = finding
+        .hint("绑定 `0.0.0.0` / `::` 只说明本机在听；是否真的对外取决于反代、安全组与拓扑")
+        .hint_en("Binding `0.0.0.0` / `::` only means the host is listening; actual external reachability depends on reverse proxy, security groups, and topology");
     (finding, listener_facts)
 }
 
@@ -271,7 +328,10 @@ mod tests {
 
     #[test]
     fn partial_socket_table_marks_listeners_unknown() {
-        assert_eq!(listener_scan_status(0, 0), (Status::Ok, "监听端口已列出"));
+        assert_eq!(
+            listener_scan_status(0, 0),
+            (Status::Ok, "监听端口已列出", "Listening ports listed")
+        );
         assert_eq!(listener_scan_status(1, 0).0, Status::Unknown);
         assert_eq!(listener_scan_status(0, 1).0, Status::Unknown);
     }

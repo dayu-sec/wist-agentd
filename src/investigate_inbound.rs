@@ -1,0 +1,386 @@
+//! 暴露面调查的本机入站观测：在灯塔认领/探测窗口内观察指向探测端口的入站 TCP SYN。
+//!
+//! 为什么在调查里直接做：灯塔返回 `reachable` 只证明「出口地址:端口有人完成了 TCP 握手」，
+//! 可能是本机服务，也可能是 LB/反代/防火墙代答或共享 NAT 后的另一台机器。要确认
+//! `terminated_at_host`，必须在**同一次调查的探测窗口内**从本机侧看到那条入站连接；
+//! 不能在事后再去 join 流量库（那样既可能已过保留期，也有时间差）。
+//!
+//! 实现约束：
+//! - Linux 用 `AF_INET / SOCK_RAW / IPPROTO_TCP` 短时只读观测（需要 root 或 `CAP_NET_RAW`）；
+//!   只解析 IP/TCP 头部与标志位，不读取、不落盘应用层载荷；
+//! - 只认「目的地址是本机地址、目的端口在本次提交的探测端口里、SYN=1 且 ACK=0」的包；
+//! - 其它平台 / 无权限 / 取不到本机地址时返回 `None`：报告保持 `terminated_at_host=unconfirmed`，
+//!   并明确记录本机观测不可用，不伪装成「未观察到」。
+
+use std::collections::HashSet;
+use std::net::Ipv4Addr;
+
+/// 一次窗口内观察到的入站 SYN（只保留报告需要的字段）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InboundSyn {
+    pub src_ip: Ipv4Addr,
+    pub src_port: u16,
+    pub dst_port: u16,
+}
+
+/// 上限：覆盖单次最多 256 个提交端口及重传，同时避免 2 秒窗口内的异常扫描撑大内存。
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+const MAX_RECORDED_HITS: usize = 512;
+/// 原始套接字读超时：决定停止信号的最长响应延迟。
+#[cfg(target_os = "linux")]
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// 记录一条命中：去重且不超过上限（重传不应挤占其它端口的名额）。
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn record_inbound_hit(hits: &mut Vec<InboundSyn>, hit: InboundSyn) {
+    if hits.len() >= MAX_RECORDED_HITS || hits.contains(&hit) {
+        return;
+    }
+    hits.push(hit);
+}
+
+#[cfg(target_os = "linux")]
+fn local_ipv4_octets() -> HashSet<[u8; 4]> {
+    crate::discovery::network::local_ip_addresses()
+        .iter()
+        .filter_map(|entry| {
+            let cidr = entry.split_whitespace().last()?;
+            let ip = cidr.split('/').next()?;
+            ip.parse::<Ipv4Addr>().ok().map(|value| value.octets())
+        })
+        .collect()
+}
+
+/// 解析一个 IPv4 包；仅当它是发往本机监听目标端口的入站纯 SYN 时返回命中。
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_inbound_syn(
+    packet: &[u8],
+    ports: &HashSet<u16>,
+    local_addrs: &HashSet<[u8; 4]>,
+) -> Option<InboundSyn> {
+    if packet.len() < 20 || packet[0] >> 4 != 4 {
+        return None;
+    }
+    // 分片包（MF=1 或片偏移 != 0）不保证有完整 TCP 头，不作为可解析证据。
+    let flags_frag = u16::from_be_bytes([packet[6], packet[7]]);
+    if flags_frag & 0x3fff != 0 {
+        return None;
+    }
+    let ihl = usize::from(packet[0] & 0x0f) * 4;
+    if ihl < 20 || packet.len() < ihl + 20 || packet[9] != 6 {
+        return None;
+    }
+    let src = [packet[12], packet[13], packet[14], packet[15]];
+    let dst = [packet[16], packet[17], packet[18], packet[19]];
+    // 只认进入本机的包：目的地址必须是本机地址；本机自发/回环流量不算入站证据。
+    if local_addrs.is_empty() || !local_addrs.contains(&dst) || local_addrs.contains(&src) {
+        return None;
+    }
+    let tcp = &packet[ihl..];
+    let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+    let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+    let flags = tcp[13];
+    let syn = flags & 0x02 != 0;
+    let ack = flags & 0x10 != 0;
+    let fin_or_rst = flags & 0x05 != 0;
+    if !syn || ack || fin_or_rst || !ports.contains(&dst_port) {
+        return None;
+    }
+    Some(InboundSyn {
+        src_ip: Ipv4Addr::from(src),
+        src_port,
+        dst_port,
+    })
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use std::io;
+    use std::mem::MaybeUninit;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    pub(crate) struct InboundObserver {
+        hits: Arc<Mutex<Vec<InboundSyn>>>,
+        stop: Arc<AtomicBool>,
+        failed: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl InboundObserver {
+        /// 停止并返回观测结果；`None` 表示观测过程中发生不可恢复错误（按不可用处理）。
+        pub(crate) fn finish(mut self) -> Option<Vec<InboundSyn>> {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take()
+                && handle.join().is_err()
+            {
+                self.failed.store(true, Ordering::Relaxed);
+            }
+            if self.failed.load(Ordering::Relaxed) {
+                return None;
+            }
+            self.hits.lock().ok().map(|guard| guard.clone())
+        }
+    }
+
+    impl Drop for InboundObserver {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    pub(crate) fn start(ports: &[u16]) -> Option<InboundObserver> {
+        let watched: HashSet<u16> = ports.iter().copied().filter(|port| *port != 0).collect();
+        if watched.is_empty() {
+            return None;
+        }
+        let local_addrs = local_ipv4_octets();
+        if local_addrs.is_empty() {
+            return None;
+        }
+        let socket = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::TCP)).ok()?;
+        socket.set_read_timeout(Some(READ_TIMEOUT)).ok()?;
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let thread_hits = Arc::clone(&hits);
+        let thread_stop = Arc::clone(&stop);
+        let thread_failed = Arc::clone(&failed);
+        let handle = std::thread::Builder::new()
+            .name("wist-inbound-syn".to_string())
+            .spawn(move || {
+                let mut buf = [MaybeUninit::<u8>::uninit(); 2048];
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match socket.recv_from(&mut buf) {
+                        Ok((len, _)) => {
+                            // SAFETY: `recv_from` 已初始化前 `len` 字节。
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len)
+                            };
+                            if let Some(hit) = parse_inbound_syn(bytes, &watched, &local_addrs)
+                                && let Ok(mut guard) = thread_hits.lock()
+                            {
+                                record_inbound_hit(&mut guard, hit);
+                            }
+                        }
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => {
+                            thread_failed.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(InboundObserver {
+            hits,
+            stop,
+            failed,
+            handle: Some(handle),
+        })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod platform {
+    use super::*;
+
+    pub(crate) struct InboundObserver;
+
+    impl InboundObserver {
+        pub(crate) fn finish(self) -> Option<Vec<InboundSyn>> {
+            None
+        }
+    }
+
+    pub(crate) fn start(_ports: &[u16]) -> Option<InboundObserver> {
+        None
+    }
+}
+
+pub(crate) use platform::start;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(src: [u8; 4], dst: [u8; 4], src_port: u16, dst_port: u16, flags: u8) -> Vec<u8> {
+        let mut bytes = vec![0u8; 40];
+        bytes[0] = 0x45;
+        bytes[2..4].copy_from_slice(&40u16.to_be_bytes());
+        bytes[8] = 64;
+        bytes[9] = 6;
+        bytes[12..16].copy_from_slice(&src);
+        bytes[16..20].copy_from_slice(&dst);
+        bytes[20..22].copy_from_slice(&src_port.to_be_bytes());
+        bytes[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        bytes[32] = 0x50;
+        bytes[33] = flags;
+        bytes
+    }
+
+    #[test]
+    fn records_hits_deduped_and_capped() {
+        let hit = InboundSyn {
+            src_ip: Ipv4Addr::new(1, 2, 3, 4),
+            src_port: 51000,
+            dst_port: 443,
+        };
+        let mut hits = Vec::new();
+        record_inbound_hit(&mut hits, hit.clone());
+        record_inbound_hit(&mut hits, hit.clone());
+        assert_eq!(hits.len(), 1, "重传不应重复记录");
+        record_inbound_hit(
+            &mut hits,
+            InboundSyn {
+                src_port: 51001,
+                ..hit
+            },
+        );
+        assert_eq!(hits.len(), 2, "不同来源端口是不同探测连接");
+        for port in 1..=(MAX_RECORDED_HITS as u16 + 10) {
+            record_inbound_hit(
+                &mut hits,
+                InboundSyn {
+                    src_ip: Ipv4Addr::new(1, 2, 3, 4),
+                    src_port: 51000,
+                    dst_port: port,
+                },
+            );
+        }
+        assert_eq!(hits.len(), MAX_RECORDED_HITS, "命中总数要有上限");
+    }
+
+    #[test]
+    fn accepts_ipv4_options_and_rejects_fragments_or_non_syn() {
+        let local: HashSet<[u8; 4]> = [[10, 0, 0, 5]].into_iter().collect();
+        let ports: HashSet<u16> = [443].into_iter().collect();
+
+        // IHL=6（带 4 字节 IPv4 选项）：TCP 头从第 24 字节开始。
+        let mut with_options = vec![0u8; 44];
+        with_options[0] = 0x46;
+        with_options[2..4].copy_from_slice(&44u16.to_be_bytes());
+        with_options[9] = 6;
+        with_options[12..16].copy_from_slice(&[1, 2, 3, 4]);
+        with_options[16..20].copy_from_slice(&[10, 0, 0, 5]);
+        with_options[24..26].copy_from_slice(&51000u16.to_be_bytes());
+        with_options[26..28].copy_from_slice(&443u16.to_be_bytes());
+        with_options[37] = 0x02;
+        assert!(
+            parse_inbound_syn(&with_options, &ports, &local).is_some(),
+            "IPv4 选项不应影响 TCP 头定位"
+        );
+
+        // 分片包：MF=1 或片偏移非 0 都拒绝。
+        let mut mf = packet([1, 2, 3, 4], [10, 0, 0, 5], 51000, 443, 0x02);
+        mf[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        assert!(parse_inbound_syn(&mf, &ports, &local).is_none());
+        let mut offset = packet([1, 2, 3, 4], [10, 0, 0, 5], 51000, 443, 0x02);
+        offset[6..8].copy_from_slice(&1u16.to_be_bytes());
+        assert!(parse_inbound_syn(&offset, &ports, &local).is_none());
+
+        // SYN+FIN / SYN+RST 不是正常连接发起；非 TCP、截断、非 IPv4、空本机地址都拒绝。
+        for bad_flags in [0x03u8, 0x06] {
+            assert!(
+                parse_inbound_syn(
+                    &packet([1, 2, 3, 4], [10, 0, 0, 5], 51000, 443, bad_flags),
+                    &ports,
+                    &local
+                )
+                .is_none()
+            );
+        }
+        let mut udp = packet([1, 2, 3, 4], [10, 0, 0, 5], 51000, 443, 0x02);
+        udp[9] = 17;
+        assert!(parse_inbound_syn(&udp, &ports, &local).is_none());
+        let truncated = packet([1, 2, 3, 4], [10, 0, 0, 5], 51000, 443, 0x02);
+        assert!(parse_inbound_syn(&truncated[..39], &ports, &local).is_none());
+        let mut v6_first_nibble = packet([1, 2, 3, 4], [10, 0, 0, 5], 51000, 443, 0x02);
+        v6_first_nibble[0] = 0x65;
+        assert!(parse_inbound_syn(&v6_first_nibble, &ports, &local).is_none());
+        assert!(
+            parse_inbound_syn(
+                &packet([1, 2, 3, 4], [10, 0, 0, 5], 51000, 443, 0x02),
+                &ports,
+                &HashSet::new()
+            )
+            .is_none(),
+            "本机地址为空时不能认为命中"
+        );
+    }
+
+    #[test]
+    fn parses_only_inbound_syn_to_local_watched_port() {
+        let local: HashSet<[u8; 4]> = [[10, 0, 0, 5]].into_iter().collect();
+        let ports: HashSet<u16> = [443, 80].into_iter().collect();
+
+        let hit = parse_inbound_syn(
+            &packet([1, 2, 3, 4], [10, 0, 0, 5], 51000, 443, 0x02),
+            &ports,
+            &local,
+        )
+        .expect("inbound SYN");
+        assert_eq!(hit.src_ip, Ipv4Addr::new(1, 2, 3, 4));
+        assert_eq!(hit.src_port, 51000);
+        assert_eq!(hit.dst_port, 443);
+
+        // SYN+ACK 不是入站发起；普通 ACK 也不是。
+        assert!(
+            parse_inbound_syn(
+                &packet([1, 2, 3, 4], [10, 0, 0, 5], 51000, 443, 0x12),
+                &ports,
+                &local
+            )
+            .is_none()
+        );
+        assert!(
+            parse_inbound_syn(
+                &packet([1, 2, 3, 4], [10, 0, 0, 5], 51000, 443, 0x10),
+                &ports,
+                &local
+            )
+            .is_none()
+        );
+        // 未提交的端口、非本机目的地址、本机自己发出的 SYN 都不算。
+        assert!(
+            parse_inbound_syn(
+                &packet([1, 2, 3, 4], [10, 0, 0, 5], 51000, 22, 0x02),
+                &ports,
+                &local
+            )
+            .is_none()
+        );
+        assert!(
+            parse_inbound_syn(
+                &packet([1, 2, 3, 4], [10, 0, 0, 9], 51000, 443, 0x02),
+                &ports,
+                &local
+            )
+            .is_none()
+        );
+        assert!(
+            parse_inbound_syn(
+                &packet([10, 0, 0, 5], [10, 0, 0, 5], 51000, 443, 0x02),
+                &ports,
+                &local
+            )
+            .is_none()
+        );
+    }
+}

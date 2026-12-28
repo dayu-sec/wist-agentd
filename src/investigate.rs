@@ -422,6 +422,8 @@ pub struct Row {
     pub label: String,
     pub value: String,
     pub note: String,
+    /// 证据备注的英文版（可选；中文 `note` 保持不变，供旧消费方/默认中文展示）。
+    pub note_en: Option<String>,
     /// 这一行证据对应的来源文件（绝对路径）。
     pub source: Option<String>,
     /// 来源文件的 mtime（RFC 3339 UTC）。读不到就是 `None`，不编造。
@@ -451,10 +453,17 @@ impl Row {
             label: investigate_safety::sanitize_owned(label.into()),
             value: investigate_safety::sanitize_owned(value.into()),
             note: investigate_safety::sanitize_owned(note.into()),
+            note_en: None,
             source: None,
             mtime: None,
             ctime: None,
         }
+    }
+
+    /// 附上英文备注（可选，仅双语报告用）。
+    pub fn note_en(mut self, note: impl Into<String>) -> Self {
+        self.note_en = Some(investigate_safety::sanitize_owned(note.into()));
+        self
     }
 
     /// 附上来源文件与它的时间戳。时间由 `investigate_probe` 统一取（`stat` 一次）。
@@ -498,12 +507,18 @@ pub struct Finding {
     pub status: Status,
     pub title: String,
     pub detail: String,
+    /// 英文版标题/正文/提示（可选；`None` 时英文页面回退中文）。
+    pub title_en: Option<String>,
+    pub detail_en: Option<String>,
     pub hint: Option<String>,
+    pub hint_en: Option<String>,
     pub rows: Vec<Row>,
     /// 这一节的覆盖三态。读不到的数据**不能**表现为“没有”（见 [`Status::Unknown`]）。
     pub coverage: Coverage,
     /// 这一节的能力边界（人话）。报告级 `limits` 是各节并集，去重保序。
     pub limits: Vec<String>,
+    /// 与 `limits` 一一对应的英文版；长度不一致时英文报告回退中文 `limits`。
+    pub limits_en: Vec<String>,
     /// 威胁等级（由网关声明的网络暴露等级映射）：`high` / `medium` / `low` / `none` / `unknown`。
     /// 仅暴露面网络节（`exposure.reachability`）有值；不是实测危险判定。
     pub threat_level: Option<String>,
@@ -527,10 +542,14 @@ impl Finding {
             status,
             title: investigate_safety::sanitize_owned(title.into()),
             detail: investigate_safety::sanitize_owned(detail.into()),
+            title_en: None,
+            detail_en: None,
             hint: None,
+            hint_en: None,
             rows: Vec::new(),
             coverage: Coverage::default(),
             limits: Vec::new(),
+            limits_en: Vec::new(),
             threat_level: None,
             network_exposure_level: None,
             discovered_ports: Vec::new(),
@@ -560,6 +579,22 @@ impl Finding {
         self
     }
 
+    /// 英文版标题 / 正文 / 提示（可选；双语报告用）。
+    pub fn title_en(mut self, title: impl Into<String>) -> Self {
+        self.title_en = Some(investigate_safety::sanitize_owned(title.into()));
+        self
+    }
+
+    pub fn detail_en(mut self, detail: impl Into<String>) -> Self {
+        self.detail_en = Some(investigate_safety::sanitize_owned(detail.into()));
+        self
+    }
+
+    pub fn hint_en(mut self, hint: impl Into<String>) -> Self {
+        self.hint_en = Some(investigate_safety::sanitize_owned(hint.into()));
+        self
+    }
+
     pub fn rows(mut self, rows: Vec<Row>) -> Self {
         self.rows = rows;
         self
@@ -574,6 +609,13 @@ impl Finding {
     /// 加一条能力边界（人话）。报告级 `limits` 是它们的并集。
     pub fn limit(mut self, text: impl Into<String>) -> Self {
         self.limits.push(text.into());
+        self
+    }
+
+    /// 加一条能力边界，同时给出英文版（`limits` 与 `limits_en` 一一对应）。
+    pub fn limit_en(mut self, zh: impl Into<String>, en: impl Into<String>) -> Self {
+        self.limits.push(zh.into());
+        self.limits_en.push(en.into());
         self
     }
 }
@@ -621,6 +663,26 @@ impl<'a> ReportDoc<'a> {
             }
         }
         out
+    }
+
+    /// 与 [`Self::limits`] 一一对应的英文并集；任一 finding 缺少英文配对时返回 `None`
+    /// （宁可让英文页面回退中文，也不输出中英混排的半份边界）。
+    pub(crate) fn limits_en(&self) -> Option<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        for finding in self.findings {
+            if finding.limits.is_empty() {
+                continue;
+            }
+            if finding.limits_en.len() != finding.limits.len() {
+                return None;
+            }
+            for limit in &finding.limits_en {
+                if !out.iter().any(|existing| existing == limit) {
+                    out.push(limit.clone());
+                }
+            }
+        }
+        Some(out)
     }
 
     /// 报告总状态。优先级：失败 > 警告 > 无法判定 > 正常。
@@ -674,6 +736,45 @@ impl<'a> ReportDoc<'a> {
         verdict
     }
 
+    /// 报告总状态的人话英文版（与 [`Self::verdict`] 同口径；不判定的题同样直说）。
+    pub(crate) fn verdict_en(&self) -> String {
+        let (ok, warn, fail, unknown) = self.counts();
+        if !self.judged {
+            let total = self.findings.len();
+            let item_word = if total == 1 { "item" } else { "items" };
+            let mut verdict = format!("{total} {item_word} of evidence");
+            let mut extra: Vec<String> = Vec::new();
+            if warn > 0 {
+                let unit = if warn == 1 { "warning" } else { "warnings" };
+                extra.push(format!("{warn} {unit}"));
+            }
+            if fail > 0 {
+                let unit = if fail == 1 { "failure" } else { "failures" };
+                extra.push(format!("{fail} {unit}"));
+            }
+            if unknown > 0 {
+                extra.push(format!("{unknown} undetermined"));
+            }
+            if !extra.is_empty() {
+                let _ = write!(verdict, ", including {}", extra.join(" / "));
+            }
+            verdict.push_str(" (no security judgment)");
+            return verdict;
+        }
+        if fail == 0 && warn == 0 && unknown == 0 {
+            let item_word = if ok == 1 { "item" } else { "items" };
+            return format!("All normal ({ok} {item_word})");
+        }
+        let mut verdict = format!("{ok} normal / {warn} warnings / {fail} failed");
+        if unknown > 0 {
+            let _ = write!(verdict, " / {unknown} undetermined");
+        }
+        if let Some(first) = self.findings.iter().find(|f| f.status == Status::Fail) {
+            let _ = write!(verdict, "; primary issue: {}", first.title);
+        }
+        verdict
+    }
+
     /// 机器可读形态（落盘报告与 `--json` 同一份）。
     pub(crate) fn to_json(&self) -> serde_json::Value {
         let (ok, warn, fail, unknown) = self.counts();
@@ -699,6 +800,12 @@ impl<'a> ReportDoc<'a> {
                             // 来源与时间只在有时才出现：没有具体来源文件的行（`disk` / `exposure`…）
                             // 因此保持旧形状，与 `coverage` / `limits` 的加法同一条纪律。
                             if let Some(object) = cell.as_object_mut() {
+                                if let Some(note_en) = row.note_en.as_deref() {
+                                    object.insert(
+                                        "note_en".to_string(),
+                                        serde_json::Value::String(note_en.to_string()),
+                                    );
+                                }
                                 for (key, value) in [
                                     ("source", &row.source),
                                     ("mtime", &row.mtime),
@@ -730,6 +837,24 @@ impl<'a> ReportDoc<'a> {
                     );
                 }
                 if let Some(object) = value.as_object_mut() {
+                    if let Some(title_en) = finding.title_en.as_deref() {
+                        object.insert(
+                            "title_en".to_string(),
+                            serde_json::Value::String(title_en.to_string()),
+                        );
+                    }
+                    if let Some(detail_en) = finding.detail_en.as_deref() {
+                        object.insert(
+                            "detail_en".to_string(),
+                            serde_json::Value::String(detail_en.to_string()),
+                        );
+                    }
+                    if let Some(hint_en) = finding.hint_en.as_deref() {
+                        object.insert(
+                            "hint_en".to_string(),
+                            serde_json::Value::String(hint_en.to_string()),
+                        );
+                    }
                     if let Some(threat_level) = finding.threat_level.as_deref() {
                         object.insert(
                             "threat_level".to_string(),
@@ -772,11 +897,18 @@ impl<'a> ReportDoc<'a> {
                     "topic".to_string(),
                     serde_json::Value::String(topic.to_string()),
                 );
+                object.insert(
+                    "verdict_en".to_string(),
+                    serde_json::Value::String(self.verdict_en()),
+                );
             }
             // 边界只在有的时候出现（老报告形状不变）：它是“这份东西不能当结论”的依据。
             let limits = self.limits();
             if !limits.is_empty() {
                 object.insert("limits".to_string(), serde_json::json!(limits));
+                if let Some(limits_en) = self.limits_en() {
+                    object.insert("limits_en".to_string(), serde_json::json!(limits_en));
+                }
             }
         }
         // 兜底：即使某个题漏了在构造处脱敏，出口这一层也不会把凭据带出去
@@ -825,11 +957,14 @@ impl<'a> ReportDoc<'a> {
             for finding in findings {
                 if let Some(finding) = finding.as_object_mut() {
                     finding.remove("hint");
-                    if let Some(detail) = finding.get("detail").and_then(|d| d.as_str()) {
-                        finding.insert(
-                            "detail".to_string(),
-                            serde_json::Value::String(truncate_chars(detail.to_string(), 240)),
-                        );
+                    finding.remove("hint_en");
+                    for key in ["detail", "detail_en"] {
+                        if let Some(detail) = finding.get(key).and_then(|d| d.as_str()) {
+                            finding.insert(
+                                key.to_string(),
+                                serde_json::Value::String(truncate_chars(detail.to_string(), 240)),
+                            );
+                        }
                     }
                 }
             }
@@ -2186,6 +2321,72 @@ mod tests {
         assert_eq!(value["command_id"], "cmd-net");
         assert_eq!(value["findings"][0]["threat_level"], "high");
         assert_eq!(value["findings"][0]["network_exposure_level"], 0);
+    }
+
+    #[test]
+    fn bilingual_finding_fields_survive_report_serialization_and_scan() {
+        let finding = Finding::new(
+            "exposure.reachability",
+            Status::Ok,
+            "中文标题",
+            "中文正文\n第二行",
+        )
+        .title_en("English title")
+        .detail_en("English body\nsecond line")
+        .hint("中文提示")
+        .hint_en("English hint")
+        .limit_en("中文边界", "English limit")
+        .rows(vec![
+            Row::new("tcp/v4/443", "reachable", "vantage=v1").note_en("vantage=v1"),
+        ]);
+        let report = Report {
+            topic: TOPIC_EXPOSURE.to_string(),
+            observed_at: "t".to_string(),
+            findings: vec![finding],
+        };
+        let value = report.to_json();
+        assert_eq!(
+            value["verdict_en"],
+            "1 item of evidence (no security judgment)"
+        );
+        assert_eq!(value["limits"][0], "中文边界");
+        assert_eq!(value["limits_en"][0], "English limit");
+        let serialized = &value["findings"][0];
+        assert_eq!(serialized["title_en"], "English title");
+        assert_eq!(serialized["detail_en"], "English body\nsecond line");
+        assert_eq!(serialized["hint_en"], "English hint");
+        assert_eq!(serialized["rows"][0]["note_en"], "vantage=v1");
+        assert!(
+            investigate_safety::scan(&value).is_empty(),
+            "scan: {:?}",
+            investigate_safety::scan(&value)
+        );
+
+        // 超长退化时英文正文同样截短、英文提示同样移除。
+        let big = Report {
+            topic: TOPIC_EXPOSURE.to_string(),
+            observed_at: "t".to_string(),
+            findings: vec![
+                Finding::new(
+                    "exposure.reachability",
+                    Status::Ok,
+                    "中文",
+                    "d".repeat(70_000),
+                )
+                .detail_en("e".repeat(70_000))
+                .hint_en("English hint"),
+            ],
+        };
+        let body = big.to_uplink_body("cmd-bilingual");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("valid json");
+        assert!(value["findings"][0].get("detail_en").is_some());
+        assert!(value["findings"][0].get("hint_en").is_none());
+        assert!(
+            value["findings"][0]["detail_en"]
+                .as_str()
+                .is_some_and(|detail| detail.chars().count() <= 240),
+            "detail_en should be truncated"
+        );
     }
 
     #[test]

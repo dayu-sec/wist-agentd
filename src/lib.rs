@@ -27,6 +27,8 @@ pub(crate) mod investigate_exposure;
 pub(crate) mod investigate_exposure_macos;
 #[cfg(windows)]
 pub(crate) mod investigate_exposure_windows;
+/// 暴露面调查的认领窗口内本机入站观测（入站 TCP SYN → terminated_at_host）。
+pub(crate) mod investigate_inbound;
 pub(crate) mod investigate_load;
 /// 登录历史（成功 / 失败 / 最后登录 / 当前会话）。
 pub(crate) mod investigate_logins;

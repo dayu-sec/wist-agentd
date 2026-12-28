@@ -550,6 +550,35 @@ LISTEN 快照中）；存在 `timeout` 目标时，finding `detail` 追加「本
 这是对已观测事实的归因提示，不是安全判定；`timeout` 仍不得读成「未暴露」，且不区分
 云安全组与中间防火墙（那需要主机/网络侧抓包或灯塔侧观测）。
 
+**本机入站观测（2026-12-28）**：`terminated_at_host` 不再只靠事后关联，而是在本次灯塔认领
+（`probe-tasks:claim`）期间当场做本机观测：每次认领前启动、认领返回后结束。Linux 下用
+`AF_INET / SOCK_RAW / IPPROTO_TCP`（需 root 或 `CAP_NET_RAW`）只读解析 IPv4/TCP 头，识别
+「目的地址为本机地址、目的端口属于本次提交的探测端口集合、SYN=1 且 ACK=0」的入站包；不读取、
+不落盘应用层载荷，窗口内最多保留 512 条且去重（重传不挤占其它端口名额）。
+
+行级证据（仅 `tcp/v4` 且结果为 `reachable` / `refused` 的目标）：
+
+- 探测窗内观察到该端口入站 SYN：`terminated_at_host=confirmed`，并附
+  `local_inbound=syn_from_<src_ip>:<src_port>`；
+- 观测正常运行但未看到该端口入站 SYN：保持 `terminated_at_host=unconfirmed`，附
+  `local_inbound=not_observed`；
+- 非 Linux / 无权限 / 取不到本机地址：保持 `unconfirmed`，附 `local_inbound=unavailable`，
+  并在 `limits` 写明本机入站观测不可用（不做事后流量库关联，也不伪造成「未观察到」）。
+
+存在 `reachable` / `refused` 目标时，`detail` 追加一行「本机入站观测：…」列出已确认的端口与
+来源；全 `timeout` 报告不追加该行。`detail` 面向人读：`mode` / `出口归属` / `路径绑定` /
+`terminated_at_host` 等枚举值翻成中文短语（如「模式：探测现有监听端口」「出口归属：源 IP 在本机网卡」
+「路径绑定：超时（验证端口 8443）」「已确认 TCP 到达本机」），机器 token 仍保留在 rows note 供消费方解析。
+`terminated_at_host=confirmed` 只证明 TCP SYN 到达本机，
+不代表应用层协议 / 业务归属判定，也不改变 `judged=false` 与不出安全判定的口径。
+
+**中英双语报告（2026-12-28）**：`exposure` 相关报告字段提供可选英文版，供国际化客户查看：
+- finding：`title_en` / `detail_en` / `hint_en`；
+- row：`note_en`（目前用于 `exposure.listeners` 的普通备注；`exposure.reachability` 的机器 note 仍由前端按 key 翻译）；
+- 报告级：`limits_en`（与 `limits` 一一对应，缺配对时省略）与 `verdict_en`。
+中文原字段保持不变；旧报告缺 `_en` 时英文页面回退中文。英文 `detail_en` 与中文 `detail` 同结构（`Conclusion:` / `Observation:` / `Targets:` /
+`Local host analysis:` / `Local inbound observation:` / `Declaration:` 等），且使用英文枚举短语。
+
 **网络暴露等级（2026-12-26）**：`exposure` 命令参数可选 `network_exposure_level`（0 互联网 /
 1 办公网 / 2 开发网 / 3 生产网 / 4 机密网，由网关管理面设置并随调查命令注入，调用方不能自报；agentd
 宽容解析，越界或非数字忽略）。带该参数时每条 `exposure.reachability` finding 额外写 `network_exposure_level`
