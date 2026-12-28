@@ -62,15 +62,15 @@ tokio = { version = "1.48", features = ["full"] }
 # 下限必须是 0.10.4：本仓用 `AgentLocalStandingWork.collection`（采集面采集结果），
 # 0.10.3 没这个字段。写成 `0.10.3` 时一个 `cargo update -Z minimal-versions`
 # 或 CI 的最小版本任务就能解析到编译不过的版本。
-wist-contracts = { version = "0.25.0" }
+wist-contracts = { version = "0.27.0" }
 # 本地联调：切 path（整条链一起切）
 #wist-contracts = { version = "0.12", path = "../wist-contracts" }
 # 跨进程 seam 报文（enrollment / agent_status / gateway / work / agent_uplink）。
-wist-api = { version = "0.25" }
+wist-api = { version = "0.26" }
 # 本地联调：切 path（整条链一起切）
 #wist-api = { version = "0.13", path = "../wist-api" }
 # 规范指标名 / label 键 / 单位换算（与网关写入侧共用）。
-wist-metrics = { version = "0.34" }
+wist-metrics = { version = "0.35" }
 # 本地联调：切 path（整条链一起切）
 #wist-metrics = { version = "0.24", path = "../wist-metrics" }
 wist-shared = { version = "0.2" }
@@ -110,7 +110,7 @@ sqlx = { version = "0.9", default-features = false, features = [
 ] }
 wist-log = { version = "0.1" }
 #wist-log = { version = "0.1", path = "../wist-log" }
-wist-validate = { version = "0.24" }
+wist-validate = { version = "0.25" }
 # 本地联调：切 path（整条链一起切）
 #wist-validate = { version = "0.10", path = "../wist-validate" }
 
@@ -187,9 +187,13 @@ path = "src/bin/wist-upgrader.rs"
 # contracts 0.18.2 的新增内容 —— 0.18.2 发布后把下面的 patch 注回 registry。
 # 2026-12-26：暴露面扩展事实（extfact exposure v1）与弱口令调查面已在 contracts **0.24.3**
 # 发布，patch 保持注释。
+# 2026-12-28：exposure v3（`external_reachability`）与外部目标契约是 contracts 的追加内容 ——
+# 联调期整条链走 path（contracts / api / metrics / validate）；发布顺序
+# contracts → api / metrics / validate → agentd，全部上 crates.io 后把下面几行注回 registry。
+# 2026-12-28：contracts 0.27.0 / api 0.26.0 / metrics 0.35.0 / validate 0.25.0 均已发布，patch 注回。
 #wist-contracts = { path = "../wist-contracts" }
-# wist-api = { path = "../wist-api" }
-# wist-validate = { path = "../wist-validate" }
+#wist-api = { path = "../wist-api" }
+#wist-validate = { path = "../wist-validate" }
 #
 # 2026-12-05：数据库 P1 指标（pg/mysql/doris 的阻塞、checkpoint/WAL/IO、死元组等）在
 # `wist-metrics` 里新增了 spec。**0.24.0 已发布**，patch 已注回 registry（留着会让 CI 报
@@ -198,7 +202,7 @@ path = "src/bin/wist-upgrader.rs"
 # `agent_flow_*` 共 11 条），所以下限抬到 **0.24.1**。
 # 0.24.1 发布前本机联调解开下一行（并 `cargo update -p wist-metrics`）；发布后保持注释
 # （留着会让 CI 报 `patch location ... does not contain packages`）。
-#wist-metrics = { version = "0.24", path = "../wist-metrics" }
+#wist-metrics = { path = "../wist-metrics" }
 
 # Windows 平台层：网卡枚举（GetAdaptersAddresses）、文件身份（GetFileInformationByHandle）、
 # 主机身份（SMBIOS / MachineGuid）、卷容量与监听端点。

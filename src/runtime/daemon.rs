@@ -2571,7 +2571,7 @@ async fn send_extended_fact_frame(
     .await
 }
 
-/// 发一帧暴露面扩展事实（` DSNAP: ` + `wist.extfact.exposure/v2` 正文）。
+/// 发一帧暴露面扩展事实（` DSNAP: ` + `wist.extfact.exposure/v3` 正文）。
 async fn send_exposure_extended_fact_frame(
     sink: &mut TelemetryRecordSink,
     config: &AgentConfig,
@@ -8679,7 +8679,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// 暴露面调查完成时：报告走 IVSREP，同时额外回传一帧 ` DSNAP: ` 扩展事实（`wist.extfact.exposure/v2`）。
+    /// 暴露面调查完成时：报告走 IVSREP，同时额外回传一帧 ` DSNAP: ` 扩展事实（`wist.extfact.exposure/v3`）。
     #[cfg(unix)]
     #[tokio::test]
     async fn exposure_investigation_also_sends_extended_fact_frame() {
@@ -8745,6 +8745,7 @@ mod tests {
             }],
             reachability: Vec::new(),
             reachability_directions: Vec::new(),
+            external_reachability: Vec::new(),
         };
         let outcome = crate::investigate::InvestigationOutcome {
             report,
@@ -8787,7 +8788,7 @@ mod tests {
             serde_json::from_str(body).expect("exposure extfact body");
         fact.validate()
             .expect("extended fact must be contract-valid");
-        assert_eq!(fact.schema, "wist.extfact.exposure/v2");
+        assert_eq!(fact.schema, "wist.extfact.exposure/v3");
         assert_eq!(fact.topic, "exposure");
         assert_eq!(fact.command_id, "cmd-exp");
         assert_eq!(fact.observed_at, "2026-12-26T06:13:37Z");

@@ -1,4 +1,4 @@
-//! 暴露面调查的本机入站观测：在灯塔认领/探测窗口内观察指向探测端口的入站 TCP SYN。
+//! 暴露面调查的本机入站观测：在灯塔认领/探测窗口内观察指向本机端口的入站 TCP SYN。
 //!
 //! 为什么在调查里直接做：灯塔返回 `reachable` 只证明「出口地址:端口有人完成了 TCP 握手」，
 //! 可能是本机服务，也可能是 LB/反代/防火墙代答或共享 NAT 后的另一台机器。要确认
@@ -8,7 +8,8 @@
 //! 实现约束：
 //! - Linux 用 `AF_INET / SOCK_RAW / IPPROTO_TCP` 短时只读观测（需要 root 或 `CAP_NET_RAW`）；
 //!   只解析 IP/TCP 头部与标志位，不读取、不落盘应用层载荷；
-//! - 只认「目的地址是本机地址、目的端口在本次提交的探测端口里、SYN=1 且 ACK=0」的包；
+//! - 只认「目的地址是本机地址、SYN=1 且 ACK=0」的包；端口集模式只看本次提交的探测端口，
+//!   全端口模式（外部地址探测）看全部 TCP 目的端口以捕获端口映射后的本地端口；
 //! - 其它平台 / 无权限 / 取不到本机地址时返回 `None`：报告保持 `terminated_at_host=unconfirmed`，
 //!   并明确记录本机观测不可用，不伪装成「未观察到」。
 
@@ -21,9 +22,11 @@ pub(crate) struct InboundSyn {
     pub src_ip: Ipv4Addr,
     pub src_port: u16,
     pub dst_port: u16,
+    /// 观测到该包的本机时刻（用于与外部目标探测时间窗对齐）。
+    pub observed_at: time::OffsetDateTime,
 }
 
-/// 上限：覆盖单次最多 256 个提交端口及重传，同时避免 2 秒窗口内的异常扫描撑大内存。
+/// 上限：覆盖单次最多 256 个提交端口、全端口映射观测与重传，同时避免 2 秒窗口内的异常扫描撑大内存。
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 const MAX_RECORDED_HITS: usize = 512;
 /// 原始套接字读超时：决定停止信号的最长响应延迟。
@@ -31,9 +34,19 @@ const MAX_RECORDED_HITS: usize = 512;
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// 记录一条命中：去重且不超过上限（重传不应挤占其它端口的名额）。
+///
+/// 去重看连接四元组中的 `src_ip/src_port/dst_port`，**不看 `observed_at`**：
+/// 同一 SYN 的重传时间不同，但仍是同一次探测，不能当成多条命中（否则时间窗内
+/// 会出现多条候选导致“有歧义”而无法确认终止归属）。保留首次观测时刻。
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn record_inbound_hit(hits: &mut Vec<InboundSyn>, hit: InboundSyn) {
-    if hits.len() >= MAX_RECORDED_HITS || hits.contains(&hit) {
+    if hits.len() >= MAX_RECORDED_HITS
+        || hits.iter().any(|existing| {
+            existing.src_ip == hit.src_ip
+                && existing.src_port == hit.src_port
+                && existing.dst_port == hit.dst_port
+        })
+    {
         return;
     }
     hits.push(hit);
@@ -51,12 +64,27 @@ fn local_ipv4_octets() -> HashSet<[u8; 4]> {
         .collect()
 }
 
-/// 解析一个 IPv4 包；仅当它是发往本机监听目标端口的入站纯 SYN 时返回命中。
+/// 解析一个 IPv4 包；仅当它是发往本机目标端口的入站纯 SYN 时返回命中。
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn parse_inbound_syn(
     packet: &[u8],
     ports: &HashSet<u16>,
     local_addrs: &HashSet<[u8; 4]>,
+) -> Option<InboundSyn> {
+    parse_inbound_syn_inner(packet, local_addrs, |port| ports.contains(&port))
+}
+
+/// 全端口观测版本（外部地址探测用于捕获端口映射后的本地端口）：接受任意 TCP 目的端口。
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_inbound_syn_all(packet: &[u8], local_addrs: &HashSet<[u8; 4]>) -> Option<InboundSyn> {
+    parse_inbound_syn_inner(packet, local_addrs, |_| true)
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_inbound_syn_inner(
+    packet: &[u8],
+    local_addrs: &HashSet<[u8; 4]>,
+    accept_port: impl Fn(u16) -> bool,
 ) -> Option<InboundSyn> {
     if packet.len() < 20 || packet[0] >> 4 != 4 {
         return None;
@@ -83,13 +111,14 @@ fn parse_inbound_syn(
     let syn = flags & 0x02 != 0;
     let ack = flags & 0x10 != 0;
     let fin_or_rst = flags & 0x05 != 0;
-    if !syn || ack || fin_or_rst || !ports.contains(&dst_port) {
+    if !syn || ack || fin_or_rst || !accept_port(dst_port) {
         return None;
     }
     Some(InboundSyn {
         src_ip: Ipv4Addr::from(src),
         src_port,
         dst_port,
+        observed_at: time::OffsetDateTime::now_utc(),
     })
 }
 
@@ -136,11 +165,21 @@ mod platform {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn start(ports: &[u16]) -> Option<InboundObserver> {
         let watched: HashSet<u16> = ports.iter().copied().filter(|port| *port != 0).collect();
         if watched.is_empty() {
             return None;
         }
+        start_inner(Some(watched))
+    }
+
+    /// 全端口模式：观察所有指向本机的入站 TCP SYN（用于外部地址端口映射）。
+    pub(crate) fn start_all() -> Option<InboundObserver> {
+        start_inner(None)
+    }
+
+    fn start_inner(watched: Option<HashSet<u16>>) -> Option<InboundObserver> {
         let local_addrs = local_ipv4_octets();
         if local_addrs.is_empty() {
             return None;
@@ -164,7 +203,11 @@ mod platform {
                             let bytes = unsafe {
                                 std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len)
                             };
-                            if let Some(hit) = parse_inbound_syn(bytes, &watched, &local_addrs)
+                            let hit = match watched.as_ref() {
+                                Some(ports) => parse_inbound_syn(bytes, ports, &local_addrs),
+                                None => parse_inbound_syn_all(bytes, &local_addrs),
+                            };
+                            if let Some(hit) = hit
                                 && let Ok(mut guard) = thread_hits.lock()
                             {
                                 record_inbound_hit(&mut guard, hit);
@@ -209,12 +252,18 @@ mod platform {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn start(_ports: &[u16]) -> Option<InboundObserver> {
+        None
+    }
+
+    pub(crate) fn start_all() -> Option<InboundObserver> {
         None
     }
 }
 
-pub(crate) use platform::start;
+#[allow(unused_imports)]
+pub(crate) use platform::{start, start_all};
 
 #[cfg(test)]
 mod tests {
@@ -241,11 +290,22 @@ mod tests {
             src_ip: Ipv4Addr::new(1, 2, 3, 4),
             src_port: 51000,
             dst_port: 443,
+            observed_at: time::OffsetDateTime::UNIX_EPOCH,
         };
         let mut hits = Vec::new();
         record_inbound_hit(&mut hits, hit.clone());
         record_inbound_hit(&mut hits, hit.clone());
         assert_eq!(hits.len(), 1, "重传不应重复记录");
+        // 同一连接的重传观测时刻不同，仍按连接去重并保留首次时刻。
+        record_inbound_hit(
+            &mut hits,
+            InboundSyn {
+                observed_at: hit.observed_at + time::Duration::milliseconds(300),
+                ..hit.clone()
+            },
+        );
+        assert_eq!(hits.len(), 1, "同一连接重传不应因时间戳不同而重复");
+        assert_eq!(hits[0].observed_at, time::OffsetDateTime::UNIX_EPOCH);
         record_inbound_hit(
             &mut hits,
             InboundSyn {
@@ -261,6 +321,7 @@ mod tests {
                     src_ip: Ipv4Addr::new(1, 2, 3, 4),
                     src_port: 51000,
                     dst_port: port,
+                    observed_at: time::OffsetDateTime::UNIX_EPOCH,
                 },
             );
         }
@@ -378,6 +439,40 @@ mod tests {
             parse_inbound_syn(
                 &packet([10, 0, 0, 5], [10, 0, 0, 5], 51000, 443, 0x02),
                 &ports,
+                &local
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn watch_all_accepts_any_tcp_destination_port() {
+        let local: HashSet<[u8; 4]> = [[10, 0, 0, 5]].into_iter().collect();
+        let hit = parse_inbound_syn_all(
+            &packet([1, 2, 3, 4], [10, 0, 0, 5], 51000, 8443, 0x02),
+            &local,
+        )
+        .expect("inbound SYN to mapped port");
+        assert_eq!(hit.dst_port, 8443);
+        assert_eq!(hit.src_ip, Ipv4Addr::new(1, 2, 3, 4));
+        // 仍然拒绝非本机目的、本机源与 SYN+ACK。
+        assert!(
+            parse_inbound_syn_all(
+                &packet([1, 2, 3, 4], [10, 0, 0, 9], 51000, 8443, 0x02),
+                &local
+            )
+            .is_none()
+        );
+        assert!(
+            parse_inbound_syn_all(
+                &packet([10, 0, 0, 5], [10, 0, 0, 5], 51000, 8443, 0x02),
+                &local
+            )
+            .is_none()
+        );
+        assert!(
+            parse_inbound_syn_all(
+                &packet([1, 2, 3, 4], [10, 0, 0, 5], 51000, 8443, 0x12),
                 &local
             )
             .is_none()
