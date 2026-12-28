@@ -3,6 +3,24 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.88.0-alpha] - 2026-12-28
+
+### 新增
+
+- **外部地址可达性实测（P3）**：报告新增可选节 `exposure.external_reachability`，逐行
+  `tcp/v4/<外部IP>:<端口>` / `value=outcome`，`note` 带 `external_ip` / `external_port` /
+  `external_kind` / `external_sharing` / `local_port` / `terminated_at_host` / `local_inbound` /
+  `port_source` / `scan_state` / `scanned_at` / `scan_expires_at` / `vantage` 等 token（中英
+  `note_en` 同步）；只有 `reachable` 且在目标 `started_at..finished_at` 时间窗内唯一匹配本机
+  入站 SYN 才 `terminated_at_host=confirmed`（优先用 `port_mappings.internal_port` 匹配，否则按
+  外部端口），有歧义/无匹配/观测不可用保持 `unconfirmed`；无外部目标省略节，扫描失败/无结果
+  记为 `unknown` 而非「未暴露」。
+- 本机入站 SYN 观测扩展为全端口模式（`investigate_inbound::start_all`），可捕获端口映射后的
+  本地端口；`InboundSyn` 记录观测时刻用于时间窗对齐。
+- 暴露面扩展事实升级为 `wist.extfact.exposure/v3`，新增 `external_reachability[]`
+  （字段按契约 §18.5）；消费 lighthouse 返回的 `external_targets[].results[]`（旧灯塔缺省为空时
+  按未执行处理，不写「未暴露」）。
+
 ## [0.87.1-alpha] - 2026-12-28
 
 ### 修复
