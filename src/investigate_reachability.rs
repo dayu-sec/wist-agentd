@@ -1507,7 +1507,7 @@ fn finding_from_result(
     .limit(
         "出口归属 egress_attribution：direct_interface=源 IP 在本机地址；verified_path=验证端口挑战成功（仅证明该端口路径）；reachable_but_unauthenticated=A 上另有服务；egress_only=仅有出站观测，主机归属未验证",
     )
-    .limit("side_effect=tcp_handshake_only：只做 TCP 握手即关闭，不发送应用层数据");
+    .limit("探测方式 tcp_handshake_only：只发起 TCP 连接；成功则握手后立即关闭，不发送应用层数据");
     if result
         .targets
         .iter()
@@ -1844,6 +1844,13 @@ mod tests {
         assert_eq!(finding.rows[1].label, "tcp/v4/8080");
         assert_eq!(finding.rows[1].value, "timeout");
         assert!(finding.limits.iter().any(|limit| limit.contains("未暴露")));
+        assert!(
+            finding.limits.iter().any(|limit| {
+                limit == "探测方式 tcp_handshake_only：只发起 TCP 连接；成功则握手后立即关闭，不发送应用层数据"
+            }),
+            "limits 要说明探测方式，不把超时误读成已握手：{:?}",
+            finding.limits
+        );
         // token 不能进报告。
         assert!(!finding.detail.contains("plt_secret"));
         assert!(

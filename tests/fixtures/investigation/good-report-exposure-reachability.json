@@ -12,7 +12,7 @@
     "只测 TCP IPv4；单 vantage 的单次测量，结论有有效期",
     "只有 `reachable` 是暴露证据；refused/timeout/unreachable/unknown 不得读成「未暴露」",
     "terminated_at_host=unconfirmed：握手成功不等于终止在本机服务（可能 LB/反代/NAT/hairpin）",
-    "side_effect=tcp_handshake_only：只做 TCP 握手即关闭，不发送应用层数据"
+    "探测方式 tcp_handshake_only：只发起 TCP 连接；成功则握手后立即关闭，不发送应用层数据"
   ],
   "findings": [
     {
