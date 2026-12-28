@@ -992,7 +992,7 @@ fn finding_from_external_targets(
             target.port_source.trim()
         };
         if let Some(scan) = target.scan.as_ref() {
-            if matches!(scan.state.trim(), "partial" | "failed") || scan.truncated {
+            if matches!(scan.state.trim(), "partial" | "failed" | "pending") || scan.truncated {
                 has_partial_scan = true;
             }
             let detail = scan.detail.trim();
@@ -1208,8 +1208,8 @@ fn finding_from_external_targets(
             "External addresses come from the customer asset snapshot (Atlas) and may be incomplete; the port set is bounded (common candidate ports or hints) and does not represent a full port scan",
         )
         .limit_en(
-            "外部端口扫描缓存有 TTL；scan_state=partial/failed 或 truncated=true 不得读成「未暴露」",
-            "The external port scan cache has a TTL; scan_state=partial/failed or truncated=true must not be read as 'not exposed'",
+            "外部端口扫描缓存有 TTL；scan_state=pending/partial/failed 或 truncated=true 不得读成「未暴露」",
+            "The external port scan cache has a TTL; scan_state=pending/partial/failed or truncated=true must not be read as 'not exposed'",
         )
         .limit_en(
             "端口映射仅作本机端口匹配提示，不是归属证明；无映射时按外部端口匹配本机入站 SYN 目的端口",
@@ -1231,8 +1231,8 @@ fn finding_from_external_targets(
         .hint_en("Combine external address reachability with the customer external address snapshot, scan state and local inbound SYN evidence; this report provides evidence only and makes no security judgment");
     if has_partial_scan {
         finding = finding.limit_en(
-            "存在扫描不完整/失败/截断的外部地址：scan_state 与 scan.truncated 如实标记，不代表该地址未暴露",
-            "Some external addresses have partial/failed/truncated scans: scan_state and scan.truncated are reported as observed and do not mean the address is not exposed",
+            "存在扫描不完整/尚未完成/失败/截断的外部地址：scan_state 与 scan.truncated 如实标记，不代表该地址未暴露",
+            "Some external addresses have partial/pending/failed/truncated scans: scan_state and scan.truncated are reported as observed and do not mean the address is not exposed",
         );
     }
     Some(finding)
