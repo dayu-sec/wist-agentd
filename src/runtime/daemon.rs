@@ -1727,7 +1727,7 @@ async fn deliver_extract_fact(
     .await
     {
         Ok(Some(mut channel)) => {
-            match send_extended_fact_frame(
+            let sent = send_extended_fact_frame(
                 &mut channel.sink,
                 config,
                 &command.command_id,
@@ -1735,8 +1735,9 @@ async fn deliver_extract_fact(
                 &mut channel.next_seq,
                 &channel.seq_path,
             )
-            .await
-            {
+            .await;
+            channel.sink.close_gracefully().await;
+            match sent {
                 Ok(()) => (
                     command_outcome::SUCCEEDED,
                     format!(
@@ -2503,7 +2504,7 @@ async fn deliver_report_uplink(
     .await
     {
         Ok(Some(mut channel)) => {
-            match send_report_frame(
+            let sent = send_report_frame(
                 &mut channel.sink,
                 config,
                 command_id,
@@ -2512,8 +2513,9 @@ async fn deliver_report_uplink(
                 &mut channel.next_seq,
                 &channel.seq_path,
             )
-            .await
-            {
+            .await;
+            channel.sink.close_gracefully().await;
+            match sent {
                 Ok(()) => format!(
                     "；报告已回传（IVSREP，seq={}）",
                     channel.next_seq.saturating_sub(1)
@@ -2628,28 +2630,31 @@ async fn deliver_exposure_extended_fact_uplink(
     })
     .await
     {
-        Ok(Some(mut channel)) => match send_exposure_extended_fact_frame(
-            &mut channel.sink,
-            config,
-            command_id,
-            observed_at,
-            draft,
-            &mut channel.next_seq,
-            &channel.seq_path,
-        )
-        .await
-        {
-            Ok(()) => format!(
-                "；暴露面扩展事实已回传（DSNAP，seq={}）",
-                channel.next_seq.saturating_sub(1)
-            ),
-            Err(err) => {
-                log::warn!(
-                    "event=ExposureExtendedFactUplinkFailed command_id={command_id} detail=\"{err}\""
-                );
-                format!("；暴露面扩展事实回传失败：{err}")
+        Ok(Some(mut channel)) => {
+            let sent = send_exposure_extended_fact_frame(
+                &mut channel.sink,
+                config,
+                command_id,
+                observed_at,
+                draft,
+                &mut channel.next_seq,
+                &channel.seq_path,
+            )
+            .await;
+            channel.sink.close_gracefully().await;
+            match sent {
+                Ok(()) => format!(
+                    "；暴露面扩展事实已回传（DSNAP，seq={}）",
+                    channel.next_seq.saturating_sub(1)
+                ),
+                Err(err) => {
+                    log::warn!(
+                        "event=ExposureExtendedFactUplinkFailed command_id={command_id} detail=\"{err}\""
+                    );
+                    format!("；暴露面扩展事实回传失败：{err}")
+                }
             }
-        },
+        }
         Ok(None) => "；无数据面上送通道（output kind ≠ tcp），暴露面扩展事实未回传".to_string(),
         Err(err) => format!("；出口配置不可用（{err}），暴露面扩展事实未回传"),
     }

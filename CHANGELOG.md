@@ -3,6 +3,14 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.87.1-alpha] - 2026-12-28
+
+### 修复
+
+- 调查报告 / 扩展事实经数据面 TLS 上送后出现「已回传但报告列表看不到」：发送完一次性控制帧后
+  优雅关闭连接（flush + shutdown 并等待对端读完），避免较大报告（含中英双语的 exposure 6 项证据）
+  在连接立刻关闭时被数据面丢弃。
+
 ## [0.87.0-alpha] - 2026-12-28
 
 ### 新增

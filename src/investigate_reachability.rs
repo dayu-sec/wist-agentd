@@ -1286,11 +1286,7 @@ fn human_mode_en(value: &str) -> &str {
 }
 
 fn human_vantage_kind_en(value: &str) -> &str {
-    match value {
-        "internal" => "internal",
-        "internet" => "internet",
-        other => other,
-    }
+    value
 }
 
 /// 逐目标结果计数（灯塔返回的 `outcome` 闭集：reachable / refused / timeout / unreachable / unknown）。

@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::config::agent_config::{AgentConfig, LogsOutputSection};
 use crate::telemetry::uplink_tls::{self, TcpTlsIdentity};
 use tokio::fs::OpenOptions;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout};
 use wist_contracts::telemetry_record::{DataFrame, TelemetryRecord};
@@ -297,6 +297,13 @@ impl TelemetryRecordSink {
         }
     }
 
+    /// 一次性控制帧通道（报告 / 扩展事实）发完后的优雅关闭；持久日志/指标通道不调用。
+    pub(crate) async fn close_gracefully(&mut self) {
+        if let Self::Tcp(sink) = self {
+            sink.close_gracefully().await;
+        }
+    }
+
     /// 这条 sink 能不能承载调查帧（只有数据面 TCP 能）。
     pub(crate) fn carries_investigation_frames(&self) -> bool {
         matches!(self, Self::Tcp(_))
@@ -443,6 +450,8 @@ const TCP_WRITE_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// 只保「不留半帧」，不保「很快」，而且**只用于不落 spool 的控制类帧**：那些帧没有第二次
 /// 机会。记录帧会落 spool 重放，停住时直接放弃尾巴（见 [`StallTail`]）。
 const TCP_WRITE_FINISH_TIMEOUT: Duration = Duration::from_secs(60);
+/// 一次性控制帧通道的优雅关闭上限：flush + shutdown 后等对端关闭读侧的时间。
+const TCP_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// 退避初始时长与上限（失败翻倍；整段写成功才重置为初始值）。
 const TCP_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const TCP_BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -487,6 +496,19 @@ impl std::fmt::Debug for UplinkStream {
         match self {
             Self::Plain(_) => f.write_str("Plain(TcpStream)"),
             Self::Tls(_) => f.write_str("Tls(TlsStream<TcpStream>)"),
+        }
+    }
+}
+
+impl AsyncRead for UplinkStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -763,6 +785,32 @@ impl TcpRecordSink {
             None => Ok(()),
             Some(err) => Err(err),
         }
+    }
+
+    /// 一次性控制帧通道的优雅收尾：flush + shutdown（TLS 发 close_notify / TCP 发 FIN）后，
+    /// 读到对端关闭（或超时）再释放连接。
+    ///
+    /// 为什么不能直接 drop：报告等帧可能几十 KB，写进 socket 缓冲后立刻 close，对端还没读完
+    /// 就可能收到 RST（TLS 客户端本地还有未读的会话票据，直接 close 会触发 RST），`len` 分帧
+    /// 的整帧被对端丢弃且无日志 —— 页面表现为「报告已回传但报告列表没有」。
+    pub(crate) async fn close_gracefully(&mut self) {
+        let Some(mut stream) = self.stream.take() else {
+            self.active_addr = None;
+            return;
+        };
+        self.active_addr = None;
+        let _ = timeout(TCP_CLOSE_DRAIN_TIMEOUT, async {
+            let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
+            let mut sink = [0u8; 256];
+            loop {
+                match stream.read(&mut sink).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await;
     }
 
     /// 写入一帧指标帧（` METRICS: ` 标记 + 结构化 JSON 正文）。
@@ -2447,6 +2495,61 @@ mod tests {
         assert!(
             text.contains(" OBSFACT: "),
             "frame must reach the TLS server: {text}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tls_record_sink_close_gracefully_delivers_a_large_frame_before_release() {
+        let root = temp_state_dir("mtls-large-close");
+        let state_dir = root.join("state");
+        let pki = test_pki::issue("wparse", "agent-a");
+        test_pki::write_identity(&state_dir, &pki);
+
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(test_pki::server_config(&pki)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.map_err(|err| err.to_string())?;
+            let mut stream = acceptor
+                .accept(stream)
+                .await
+                .map_err(|err| err.to_string())?;
+            // 模拟数据面还没来得及读：客户端先写完整帧再优雅关闭，服务端稍后读。
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) => return Ok(seen),
+                    Ok(read) => seen.extend_from_slice(&buf[..read]),
+                    Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(seen),
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
+        });
+        let config = tls_test_config(&state_dir, &pki.ca_pem);
+        let output = tls_output(port);
+        let mut sink = SinkIdentity::resolve_with_config(&output, Some(&config))
+            .expect("tls identity")
+            .sink();
+        let body = format!(r#"{{"pad":"{}"}}"#, "x".repeat(30_000));
+        sink.write_fact(
+            &DataFrame::new("agent-a", "2026-05-01T00:00:00Z", 2),
+            body.as_bytes(),
+        )
+        .await
+        .expect("write large fact over mTLS");
+        sink.close_gracefully().await;
+
+        let seen = server
+            .await
+            .expect("server task")
+            .expect("server handshake");
+        let text = String::from_utf8_lossy(&seen);
+        assert!(
+            text.contains(body.as_str()),
+            "large frame must arrive whole"
         );
         let _ = fs::remove_dir_all(root);
     }
