@@ -3,6 +3,19 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.87.0-alpha] - 2026-12-28
+
+### 新增
+
+- 暴露面调查在灯塔认领窗口内直接做本机入站 SYN 观测（Linux + `CAP_NET_RAW`）：
+  `tcp/v4` 且结果为 `reachable` / `refused` 的目标在探测窗内看到入站 TCP SYN 时，报告写
+  `terminated_at_host=confirmed` 与 `local_inbound=syn_from_<IP>:<port>`；未命中 / 不可用分别写
+  `not_observed` / `unavailable`，不再需要事后关联流量库。
+- 暴露面报告（`exposure.listeners` / `exposure.reachability`）提供中英双语：新增 `title_en` /
+  `detail_en` / `hint_en` / `note_en` / `limits_en` / `verdict_en`；中文原字段保持不变，旧报告回退中文。
+- 暴露面报告可读性：`detail` 的枚举值翻成中文 / 英文短语，新增本机入站观测行，全 `timeout` 报告
+  不额外输出无关观测行。
+
 ## [0.86.1-alpha] - 2026-12-28
 
 ### 修复
