@@ -3,6 +3,13 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.86.1-alpha] - 2026-12-28
+
+### 修复
+
+- 暴露面报告 limits 说明改为「探测方式 `tcp_handshake_only`：只发起 TCP 连接；成功则握手后立即关闭，
+  不发送应用层数据」，避免 `timeout` 行被误读为已发生 TCP 握手。
+
 ## [0.86.0-alpha] - 2026-12-28
 
 ### 修复
