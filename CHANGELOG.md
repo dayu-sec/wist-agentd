@@ -3,6 +3,14 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.88.1-alpha] - 2026-12-28
+
+### 修复
+
+- 适配外部端口扫描状态 `pending`（灯塔 claim 只读缓存、后台扫描完成前返回 `pending`）：
+  报告与扩展事实保留 `scan_state=pending`，按扫描未完成证据处理，不读成「未暴露」；
+  依赖 `wist-contracts 0.27.1`。
+
 ## [0.88.0-alpha] - 2026-12-28
 
 ### 新增
