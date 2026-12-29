@@ -1,0 +1,138 @@
+name: Windows GlobalSign signing (Azure Key Vault)
+
+# 正式证书签名测试：GlobalSign OV 私钥在 Azure Key Vault HSM 里，CI 用 OIDC
+# 登录 Azure 后由打包脚本 -SignMode Azure 签三件 exe + MSI，逐件验签。
+#
+# 与 signing-smoke.yml 的区别：那条用一次性自签名证书，只验流水线形状；
+# 这条用真证书，验的是「OIDC 联合凭据 + Key Vault 权限 + AzureSignTool」
+# 整条链。只上传 artifact，不创建 GitHub Release，制品可对客户分发。
+#
+# 前置（仓库 vars，非机密）：AZURE_CLIENT_ID / AZURE_TENANT_ID /
+# AZURE_SUBSCRIPTION_ID。OIDC 联合凭据主体必须覆盖触发本 workflow 的分支，
+# 否则 azure/login 会报 AADSTS70021（无匹配联合凭据）——那是配置问题，
+# 不是签名坏了，见 docs/usage/code-signing-setup.md 路线 D。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  windows-globalsign:
+    name: GlobalSign signing via Key Vault (x86_64-pc-windows-msvc)
+    runs-on: windows-2022
+    defaults:
+      run:
+        # package-agentd-windows.ps1 已在 Windows PowerShell 5.1 下验证过。
+        shell: powershell
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install .NET (for WiX 4 and AzureSignTool)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Cargo build (release)
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install WiX 4, AzureSignTool and expose signtool
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet tool install --global wix --version 4.0.6
+          if ($LASTEXITCODE -ne 0) { throw "wix tool install failed (exit $LASTEXITCODE)" }
+          dotnet tool install --global AzureSignTool
+          if ($LASTEXITCODE -ne 0) { throw "AzureSignTool install failed (exit $LASTEXITCODE)" }
+          $toolPath = Join-Path $env:USERPROFILE '.dotnet\tools'
+          $toolPath | Out-File -Append -FilePath $env:GITHUB_PATH -Encoding ascii
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' `
+            -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signtool) { throw 'signtool.exe not found in Windows Kits' }
+          (Split-Path $signtool.FullName) | Out-File -Append -FilePath $env:GITHUB_PATH -Encoding ascii
+          "signtool: $($signtool.FullName)"
+
+      # 先签 exe 再打 zip、MSI 打完再签——顺序由打包脚本保证，不要在这里拆开重排。
+      - name: Build and sign zip + MSI (GlobalSign via Key Vault)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content version.txt -Raw).Trim()
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File dev/package-agentd-windows.ps1 `
+            -Version $version `
+            -BinDir target/x86_64-pc-windows-msvc/release `
+            -OutDir dist `
+            -BuildMsi `
+            -SignMode Azure
+          if ($LASTEXITCODE -ne 0) { throw "packaging/signing failed (exit $LASTEXITCODE)" }
+
+      # 签完必须验，且要断言发布者正是 GlobalSign 那张证书：签错证书时
+      # Status 照样是 Valid，只看 Status 会一路绿灯到客户机上才发现。
+      # MSI 里装的 exe 也要验——MSI 本身签了名不代表里面的 exe 签了。
+      - name: Verify signatures (zip contents + MSI + MSI payload)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = 'FC3EC213AF5FDCBA2FF9B42B3E8DEBBAED0028B0'
+          $version = (Get-Content version.txt -Raw).Trim()
+          $zip = Join-Path (Get-Location) "dist/wist-agentd-$version-x86_64-pc-windows-msvc.zip"
+          $msi = Join-Path (Get-Location) "dist/wist-agentd-$version-x86_64-pc-windows-msvc.msi"
+          if (-not (Test-Path $zip)) { throw "missing zip: $zip" }
+          if (-not (Test-Path $msi)) { throw "missing MSI: $msi" }
+          $extract = Join-Path (Get-Location) 'dist/verify-globalsign'
+          if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract
+          $files = @(Get-ChildItem $extract -Recurse -File -Filter '*.exe') + @(Get-Item $msi)
+          if ($files.Count -ne 4) { throw "expected 3 exe + 1 msi, got $($files.Count)" }
+          foreach ($file in $files) {
+            $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+            if ($sig.Status -ne 'Valid') { throw "$($file.Name): signature status $($sig.Status) ($($sig.StatusMessage))" }
+            if (-not $sig.SignerCertificate) { throw "$($file.Name): missing signer certificate" }
+            if ($sig.SignerCertificate.Thumbprint -ne $expected) {
+              throw "$($file.Name): unexpected signer $($sig.SignerCertificate.Thumbprint), expected $expected"
+            }
+            if (-not $sig.TimeStamperCertificate) { throw "$($file.Name): missing timestamp certificate" }
+            "OK: $($file.Name) -> $($sig.SignerCertificate.Subject)"
+          }
+          # MSI 载荷也要验：MSI 本身签了名，不代表里面装的 exe 签了
+          # （打包脚本早期 wix BinDir 指向未签名原件，就是这种半签名）。
+          # 用 msiexec 管理安装解包到临时目录，逐件验 exe 签名。
+          $msiExtract = Join-Path (Get-Location) 'dist/verify-msi-payload'
+          if (Test-Path $msiExtract) { Remove-Item -Recurse -Force $msiExtract }
+          New-Item -ItemType Directory -Force -Path $msiExtract | Out-Null
+          $p = Start-Process msiexec.exe -ArgumentList @('/a', "`"$msi`"", '/qn', "TARGETDIR=`"$msiExtract`"") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "msiexec admin extract failed (exit $($p.ExitCode))" }
+          $payload = @(Get-ChildItem $msiExtract -Recurse -File -Filter '*.exe')
+          if ($payload.Count -ne 3) { throw "expected 3 exe in MSI payload, got $($payload.Count): $($payload.Name -join ', ')" }
+          foreach ($file in $payload) {
+            $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+            if ($sig.Status -ne 'Valid') { throw "MSI payload $($file.Name): signature status $($sig.Status) ($($sig.StatusMessage))" }
+            if ($sig.SignerCertificate.Thumbprint -ne $expected) {
+              throw "MSI payload $($file.Name): unexpected signer $($sig.SignerCertificate.Thumbprint), expected $expected"
+            }
+            "OK: MSI payload $($file.Name) -> $($sig.SignerCertificate.Subject)"
+          }
+
+      - name: Upload signed artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: wist-agentd-globalsign-signed-${{ github.run_id }}
+          path: |
+            dist/*.zip
+            dist/*.msi
+          if-no-files-found: error
