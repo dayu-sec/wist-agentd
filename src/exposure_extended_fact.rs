@@ -93,6 +93,12 @@ mod tests {
             scan_state: Some("scanned".into()),
             scan_expires_at: Some("2026-12-28T08:40:00Z".into()),
             observed_source_ip: Some("198.51.100.7".into()),
+            inbound_match: Some("probe_marker".into()),
+            marker_ttl: Some(195),
+            marker_tos: Some(28),
+            marker_hops: Some(6),
+            dscp_cleared: Some(false),
+            inbound_ambiguous: None,
         }
     }
 

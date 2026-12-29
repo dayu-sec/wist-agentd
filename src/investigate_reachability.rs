@@ -911,11 +911,19 @@ struct ExternalInboundMatch {
     terminated_at_host: &'static str,
     /// 命中无法唯一归属（多条候选，或同一 SYN 被多个外部目标共享）。
     ambiguous: bool,
+    /// 结果本身可验证（TCP IPv4、时间窗合法、新灯塔已落实信标）；不可验证时不能往
+    /// `not_exposed` 靠。
+    verifiable: bool,
     match_kind: Option<InboundMatchKind>,
     marker_hops: Option<u8>,
     dscp_cleared: bool,
     local_port: Option<u16>,
     local_inbound: String,
+    /// 命中入站 SYN 的观测 TTL / TOS（证明/证伪证据用）。
+    hit_ttl: Option<u8>,
+    hit_tos: Option<u8>,
+    /// 命中入站 SYN 的源 `ip:port`（识别 NAT 改写用）。
+    hit_src: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1171,6 +1179,7 @@ fn external_inbound_matches(
                     ExternalInboundMatch {
                         terminated_at_host,
                         ambiguous,
+                        verifiable,
                         match_kind: unique
                             .then(|| first.map(|candidate| candidate.kind))
                             .flatten(),
@@ -1181,6 +1190,9 @@ fn external_inbound_matches(
                             && first.is_some_and(|candidate| candidate.dscp_cleared),
                         local_port,
                         local_inbound,
+                        hit_ttl: hit.map(|hit| hit.ttl),
+                        hit_tos: hit.map(|hit| hit.tos),
+                        hit_src: hit.map(|hit| format!("{}:{}", hit.src_ip, hit.src_port)),
                     }
                 })
                 .collect()
@@ -1189,6 +1201,208 @@ fn external_inbound_matches(
 }
 
 /// 外部地址可达性报告节（`exposure.external_reachability`）；无外部目标时省略。
+/// 报告正文超出时需要收敛的列表长度（完整逐目标证据仍在 `rows`）。
+const EXTERNAL_DETAIL_LIST_LIMIT: usize = 8;
+
+/// 外部目标实测的证明/证伪素材（只在报告正文里用）。
+#[derive(Debug, Clone)]
+struct ExternalEvidenceItem {
+    label: String,
+    outcome: String,
+    terminated_at_host: &'static str,
+    ambiguous: bool,
+    verifiable: bool,
+    match_kind: Option<InboundMatchKind>,
+    marker_hops: Option<u8>,
+    dscp_cleared: bool,
+    local_port: Option<u16>,
+    local_inbound: String,
+    hit_ttl: Option<u8>,
+    hit_tos: Option<u8>,
+    hit_src: Option<String>,
+    marker: Option<(u8, u8)>,
+    source_ip: Option<String>,
+    source_port: Option<u16>,
+    latency_ms: u64,
+    started_at: String,
+    finished_at: String,
+}
+
+fn external_join_limited(items: &[String]) -> String {
+    if items.len() <= EXTERNAL_DETAIL_LIST_LIMIT {
+        items.join("、")
+    } else {
+        format!(
+            "{} 等 {} 个",
+            items[..EXTERNAL_DETAIL_LIST_LIMIT].join("、"),
+            items.len()
+        )
+    }
+}
+
+fn external_marker_text(marker: Option<(u8, u8)>) -> String {
+    match marker {
+        Some((ttl, tos)) => format!("ttl={ttl} tos={tos}（DSCP {}）", tos >> 2),
+        None => "无（旧灯塔）".to_string(),
+    }
+}
+
+fn external_marker_text_en(marker: Option<(u8, u8)>) -> String {
+    match marker {
+        Some((ttl, tos)) => format!("ttl={ttl} tos={tos} (DSCP {})", tos >> 2),
+        None => "none (legacy lighthouse)".to_string(),
+    }
+}
+
+/// 归属依据一句话（含观测到的 TTL/TOS 与跳数）。
+fn external_match_text(item: &ExternalEvidenceItem, english: bool) -> String {
+    match item.match_kind {
+        Some(InboundMatchKind::SourceTuple) => {
+            if english {
+                "source IP+port fully matched (NAT kept the source tuple); inbound_match=source_tuple"
+                    .to_string()
+            } else {
+                "源 IP+源端口完全匹配（NAT 未改写源元组）；inbound_match=source_tuple".to_string()
+            }
+        }
+        Some(InboundMatchKind::ProbeMarker) => {
+            let mut parts: Vec<String> = Vec::new();
+            if let (Some((base_ttl, _)), Some(hit_ttl), Some(hops)) =
+                (item.marker, item.hit_ttl, item.marker_hops)
+            {
+                if english {
+                    parts.push(format!(
+                        "inbound TTL={hit_ttl} (hops {hops} = {base_ttl} - {hit_ttl})"
+                    ));
+                } else {
+                    parts.push(format!(
+                        "入站 TTL={hit_ttl}（跳数 {hops} = {base_ttl} − {hit_ttl}）"
+                    ));
+                }
+            }
+            if item.dscp_cleared {
+                parts.push(if english {
+                    "DSCP cleared by an intermediate device, fell back to the TTL marker"
+                        .to_string()
+                } else {
+                    "DSCP 被中间设备清零，退回 TTL 信标".to_string()
+                });
+            } else if let Some(hit_tos) = item.hit_tos {
+                parts.push(if english {
+                    format!("TOS={hit_tos} (DSCP {})", hit_tos >> 2)
+                } else {
+                    format!("TOS={hit_tos}（DSCP {}）", hit_tos >> 2)
+                });
+            }
+            let suffix = if english {
+                "probe marker matched, unique in window (inbound_match=probe_marker)"
+            } else {
+                "探测信标匹配，窗口内唯一（inbound_match=probe_marker）"
+            };
+            if parts.is_empty() {
+                suffix.to_string()
+            } else if english {
+                format!("{}, {suffix}", parts.join(", "))
+            } else {
+                format!("{}；{suffix}", parts.join("、"))
+            }
+        }
+        Some(InboundMatchKind::Legacy) => {
+            if english {
+                "legacy lighthouse: time window + destination port match; inbound_match=legacy"
+                    .to_string()
+            } else {
+                "旧灯塔：时间窗 + 目的端口匹配；inbound_match=legacy".to_string()
+            }
+        }
+        None => {
+            if english {
+                "uniquely attributed in window".to_string()
+            } else {
+                "窗口内唯一归属".to_string()
+            }
+        }
+    }
+}
+
+/// 无法确认（`terminated_at_host=unconfirmed`）的原因。
+fn external_unconfirmed_reason(
+    item: &ExternalEvidenceItem,
+    observer_available: bool,
+    english: bool,
+) -> String {
+    if !observer_available {
+        return if english {
+            "local inbound observation unavailable (requires Linux + CAP_NET_RAW), inbound SYN could not be compared".to_string()
+        } else {
+            "本机入站观测不可用（需要 Linux + CAP_NET_RAW），无法比对入站 SYN".to_string()
+        };
+    }
+    if item.ambiguous {
+        return if english {
+            "multiple inbound SYN candidates or shared with another external target, cannot be uniquely attributed (inbound_ambiguous=true)".to_string()
+        } else {
+            "多条入站 SYN 候选或与其它外部目标共享同一条 SYN，无法唯一归属（inbound_ambiguous=true）".to_string()
+        };
+    }
+    if !item.verifiable {
+        return if english {
+            "target is not verifiable (non-TCP/IPv4, missing or invalid time window, or new lighthouse without a probe marker)".to_string()
+        } else {
+            "目标不可验证（非 TCP/IPv4、时间窗缺失或非法，或新灯塔未落实探测信标）".to_string()
+        };
+    }
+    if item.outcome != "reachable" {
+        return if item.match_kind.is_some() {
+            if english {
+                format!(
+                    "an inbound SYN matched, but outcome={} is not reachable, so it is not evidence of termination",
+                    item.outcome
+                )
+            } else {
+                format!(
+                    "已匹配到入站 SYN，但 outcome={} 非 reachable，不作为终止本机证据",
+                    item.outcome
+                )
+            }
+        } else if english {
+            format!(
+                "outcome={} is not reachable and no attributable inbound SYN was observed",
+                item.outcome
+            )
+        } else {
+            format!(
+                "outcome={} 非 reachable，且未观测到可归属的入站 SYN",
+                item.outcome
+            )
+        };
+    }
+    if english {
+        "no uniquely attributable inbound SYN matched in the probe window".to_string()
+    } else {
+        "探测窗口内未匹配到可唯一归属的入站 SYN".to_string()
+    }
+}
+
+fn push_claim_section(
+    out: &mut String,
+    heading: &str,
+    claim_prefix: &str,
+    evidence_prefix: &str,
+    items: &[(String, String)],
+) {
+    if items.is_empty() {
+        return;
+    }
+    out.push('\n');
+    out.push_str(heading);
+    for (claim, evidence) in items {
+        out.push_str(&format!(
+            "\n- {claim_prefix}{claim}\n  {evidence_prefix}{evidence}"
+        ));
+    }
+}
+
 fn finding_from_external_targets(
     lighthouse: &ProbeLighthouse,
     result: &LightProbeResult,
@@ -1209,6 +1423,9 @@ fn finding_from_external_targets(
     let mut scan_summaries: Vec<String> = Vec::new();
     let mut has_partial_scan = false;
     let mut ambiguous_matches = 0usize;
+    let mut evidence_items: Vec<ExternalEvidenceItem> = Vec::new();
+    let mut zero_open_port_addresses: Vec<(String, String)> = Vec::new();
+    let mut unmeasured_addresses: Vec<(String, String)> = Vec::new();
     let inbound_matches = external_inbound_matches(result, inbound_hits, observer_available);
     for (target_index, target) in result.external_targets.iter().enumerate() {
         let ip = target.ip.trim();
@@ -1262,6 +1479,20 @@ fn finding_from_external_targets(
             });
             if !confirmed_no_open_ports {
                 unmeasured_targets += 1;
+                let state = target
+                    .scan
+                    .as_ref()
+                    .map(|scan| scan.state.trim().to_string())
+                    .filter(|state| !state.is_empty())
+                    .unwrap_or_else(|| "none".to_string());
+                unmeasured_addresses.push((ip.to_string(), state));
+            } else {
+                let state = target
+                    .scan
+                    .as_ref()
+                    .map(|scan| scan.state.trim().to_string())
+                    .unwrap_or_default();
+                zero_open_port_addresses.push((ip.to_string(), state));
             }
         }
         for (result_index, item) in target.results.iter().enumerate() {
@@ -1360,6 +1591,27 @@ fn finding_from_external_targets(
                 )
                 .note_en(note_en),
             );
+            evidence_items.push(ExternalEvidenceItem {
+                label: format!("{proto}/{family}/{ip}:{}", item.port),
+                outcome: outcome.to_string(),
+                terminated_at_host,
+                ambiguous: matched.ambiguous,
+                verifiable: matched.verifiable,
+                match_kind: matched.match_kind,
+                marker_hops: matched.marker_hops,
+                dscp_cleared: matched.dscp_cleared,
+                local_port: matched.local_port,
+                local_inbound: matched.local_inbound.clone(),
+                hit_ttl: matched.hit_ttl,
+                hit_tos: matched.hit_tos,
+                hit_src: matched.hit_src.clone(),
+                marker: item.probe_marker.as_ref().map(|m| (m.ttl, m.tos)),
+                source_ip: item.source_ip.clone(),
+                source_port: item.source_port,
+                latency_ms: item.latency_ms,
+                started_at: item.started_at.trim().to_string(),
+                finished_at: item.finished_at.trim().to_string(),
+            });
         }
     }
     let network = lighthouse_display_label(
@@ -1414,6 +1666,290 @@ fn finding_from_external_targets(
     let unconfirmed_results = total_results
         .saturating_sub(confirmed)
         .saturating_sub(not_exposed);
+    let vantage_label = {
+        let id = result.vantage_id.trim();
+        if id.is_empty() {
+            lighthouse_label(lighthouse).to_string()
+        } else {
+            id.to_string()
+        }
+    };
+    let observed_source = result.observed_source_ip.trim();
+    let mut proof: Vec<(String, String)> = Vec::new();
+    let mut proof_en: Vec<(String, String)> = Vec::new();
+    let mut disproof: Vec<(String, String)> = Vec::new();
+    let mut disproof_en: Vec<(String, String)> = Vec::new();
+    let mut undecided: Vec<(String, String)> = Vec::new();
+    let mut undecided_en: Vec<(String, String)> = Vec::new();
+    let confirmed_items: Vec<&ExternalEvidenceItem> = evidence_items
+        .iter()
+        .filter(|item| item.terminated_at_host == "confirmed")
+        .collect();
+    for item in &confirmed_items {
+        let local_port = item
+            .local_port
+            .map(|port| port.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let (inbound, inbound_en) = match item.local_inbound.strip_prefix("syn_from_") {
+            Some(rest) => (
+                format!("本机入站 SYN {rest} → 本机:{local_port}"),
+                format!("local inbound SYN {rest} -> host:{local_port}"),
+            ),
+            None => (
+                "本机入站 SYN 观测缺失".to_string(),
+                "local inbound SYN observation missing".to_string(),
+            ),
+        };
+        proof.push((
+            format!(
+                "{} 经 NAT/转发终止在本机（terminated_at_host=confirmed）",
+                item.label
+            ),
+            format!(
+                "灯塔 {vantage_label}（观测源 {observed_source}）窗口 {}..{} 探测 {}（{} ms）；目标信标 {}；{inbound}，{}",
+                item.started_at,
+                item.finished_at,
+                item.outcome,
+                item.latency_ms,
+                external_marker_text(item.marker),
+                external_match_text(item, false),
+            ),
+        ));
+        proof_en.push((
+            format!(
+                "{} terminates on this host via NAT/forwarding (terminated_at_host=confirmed)",
+                item.label
+            ),
+            format!(
+                "lighthouse {vantage_label} (observed source {observed_source}) window {}..{} probe {} ({} ms); target marker {}; {inbound_en}, {}",
+                item.started_at,
+                item.finished_at,
+                item.outcome,
+                item.latency_ms,
+                external_marker_text_en(item.marker),
+                external_match_text(item, true),
+            ),
+        ));
+    }
+    let reachable_not_exposed: Vec<&ExternalEvidenceItem> = evidence_items
+        .iter()
+        .filter(|item| item.terminated_at_host == "not_exposed" && item.outcome == "reachable")
+        .collect();
+    if !reachable_not_exposed.is_empty() {
+        let labels: Vec<String> = reachable_not_exposed
+            .iter()
+            .map(|item| match item.marker {
+                Some((_, tos)) => format!("{}（DSCP {}）", item.label, tos >> 2),
+                None => item.label.clone(),
+            })
+            .collect();
+        let labels_en: Vec<String> = reachable_not_exposed
+            .iter()
+            .map(|item| match item.marker {
+                Some((_, tos)) => format!("{} (DSCP {})", item.label, tos >> 2),
+                None => item.label.clone(),
+            })
+            .collect();
+        disproof.push((
+            format!(
+                "其余 {} 个可达的外部 IP:端口 终止在本机",
+                reachable_not_exposed.len()
+            ),
+            format!(
+                "{}在各自探测窗口内均无可归属本机入站 SYN → terminated_at_host=not_exposed（可达 ≠ 终止在本机，可能停在客户其他主机 / LB / 反代 / NAT）",
+                external_join_limited(&labels)
+            ),
+        ));
+        disproof_en.push((
+            format!(
+                "The remaining {} reachable external IP:port(s) terminate on this host",
+                reachable_not_exposed.len()
+            ),
+            format!(
+                "no attributable inbound SYN was observed for {} within each probe window -> terminated_at_host=not_exposed (reachable does not mean terminated on this host; it may stop at another customer host, LB, reverse proxy or NAT)",
+                external_join_limited(&labels_en)
+            ),
+        ));
+    }
+    let unreachable_not_exposed: Vec<&ExternalEvidenceItem> = evidence_items
+        .iter()
+        .filter(|item| item.terminated_at_host == "not_exposed" && item.outcome != "reachable")
+        .collect();
+    if !unreachable_not_exposed.is_empty() {
+        let labels: Vec<String> = unreachable_not_exposed
+            .iter()
+            .map(|item| format!("{}({})", item.label, item.outcome))
+            .collect();
+        disproof.push((
+            format!(
+                "其余 {} 个探测不可达的外部 IP:端口 终止在本机",
+                unreachable_not_exposed.len()
+            ),
+            format!(
+                "{} outcome 非 reachable 且窗口内无可归属入站 SYN → terminated_at_host=not_exposed",
+                external_join_limited(&labels)
+            ),
+        ));
+        disproof_en.push((
+            format!(
+                "The remaining {} unreachable external IP:port(s) terminate on this host",
+                unreachable_not_exposed.len()
+            ),
+            format!(
+                "{} had a non-reachable outcome and no attributable inbound SYN -> terminated_at_host=not_exposed",
+                external_join_limited(&labels)
+            ),
+        ));
+    }
+    let nat_rewrites: Vec<String> = confirmed_items
+        .iter()
+        .filter(|item| item.match_kind != Some(InboundMatchKind::SourceTuple))
+        .filter_map(|item| {
+            let source_ip = item.source_ip.as_deref()?.trim();
+            let source_port = item.source_port?;
+            let hit_src = item.hit_src.as_deref()?;
+            Some(format!(
+                "灯塔 {source_ip}:{source_port} → 本机观测 {hit_src}"
+            ))
+        })
+        .collect();
+    let nat_rewrites_en: Vec<String> = confirmed_items
+        .iter()
+        .filter(|item| item.match_kind != Some(InboundMatchKind::SourceTuple))
+        .filter_map(|item| {
+            let source_ip = item.source_ip.as_deref()?.trim();
+            let source_port = item.source_port?;
+            let hit_src = item.hit_src.as_deref()?;
+            Some(format!(
+                "lighthouse {source_ip}:{source_port} -> local observation {hit_src}"
+            ))
+        })
+        .collect();
+    if !nat_rewrites.is_empty() {
+        disproof.push((
+            "源 IP + 源端口可用于归属本机".to_string(),
+            format!(
+                "{} 个确认目标的灯塔源元组与本机观测不一致（{}），源端口/IP 经 NAT 改写 → 源元组不能作为通用归属依据，改用探测信标（TTL 跳数 + DSCP）",
+                nat_rewrites.len(),
+                external_join_limited(&nat_rewrites)
+            ),
+        ));
+        disproof_en.push((
+            "Source IP + source port can attribute traffic to this host".to_string(),
+            format!(
+                "{} confirmed target(s) show a lighthouse source tuple that differs from the local observation ({}); the source port/IP was rewritten by NAT -> the source tuple cannot attribute traffic in general; the TTL hop + DSCP probe marker is used instead",
+                nat_rewrites_en.len(),
+                external_join_limited(&nat_rewrites_en)
+            ),
+        ));
+    }
+    if !zero_open_port_addresses.is_empty() {
+        let entries: Vec<String> = zero_open_port_addresses
+            .iter()
+            .map(|(ip, state)| format!("{ip}（{state}）"))
+            .collect();
+        let entries_en: Vec<String> = zero_open_port_addresses
+            .iter()
+            .map(|(ip, state)| format!("{ip} ({state})"))
+            .collect();
+        disproof.push((
+            format!(
+                "{} 个扫描无开放端口的外部地址存在暴露",
+                zero_open_port_addresses.len()
+            ),
+            format!(
+                "{} 扫描状态 open_ports_count=0、truncated=false，未提交端口探测",
+                external_join_limited(&entries)
+            ),
+        ));
+        disproof_en.push((
+            format!(
+                "{} external address(es) with no open ports are exposed",
+                zero_open_port_addresses.len()
+            ),
+            format!(
+                "{} scan state open_ports_count=0, truncated=false, no port probe submitted",
+                external_join_limited(&entries_en)
+            ),
+        ));
+    }
+    if total_results > 0 {
+        disproof.push((
+            "本机其他端口无暴露、且归属已确认到应用层".to_string(),
+            "端口集有界（外部端口来自扫描缓存 / 资产提示或端口映射，未做全端口扫描）；仅观测 TCP SYN 握手，无应用层验证；本报告只出证据，不做安全判定".to_string(),
+        ));
+        disproof_en.push((
+            "No other port on this host is exposed, and exposure is confirmed at the application layer"
+                .to_string(),
+            "the port set is bounded (external ports come from the scan cache / asset hints / port mappings; no full port scan); only the TCP SYN handshake is observed with no application-layer validation; this report provides evidence only and makes no security judgment"
+                .to_string(),
+        ));
+    }
+    for item in evidence_items
+        .iter()
+        .filter(|item| item.terminated_at_host == "unconfirmed")
+    {
+        undecided.push((
+            format!(
+                "{} 是否终止在本机（terminated_at_host=unconfirmed）",
+                item.label
+            ),
+            format!(
+                "{}；outcome={}；目标信标 {}",
+                external_unconfirmed_reason(item, observer_available, false),
+                item.outcome,
+                external_marker_text(item.marker),
+            ),
+        ));
+        undecided_en.push((
+            format!(
+                "whether {} terminates on this host (terminated_at_host=unconfirmed)",
+                item.label
+            ),
+            format!(
+                "{}; outcome={}; target marker {}",
+                external_unconfirmed_reason(item, observer_available, true),
+                item.outcome,
+                external_marker_text_en(item.marker),
+            ),
+        ));
+    }
+    if !unmeasured_addresses.is_empty() {
+        let entries: Vec<String> = unmeasured_addresses
+            .iter()
+            .map(|(ip, state)| format!("{ip}（{state}）"))
+            .collect();
+        undecided.push((
+            format!(
+                "{} 个外部地址是否有暴露面（未测）",
+                unmeasured_addresses.len()
+            ),
+            format!(
+                "{} 没有可探测结果且扫描未确认无开放端口（scan_state=pending/partial/failed、truncated 或无扫描）",
+                external_join_limited(&entries)
+            ),
+        ));
+        undecided_en.push((
+            format!(
+                "whether {} external address(es) are exposed (not measured)",
+                unmeasured_addresses.len()
+            ),
+            format!(
+                "{} have no probe results and the scan did not confirm zero open ports (scan_state=pending/partial/failed, truncated, or no scan)",
+                external_join_limited(&entries)
+            ),
+        ));
+    }
+    if has_partial_scan {
+        undecided.push((
+            "部分外部地址的端口扫描已完整完成".to_string(),
+            "存在 scan_state=pending/partial/failed 或 truncated=true 的地址，其端口集不代表全部开放端口".to_string(),
+        ));
+        undecided_en.push((
+            "All external address port scans completed".to_string(),
+            "some addresses have scan_state=pending/partial/failed or truncated=true, so their port set does not represent all open ports".to_string(),
+        ));
+    }
     let mut detail = String::new();
     let mut detail_en = String::new();
     if total_results == 0 {
@@ -1432,6 +1968,18 @@ fn finding_from_external_targets(
         detail_en.push_str(&format!(
             "Conclusion: of {total_results} external address port probe results, {reachable} were reachable; local inbound observation (observer available) saw no attributable inbound SYN (0 matches); the reachable connections did not terminate on this host (likely another customer host, LB, reverse proxy or NAT); this host has no exposure on these external address:ports."
         ));
+    } else if confirmed > 0 {
+        let exposed_labels = confirmed_items
+            .iter()
+            .map(|item| item.label.clone())
+            .collect::<Vec<_>>()
+            .join("、");
+        detail.push_str(&format!(
+            "结论：本机对互联网暴露面：确认暴露 {confirmed} 个端口（{exposed_labels}）；{total_results} 个外部地址端口实测结果中 {reachable} 个 reachable：确认到达本机 {confirmed} 个、判定未到达本机 {not_exposed} 个、无法确认 {unconfirmed_results} 个；可达不等于终止在本机（可能是客户其他主机 / LB / 反代 / NAT）。"
+        ));
+        detail_en.push_str(&format!(
+            "Conclusion: this host's internet exposure: {confirmed} port(s) confirmed exposed ({exposed_labels}); of {total_results} external address port probe results, {reachable} were reachable: {confirmed} confirmed at host, {not_exposed} judged not reaching this host, {unconfirmed_results} unconfirmed; reachability does not prove termination on this host (could be another customer host, LB, reverse proxy or NAT)."
+        ));
     } else {
         detail.push_str(&format!(
             "结论：{total_results} 个外部地址端口实测结果中 {reachable} 个 reachable：确认到达本机 {confirmed} 个、判定未到达本机 {not_exposed} 个、无法确认 {unconfirmed_results} 个；可达不等于终止在本机（可能是客户其他主机 / LB / 反代 / NAT）。"
@@ -1440,6 +1988,24 @@ fn finding_from_external_targets(
             "Conclusion: of {total_results} external address port probe results, {reachable} were reachable: {confirmed} confirmed at host, {not_exposed} judged not reaching this host, {unconfirmed_results} unconfirmed; reachability does not prove termination on this host (could be another customer host, LB, reverse proxy or NAT)."
         ));
     }
+    push_claim_section(&mut detail, "证明：", "命题：", "证据：", &proof);
+    push_claim_section(&mut detail, "证伪：", "命题：", "证据：", &disproof);
+    push_claim_section(&mut detail, "未决：", "命题：", "证据：", &undecided);
+    push_claim_section(&mut detail_en, "Proof:", "Claim: ", "Evidence: ", &proof_en);
+    push_claim_section(
+        &mut detail_en,
+        "Disproof:",
+        "Claim: ",
+        "Evidence: ",
+        &disproof_en,
+    );
+    push_claim_section(
+        &mut detail_en,
+        "Undecided:",
+        "Claim: ",
+        "Evidence: ",
+        &undecided_en,
+    );
     detail.push_str(&format!(
         "\n观测：灯塔 {}（模式：{}，任务号 {}）；外部地址 {} 个；结果 {} 个（确认到达本机 {} 个，未到达本机 {} 个）；窗口 {} .. {}",
         result.vantage_id.trim(),
@@ -1619,6 +2185,7 @@ fn external_reachability_facts(
                 continue;
             }
             let local_port = matched.local_port.filter(|port| *port != 0);
+            let marker = item.probe_marker.as_ref().map(|m| (m.ttl, m.tos));
             facts.push(ExposureExternalReachabilityFact {
                 vantage_id: vantage_id.clone(),
                 vantage_kind: vantage_kind.clone(),
@@ -1637,6 +2204,13 @@ fn external_reachability_facts(
                 scan_state: scan_state.clone(),
                 scan_expires_at: scan_expires_at.clone(),
                 observed_source_ip: observed_source_ip.clone(),
+                inbound_match: matched.match_kind.map(|kind| kind.as_str().to_string()),
+                marker_ttl: marker.map(|(ttl, _)| ttl),
+                marker_tos: marker.map(|(_, tos)| tos),
+                marker_hops: matched.marker_hops,
+                dscp_cleared: (matched.match_kind == Some(InboundMatchKind::ProbeMarker))
+                    .then_some(matched.dscp_cleared),
+                inbound_ambiguous: matched.ambiguous.then_some(true),
             });
         }
     }
@@ -6614,6 +7188,195 @@ mod tests {
         let facts = external_reachability_facts(&lighthouse, &res, &[], true);
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].terminated_at_host, "not_exposed");
+    }
+
+    #[test]
+    fn external_report_body_uses_proof_and_disproof_structure() {
+        let lighthouse = light(
+            "internet-lh1",
+            "vantage-1",
+            "internet",
+            "https://lighthouse.example",
+            "prb_1",
+        );
+        let started = "2026-12-28T07:00:01Z";
+        let finished = "2026-12-28T07:00:02Z";
+        let mut confirmed = external_http_result(443, "reachable", started, finished);
+        confirmed.source_ip = Some("10.0.0.5".into());
+        confirmed.source_port = Some(51001);
+        confirmed.probe_marker = Some(LightProbeMarker {
+            ttl: 200,
+            tos: 0x28,
+        });
+        let mut other = external_http_result(80, "reachable", started, finished);
+        other.probe_marker = Some(LightProbeMarker {
+            ttl: 200,
+            tos: 0x10,
+        });
+        let res = external_result_with_targets(vec![
+            external_target(
+                "203.0.113.10",
+                "eip",
+                "dedicated",
+                "scan_cache",
+                external_scan("cache_hit", false),
+                Vec::new(),
+                vec![confirmed, other],
+            ),
+            external_target(
+                "203.0.113.11",
+                "eip",
+                "dedicated",
+                "scan_cache",
+                Some(LightExternalTargetScan {
+                    state: "cache_hit".into(),
+                    scanned_at: "2026-12-28T07:00:00Z".into(),
+                    expires_at: "2026-12-28T08:00:00Z".into(),
+                    open_ports_count: 0,
+                    truncated: false,
+                    detail: String::new(),
+                }),
+                Vec::new(),
+                Vec::new(),
+            ),
+        ]);
+        let mut hit = syn_at(443, 40000, started);
+        hit.src_ip = Ipv4Addr::new(198, 51, 100, 9);
+        hit.ttl = 194; // hops = 200 - 194 = 6
+        hit.tos = 0x28;
+        let hits = std::slice::from_ref(&hit);
+        let finding =
+            finding_from_external_targets(&lighthouse, &res, hits, true).expect("external");
+        let detail = &finding.detail;
+        assert!(
+            detail.starts_with(
+                "结论：本机对互联网暴露面：确认暴露 1 个端口（tcp/v4/203.0.113.10:443）"
+            ),
+            "{detail}"
+        );
+        assert!(detail.contains("\n证明："), "{detail}");
+        assert!(
+            detail.contains("\n- 命题：tcp/v4/203.0.113.10:443 经 NAT/转发终止在本机"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("\n  证据：灯塔 vantage-1（观测源 203.0.113.10）"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("目标信标 ttl=200 tos=40（DSCP 10）"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("本机入站 SYN 198.51.100.9:40000 → 本机:443"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("入站 TTL=194（跳数 6 = 200 − 194）、TOS=40（DSCP 10）"),
+            "{detail}"
+        );
+        assert!(detail.contains("inbound_match=probe_marker"), "{detail}");
+        assert!(detail.contains("\n证伪："), "{detail}");
+        assert!(
+            detail.contains("其余 1 个可达的外部 IP:端口 终止在本机"),
+            "{detail}"
+        );
+        assert!(detail.contains("源 IP + 源端口可用于归属本机"), "{detail}");
+        assert!(
+            detail.contains("灯塔 10.0.0.5:51001 → 本机观测 198.51.100.9:40000"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("1 个扫描无开放端口的外部地址存在暴露"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("本机其他端口无暴露、且归属已确认到应用层"),
+            "{detail}"
+        );
+        assert!(!detail.contains("未决："), "{detail}");
+        let detail_en = finding.detail_en.as_deref().expect("detail_en");
+        assert!(detail_en.contains("Proof:"), "{detail_en}");
+        assert!(detail_en.contains("Disproof:"), "{detail_en}");
+        assert!(
+            detail_en.contains("Claim: tcp/v4/203.0.113.10:443"),
+            "{detail_en}"
+        );
+        assert!(detail_en.contains("Evidence: "), "{detail_en}");
+        assert!(
+            detail_en.contains("lighthouse 10.0.0.5:51001 -> local observation 198.51.100.9:40000"),
+            "{detail_en}"
+        );
+        let facts = external_reachability_facts(&lighthouse, &res, hits, true);
+        let confirmed_fact = facts
+            .iter()
+            .find(|fact| fact.port == 443)
+            .expect("443 fact");
+        assert_eq!(
+            confirmed_fact.inbound_match.as_deref(),
+            Some("probe_marker")
+        );
+        assert_eq!(confirmed_fact.marker_ttl, Some(200));
+        assert_eq!(confirmed_fact.marker_tos, Some(0x28));
+        assert_eq!(confirmed_fact.marker_hops, Some(6));
+        assert_eq!(confirmed_fact.dscp_cleared, Some(false));
+        let unconfirmed_fact = facts.iter().find(|fact| fact.port == 80).expect("80 fact");
+        assert_eq!(unconfirmed_fact.terminated_at_host, "not_exposed");
+        assert!(unconfirmed_fact.inbound_match.is_none());
+    }
+
+    #[test]
+    fn external_report_body_marks_ambiguous_targets_undecided() {
+        let lighthouse = light(
+            "internet-lh1",
+            "vantage-1",
+            "internet",
+            "https://lighthouse.example",
+            "prb_1",
+        );
+        let mut item = external_http_result(
+            443,
+            "reachable",
+            "2026-12-28T07:00:01Z",
+            "2026-12-28T07:00:02Z",
+        );
+        item.probe_marker = Some(LightProbeMarker {
+            ttl: 200,
+            tos: 0x28,
+        });
+        let res = external_result_with_targets(vec![external_target(
+            "203.0.113.10",
+            "eip",
+            "dedicated",
+            "scan_cache",
+            external_scan("cache_hit", false),
+            Vec::new(),
+            vec![item],
+        )]);
+        let mut first = syn_at(443, 51000, "2026-12-28T07:00:01Z");
+        first.ttl = 198;
+        first.tos = 0x28;
+        let mut second = syn_at(443, 51001, "2026-12-28T07:00:01Z");
+        second.ttl = 198;
+        second.tos = 0x28;
+        let hits = vec![first, second];
+        let finding =
+            finding_from_external_targets(&lighthouse, &res, &hits, true).expect("external");
+        let detail = &finding.detail;
+        assert!(detail.contains("\n未决："), "{detail}");
+        assert!(
+            detail.contains(
+                "- 命题：tcp/v4/203.0.113.10:443 是否终止在本机（terminated_at_host=unconfirmed）"
+            ),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("多条入站 SYN 候选或与其它外部目标共享同一条 SYN"),
+            "{detail}"
+        );
+        assert!(!detail.contains("\n证明："), "{detail}");
+        let facts = external_reachability_facts(&lighthouse, &res, &hits, true);
+        assert_eq!(facts[0].inbound_ambiguous, Some(true));
     }
 
     #[test]

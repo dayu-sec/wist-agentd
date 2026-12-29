@@ -3,6 +3,24 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.88.5-alpha] - 2026-12-29
+
+### 变更
+
+- `exposure.external_reachability` 报告正文改为「结论 / 证明 / 证伪 / 未决」结构（中英同步）：
+  - `结论：` 先行：有 confirmed 时写「本机对互联网暴露面：确认暴露 N 个端口（`tcp/v4/<ip>:<port>`…）」，
+    再列 reachable / confirmed / not_exposed / unconfirmed 计数；全 `not_exposed` 仍写「本机无暴露面」。
+  - `证明：` 逐 confirmed 目标给「命题 + 证据」：灯塔窗口/观测源 IP、目标信标 `ttl/tos（DSCP）`、
+    本机入站 SYN 源元组 → 本机端口、入站 TTL（跳数 = 信标 TTL − 入站 TTL）与 TOS（DSCP）、
+    归属依据（`inbound_match`）。
+  - `证伪：` 列「命题 + 证据」：其余可达外部 IP:端口终止在本机（各目标 DSCP + 0 条可归属入站 SYN
+    → `not_exposed`）、源 IP+源端口可用于归属本机（NAT 改写源元组 → 改用信标）、
+    N 个扫描无开放端口的外部地址存在暴露、本机其他端口无暴露/应用层归属未测的边界。
+  - `未决：`（有 unconfirmed / 未测地址 / 扫描不完整时）：逐目标给出原因（观测器不可用、
+    多条候选或共享、不可验证、outcome 非 reachable）；行级 `note` 机器串与 `rows` 不变。
+- 扩展事实 `external_reachability[]` 补归属证据字段：`inbound_match` / `marker_ttl` / `marker_tos` /
+  `marker_hops` / `dscp_cleared` / `inbound_ambiguous`（contracts 0.27.4）。
+
 ## [0.88.4-alpha] - 2026-12-29
 
 ### 新增
