@@ -1254,10 +1254,10 @@ fn finding_from_external_targets(
     }
     if ambiguous_matches > 0 {
         detail.push_str(&format!(
-            "\n本机入站观测：{ambiguous_matches} 个目标的本机 SYN 候选重叠或与其它外部目标共享，无法唯一归属 → terminated_at_host 保持 unconfirmed"
+            "\n本机入站观测：{ambiguous_matches} 个目标端口的本机 SYN 候选重叠或与其它外部目标共享，无法唯一归属 → terminated_at_host 保持 unconfirmed"
         ));
         detail_en.push_str(&format!(
-            "\nLocal inbound observation: {ambiguous_matches} target(s) had overlapping or shared inbound SYN candidates that cannot be uniquely attributed → terminated_at_host stays unconfirmed"
+            "\nLocal inbound observation: {ambiguous_matches} target result(s) had overlapping or shared inbound SYN candidates that cannot be uniquely attributed → terminated_at_host stays unconfirmed"
         ));
     }
     if !scan_summaries.is_empty() {
@@ -5951,6 +5951,44 @@ mod tests {
                 .contains("terminated_at_host=confirmed")
         );
         assert!(!finding.rows[0].note.contains("inbound_ambiguous=true"));
+    }
+
+    #[test]
+    fn external_source_port_mismatch_stays_unconfirmed() {
+        let lighthouse = light(
+            "internet-lh1",
+            "vantage-1",
+            "internet",
+            "https://lighthouse.example",
+            "prb_1",
+        );
+        let started = "2026-12-28T07:00:01Z";
+        let finished = "2026-12-28T07:00:02Z";
+        let mut item = external_http_result(443, "reachable", started, finished);
+        item.source_port = Some(51001);
+        let res = external_result_with_targets(vec![external_target(
+            "203.0.113.10",
+            "eip",
+            "dedicated",
+            "scan_cache",
+            external_scan("cache_hit", false),
+            Vec::new(),
+            vec![item],
+        )]);
+        // NAT 改写源端口：只看到 51002，不匹配灯塔报告的 51001，不得确认。
+        let hits = vec![syn_at(443, 51002, "2026-12-28T07:00:01Z")];
+        let finding = finding_from_external_targets(&lighthouse, &res, &hits, true)
+            .expect("external section");
+        assert_eq!(finding.rows.len(), 1);
+        let note = &finding.rows[0].note;
+        assert!(note.contains("terminated_at_host=unconfirmed"), "{note}");
+        assert!(note.contains("local_inbound=not_observed"), "{note}");
+        assert!(!note.contains("syn_from_"), "{note}");
+        assert!(!note.contains("inbound_ambiguous=true"), "{note}");
+        let facts = external_reachability_facts(&lighthouse, &res, &hits, true);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].terminated_at_host, "unconfirmed");
+        assert_eq!(facts[0].local_inbound.as_deref(), Some("not_observed"));
     }
 
     #[test]
