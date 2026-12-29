@@ -17,20 +17,22 @@
 //!
 //! ## 版本是声称值
 //!
-//! Linux 上包名/版本来自包管理器（dpkg / rpm），是**声称值**，不是执行探测出来的。
-//! 取不到就留空（中心会把它算进“认不出包名”，不猜）。容器内软件本期不解析包
-//! （宿主的包库不代表容器里的文件）。
+//! 身份（包名/版本/来源）由**平台解析器**给出（见 `discovery::software_identity`）：
+//! Linux 是包管理器（dpkg / rpm）、macOS 是 `.app` 的 Info.plist、Windows 待接
+//! Uninstall 注册表 + Appx。它们都是**声称值**，不是执行探测出来的；解析器读不到就不猜
+//! （中心把它算进“认不出包名”）。容器内软件不解析宿主包库，用镜像 tag 作声称值。
+//!
+//! 本文件只管「哪些部署位值得管」与渲染，不关心平台差异。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::process::Command;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::package_index;
+use super::software_identity::{self, ClaimSource, ResolveTarget, ResolverSet, SoftwareClaim};
 use wist_contracts::discovery::{DiscoverySnapshot, GovernedSoftware, SoftwareListener};
 use wist_contracts::fact_summary::EPHEMERAL_PORT_START;
 
 const ANCHOR_SYSTEMD: &str = "systemd_unit";
+/// Windows 的 SCM 服务（部署位自己命名的服务名）。
+const ANCHOR_WINDOWS_SERVICE: &str = "windows_service";
 const ANCHOR_CONTAINER: &str = "container";
 const ANCHOR_APP_BUNDLE: &str = "app_bundle";
 const ANCHOR_ARGV0: &str = "argv0";
@@ -41,49 +43,33 @@ const MAX_UNITS: usize = 256;
 /// 从快照构建治理软件清单。
 pub(crate) fn build(snapshot: &DiscoverySnapshot) -> Vec<GovernedSoftware> {
     let units = collect_units(snapshot);
-    let mut exes: Vec<String> = units
-        .iter()
-        .flat_map(|unit| unit.executables.iter().cloned())
-        .collect();
-    exes.sort();
-    exes.dedup();
-    let mut bundles: Vec<String> = units
-        .iter()
-        .filter(|unit| unit.anchor_kind == ANCHOR_APP_BUNDLE)
-        .map(|unit| unit.anchor_value.clone())
-        .collect();
-    bundles.sort();
-    bundles.dedup();
-    let packages = package_index::resolve(&exes);
-    let bundle_packages = bundle_metadata::resolve(&bundles);
-    // 同一个 resolver 两套库：bundle 路径只有 macOS 会命中，可执行路径只有 Linux 会命中，
-    // 互不覆盖。渲染层不需要知道平台差异。
-    render(units, &|target| {
-        lookup_package(&packages, target).or_else(|| bundle_packages.get(target).cloned())
-    })
-}
-
-fn lookup_package(
-    packages: &HashMap<String, (String, String)>,
-    exe: &str,
-) -> Option<(String, String)> {
-    if let Some(hit) = packages.get(exe) {
-        return Some(hit.clone());
-    }
-    // dpkg / rpm 打印的是包内路径；符号链接或 realpath 差异时按 basename 再兜一次。
-    exe.rsplit('/')
-        .next()
-        .and_then(|base| packages.get(base).cloned())
+    render(units, &software_identity::default_resolvers())
 }
 
 #[derive(Debug, Clone, Default)]
 struct ProcessFacts {
+    /// 可执行名（Linux 上是 `/proc/<pid>/exe` 的完整路径；Windows 上是 exe 文件名）。
     executable: Option<String>,
+    /// 可执行文件完整路径（Windows 的 `process.executable.path`；其它平台通常缺省）。
+    executable_path: Option<String>,
     unit: Option<String>,
+    /// Windows SCM 服务名（同一 PID 只服务一个服务时才有；共享 `svchost` 不猜）。
+    service: Option<String>,
     container: Option<String>,
     /// JVM 主类 / jar 名：中间件用 java 跑时，可执行名本身没有语义。
     jvm_main: Option<String>,
     jvm_jar: Option<String>,
+}
+
+impl ProcessFacts {
+    /// 身份用的可执行路径：有完整路径优先用路径（Windows），否则用可执行名。
+    fn executable_identity(&self) -> Option<&str> {
+        [self.executable_path.as_deref(), self.executable.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|value| !value.is_empty())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -114,6 +100,14 @@ fn anchor_of(facts: &ProcessFacts) -> Option<(&'static str, String)> {
     {
         return Some((ANCHOR_SYSTEMD, unit.to_string()));
     }
+    if let Some(service) = facts
+        .service
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return Some((ANCHOR_WINDOWS_SERVICE, service.to_string()));
+    }
     if let Some(container) = facts
         .container
         .as_deref()
@@ -122,12 +116,7 @@ fn anchor_of(facts: &ProcessFacts) -> Option<(&'static str, String)> {
     {
         return Some((ANCHOR_CONTAINER, container.to_string()));
     }
-    if let Some(exe) = facts
-        .executable
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
+    if let Some(exe) = facts.executable_identity() {
         if let Some(bundle) = app_bundle_of(exe) {
             return Some((ANCHOR_APP_BUNDLE, bundle));
         }
@@ -158,6 +147,29 @@ fn collect_units(snapshot: &DiscoverySnapshot) -> Vec<Unit> {
         }
     }
 
+    // Windows 的 SCM 服务：`service.pid` 反查 `pid → 服务名`。
+    // 同一 PID 承载多个服务（共享 `svchost.exe`）时不归属，不猜到底是谁。
+    let mut services_by_pid: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for resource in &snapshot.resources {
+        if resource.kind != "service" {
+            continue;
+        }
+        let Some(pid) = attr(resource, "service.pid").and_then(|v| v.trim().parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Some(name) = attr(resource, "service.name")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        services_by_pid
+            .entry(pid)
+            .or_default()
+            .push(name.to_string());
+    }
+
     let mut processes: BTreeMap<u32, ProcessFacts> = BTreeMap::new();
     for resource in &snapshot.resources {
         if resource.kind != "process" {
@@ -167,11 +179,17 @@ fn collect_units(snapshot: &DiscoverySnapshot) -> Vec<Unit> {
         else {
             continue;
         };
+        let service = services_by_pid
+            .get(&pid)
+            .filter(|names| names.len() == 1)
+            .map(|names| names[0].clone());
         processes.insert(
             pid,
             ProcessFacts {
                 executable: attr(resource, "process.executable.name").map(str::to_string),
+                executable_path: attr(resource, "process.executable.path").map(str::to_string),
                 unit: attr(resource, "service.unit").map(str::to_string),
+                service,
                 container: attr(resource, "container.id").map(str::to_string),
                 jvm_main: attr(resource, "process.jvm.main").map(str::to_string),
                 jvm_jar: attr(resource, "process.jvm.jar").map(str::to_string),
@@ -201,12 +219,7 @@ fn collect_units(snapshot: &DiscoverySnapshot) -> Vec<Unit> {
             anchor_value: value,
             ..Unit::default()
         });
-        if let Some(exe) = facts
-            .executable
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
+        if let Some(exe) = facts.executable_identity() {
             entry.executables.insert(exe.to_string());
         }
         for value in [facts.jvm_main.as_deref(), facts.jvm_jar.as_deref()]
@@ -285,20 +298,22 @@ fn collect_units(snapshot: &DiscoverySnapshot) -> Vec<Unit> {
     units
 }
 
-fn render(
-    units: Vec<Unit>,
-    resolve: &dyn Fn(&str) -> Option<(String, String)>,
-) -> Vec<GovernedSoftware> {
+fn render(units: Vec<Unit>, resolvers: &ResolverSet<'_>) -> Vec<GovernedSoftware> {
+    // 先让平台解析器批量准备好本轮索引（dpkg-query 一次 / plist 缓存），再逐条渲染。
+    resolvers.prepare(&collect_targets(&units));
+
     let mut rows = Vec::new();
-    let mut memo: HashMap<String, Option<(String, String)>> = HashMap::new();
 
     for unit in units {
         let exposed = unit
             .listeners
             .iter()
             .any(|listener| !is_loopback(&listener.bind_ip));
-        let package = primary_package(&unit, resolve, &mut memo);
-        let role = classify(&unit, package.as_ref().map(|(name, _)| name.as_str()));
+        let claim = resolve_claim(&unit, resolvers);
+        let role = classify(
+            &unit,
+            claim.as_ref().map(|claim| claim.package_name.as_str()),
+        );
 
         let mut roles: Vec<String> = Vec::new();
         let mut reasons: Vec<String> = Vec::new();
@@ -307,8 +322,8 @@ fn render(
             reasons.push("listener".to_string());
         }
         if let Some(role) = role {
-            if !roles.iter().any(|existing| existing == role) {
-                roles.push(role.to_string());
+            if !roles.iter().any(|existing| existing == &role) {
+                roles.push(role);
             }
             reasons.push("governance_class".to_string());
         }
@@ -316,24 +331,25 @@ fn render(
             continue;
         }
 
-        let source = match (&package, unit.anchor_kind) {
-            // 容器里没有宿主包记录：镜像 tag 是它的声称值。
-            (Some(_), ANCHOR_CONTAINER) => "image_tag",
-            // `.app` 的版本是 bundle 自己声明的（Info.plist），不是包管理器反查的。
-            (Some(_), ANCHOR_APP_BUNDLE) => "probe",
-            (Some(_), _) => "path_package",
-            (None, _) => "unknown",
+        // 认出来就带包名/版本/来源；认不出留空（中心把它算进“认不出包名”，不猜）。
+        let (package_name, product_id, version, source) = match &claim {
+            Some(claim) => (
+                claim.package_name.clone(),
+                claim.product_id.clone(),
+                claim.version.clone(),
+                claim.source.as_str(),
+            ),
+            None => (String::new(), String::new(), String::new(), "unknown"),
         };
+        let executable = primary_executable(&unit);
         rows.push(GovernedSoftware {
             anchor_kind: unit.anchor_kind.to_string(),
             anchor_value: unit.anchor_value,
-            executable: unit.executables.iter().next().cloned().unwrap_or_default(),
+            executable,
             listeners: unit.listeners,
-            package_name: package
-                .as_ref()
-                .map(|(name, _)| name.clone())
-                .unwrap_or_default(),
-            version: package.map(|(_, version)| version).unwrap_or_default(),
+            package_name,
+            product_id,
+            version,
             source: source.to_string(),
             roles,
             reasons,
@@ -381,92 +397,75 @@ fn image_identity(image: Option<&str>) -> Option<(String, String)> {
     Some((name.to_string(), tag.to_string()))
 }
 
-fn primary_package(
-    unit: &Unit,
-    resolve: &dyn Fn(&str) -> Option<(String, String)>,
-    memo: &mut HashMap<String, Option<(String, String)>>,
-) -> Option<(String, String)> {
-    // 容器里的文件与宿主包库不是一回事：用镜像 tag 作为它的声称值。
-    if unit.anchor_kind == ANCHOR_CONTAINER {
-        return image_identity(unit.image.as_deref());
+/// 部署位自己的锚点目标：`.app` 查 bundle，systemd 单元 / Windows 服务查服务名。
+fn anchor_target(unit: &Unit) -> Option<ResolveTarget<'_>> {
+    match unit.anchor_kind {
+        ANCHOR_APP_BUNDLE => Some(ResolveTarget::bundle(&unit.anchor_value)),
+        ANCHOR_SYSTEMD | ANCHOR_WINDOWS_SERVICE => Some(ResolveTarget::service(&unit.anchor_value)),
+        _ => None,
     }
-    // `.app` 的包名/版本在 bundle 自己身上（Info.plist），不在宿主包库里。
-    if unit.anchor_kind == ANCHOR_APP_BUNDLE {
-        let hit = memo
-            .entry(unit.anchor_value.clone())
-            .or_insert_with(|| resolve(&unit.anchor_value));
-        if let Some(value) = hit {
-            return Some(value.clone());
+}
+
+/// 本轮要交给平台解析器的全部候选（去重、有序）。
+///
+/// 容器不走平台解析器（镜像 tag 是平台无关身份）；锚点目标（bundle / 服务名）先于
+/// 可执行路径：服务名能从 systemd ExecStart / 服务定义直接定位到可执行。
+fn collect_targets(units: &[Unit]) -> Vec<ResolveTarget<'_>> {
+    let mut targets = Vec::new();
+    for unit in units {
+        if unit.anchor_kind == ANCHOR_CONTAINER {
+            continue;
+        }
+        if let Some(target) = anchor_target(unit) {
+            targets.push(target);
+        }
+        for exe in &unit.executables {
+            targets.push(ResolveTarget::executable(exe));
         }
     }
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+/// 部署位的声称身份：容器看镜像 tag；其余先看部署位自己的锚点（bundle / 服务名），
+/// 再看可执行路径——依次交给平台解析器，第一个命中的为准。
+fn resolve_claim(unit: &Unit, resolvers: &ResolverSet<'_>) -> Option<SoftwareClaim> {
+    // 容器里的文件与宿主包库不是一回事：用镜像 tag 作为它的声称值。
+    if unit.anchor_kind == ANCHOR_CONTAINER {
+        return image_identity(unit.image.as_deref()).map(|(name, version)| {
+            SoftwareClaim::new(name, version, ClaimSource::ImageTag).with_normalized_product_id()
+        });
+    }
+    if let Some(target) = anchor_target(unit)
+        && let Some(claim) = resolvers.resolve(&target)
+    {
+        return Some(claim);
+    }
     for exe in &unit.executables {
-        let hit = memo.entry(exe.clone()).or_insert_with(|| resolve(exe));
-        if let Some(value) = hit {
-            return Some(value.clone());
+        if let Some(claim) = resolvers.resolve(&ResolveTarget::executable(exe)) {
+            return Some(claim);
         }
     }
     None
 }
 
-struct Rule {
-    role: &'static str,
-    patterns: &'static [&'static str],
+/// 写进契约的 `executable`：有完整路径的优先（Windows 是完整路径），否则取第一个。
+fn primary_executable(unit: &Unit) -> String {
+    unit.executables
+        .iter()
+        .find(|exe| exe.contains('/') || exe.contains('\\'))
+        .or_else(|| unit.executables.iter().next())
+        .cloned()
+        .unwrap_or_default()
 }
 
-/// 类别规则（内建最小集）。
-///
-/// 顺序有意义：`agent` 必须在最前面，否则 `node_exporter` 会先命中运行时的 `node`。
-/// 只匹配 basename / unit 名 / 包名的子串，不看完整路径（路径里的目录名会误伤）。
-const RULES: &[Rule] = &[
-    Rule {
-        role: "agent",
-        patterns: &[
-            "wist-agentd",
-            "wparse",
-            "vector",
-            "filebeat",
-            "fluent-bit",
-            "telegraf",
-            "node_exporter",
-            "promtail",
-        ],
-    },
-    Rule {
-        role: "middleware",
-        patterns: &[
-            "postgres",
-            "mysqld",
-            "mariadbd",
-            "mongod",
-            "clickhouse",
-            "doris",
-            "oracle",
-            "kafka",
-            "rabbitmq",
-            "nats",
-            "pulsar",
-            "rocketmq",
-            "redis",
-            "memcached",
-            "varnish",
-            "nginx",
-            "httpd",
-            "apache2",
-            "caddy",
-            "haproxy",
-            "traefik",
-            "envoy",
-        ],
-    },
-    Rule {
-        role: "runtime",
-        patterns: &[
-            "java", "python", "node", "dotnet", "php-fpm", "ruby", "gunicorn", "uvicorn",
-        ],
-    },
-];
+/// 可执行路径的 basename（同时接受 `/` 与 `\\`：Windows 路径用反斜杠）。
+fn exe_basename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
 
-fn classify(unit: &Unit, package: Option<&str>) -> Option<&'static str> {
+fn classify(unit: &Unit, package: Option<&str>) -> Option<String> {
     let mut candidates: Vec<String> = Vec::new();
     // argv0 是**完整路径**：拿整条路径去匹配会被目录名误伤（`/opt/postgres-backup/runner`）。
     // unit / 容器 / bundle 的名字是部署者命名的，本身就有语义，可以直接用。
@@ -474,7 +473,8 @@ fn classify(unit: &Unit, package: Option<&str>) -> Option<&'static str> {
         candidates.push(unit.anchor_value.to_lowercase());
     }
     for exe in &unit.executables {
-        if let Some(name) = exe.rsplit('/').next() {
+        let name = exe_basename(exe);
+        if !name.is_empty() {
             candidates.push(name.to_lowercase());
         }
     }
@@ -483,15 +483,18 @@ fn classify(unit: &Unit, package: Option<&str>) -> Option<&'static str> {
     }
     // JVM 应用的真正身份在主类 / jar 名里（`kafka.Kafka`、`kafka_2.13.jar`）。
     candidates.extend(unit.jvm_candidates.iter().cloned());
-    RULES.iter().find_map(|rule| {
-        rule.patterns
+    let table =
+        crate::control::pattern_table::active(&crate::control::pattern_table::GOVERNED_SOFTWARE);
+    table.categories.iter().find_map(|category| {
+        category
+            .items
             .iter()
             .any(|pattern| {
                 candidates
                     .iter()
-                    .any(|candidate| candidate.contains(pattern))
+                    .any(|candidate| candidate.contains(pattern.as_str()))
             })
-            .then_some(rule.role)
+            .then(|| category.id.clone())
     })
 }
 
@@ -508,112 +511,38 @@ fn app_bundle_of(path: &str) -> Option<String> {
     Some(path[..index + 4].to_string())
 }
 
-mod bundle_metadata {
-    //! macOS `.app` 的包名与版本。
-    //!
-    //! bundle 的 `Contents/Info.plist` 就是它自己的元数据声明 —— 相当于 macOS 上的“包记录”。
-    //! 用 `plutil` 读：它同时能处理 XML 与二进制 plist（大多数发行版 app 是二进制），
-    //! 而且不必给 agentd 引入 plist 解析依赖。
-    //!
-    //! **读不到就不猜**：没有 Info.plist / plutil 不可用 / 里面一个有用字段都没有，
-    //! 都返回 `None`，让这条变成“认不出包名”，而不是拿目录名编一个版本。
-
-    use std::path::Path;
-
-    use super::super::package_index::{PACKAGE_CACHE_TTL, PACKAGE_FAILURE_TTL};
-    use super::*;
-
-    const NAME_KEYS: [&str; 2] = ["CFBundleDisplayName", "CFBundleName"];
-    const VERSION_KEYS: [&str; 2] = ["CFBundleShortVersionString", "CFBundleVersion"];
-
-    struct Cached {
-        map: HashMap<String, (String, String)>,
-        built_at: Instant,
-        ttl: Duration,
-    }
-
-    static CACHE: OnceLock<Mutex<Option<Cached>>> = OnceLock::new();
-
-    pub(super) fn resolve(bundles: &[String]) -> HashMap<String, (String, String)> {
-        // `.app` 只存在于 macOS；别的平台不白启动进程。
-        if bundles.is_empty() || !cfg!(target_os = "macos") {
-            return HashMap::new();
-        }
-        let cache = CACHE.get_or_init(|| Mutex::new(None));
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = guard.as_ref()
-            && cached.built_at.elapsed() < cached.ttl
-        {
-            return cached.map.clone();
-        }
-        let map = resolve_uncached(bundles);
-        let ttl = if map.is_empty() {
-            PACKAGE_FAILURE_TTL
-        } else {
-            PACKAGE_CACHE_TTL
-        };
-        *guard = Some(Cached {
-            map: map.clone(),
-            built_at: Instant::now(),
-            ttl,
-        });
-        map
-    }
-
-    fn resolve_uncached(bundles: &[String]) -> HashMap<String, (String, String)> {
-        let mut map = HashMap::new();
-        for bundle in bundles {
-            if let Some(entry) = read_bundle(bundle) {
-                map.insert(bundle.clone(), entry);
-            }
-        }
-        map
-    }
-
-    fn read_bundle(bundle: &str) -> Option<(String, String)> {
-        let plist = Path::new(bundle).join("Contents/Info.plist");
-        if !plist.is_file() {
-            return None;
-        }
-        let display = NAME_KEYS.iter().find_map(|key| plist_value(&plist, key));
-        let version = VERSION_KEYS.iter().find_map(|key| plist_value(&plist, key));
-        // 一个字段都读不出来 = plist 解析不了（不是“没有名字”），不猜。
-        if display.is_none() && version.is_none() {
-            return None;
-        }
-        let name = display.unwrap_or_else(|| bundle_name(bundle));
-        Some((name, version.unwrap_or_default()))
-    }
-
-    fn plist_value(plist: &Path, key: &str) -> Option<String> {
-        let output = Command::new("plutil")
-            .args(["-extract", key, "raw", "-o", "-"])
-            .arg(plist)
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        (!value.is_empty()).then_some(value)
-    }
-
-    /// `/Applications/SomeDB.app` → `SomeDB`（plist 里没有名字时的兜底显示名）。
-    pub(super) fn bundle_name(bundle: &str) -> String {
-        let trimmed = bundle.trim_end_matches('/');
-        let base = trimmed.rsplit('/').next().unwrap_or_default();
-        base.strip_suffix(".app").unwrap_or(base).to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use super::super::software_identity::{
+        ClaimSource, ResolveTarget, ResolverSet, SoftwareResolver,
+    };
     use super::*;
+    use crate::discovery::package_index;
     use wist_contracts::discovery::DiscoveredResource;
 
-    use super::bundle_metadata::bundle_name;
+    /// 测试用：把闭包当平台解析器（参数是目标值，返回 (包名, 版本)）。
+    struct FnResolver<'a>(&'a dyn Fn(&str) -> Option<(String, String)>);
+
+    impl SoftwareResolver for FnResolver<'_> {
+        fn platform(&self) -> &'static str {
+            "test"
+        }
+
+        fn resolve(&self, target: &ResolveTarget<'_>) -> Option<SoftwareClaim> {
+            (self.0)(target.value).map(|(name, version)| {
+                // 与真实解析器一致：bundle 目标是平台自报元数据，其它是包库反查。
+                let source = match target.kind {
+                    crate::discovery::software_identity::TargetKind::Bundle => {
+                        ClaimSource::BundleMetadata
+                    }
+                    _ => ClaimSource::PathPackage,
+                };
+                SoftwareClaim::new(name, version, source).with_normalized_product_id()
+            })
+        }
+    }
 
     fn resource(kind: &str, attrs: &[(&str, &str)]) -> DiscoveredResource {
         DiscoveredResource {
@@ -645,7 +574,8 @@ mod tests {
         snap: &DiscoverySnapshot,
         resolve: &dyn Fn(&str) -> Option<(String, String)>,
     ) -> Vec<GovernedSoftware> {
-        render(collect_units(snap), resolve)
+        let resolvers = ResolverSet::new(vec![Box::new(FnResolver(resolve))]);
+        render(collect_units(snap), &resolvers)
     }
 
     #[test]
@@ -680,6 +610,7 @@ mod tests {
         assert_eq!(row.anchor_kind, ANCHOR_SYSTEMD);
         assert_eq!(row.anchor_value, "postgresql@16");
         assert_eq!(row.package_name, "postgresql-16");
+        assert_eq!(row.product_id, "postgresql");
         assert_eq!(row.version, "16.4");
         assert_eq!(row.source, "path_package");
         assert_eq!(row.listeners.len(), 1);
@@ -750,6 +681,7 @@ mod tests {
         let row = &rows[0];
         assert_eq!(row.anchor_kind, ANCHOR_CONTAINER);
         assert_eq!(row.package_name, "kafka");
+        assert_eq!(row.product_id, "kafka");
         assert_eq!(row.version, "3.7");
         assert_eq!(row.source, "image_tag");
         assert!(row.roles.contains(&"middleware".to_string()));
@@ -1144,21 +1076,6 @@ mod tests {
     }
 
     #[test]
-    fn package_lookup_falls_back_to_the_basename() {
-        let mut packages = HashMap::new();
-        packages.insert(
-            "nginx".to_string(),
-            ("nginx".to_string(), "1.24".to_string()),
-        );
-        // dpkg 打印的是包内路径，符号链接 / realpath 差异时按 basename 兜一次。
-        assert_eq!(
-            lookup_package(&packages, "/usr/sbin/nginx"),
-            Some(("nginx".to_string(), "1.24".to_string()))
-        );
-        assert_eq!(lookup_package(&packages, "/usr/sbin/other"), None);
-    }
-
-    #[test]
     fn dpkg_status_parses_stanzas_and_skips_incomplete_ones() {
         let status = "Package: nginx\nStatus: install ok installed\nVersion: 1.24.0-1\n\n\
                       Package: broken\nStatus: install ok installed\n\n\
@@ -1243,12 +1160,141 @@ mod tests {
     }
 
     #[test]
-    fn bundle_name_strips_the_extension_and_trailing_slash() {
-        assert_eq!(bundle_name("/Applications/SomeDB.app"), "SomeDB");
-        assert_eq!(bundle_name("/Applications/SomeDB.app/"), "SomeDB");
-        assert_eq!(bundle_name("SomeDB.app"), "SomeDB");
-        // 不是 bundle 的目录：原样返回（调用方只在锚点就是 app_bundle 时用它）。
-        assert_eq!(bundle_name("/opt/somedb"), "somedb");
+    fn windows_service_is_the_anchor_when_the_pid_maps_to_exactly_one_service() {
+        let snapshot = make_snapshot(vec![
+            resource(
+                "process",
+                &[
+                    ("process.pid", "400"),
+                    ("process.executable.name", "postgres.exe"),
+                    (
+                        "process.executable.path",
+                        r"C:\Program Files\PostgreSQL\16\bin\postgres.exe",
+                    ),
+                ],
+            ),
+            resource(
+                "service",
+                &[
+                    ("service.name", "postgresql-x64-16"),
+                    ("service.pid", "400"),
+                ],
+            ),
+            resource(
+                "service_endpoint",
+                &[
+                    ("process.pid", "400"),
+                    ("endpoint.protocol", "tcp"),
+                    ("endpoint.bind.ip", "0.0.0.0"),
+                    ("endpoint.bind.port", "5432"),
+                ],
+            ),
+        ]);
+        let rows = build_with(&snapshot, &|target| {
+            (target == "postgresql-x64-16")
+                .then(|| ("PostgreSQL 16".to_string(), "16.4".to_string()))
+        });
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.anchor_kind, ANCHOR_WINDOWS_SERVICE);
+        assert_eq!(row.anchor_value, "postgresql-x64-16");
+        assert_eq!(
+            row.executable,
+            r"C:\Program Files\PostgreSQL\16\bin\postgres.exe"
+        );
+        assert_eq!(row.package_name, "PostgreSQL 16");
+        assert_eq!(row.product_id, "postgresql");
+        assert_eq!(row.version, "16.4");
+        assert_eq!(row.source, "path_package");
+        assert!(row.roles.contains(&"exposed_service".to_string()));
+        assert!(row.roles.contains(&"middleware".to_string()));
+    }
+
+    #[test]
+    fn windows_server_roles_are_classified_as_middleware() {
+        // SQL Server（`MSSQLSERVER` 服务 / `sqlservr.exe`）与 IIS（`W3SVC` / `w3wp.exe`）
+        // 是 Windows 上的服务器软件，应该进治理类别（即使没有对外监听也保留）。
+        let snapshot = make_snapshot(vec![
+            resource(
+                "process",
+                &[
+                    ("process.pid", "600"),
+                    (
+                        "process.executable.path",
+                        r"C:\Program Files\Microsoft SQL Server\MSSQL16.MSSQLSERVER\MSSQL\Binn\sqlservr.exe",
+                    ),
+                ],
+            ),
+            resource(
+                "service",
+                &[("service.name", "MSSQLSERVER"), ("service.pid", "600")],
+            ),
+            resource(
+                "process",
+                &[
+                    ("process.pid", "700"),
+                    (
+                        "process.executable.path",
+                        r"C:\Windows\System32\inetsrv\w3wp.exe",
+                    ),
+                ],
+            ),
+            resource(
+                "service",
+                &[("service.name", "W3SVC"), ("service.pid", "700")],
+            ),
+        ]);
+        let rows = build_with(&snapshot, &|_| None);
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row.anchor_kind, ANCHOR_WINDOWS_SERVICE);
+            assert!(
+                row.roles.contains(&"middleware".to_string()),
+                "{:?} 应归为 middleware：{:?}",
+                row.anchor_value,
+                row.roles
+            );
+        }
+    }
+
+    #[test]
+    fn a_pid_shared_by_several_windows_services_does_not_pick_one() {
+        // `svchost.exe` 一个 PID 承载多个服务：不能随便挑一个当部署位身份。
+        let snapshot = make_snapshot(vec![
+            resource(
+                "process",
+                &[
+                    ("process.pid", "500"),
+                    ("process.executable.name", "svchost.exe"),
+                    (
+                        "process.executable.path",
+                        r"C:\Windows\System32\svchost.exe",
+                    ),
+                ],
+            ),
+            resource(
+                "service",
+                &[("service.name", "wuauserv"), ("service.pid", "500")],
+            ),
+            resource(
+                "service",
+                &[("service.name", "BITS"), ("service.pid", "500")],
+            ),
+            resource(
+                "service_endpoint",
+                &[
+                    ("process.pid", "500"),
+                    ("endpoint.protocol", "tcp"),
+                    ("endpoint.bind.ip", "0.0.0.0"),
+                    ("endpoint.bind.port", "443"),
+                ],
+            ),
+        ]);
+        let rows = build_with(&snapshot, &|_| None);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.anchor_kind, ANCHOR_ARGV0);
+        assert_eq!(row.anchor_value, r"C:\Windows\System32\svchost.exe");
     }
 
     #[test]

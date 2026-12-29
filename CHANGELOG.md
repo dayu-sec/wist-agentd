@@ -3,6 +3,36 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- 软件资产跨平台采集：
+  - 新增治理软件身份解析框架 `discovery/software_identity`（`SoftwareResolver` /
+    `ResolverSet` / `TargetKind` / `ClaimSource`）：Linux（dpkg/rpm + systemd `ExecStart`）、
+    macOS（`.app` Info.plist）、Windows（Uninstall 注册表 / Appx，按 `install_location`
+    最长前缀匹配，新增 `windows_service` 锚点，共享 `svchost` 不猜）；
+  - `governed_software[]` 写入规范产品 id（`wist-contracts 0.27.5` 的 `GovernedSoftware.product_id`）；
+  - Linux `package` 面新增已装服务器软件明细（`discovery/package_linux.rs`：`dpkg-query -W`
+    / `rpm -qa` → 知识库 `server-software.toml` 过滤 → `kind = package` 明细 + 摘要，1000 上限；
+    匹配前包名词尾数字归一，保留原始包名；`/etc/os-release` 产 `kind = os`）；
+  - Windows `package` 明细按服务器软件白名单过滤，`os` / `os_update` 始终保留；
+- 新增统一模式表下发消费 `control/pattern_table.rs`：一次拉取
+  `POST /api/v1/agent/knowledge-tables:poll`（`server-software` / `security-libraries` /
+  `governed-software` 三张知识库表），逐表落盘 `state/<table>.json`、启动恢复、
+  sanitize 截断，网关未下发/旧网关 404/网络失败回落到内置最小集。
+
+### 变更
+
+- 治理软件类别规则、安全相关共享库白名单、服务器软件白名单迁到 `wist-knowledge`
+  （`governed-software.toml` / `security-libraries.toml` / `server-software.toml`），
+  agentd 删硬编码 `RULES` / `WHITELIST` / `SERVER_SOFTWARE`，改读 `control::pattern_table::active()`；
+  `discovery/library.rs` 白名单同步改为知识库下发（匹配语义不变）。
+- `wist-contracts` 升级到 `0.27.5`（本地联调期 `[patch.crates-io]` 走 path，
+  contracts 发布后需注回 registry）。
+- 补单测：模式表严格解析/sanitize/落盘/内置兑底、Linux 软件明细解析过滤与上限、
+  治理软件跨平台身份解析；更新平台采集能力与共享库设计文档。
+
 ## [0.88.5-alpha] - 2026-12-29
 
 ### 变更

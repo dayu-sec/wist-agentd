@@ -36,15 +36,12 @@ struct Cached {
 
 static CACHE: OnceLock<Mutex<HashMap<&'static str, Cached>>> = OnceLock::new();
 
-/// 缓存的是「扫到的路径 → 包」的映射，按 TTL 整体重建。
+/// 带状态与独立缓存的查询入口（治理软件清单用 `scope = "governed"`，
+/// 共享库探针用 `scope = "library"`）。
 ///
-/// 取舍：新启动 / 新装的软件最多 30 分钟内拿不到包名（行仍在，`source = unknown`），
-/// 而不是每帧重扫一遍 dpkg —— 后者在百级进程的机器上会把采集成本放大到不可接受。
-pub(crate) fn resolve(exes: &[String]) -> HashMap<String, (String, String)> {
-    resolve_with_status("governed", exes).map
-}
-
-/// 带状态与独立缓存的查询入口（共享库探针用 `scope = "library"`）。
+/// 缓存的是「扫到的路径 → 包」的映射，按 TTL 整体重建；取舍：新启动 / 新装的软件最多
+/// 30 分钟内拿不到包名（行仍在，`source = unknown`），而不是每帧重扫一遍 dpkg ——
+/// 后者在百级进程的机器上会把采集成本放大到不可接受。
 pub(crate) fn resolve_with_status(scope: &'static str, paths: &[String]) -> Resolution {
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache

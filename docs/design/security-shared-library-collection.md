@@ -24,7 +24,7 @@ Agent 采集资产时缺了一类组件：**涉及安全的动态库**（OpenSSL
 |---|---|---|
 | D1 | **白名单采集**，且只收档 1 + 档 2（见 §3）；glibc 一族本期不收 | 全量 `.so` 噪声大；白名单可控、可审计 |
 | D2 | **双来源取并集**：`ldconfig -p`（已安装）+ `/proc/<pid>/maps`（运行中加载） | `ldconfig` 只看链接器缓存，捞不到私有路径副本；`/proc` 能补，并给出「谁在加载」证据 |
-| D3 | 白名单先放 **agentd 代码常量**（`WHITELIST`） | 与 `governed.rs` 的 `RULES` 先例一致，不动跨仓发布；后续需要热更新再迁 `wist-knowledge` |
+| D3 | 白名单放**知识库** `security-libraries.toml`（`security_libraries_version`），随三张模式表经 `POST /api/v1/agent/knowledge-tables:poll` 下发（已迁移）；agentd 代码只保留兜底内置最小集 | 白名单是策展结论，改名单不应发 root 守护进程；与 `server-software.toml` 同一姿态，旧网关/空载回落到内置值 |
 | D4 | **复用 `package` 发现面**，resource `kind = "library"` | `DISCOVERY_ASPECTS` 是跨仓闭集；项目既有「软件与补丁不新开面，复用 `package`」约定，不触发契约/知识库/网关/jumo 联动 |
 
 ### 考虑过的替代方案
@@ -34,7 +34,8 @@ Agent 采集资产时缺了一类组件：**涉及安全的动态库**（OpenSSL
   再按 `service` 那次（7 → 8）的先例升级。
 - **只靠 `ldconfig -p`**：漏掉不在链接器缓存里的私有副本（业务自带 `libssl.so.3`）；
   因此加 `/proc/<pid>/maps`。
-- **白名单放知识库**：可运营热更新，但需要策略表 schema 扩展与网关下发链路；首版不做。
+- **白名单放知识库**（首版未做，2026-12-29 已迁）：需策略表 schema 扩展与网关下发链路；
+  现新增 `security-libraries.toml` + 统一端点 `/api/v1/agent/knowledge-tables:poll`（与另两张模式表一次下发）。
 
 ### 实现约束（来自闭集与兼容性）
 
@@ -42,6 +43,11 @@ Agent 采集资产时缺了一类组件：**涉及安全的动态库**（OpenSSL
 - 只在 Linux 启用；macOS / Windows 继续显式 `unobserved`（不是空集）。
 
 ## 3. 白名单
+
+白名单数据在 `wist-knowledge/security-libraries.toml`，由网关校验后经
+`POST /api/v1/agent/knowledge-tables:poll` 下发，agentd `control::pattern_table`
+落盘到 `state/security_libraries.json`；未下发 / 旧网关 / 拉取失败时用代码内置最小集
+（与迁移前硬编码列表一致）。
 
 匹配键是库族前缀（`library_stem` 截到 `.so` 之前，如 `libssl.so.3` → `libssl`）。
 边界规则：前缀后只能是结束、`-` 或 `_`；**不**把数字当通配（否则 `libz` 会吃掉图证明器
@@ -77,7 +83,7 @@ Agent 采集资产时缺了一类组件：**涉及安全的动态库**（OpenSSL
 ## 4. 采集流程
 
 ```text
-ldconfig -p ──parse──▶ (soname, path) ──classify(WHITELIST)──┐
+ldconfig -p ──parse──▶ (soname, path) ──classify(active 白名单)──┐
                                                             ├─▶ 按 realpath 合并（loaded_by 并入）
 /proc/<pid>/maps ─parse paths──▶ (path, process comm) ───────┘
         │
@@ -178,7 +184,7 @@ ldconfig -p ──parse──▶ (soname, path) ──classify(WHITELIST)──�
 
 - **仅 Linux**。macOS / Windows 继续走原有 `package` 行为（Windows 的包清单不含 DLL 白名单；
   macOS 仍 `unobserved`）。
-- **不是全量包清单**：Linux `package` 面当前只报白名单共享库；全量已装包清单仍未实现。
+- **不是全量包清单**：Linux `package` 面的 `kind = library` 只报白名单共享库；已装软件清单（dpkg/rpm）另在 `kind = package` 里按 `server-software.toml` 过滤上报（见 `platform-collection-capabilities.md` §2.2），同样不是全量。
 - **容器**：`/proc/<pid>/maps` 是采集进程所在 PID 命名空间的视角；容器内进程的库路径按容器
   命名空间读取（未做容器内文件系统映射）。
 - **非 root**：`/proc` 只能看到自己的进程 → `proc_maps_status = partial`；
@@ -187,7 +193,7 @@ ldconfig -p ──parse──▶ (soname, path) ──classify(WHITELIST)──�
 
 ## 9. 后续演进
 
-1. 白名单迁 `wist-knowledge`（可运营热更新，需策略表 schema 扩展）。
+1. ~~白名单迁 `wist-knowledge`~~（2026-12-29 已做：`security-libraries.toml` + `:poll` 下发）。
 2. 若下游要进 atlas 软件资产表 / 漏洞命中 / 页面：评估按 `service` 先例新开 `library` 面，
    或在 atlas 适配器里消费 `kind = "library"`。
 3. macOS `.dylib`（系统库在 dyld shared cache 中无独立文件，需另找数据源）与 Windows DLL

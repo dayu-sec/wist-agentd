@@ -36,8 +36,94 @@ const PACKAGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(180
 /// 发现面是唯一入口）——2026-12-20 提到 **1000**。
 /// **摘要（digest+count）永远完整**，明细按上限截断并标 `truncated`——
 /// 客户看到的是"我知道有 1200 条，这里列了 1000 条"，而不是一份看起来完整、其实被截掉的清单。
-#[cfg(windows)]
-const MAX_PACKAGE_RESOURCES: usize = 1000;
+#[cfg(any(windows, target_os = "linux", test))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub(crate) const MAX_PACKAGE_RESOURCES: usize = 1000;
+
+/// 这条安装记录是否属于服务器软件白名单。
+///
+/// 白名单来自知识库 `server-software.toml`（经网关 `POST /api/v1/agent/knowledge-tables:poll`
+/// 下发，见 `control::pattern_table`）；拿不到时用代码内置最小集。
+/// `os` / `os_update` 不是第三方软件，但属于「软件与补丁」面的补丁证据，**始终保留**；
+/// `application` / `appx` 仅名字命中白名单才保留；没命中则丢弃（调用方计 `package.filtered_out`）。
+#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn keep_package_entry(_kind: &str, name: &str, publisher: Option<&str>) -> bool {
+    if matches!(_kind, "os" | "os_update") {
+        return true;
+    }
+    let _ = publisher;
+    server_software_category(name).is_some()
+}
+
+/// 名字是否命中服务器软件白名单。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn is_server_software(name: &str) -> bool {
+    server_software_category(name).is_some()
+}
+
+/// 命中则返回类别（`database` / `web` / `finance_erp` …），没命中 `None`。
+///
+/// 匹配规则（与知识库口径一致）：多词 / 带符号 / 中文写法按子串，纯 ASCII 单词按词元 /
+/// 词边界（避免 `iis` / `java` 误伤无关软件名）；先查排除项，再查分类。
+/// 表里的 pattern 已由 `control::pattern_table` 统一小写（内置表本身就小写）。
+#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn server_software_category(name: &str) -> Option<String> {
+    let table =
+        crate::control::pattern_table::active(&crate::control::pattern_table::SERVER_SOFTWARE);
+    let lower = name.trim().to_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    if table
+        .exclude
+        .iter()
+        .any(|pattern| pattern_matches(&lower, &tokens, pattern))
+    {
+        return None;
+    }
+    table.categories.iter().find_map(|category| {
+        category
+            .items
+            .iter()
+            .any(|pattern| pattern_matches(&lower, &tokens, pattern))
+            .then(|| category.id.clone())
+    })
+}
+
+fn pattern_matches(lower: &str, tokens: &[&str], pattern: &str) -> bool {
+    if pattern.chars().any(|c| !c.is_ascii_alphanumeric()) {
+        // 多词 / 带符号 / 中文写法走子串匹配（`sql server` / `node.js` / `达梦`）。
+        return lower.contains(pattern);
+    }
+    // 单词走词元精确相等：避免短词（`iis` / `java`）误中无关软件名里的片段。
+    if tokens.iter().any(|token| *token == pattern) {
+        return true;
+    }
+    // 英文与中文粘连的写法（`TongWeb应用服务器` / `用友U8`）：边界只看 ASCII 字母数字，
+    // 中文不算单词字符，所以 `tongweb` 后紧跟中文仍算命中。
+    let mut start = 0usize;
+    while let Some(relative) = lower[start..].find(pattern) {
+        let index = start + relative;
+        let end = index + pattern.len();
+        let before_ok = lower[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_ok = lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
 
 pub(crate) struct PackageDiscoveryProbe;
 
@@ -61,18 +147,21 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
 
         #[cfg(target_os = "linux")]
         {
-            return Ok(super::library::probe_output(
-                self.name(),
-                source,
-                now,
-                &host_id,
-            ));
+            // 同一个 `package` 面里：安全相关共享库（`kind = library`）+ 已装服务器软件
+            // 明细（`kind = package`），两类资源合并上报。
+            let mut output =
+                super::library::probe_output(self.name(), source, now.clone(), &host_id);
+            let software = super::package_linux::probe_output(self.name(), source, now, &host_id);
+            output.resources.extend(software.resources);
+            output.targets.extend(software.targets);
+            output.unobserved.extend(software.unobserved);
+            return Ok(output);
         }
 
         #[cfg(windows)]
         let scan = super::package_windows::collect();
         #[cfg(windows)]
-        let entries = scan.entries.clone();
+        let scanned = scan.entries.clone();
 
         #[cfg(not(any(windows, target_os = "linux")))]
         {
@@ -100,7 +189,7 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
         #[cfg(windows)]
         {
             // 一条都没有且根键打不开：说明是"读不到"，不是"没装软件"
-            if entries.is_empty() && !scan.uninstall_readable {
+            if scanned.is_empty() && !scan.uninstall_readable {
                 return Ok(ProbeOutput {
                     probe: self.name().to_string(),
                     source,
@@ -123,6 +212,18 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
                 });
             }
 
+            // 服务器软件白名单：明细只保留服务端值得关注的软件（桌面应用/系统组件丢弃，
+            // 计数放 `package.filtered_out`；`os` / `os_update` 是补丁证据，始终保留）。
+            let scanned_total = scanned.len();
+            let mut entries = Vec::with_capacity(scanned.len());
+            let mut filtered_out = 0usize;
+            for entry in scanned {
+                if keep_package_entry(entry.kind, &entry.name, entry.publisher.as_deref()) {
+                    entries.push(entry);
+                } else {
+                    filtered_out += 1;
+                }
+            }
             let total = entries.len();
             let digest = package_digest(&entries);
             let truncated = total > MAX_PACKAGE_RESOURCES;
@@ -181,6 +282,9 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
             summary.insert("package.name".to_string(), "package-summary".to_string());
             summary.insert("package.summary_kind".to_string(), "digest".to_string());
             summary.insert("package.count".to_string(), total.to_string());
+            summary.insert("package.scanned".to_string(), scanned_total.to_string());
+            summary.insert("package.filtered_out".to_string(), filtered_out.to_string());
+            summary.insert("package.whitelist".to_string(), "server".to_string());
             summary.insert("package.digest".to_string(), digest);
             summary.insert("package.truncated".to_string(), truncated.to_string());
             summary.insert(
@@ -296,6 +400,8 @@ fn sub_source_failures(scan: &super::package_windows::PackageScan) -> Vec<Unobse
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use wist_contracts::discovery::DiscoveredResource;
 
     /// Windows：软件清单非空（至少系统版本一条），属性形态正确。
     #[cfg(windows)]
@@ -424,33 +530,48 @@ mod tests {
         assert_eq!(output.unobserved[0].subject, "package");
     }
 
-    /// Linux：`package` 面现在上报安全相关共享库（白名单），不再是一句未实现。
-    /// 环境可能缺 `ldconfig` 或 `/proc` 不可读：那也必须是带原因的 `unobserved`，
-    /// 而不是伪造的空集。
+    /// Linux：`package` 面同时上报安全相关共享库（`kind = library`）与已装服务器软件
+    /// 明细（`kind = package`）。环境可能缺 `ldconfig` / `dpkg` / `rpm`：那也必须是
+    /// 带原因的 `unobserved`，而不是伪造的空集。
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_reports_security_libraries_or_an_explicit_unobserved() {
+    fn linux_reports_security_libraries_and_software_or_an_explicit_unobserved() {
         let output = PackageDiscoveryProbe
             .refresh(std::time::SystemTime::now())
             .expect("probe must not fail");
         for source in &output.unobserved {
             assert_ne!(source.subject, "package", "Linux 不再是未实现面");
         }
-        let summary = output.resources.iter().find(|resource| {
-            resource
-                .attributes
-                .get("library.summary_kind")
-                .map(String::as_str)
-                == Some("digest")
-        });
-        if output.resources.is_empty() {
+        let library_resources: Vec<&DiscoveredResource> = output
+            .resources
+            .iter()
+            .filter(|resource| resource.kind == "library")
+            .collect();
+        let package_resources: Vec<&DiscoveredResource> = output
+            .resources
+            .iter()
+            .filter(|resource| resource.kind == "package")
+            .collect();
+
+        if library_resources.is_empty() {
             assert!(
-                !output.unobserved.is_empty(),
-                "没数据就必须说清看不见的原因"
+                output
+                    .unobserved
+                    .iter()
+                    .any(|source| source.subject.starts_with("library")),
+                "没共享库数据就必须说清看不见的原因"
             );
         } else {
-            let summary = summary.expect("有资源就必须有摘要");
-            assert_eq!(summary.kind, "library");
+            let summary = library_resources
+                .iter()
+                .find(|resource| {
+                    resource
+                        .attributes
+                        .get("library.summary_kind")
+                        .map(String::as_str)
+                        == Some("digest")
+                })
+                .expect("有 library 资源就必须有摘要");
             assert!(summary.attributes.contains_key("library.count"));
             assert!(summary.attributes.contains_key("library.digest"));
             assert!(summary.attributes.contains_key("library.ldconfig_status"));
@@ -460,8 +581,7 @@ mod tests {
                     .attributes
                     .contains_key("library.package_index_status")
             );
-            for resource in &output.resources {
-                assert_eq!(resource.kind, "library");
+            for resource in &library_resources {
                 if resource.attributes.get("library.kind").map(String::as_str) == Some("summary") {
                     continue;
                 }
@@ -470,6 +590,40 @@ mod tests {
                 assert!(resource.attributes.contains_key("library.category"));
                 assert!(resource.attributes.contains_key("library.version_source"));
                 assert!(resource.attributes.contains_key("library.loaded"));
+            }
+        }
+
+        if package_resources.is_empty() {
+            assert!(
+                output
+                    .unobserved
+                    .iter()
+                    .any(|source| source.subject == "package.software"),
+                "没软件数据就必须说清看不见的原因"
+            );
+        } else {
+            let summary = package_resources
+                .iter()
+                .find(|resource| {
+                    resource.attributes.get("package.kind").map(String::as_str) == Some("summary")
+                })
+                .expect("有 package 资源就必须有摘要");
+            assert!(summary.attributes.contains_key("package.count"));
+            assert!(summary.attributes.contains_key("package.digest"));
+            assert!(summary.attributes.contains_key("package.scanned"));
+            assert!(summary.attributes.contains_key("package.filtered_out"));
+            assert!(summary.attributes.contains_key("package.manager"));
+            assert!(summary.attributes.contains_key("package.manager_status"));
+            for resource in &package_resources {
+                if resource.attributes.get("package.kind").map(String::as_str) == Some("summary") {
+                    continue;
+                }
+                assert!(resource.attributes.contains_key("package.name"));
+                assert!(resource.attributes.contains_key("package.source"));
+                assert!(matches!(
+                    resource.attributes.get("package.kind").map(String::as_str),
+                    Some("application" | "os")
+                ));
             }
         }
     }
@@ -528,5 +682,132 @@ mod tests {
                 output.unobserved.len()
             );
         }
+    }
+
+    #[test]
+    fn server_software_whitelist_keeps_server_roles_and_drops_desktop_apps() {
+        // 保留：数据库 / Web / MQ / 运行时 / 监控 / 安全 / 远程接入 / 容器 / 备份。
+        for kept in [
+            "PostgreSQL 16 (x64)",
+            "Microsoft SQL Server 2022",
+            "MySQL Server 8.0",
+            "Redis Server 7.2",
+            "Internet Information Services 10.0",
+            "nginx 1.24",
+            "Apache Tomcat 9.0",
+            "Kafka 3.7",
+            "OpenJDK 17 (64-bit)",
+            "Python 3.12",
+            "Docker Desktop 4.30",
+            "Veeam Backup & Replication 12",
+            "CrowdStrike Falcon Sensor",
+            "Telegraf 1.30",
+            "OpenSSH for Windows",
+            "达梦数据库管理系统 V8",
+        ] {
+            assert!(is_server_software(kept), "{kept} 应属于服务器软件");
+        }
+
+        // 丢弃：桌面应用 / 系统组件（服务器不关注）。
+        for dropped in [
+            "Google Chrome",
+            "Microsoft Edge",
+            "微信",
+            "7-Zip 23.01",
+            "Microsoft Office Professional Plus 2019",
+            "Windows Terminal",
+            "Notepad++",
+            "MyISAM Backup Helper",
+        ] {
+            assert!(
+                !is_server_software(dropped),
+                "{dropped} 不应该进服务器软件白名单"
+            );
+        }
+    }
+
+    #[test]
+    fn server_software_whitelist_is_case_insensitive_and_token_aware() {
+        assert!(is_server_software("POSTGRESQL 16"));
+        assert_eq!(
+            server_software_category("Microsoft SQL Server 2022").as_deref(),
+            Some("database")
+        );
+        assert_eq!(
+            server_software_category("Nginx For Windows").as_deref(),
+            Some("web")
+        );
+        // 短词走词元相等，不会因为名字里含 `iis` / `java` 片段而误中。
+        assert!(!is_server_software("MiiSoftware Agent"));
+        assert!(!is_server_software("JavaScript Runtime Helper"));
+        assert!(!is_server_software(""));
+    }
+
+    #[test]
+    fn client_tools_with_server_keywords_are_excluded() {
+        // SQL Server 客户端/开发工具不是服务器软件。
+        assert!(!is_server_software(
+            "Microsoft SQL Server Management Studio 19"
+        ));
+        assert!(!is_server_software("SQL Server Data Tools 2022"));
+        // 同名产品的服务端本体仍然保留。
+        assert!(is_server_software("Microsoft SQL Server 2022"));
+    }
+
+    #[test]
+    fn os_and_patch_entries_always_survive_the_filter() {
+        assert!(keep_package_entry("os", "Windows Server 2022", None));
+        assert!(keep_package_entry("os_update", "KB5021234", None));
+        assert!(keep_package_entry(
+            "application",
+            "Microsoft SQL Server 2022",
+            None
+        ));
+        assert!(!keep_package_entry("application", "Google Chrome", None));
+        assert!(!keep_package_entry(
+            "appx",
+            "Microsoft.WindowsTerminal",
+            None
+        ));
+    }
+
+    #[test]
+    fn chinese_commercial_finance_erp_and_oa_software_is_whitelisted() {
+        for (name, category) in [
+            ("金蝶K3 Wise 15.0", "finance_erp"),
+            ("金蝶云星空企业版", "finance_erp"),
+            ("Kingdee EAS Cloud", "finance_erp"),
+            ("用友U8+ V16.5", "finance_erp"),
+            ("用友NC Cloud", "finance_erp"),
+            ("Yonyou YonSuite", "finance_erp"),
+            ("浪潮GS财务共享平台", "finance_erp"),
+            ("远光软件DSM", "finance_erp"),
+            ("鼎捷ERP T100", "finance_erp"),
+            ("SAP S/4HANA 2023", "finance_erp"),
+            ("泛微e-cology 9.0", "office_oa"),
+            ("致远A8+协同管理软件", "office_oa"),
+            ("蓝凌EKP", "office_oa"),
+            ("通达OA网络智能办公系统", "office_oa"),
+            ("东方通TongWeb", "web"),
+            ("TongWeb应用服务器", "web"),
+            ("中创应用服务器InforSuite", "web"),
+            ("InforSuite AS 10.0", "web"),
+            ("达梦数据库管理系统 V8", "database"),
+            ("南大通用GBase 8s", "database"),
+            ("神通数据库", "database"),
+            ("奇安信天擎终端安全管理系统", "security"),
+            ("深信服SSL VPN", "security"),
+            ("启明星辰天珣", "security"),
+            ("Coremail XT6", "mail_collab"),
+        ] {
+            assert_eq!(
+                server_software_category(name).as_deref(),
+                Some(category),
+                "{name} 应归入 {category}"
+            );
+        }
+        // 客户端/非服务器产品不因为撞词进白名单。
+        assert!(!is_server_software("SAP GUI for Windows 7.70"));
+        assert!(!is_server_software("通达信金融终端"));
     }
 }

@@ -48,7 +48,7 @@
 | 维度 | Linux | Windows |
 |---|---|---|
 | 定位 | 全能力采集：指标最深、日志/流最全、执行面可用 | Server v1 + 终端形态：资产/发现面齐全 + 原生事件日志 + 主机/进程指标 + 可选 Sysmon flow + 合规事实 |
-| 发现面 | 容器、systemd/cgroup 归属、endpoint 强；`package` 仅安全相关共享库白名单（`ldconfig -p` + `/proc/*/maps`），全量包清单未实现；服务/会话/自启动/外设显式 `unobserved` | 服务/会话/自启动/外设/软件/补丁五面为 Windows 独有实现；缺容器（不适用） |
+| 发现面 | 容器、systemd/cgroup 归属、endpoint 强；`package` 含安全相关共享库白名单（`ldconfig -p` + `/proc/*/maps`）与已装服务器软件明细（`dpkg-query` / `rpm -qa`，过 `server-software.toml` 白名单）；服务/会话/自启动/外设显式 `unobserved` | 服务/会话/自启动/外设/软件/补丁五面为 Windows 独有实现；缺容器（不适用） |
 | 指标 | 逐核全 mode CPU、逐挂载点文件系统、块设备 I/O / IOPS、eBPF 流量、进程/容器/DB/MQ 指标 | 逐核 `user/system/idle` CPU、内存、逐固定卷容量/文件系统/设备/介质、整盘块设备 I/O / IOPS、网卡累计计数（`system_network_nic_*`）、uptime、进程指标（`sys_proc` sysinfo 快照）；**无 load average、无 inode、无 eBPF `internet_*` / `interface_*` 流指标、无容器/DB/MQ 指标** |
 | 日志 | 文件日志 + journald/audit/dmesg/smartctl 等预置单元 | 文件日志（显式路径为主）+ 进程内 EvtApi 事件日志（System/Application/Security/Sysmon/附加通道） |
 | 流 | eBPF `host_flow/v2` / `nic_flow/v2`（含 packets/bytes） + `InternalFlow` + `watch_flow` | Sysmon Event ID 3 → `wist.sysmon_flow/v1` 连接事件（无 bytes/packets，依赖 Sysmon）；无 `watch_flow` |
@@ -67,7 +67,7 @@
 | autostart | ❌ 显式 `unobserved` | ✅ | 注册表 Run / 计划任务 / 服务 + 启动文件夹 `.lnk` 解析（目标/参数/工作目录）+ IFEO `Debugger`；`shortcut_unobserved` 如实标注读不到/解析失败 |
 | device | ❌ 显式 `unobserved` | ✅ | USBSTOR + SetupAPI |
 | endpoint | ✅ | ✅ | Linux 跨网络命名空间读 `/proc/<pid>/net/*` + socket inode 反查；Windows `GetExtendedTcpTable` + UDP 表，带 PID/进程身份与 `shared_socket` |
-| package | ⚠️ 仅安全相关共享库白名单（`kind = library`） | ✅ | Windows 采 Uninstall 注册表（含 WOW6432Node）+ Appx + 热修复；明细上限 1000，摘要完整。Linux 侧的 `package` 面当前不采全量包清单，只采安全相关共享库（见 §2.1） |
+| package | ✅ | ✅ | 两侧均采明细 + 摘要，明细只保留**服务器软件白名单**（名单由 `wist-knowledge` 的 `server-software.toml` 经 `/api/v1/agent/knowledge-tables:poll` 统一一次下发，agentd `control::pattern_table::active(SERVER_SOFTWARE)` 读取并落盘 `state/server_software.json`，未下发/拉取失败回落到内置最小集：数据库/Web/MQ/运行时/监控/安全/远程接入/虚拟化/备份/邮件目录/国产财务 ERP/办公 OA；`os`/`os_update` 补丁证据始终保留；`package.filtered_out` 记滤掉条数），上限 1000，摘要完整。Windows 采 Uninstall 注册表（含 WOW6432Node）+ Appx + 热修复；Linux 采 `dpkg-query -W` / `rpm -qa` 已装包（匹配前去包名词尾数字，保留原始包名）+ `/etc/os-release`，同时上报安全相关共享库（`kind = library`，见 §2.1）；Linux 软件明细见 §2.2 |
 | container | ✅ | —（不注册探针） | 仅 Linux；Windows 不适用 |
 
 > 纪律：未实现的面返回 `unobserved` 并带原因，不返回空集伪装「没有」。
@@ -102,13 +102,26 @@ Windows 审计基线体检（`src/telemetry/audit_policy_windows.rs`）：`audit
 
 | 项 | 口径 |
 |---|---|
-| 采集范围 | 代码常量白名单（`WHITELIST`，按库族前缀匹配）：档 1 TLS/密码学（OpenSSL `libssl`/`libcrypto`、GnuTLS、mbedTLS、wolfSSL、NSS、Nettle、GnuPG 等）、SSH（`libssh`/`libssh2`）、TLS 客户端（`libcurl`/`libnghttp2`/`libnghttp3`）；档 2 压缩（zlib/zstd/lzma/bzip2/lz4/brotli/snappy）、XML（libxml2/libxslt/expat）、认证/目录（krb5/ldap/sasl2/pam/polkit/cap/audit/selinux/seccomp）、图像（png/jpeg/tiff/webp/freetype）、内嵌库（sqlite3/pcre/pcre2）。**glibc 一族本期不收**；白名单外库不采 |
+| 采集范围 | 知识库白名单（`security-libraries.toml` 经 `/api/v1/agent/knowledge-tables:poll` 统一下发，`control::pattern_table` 落盘并兜底内置最小集；按库族前缀匹配）：档 1 TLS/密码学（OpenSSL `libssl`/`libcrypto`、GnuTLS、mbedTLS、wolfSSL、NSS、Nettle、GnuPG 等）、SSH（`libssh`/`libssh2`）、TLS 客户端（`libcurl`/`libnghttp2`/`libnghttp3`）；档 2 压缩（zlib/zstd/lzma/bzip2/lz4/brotli/snappy）、XML（libxml2/libxslt/expat）、认证/目录（krb5/ldap/sasl2/pam/polkit/cap/audit/selinux/seccomp）、图像（png/jpeg/tiff/webp/freetype）、内嵌库（sqlite3/pcre/pcre2）。**glibc 一族本期不收**；白名单外库不采 |
 | 两个来源 | ① `ldconfig -p`：动态链接器缓存（已安装、可加载）；② `/proc/<pid>/maps`：运行中进程实际映射的库（能捞到不在缓存里的私有路径副本）。同一文件按 realpath 合并 |
 | 条目属性 | `library.name`（soname）/ `library.path` / `library.real_path` / `library.category` / `library.arch`（ELF 头）/ `library.size_bytes` / `library.package_name` / `library.version` / `library.version_source` / `library.loaded` / `library.loaded_process_count` / `library.loaded_by`（最多 8 个进程名，余量看 count） |
 | 版本 | 优先 `dpkg`/`rpm` 归属（复用 `governed::package_index`，`version_source = package`）；无包归属时仅 OpenSSL 家族（`libssl`/`libcrypto`）读二进制内嵌 `OpenSSL x.y.z` 横幅（`embedded_banner`）；其余 `unknown`，**不猜** |
 | 摘要 / 上限 | 明细上限 256；摘要资源 `kind = library` + `library.kind = summary`，带 `library.count` / `digest` / `truncated` 与 `library.ldconfig_status` / `library.proc_maps_status` / `library.package_index_status` |
 | 失败语义 | `ldconfig` 不可用 → `unobserved`（`subject = library`），不产摘要；`/proc` 部分读不了（非 root / 进程已退出）→ `proc_maps_status = partial`，`unobserved`（`subject = library.proc_maps`）；`dpkg`/`rpm` 都缺 → `package_index_status = missing_tool`，条目保留但 `version_source = unknown` |
-| 已知边界 | 枚举不到 `ldconfig` 缓存外的静态安装私有副本（只有运行中加载才能被 `/proc` 看到）；容器内进程的库路径是容器命名空间视角；macOS dylib / Windows DLL 未覆盖；`package` 面在 Linux 仍不产全量已装包清单 |
+| 已知边界 | 枚举不到 `ldconfig` 缓存外的静态安装私有副本（只有运行中加载才能被 `/proc` 看到）；容器内进程的库路径是容器命名空间视角；macOS dylib / Windows DLL 未覆盖；Linux 已装包清单按白名单过滤，**仍不是全量包清单**（见 §2.2） |
+
+### 2.2 已装服务器软件（Linux，`package` 面内 `kind = package`）
+
+实现：`src/discovery/package_linux.rs`（与共享库一起合并到同一个 `package` 探针输出）。
+
+| 项 | 口径 |
+|---|---|
+| 采集来源 | ① Debian 家族：`dpkg-query -W -f '${Package}\t${Version}\t${Architecture}\t${Status}\t${Maintainer}\n'`，只保留 `Status` 末词为 `installed` 的包；② RHEL 家族：`rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\t%{VENDOR}\n'`；dpkg 可用时优先 dpkg，否则回退 rpm；③ `/etc/os-release`（`PRETTY_NAME` / `VERSION_ID`）生成一条 `kind = os` 记录 |
+| 白名单过滤 | 复用 `package.rs::keep_package_entry()`；Linux 侧匹配前先 `package_match_name`（词尾 ASCII 数字剥离、分隔符归一为空格），`apache2` / `php8.2-fpm` / `tomcat10` / `kingbase8` / `sql-server` 均能命中；**上报保留原始包名**；`os` 始终保留 |
+| 条目属性 | `package.kind`（`application` / `os`）/ `package.name` / `package.source`（`dpkg` / `rpm` / `os_release`）/ `package.version` / `package.publisher`（dpkg Maintainer 或 rpm Vendor，`(none)` 省略）/ `package.architecture` |
+| 摘要 / 上限 | 明细上限 1000；摘要 `kind = package` + `package.kind = summary`，带 `package.count` / `scanned` / `filtered_out` / `whitelist = server` / `digest` / `truncated` / `listing_cap` 与 `package.manager`（`dpkg`/`rpm`/`none`）/ `package.manager_status`（`ok`/`missing_tool`/`failed`） |
+| 失败语义 | `dpkg`/`rpm` 都不可用或命令失败 → `unobserved`（`subject = package.software`），**不产 package 资源与摘要**（不能当作「没装软件」）；library 资源照旧独立上报 |
+| 已知边界 | 不支持仅 `apk` 的发行版（Alpine 等会得到 `missing_tool`）；`dpkg`/`rpm` 都在时只用 dpkg；供应商包名若与产品名不对应，需在 `server-software.toml` 补别名 |
 
 ## 3. 指标采集
 
@@ -238,9 +251,10 @@ Windows 审计基线体检（`src/telemetry/audit_policy_windows.rs`）：`audit
 
 ### 共享库与软件面的边界
 
-- Linux 的 `package` 面当前只采**白名单内安全相关共享库**（§2.1）；全量已装包清单仍未实现。
-- 白名单放 `src/discovery/library.rs` 代码常量：改名单要发 agent 版本；后续若需要热更新再迁 `wist-knowledge`。
-- macOS dylib（系统库在 dyld shared cache 中无独立文件）与 Windows DLL 的同类白名单尚未做。
+- Linux 的 `package` 面同时采**白名单内安全相关共享库**（§2.1）与**白名单内已装服务器软件**（§2.2，dpkg/rpm 全量清单过滤）；两侧都仍**不是全量包清单**。
+- 安全相关共享库白名单与服务器软件白名单都已迁 `wist-knowledge`：`security-libraries.toml` / `server-software.toml`，各自独立版本与 `:poll` 端点；agentd 只保留内置最小集兜底。
+- 治理软件分类规则同样已迁 `wist-knowledge/governed-software.toml`（`governed_software_version = 1`，随三张表经 `/api/v1/agent/knowledge-tables:poll` 一次下发）；`discovery/governed.rs` 只保留匹配逻辑，内置最小集兜底。
+- macOS dylib（系统库在 dyld shared cache 中无独立文件）与 Windows DLL 的同类白名单尚未做；macOS `package` 面仍未实现（`unobserved`）。
 
 ## 9. 变更记录
 
@@ -268,3 +282,10 @@ Windows 审计基线体检（`src/telemetry/audit_policy_windows.rs`）：`audit
 | 2026-12-27 | agentd `0.79.0-alpha`（`e27c716`） | 数据面上送默认 TLS/mTLS（9443 优先、回退 9000）；`Sysmon ID 3` 实机映射回归测试；auditpol 解析支持引号字段、OEM 代码页（CP936）与全角逗号，`windows.audit` 用新鲜探测并保留失败原因（1314 `privilege_not_held`） |
 | 2026-12-27 | agentd `0.79.1-alpha`（`863e17c`） | Windows 调查提权判定改用 `TokenElevation`（真正管理员提权/系统服务），不再误报 `privileged=false`；`windows.audit` 解析失败附带首条数据行；新建本地客户端身份密钥改用 ECDSA P-384 |
 | 2026-12-27 | agentd `0.80.0-alpha` / `0.81.x`（`c57cd6c`/`5cacfab`） | 调查面新增 `weak-passwords`（仅 Linux，独立字典库下发 + 本机哈希比对）；`exposure` 增加外部可达性实测、路径绑定验证与 `wist.extfact.exposure/v1` 扩展事实（Windows 产出监听集合与 SMB 节，可达性需灯塔）；新增跨平台 `FileMetrics` jsonl 文件指标来源；字典升级 SecLists 10k + yescrypt/bcrypt/argon2（0.81.0）与 CLI 身份注入修复（0.81.1） |
+| 2026-12-29 | agentd `0.88.5`（工作区） | Windows `package` 明细按服务器软件白名单过滤（`SERVER_SOFTWARE`：数据库/Web/MQ/运行时/监控/安全/远程接入/虚拟化/备份/邮件目录 + 国产商业软件 `finance_erp`（金蝶/用友/浪潮/远光/鼎捷/新中大/SAP/Infor）、`office_oa`（泛微/致远/蓝凌/通达OA）、国产库（达梦/人大金仓/瀚高/南大通用/神通/优炫）、国产中间件（东方通/中创/宝兰德）、国产安全（奇安信/启明星辰/天融信/深信服/绿盟/安恒/亚信）；`NOT_SERVER_SOFTWARE` 排除客户端工具；`os`/`os_update` 始终保留；摘要新增 `package.scanned`/`filtered_out`/`whitelist`）；`governed.rs` 类别规则补 Windows 服务端进程/服务名（`sqlservr`/`sqlserver`/`mssql`/`w3wp`/`w3svc`/`iisexpress`） |
+| 2026-12-29 | agentd `0.88.5`（工作区）/ knowledge `0.27.0`（工作区）/ gateway（工作区） | 服务器软件白名单迁到 `wist-knowledge/server-software.toml`（`server_software_version` + `exclude` + `[[category]]`，含国产财务 ERP/办公 OA/国产库/中间件/安全）；gateway 新增 `POST /api/v1/agent/server-software:poll`（知识库空载返回 `server_software_version: 0` 空表），agentd `control/server_software` 启动加载落盘、按节奏刷新并 `sanitize` 截断，`discovery/package.rs` 改为读进程内 `active()` 策略（内置最小集兜底）；`package.rs` 不再内嵌完整表 |
+| 2026-12-29 | agentd `0.88.5`（工作区） | 新增治理软件身份解析框架 `discovery/software_identity`（`SoftwareResolver` trait + `ResolverSet` 注册表 + `TargetKind`/`ClaimSource` 模型）：Linux（dpkg/rpm）与 macOS（`.app` Info.plist）搬入独立平台模块并保留原行为；`governed.rs` 只负责部署位与渲染，平台差异由解析器给出。本轮分平台实现：① Windows `WindowsInstalledResolver`（复用 `package_windows` 的 Uninstall/Appx，按 `install_location` 最长前缀匹配 exe 路径，注册表不可读报 `permission`；新增 `windows_service` 锚点，同 PID 多服务不猜）→ `ClaimSource::RegistryUninstall/Appx`；② Linux `LinuxPackageResolver` 补 systemd 单元 `ExecStart` 路径反查（批量 `systemctl show`，带 TTL 缓存）；③ 契约 `GovernedSoftware` 新增可选 `product_id`（0.27.5）+ atlas `claimed_product_id` 落库与 `software_key` 优先 product_id，边缘保守归一（去括号/尾部版本词） |
+| 2026-12-29 | agentd `0.88.5`（工作区）/ knowledge `0.27.0`（工作区）/ gateway（工作区） | 重构为“统一模式表”形态：三张 agent 表合并为 `POST /api/v1/agent/knowledge-tables:poll`（一次返回 `tables.server_software / security_libraries / governed_software`），网关 `app/pattern_tables.rs` 统一加载/校验/序列化，agentd `control/pattern_table.rs` 统一落盘/刷新/sanitize/内置兑底（`state/<table>.json`，一次拉取三表）；knowledge `scripts/tables.py` 成为文件/版本键/打包/CI 的单一来源，新增 `scripts/check_tables.py` 在 CI 校验 TOML 与表结构 |
+| 2026-12-29 | agentd `0.88.5`（工作区）/ knowledge `0.27.0`（工作区）/ gateway（工作区） | 治理软件分类规则迁到 `wist-knowledge/governed-software.toml`（`governed_software_version = 1`，agent / middleware / runtime 有序 pattern）；gateway 新增 `POST /api/v1/agent/governed-software:poll`（空载回 200 + version 0 空表）；agentd `control/governed_software` 启动加载落盘、按节奏刷新并 `sanitize`，`discovery/governed.rs` 删除硬编码 `RULES` 改读 `active()`，内置最小集兜底 |
+| 2026-12-29 | agentd `0.88.5`（工作区）/ knowledge `0.27.0`（工作区）/ gateway（工作区） | 安全相关共享库白名单迁到 `wist-knowledge/security-libraries.toml`（`security_libraries_version = 1` + 9 类库族 `stems`）；gateway 新增 `POST /api/v1/agent/security-libraries:poll`（空载回 200 + version 0 空表）；agentd `control/security_libraries` 启动加载落盘、按节奏刷新并 `sanitize`，`discovery/library.rs` 删除硬编码 `WHITELIST` 改读 `active()`，内置最小集兜底 |
+| 2026-12-29 | agentd `0.88.5`（工作区）/ knowledge `0.27.0`（工作区） | Linux `package` 面新增已装服务器软件明细（`discovery/package_linux.rs`：`dpkg-query -W` / `rpm -qa` → 同一个 `server-software.toml` 白名单过滤 → `kind = package` 明细 + 摘要，`package.manager` / `manager_status`，1000 上限；匹配前包名词尾数字归一，`apache2` / `php8.2` / `kingbase8` 可命中，上报保留原包名）；`/etc/os-release` 产一条 `kind = os`；`package` 探针 Linux 分支合并共享库与软件两类资源；knowledge `server_software_version` 1→2 补 `mssql` / `dameng` / `dm8` 别名 |

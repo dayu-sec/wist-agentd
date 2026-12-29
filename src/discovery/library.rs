@@ -13,6 +13,8 @@
 //! 白名单是**按库族匹配**的：前缀后只能跟结束、`-` 或 `_`；带数字后缀的真实名字
 //! （`libpng16` / `libpcre2-8` / `libssl3` 等）显式列入。`libz` 不会命中 `libzstd` / `libz3`，
 //! `libc` 不会命中 `libcurl`。
+//! 名单来自知识库 `security-libraries.toml`（经网关 `knowledge-tables:poll` 下发，
+//! 见 `control::pattern_table`）；拿不到时用代码内置最小集。
 //!
 //! 两个来源取并集：
 //!
@@ -49,108 +51,13 @@ const MAX_LOADED_BY_ATTRS: usize = 8;
 /// OpenSSL 版本横幅扫描最多读多少字节（libcrypto 通常几 MB，留足余量）。
 const MAX_BANNER_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 
-/// 白名单落点：代码常量（与 `governed.rs` 的 `RULES` 同一种策展方式）。
-/// 改名单 = 发 agent 版本；后续如需要热更新再迁到 `wist-knowledge`。
-///
-/// 匹配规则见 [`stem_matches`]：库族后必须是结束、数字或 `-` / `_` 分隔。
-/// 档 1（TLS/密码学、SSH、TLS 客户端）+ 档 2（压缩、XML、认证/目录、图像、
-/// 内嵌库、系统安全）；glibc 一族（`libc` / `libpthread` …）本期不收。
-const WHITELIST: &[(&str, &[&str])] = &[
-    (
-        "crypto",
-        &[
-            "libssl",
-            "libcrypto",
-            "libgnutls",
-            "libgcrypt",
-            "libmbedtls",
-            "libmbedcrypto",
-            "libmbedx509",
-            "libwolfssl",
-            "libnss3",
-            "libnssutil3",
-            "libsmime3",
-            "libnspr4",
-            "libssl3",
-            "libnettle",
-            "libhogweed",
-            "libgmp",
-            "libsodium",
-            "libp11-kit",
-            "libtasn1",
-            "libgpg-error",
-            "libcryptopp",
-            "libbotan",
-            "libtomcrypt",
-        ],
-    ),
-    ("ssh", &["libssh", "libssh2"]),
-    ("network", &["libcurl", "libnghttp2", "libnghttp3"]),
-    (
-        "compression",
-        &[
-            "libz",
-            "libbz2",
-            "liblzma",
-            "libzstd",
-            "liblz4",
-            "libbrotlienc",
-            "libbrotlidec",
-            "libbrotlicommon",
-            "libsnappy",
-        ],
-    ),
-    ("xml", &["libxml2", "libxslt", "libexpat"]),
-    ("database", &["libsqlite3"]),
-    (
-        "auth",
-        &[
-            "libkrb5",
-            "libk5crypto",
-            "libgssapi_krb5",
-            "libldap",
-            "liblber",
-            "libsasl2",
-            "libpam",
-            "libpolkit-gobject-1",
-            "libcap",
-            "libaudit",
-            "libselinux",
-            "libseccomp",
-        ],
-    ),
-    (
-        "image",
-        &[
-            "libpng",
-            "libpng16",
-            "libpng12",
-            "libjpeg",
-            "libturbojpeg",
-            "libtiff",
-            "libwebp",
-            "libfreetype",
-        ],
-    ),
-    (
-        "regex",
-        &[
-            "libpcre",
-            "libpcre2-8",
-            "libpcre2-16",
-            "libpcre2-32",
-            "libpcre2-posix",
-        ],
-    ),
-];
-
 /// 一条命中的共享库。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LibraryEntry {
     pub soname: String,
     pub path: String,
     pub real_path: String,
-    pub category: &'static str,
+    pub category: String,
     pub arch: Option<&'static str>,
     pub size_bytes: Option<u64>,
     pub package_name: Option<String>,
@@ -717,14 +624,17 @@ fn parse_proc_maps_paths(text: &str) -> Vec<String> {
     paths.into_iter().collect()
 }
 
-/// 命中白名单则返回类别。
-fn classify(soname: &str) -> Option<&'static str> {
+/// 命中白名单则返回类别（知识库下发 / 内置最小集）。
+fn classify(soname: &str) -> Option<String> {
     let stem = library_stem(soname)?;
-    WHITELIST.iter().find_map(|(category, stems)| {
-        stems
+    let table =
+        crate::control::pattern_table::active(&crate::control::pattern_table::SECURITY_LIBRARIES);
+    table.categories.iter().find_map(|category| {
+        category
+            .items
             .iter()
             .any(|pattern| stem_matches(&stem, pattern))
-            .then_some(*category)
+            .then(|| category.id.clone())
     })
 }
 
@@ -872,7 +782,7 @@ mod tests {
             soname: soname.to_string(),
             path: path.to_string(),
             real_path: path.to_string(),
-            category: classify(soname).unwrap_or("crypto"),
+            category: classify(soname).unwrap_or_else(|| "crypto".to_string()),
             arch: Some("x86_64"),
             size_bytes: Some(1024),
             package_name: version.map(|_| "libssl3".to_string()),
@@ -894,28 +804,32 @@ mod tests {
 
     #[test]
     fn whitelist_matches_families_but_not_neighbours() {
-        assert_eq!(classify("libssl.so.3"), Some("crypto"));
-        assert_eq!(classify("libcrypto.so.3"), Some("crypto"));
-        assert_eq!(classify("libzstd.so.1"), Some("compression"));
-        assert_eq!(classify("libz.so.1"), Some("compression"));
-        assert_eq!(classify("libcurl.so.4"), Some("network"));
-        assert_eq!(classify("libpcre2-8.so.0"), Some("regex"));
+        assert_eq!(classify("libssl.so.3").as_deref(), Some("crypto"));
+        assert_eq!(classify("libcrypto.so.3").as_deref(), Some("crypto"));
+        assert_eq!(classify("libzstd.so.1").as_deref(), Some("compression"));
+        assert_eq!(classify("libz.so.1").as_deref(), Some("compression"));
+        assert_eq!(classify("libcurl.so.4").as_deref(), Some("network"));
+        assert_eq!(classify("libpcre2-8.so.0").as_deref(), Some("regex"));
         assert_eq!(classify("libpython3.12.so.1.0"), None);
         assert_eq!(classify("libz3.so.4"), None);
-        assert_eq!(classify("libpng16.so.16"), Some("image"));
-        assert_eq!(classify("libssl3.so"), Some("crypto"));
+        assert_eq!(classify("libpng16.so.16").as_deref(), Some("image"));
+        assert_eq!(classify("libssl3.so").as_deref(), Some("crypto"));
         assert_eq!(classify("not-a-library"), None);
     }
 
     #[test]
     fn whitelist_has_no_shadowed_or_misspelled_families() {
-        for (category, stems) in WHITELIST {
-            for stem in *stems {
+        let table = crate::control::pattern_table::builtin(
+            &crate::control::pattern_table::SECURITY_LIBRARIES,
+        );
+        for category in &table.categories {
+            for stem in &category.items {
                 let soname = format!("{stem}.so.1");
                 assert_eq!(
-                    classify(&soname),
-                    Some(*category),
-                    "{soname} 必须命中 {category}（检查是否被前面的规则吃掉或拼错）"
+                    classify(&soname).as_deref(),
+                    Some(category.id.as_str()),
+                    "{soname} 必须命中 {}（检查是否被前面的规则吃掉或拼错）",
+                    category.id
                 );
             }
         }

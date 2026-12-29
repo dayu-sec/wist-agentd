@@ -19,6 +19,9 @@ pub mod log_sources;
 // 拿不到 = 不搜索，行为与 L2b 一致。
 /// 导出器运行参数（二进制搜索目录 / 周期 / 超时）：网关下发、落盘、回落到内置表。
 pub mod exporter_policy;
+/// agent 面向知识库模式表的统一实现（server-software / security-libraries / governed-software）：
+/// 网关下发、落盘、刷新、内置兜底。
+pub mod pattern_table;
 // 审批人签发公钥（信任锚）的自动下发：网关登记一次 → agentd 拉到本地目录 → 验签只读本地。
 pub mod attestation_keys;
 pub mod source_search_policy;

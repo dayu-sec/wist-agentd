@@ -3001,11 +3001,18 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
     // 导出器运行参数（搜索目录 / 周期）：启动时先用**上次落盘**的那份（重启后不必等一次拉取），
     // 之后在循环里按最小间隔刷新。拿不到 = 内置表（`BIN_DIRS` + 默认周期）。
     let mut last_exporter_policy_fetch: Option<Instant> = None;
+    // agent 面向知识库模式表（server-software / security-libraries / governed-software）：
+    // 启动时先用上次落盘的那份，之后与导出器策略同一节奏**一次**拉取。拿不到 = 内置最小集。
+    let mut last_pattern_tables_fetch: Option<Instant> = None;
     // 审批人签发公钥（信任锚）：锚变化极少，按独立的长间隔拉；首次启动立刻拉一次。
     let mut last_attestation_keys_fetch: Option<Instant> = None;
     {
         let state_dir = std::path::Path::new(&loop_ctx.config.paths.state_dir);
         apply_exporter_policy(crate::control::exporter_policy::load(state_dir).as_ref());
+        for spec in crate::control::pattern_table::ALL_TABLES {
+            let table = crate::control::pattern_table::load(spec, state_dir);
+            crate::control::pattern_table::apply(spec, table.as_ref());
+        }
     }
     {
         let policy = crate::control::source_search_policy::load(std::path::Path::new(
@@ -3447,6 +3454,14 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
         refresh_exporter_policy(
             loop_ctx.config,
             &mut last_exporter_policy_fetch,
+            force_refresh,
+        )
+        .await;
+        // agent 面向知识库模式表（server-software / security-libraries / governed-software）：
+        // 与导出器策略同一节奏，一次拉取三张表。拿不到就沿用落盘那份（或内置最小集）。
+        refresh_pattern_tables(
+            loop_ctx.config,
+            &mut last_pattern_tables_fetch,
             force_refresh,
         )
         .await;
@@ -4416,6 +4431,29 @@ async fn refresh_exporter_policy(
     let state_dir = std::path::Path::new(&config.paths.state_dir);
     if let Some(policy) = crate::control::exporter_policy::refresh(config, state_dir).await {
         apply_exporter_policy(Some(&policy));
+    }
+}
+
+/// 拉一次 agent 面向知识库模式表（`/api/v1/agent/knowledge-tables:poll`，一次三张表）。
+///
+/// 失败什么都不改（沿用落盘那份 / 内置最小集）：筛选口径不是权限，断网期间清空只会让
+/// 已能识别的软件突然变「无名」。
+async fn refresh_pattern_tables(
+    config: &AgentConfig,
+    last_fetch: &mut Option<Instant>,
+    force: bool,
+) {
+    let now = Instant::now();
+    if !force
+        && let Some(at) = *last_fetch
+        && at.elapsed() < DISCOVERY_POLICY_FETCH_MIN_INTERVAL
+    {
+        return;
+    }
+    *last_fetch = Some(now);
+    let state_dir = std::path::Path::new(&config.paths.state_dir);
+    for (spec, table) in crate::control::pattern_table::refresh_all(config, state_dir).await {
+        crate::control::pattern_table::apply(spec, Some(&table));
     }
 }
 
