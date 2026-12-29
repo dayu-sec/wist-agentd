@@ -14,6 +14,13 @@
 #   pwsh dev/package-agentd-windows.ps1 -Version 0.62.3 -BinDir target/x86_64-pc-windows-msvc/release -OutDir dist
 #   pwsh dev/package-agentd-windows.ps1 -Version 0.62.3 -BinDir ... -CertThumbprint <thumb>   # 顺带签名
 #   pwsh dev/package-agentd-windows.ps1 -Version 0.62.3 -BinDir ... -BuildMsi                # 要求出 MSI
+#   pwsh dev/package-agentd-windows.ps1 -Version 0.62.3 -BinDir ... -BuildMsi -SignMode Azure  # GlobalSign/Key Vault 签名
+#
+# 签名模式二选一：
+#   -CertThumbprint <thumb>  本机证书库里的证书（自签名冒烟 / 硬件 Token），signtool 签；
+#   -SignMode Azure          GlobalSign OV 私钥在 Azure Key Vault HSM 里，AzureSignTool 调
+#                            Key Vault 签。调用前须已 `azure/login`（CI 里 OIDC 登录）或本机
+#                            `az login`；-kvm 走 DefaultAzureCredential，不传任何密钥。
 #
 # 退出码：0 = 成功（允许跳过 MSI/签名，会打印 skip 原因）；非 0 = 真失败。
 
@@ -23,6 +30,9 @@ param(
     [Parameter(Mandatory = $true)][string]$BinDir,
     [string]$OutDir = "dist",
     [string]$CertThumbprint = "",
+    [ValidateSet("", "Azure")][string]$SignMode = "",
+    [string]$AzureKeyVaultUrl = "https://dayu-codesigning.vault.azure.net",
+    [string]$AzureCertName = "codesigning4096",
     [switch]$BuildMsi
 )
 
@@ -82,15 +92,35 @@ foreach ($lib in @("vcruntime140.dll", "ucrtbase.dll", "api-ms-win-crt-runtime-l
 }
 Write-Host "   无 VC 运行库依赖"
 
+if ($SignMode -eq "Azure" -and -not [string]::IsNullOrWhiteSpace($CertThumbprint)) {
+    Fail "-SignMode Azure 与 -CertThumbprint 不能同时给：两种模式签出的发布者不同，混用只会让验签断言无所适从"
+}
 $signtool = $null
-$shouldSign = -not [string]::IsNullOrWhiteSpace($CertThumbprint)
-if ($shouldSign) {
+$azureSignTool = $null
+$shouldSign = ($SignMode -eq "Azure") -or (-not [string]::IsNullOrWhiteSpace($CertThumbprint))
+if ($SignMode -eq "Azure") {
+    $azureSignTool = Get-Command AzureSignTool -ErrorAction SilentlyContinue
+    if (-not $azureSignTool) {
+        $candidate = Join-Path $env:USERPROFILE ".dotnet\tools\AzureSignTool.exe"
+        if (Test-Path $candidate) { $azureSignTool = Get-Item $candidate }
+    }
+    if (-not $azureSignTool) { Fail "要 Azure 签名但找不到 AzureSignTool（先 dotnet tool install --global AzureSignTool）" }
+    # 验签仍用 signtool /pa：AzureSignTool 只负责签，验要走 Windows 自己的信任链。
+    $signtool = Get-Command signtool -ErrorAction SilentlyContinue
+    if (-not $signtool) { Fail "要签名但找不到 signtool（Windows SDK 的 bin 目录）" }
+} elseif ($shouldSign) {
     $signtool = Get-Command signtool -ErrorAction SilentlyContinue
     if (-not $signtool) { Fail "要签名但找不到 signtool（Windows SDK 的 bin 目录）" }
 }
 
 function Sign-File([string]$path) {
-    & $signtool.Source sign /sha1 $CertThumbprint /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $path
+    if ($SignMode -eq "Azure") {
+        # 时间戳用 GlobalSign 自家 TSA，与证书同源；-kvm 用已登录的 Azure 会话。
+        & $azureSignTool.Source sign -fd sha256 -tr http://timestamp.globalsign.com/tsa/advanced -td sha256 `
+            -kvu $AzureKeyVaultUrl -kvc $AzureCertName -kvm $path
+    } else {
+        & $signtool.Source sign /sha1 $CertThumbprint /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $path
+    }
     if ($LASTEXITCODE -ne 0) { Fail "签名失败：$path" }
     # 签完就验：不要"签了但没验"
     & $signtool.Source verify /pa /v $path | Out-Null
@@ -100,7 +130,7 @@ function Sign-File([string]$path) {
 # 先签 exe，再打 zip —— 顺序反了 zip 里就是未签名的 exe
 Step "签名（staging 里的 exe，打包前）"
 if (-not $shouldSign) {
-    Write-Host "   skip: 未提供 -CertThumbprint（未签名制品会被 SmartScreen / EDR 拦，详见部署文档）" -ForegroundColor Yellow
+    Write-Host "   skip: 未提供 -CertThumbprint / -SignMode Azure（未签名制品会被 SmartScreen / EDR 拦，详见部署文档）" -ForegroundColor Yellow
 } else {
     foreach ($bin in $bins) { Sign-File (Join-Path $stage "$bin.exe") }
     Write-Host "   已签名并校验：$($bins.Count) 个 exe"
@@ -137,8 +167,9 @@ if (-not $files -or $files.Count -eq 0) { Fail "WiX 源里没有 <File> 元素" 
 foreach ($file in $files) {
     $source = [string]$file.GetAttribute("Source")
     if ($source -match '\$\(var\.') {
-        # 变量拼接的路径：用已知变量还原后检查
-        $expanded = $source -replace '\$\(var\.BinDir\)', $resolvedBin
+        # 变量拼接的路径：用已知变量还原后检查。BinDir 指向 staging（见下面 wix build
+        # 的 -d BinDir）：MSI 必须装已签名的 exe，所以预检也查 staging 那一份。
+        $expanded = $source -replace '\$\(var\.BinDir\)', (Resolve-Path $stage).Path
         $expanded = $expanded -replace '\$\(var\.CompatFile\)', $compat
     } else {
         $expanded = $source
@@ -180,7 +211,7 @@ if ($wix) {
     # v3 时代惯用的 `-dName=Value` 会被当成未知参数（WIX0118），首编才会暴露。
     & $wix.Source build -arch x64 `
         -d "Version=$Version" `
-        -d "BinDir=$resolvedBin" `
+        -d "BinDir=$((Resolve-Path $stage).Path)" `
         -d "CompatFile=$compat" `
         -o $msi $wxs
     if ($LASTEXITCODE -ne 0) { Fail "wix build 失败（退出码 $LASTEXITCODE）" }
@@ -196,7 +227,7 @@ Step "签名（MSI，打包后）"
 if (-not $msiBuilt) {
     Write-Host "   skip: 没有 MSI"
 } elseif (-not $shouldSign) {
-    Write-Host "   skip: 未提供 -CertThumbprint" -ForegroundColor Yellow
+    Write-Host "   skip: 未提供 -CertThumbprint / -SignMode Azure" -ForegroundColor Yellow
 } else {
     Sign-File $msi
     Write-Host "   已签名并校验：MSI"

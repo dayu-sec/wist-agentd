@@ -76,6 +76,47 @@ CI 已经接好（`.github/workflows/release.yml`）：签名步骤在 **打包�
 - 只允许 `push tag` 触发；runner 组权限收紧到 release workflow；
 - 签名机上的 Token 设 PIN，且不落盘。
 
+## 3.1 路线 D：GlobalSign OV + Azure Key Vault HSM（现行，已落地）
+
+私钥在 Key Vault Premium 的 HSM 里生成（RSA-HSM **4096**——GlobalSign 中国站对
+3072 的 CSR 直接报「Key算法错误」，其官方 Azure 指南写的也是 4096）、不可导出；
+CI 用 GitHub OIDC 联合凭据换短期 Azure 令牌，AzureSignTool 调 Key Vault 签名。
+没有 client secret、没有 .pfx。
+
+已建资源（2026-12-29）：
+
+- Key Vault `dayu-codesigning`（资源组 `rg-codesigning`，East Asia，Premium），
+  证书 `codesigning4096`，GlobalSign OV，指纹
+  `FC3EC213AF5FDCBA2FF9B42B3E8DEBBAED0028B0`，有效期至 2027-12-30；
+- Entra 应用 `wist-agentd-signing`，联合凭据主体限定：
+  `repo:dayu-sec/wist-agentd:ref:refs/tags/v*`（正式发版）与
+  `repo:dayu-sec/wist-agentd:ref:refs/heads/feat/globalsign-azure-signing`
+  （签名测试分支；合并回 alpha 后把这一条换成 alpha 或删掉）；
+- Key Vault access policy（最小权限）：证书 Get、密钥 Sign/Get、机密 Get
+  （AzureSignTool 读证书时要 secret get，缺了会 403）。
+
+GitHub 仓库 vars（Settings → Secrets and variables → Actions → Variables，
+都是非机密标识，不要放 secrets）：
+
+```
+ENABLE_CODE_SIGNING=true
+AZURE_CLIENT_ID=<wist-agentd-signing 的应用程序(客户端) ID>
+AZURE_TENANT_ID=52e83708-689b-4028-8e9f-58d616715d3c
+AZURE_SUBSCRIPTION_ID=2f86d948-fbd1-4383-a6ab-45fcbc0eb842
+```
+
+流程：`release.yml` 在 Windows 矩阵项打包前签三件 exe 并验签（Status=Valid、
+指纹断言、时间戳非空）；手动验证走 `.github/workflows/signing-azure.yml`
+（workflow_dispatch，构建→签 exe→打 MSI 并签→验签→上传 artifact，不发 Release）。
+本地打包脚本对应 `-SignMode Azure`（先 `az login`）。
+
+注意：
+
+- OV 证书 SmartScreen 信誉靠下载量累积，初期仍可能弹窗；这不是签名坏了；
+- Azure 订阅免费额度到期（约 2027-01-24）前必须转即用即付，否则 Key Vault
+  停用、签名全线断；
+- 证书 2027-12-30 到期，续费要提前走组织验证 + 新 CSR（仍 4096）。
+
 ## 4. 验证（签完必须过）
 
 ```powershell
@@ -98,9 +139,9 @@ Get-AuthenticodeSignature .\wist-agentd.exe | Select-Object -ExpandProperty Time
 | 价格 | 便宜一半 | 贵 |
 | 适用 | 内部推广 / 灰度 | 对外大规模分发、客户要求 |
 
-我们当前处境（试点 + 少量客户机器）：**如果签名主体在支持地区，先上 Azure
-Artifact Signing**；若客户招标指定 CA，再按路线 B 买 OV（对外大规模分发时升级 EV）。
-中国大陆主体不满足 Public Trust 地域要求，见 §0.1。
+我们当前处境（试点 + 少量客户机器）：中国大陆主体不满足 Azure Public Trust
+地域要求（§0.1），已走路线 D（GlobalSign OV + Key Vault HSM）；对外大规模
+分发或客户招标要求时再评估 EV。
 
 ## 6. 自签名（今天就能跑通流水线）
 

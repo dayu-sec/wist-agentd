@@ -272,39 +272,68 @@ jobs:
 
       # 代码签名（可选，默认关）：在**打包之前**签 exe —— 顺序反了 zip 里就是未签名的。
       #
-      # 两条路都能在 GitHub CI 里完成：
-      #   A. Azure Trusted Signing（本步骤）：云签名，无硬件，官方 action；需要
-      #      AZURE_TENANT_ID / AZURE_CLIENT_ID / AZURE_CLIENT_SECRET 与 vars.TRUSTED_SIGNING_*。
-      #   B. OV/EV 硬件 Token：**不能**插在 GitHub 托管 runner 上，必须用自托管 runner
-      #      或内网签名机（见 docs/usage/code-signing-setup.md）。
+      # 现行路线：GlobalSign OV（主体大禹安全（长沙）信息科技有限责任公司）私钥在
+      # Azure Key Vault Premium 的 HSM 里（RSA-HSM 4096、不可导出），CI 用 GitHub OIDC
+      # 联合凭据登录 Azure，再用 AzureSignTool 调 Key Vault 签名——没有 client secret，
+      # 也没有 .pfx 落进 Secrets。为什么不用 Azure Artifact Signing：Public Trust 身份
+      # 验证不接受中国大陆主体（见 docs/usage/code-signing-setup.md §0.1）。
       #
       # 开关用 vars 而不是 secrets：GitHub 的 `if:` 读不到 secrets 是否存在。
-      - name: Sign binaries (Azure Trusted Signing)
+      # 需要的 vars（非机密）：ENABLE_CODE_SIGNING=true、AZURE_CLIENT_ID、
+      # AZURE_TENANT_ID、AZURE_SUBSCRIPTION_ID。OIDC 联合凭据主体限定本仓库的
+      # release tag（repo:dayu-sec/wist-agentd:ref:refs/tags/v*）与签名测试分支，
+      # 见 docs/usage/code-signing-setup.md「路线 D」。
+      # 注意 build-matrix 已有 id-token: write（attestations 在用）；签名步骤只在
+      # Windows 矩阵项跑，其他平台不会登录 Azure。
+      - name: Azure login (OIDC, code signing)
         if: runner.os == 'Windows' && vars.ENABLE_CODE_SIGNING == 'true'
-        uses: azure/trusted-signing-action@v0
+        uses: azure/login@v2
         with:
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
-          endpoint: ${{ vars.TRUSTED_SIGNING_ENDPOINT }}
-          trusted-signing-account-name: ${{ vars.TRUSTED_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ vars.TRUSTED_SIGNING_PROFILE }}
-          files-folder: target/${{ matrix.target }}/release
-          files-folder-filter: exe
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.digicert.com
-          timestamp-digest: SHA256
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          # 签名身份只访问 Key Vault 数据面，没有订阅 RBAC 角色；
+          # 不加这行 azure/login 会因 No subscriptions found 失败。
+          allow-no-subscriptions: true
 
-      # 签完必须验：不要"签了但没验"。未启用签名时这一步整体跳过。
+      - name: Sign binaries (GlobalSign via Azure Key Vault)
+        if: runner.os == 'Windows' && vars.ENABLE_CODE_SIGNING == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # AzureSignTool 是 dotnet 全局工具；windows-2022 镜像自带 .NET SDK。
+          dotnet tool install --global AzureSignTool
+          if ($LASTEXITCODE -ne 0) { throw "AzureSignTool install failed (exit $LASTEXITCODE)" }
+          $tool = Join-Path $env:USERPROFILE '.dotnet\tools\AzureSignTool.exe'
+          # -kvm：用 azure/login 建立的 Azure CLI 会话（DefaultAzureCredential），
+          # 不传 client secret。时间戳用 GlobalSign 自家 TSA，与证书同源。
+          foreach ($bin in @('wist-agentd','wist-exec','wist-upgrader')) {
+            $exe = "target/${{ matrix.target }}/release/$bin.exe"
+            & $tool sign -fd sha256 -tr http://timestamp.globalsign.com/tsa/advanced -td sha256 `
+              -kvu https://dayu-codesigning.vault.azure.net -kvc codesigning4096 -kvm $exe
+            if ($LASTEXITCODE -ne 0) { throw "AzureSignTool sign failed: $exe (exit $LASTEXITCODE)" }
+            "signed: $exe"
+          }
+
+      # 签完必须验：不要"签了但没验"。断言三件事：Status=Valid、发布者指纹正是
+      # GlobalSign 那张（防签错证书还一路绿灯）、时间戳证书非空（没时间戳的话
+      # 证书 2027-12-30 过期后签名跟着失效）。未启用签名时这一步整体跳过。
       - name: Verify signatures (windows)
         if: runner.os == 'Windows' && vars.ENABLE_CODE_SIGNING == 'true'
+        shell: pwsh
         run: |
-          set -euo pipefail
-          BIN_DIR="target/${{ matrix.target }}/release"
-          for bin in wist-agentd wist-exec wist-upgrader; do
-            powershell -NoProfile -Command "$(cygpath -w "${BIN_DIR}/${bin}.exe") | ForEach-Object { \$s = Get-AuthenticodeSignature \$_; if (\$s.Status -ne 'Valid') { Write-Error \"\$($bin): \$($s.Status)\"; exit 1 } }"
-          done
-          echo "signatures: valid"
+          $ErrorActionPreference = 'Stop'
+          $expected = 'FC3EC213AF5FDCBA2FF9B42B3E8DEBBAED0028B0'
+          foreach ($bin in @('wist-agentd','wist-exec','wist-upgrader')) {
+            $exe = "target/${{ matrix.target }}/release/$bin.exe"
+            $sig = Get-AuthenticodeSignature -FilePath $exe
+            if ($sig.Status -ne 'Valid') { throw "$bin.exe: signature status $($sig.Status) ($($sig.StatusMessage))" }
+            if (-not $sig.SignerCertificate) { throw "$bin.exe: missing signer certificate" }
+            if ($sig.SignerCertificate.Thumbprint -ne $expected) {
+              throw "$bin.exe: unexpected signer $($sig.SignerCertificate.Thumbprint), expected $expected"
+            }
+            if (-not $sig.TimeStamperCertificate) { throw "$bin.exe: missing timestamp certificate" }
+            "OK: $bin.exe -> $($sig.SignerCertificate.Subject)"
+          }
 
       - name: Package artifacts (windows)
         if: runner.os == 'Windows'
