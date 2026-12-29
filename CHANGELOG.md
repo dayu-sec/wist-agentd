@@ -3,6 +3,13 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.88.3-alpha] - 2026-12-28
+
+### 变更
+
+- 外部地址可达性报告歧义文案更准确：统计单位改为「目标端口 / target result(s)」；
+  补充 NAT 改写源端口时 `source_port` 不匹配保持 `terminated_at_host=unconfirmed` 的回归用例。
+
 ## [0.88.2-alpha] - 2026-12-28
 
 ### 修复
