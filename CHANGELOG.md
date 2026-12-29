@@ -3,6 +3,16 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.88.2-alpha] - 2026-12-28
+
+### 修复
+
+- 外部地址本机入站 SYN 改为**全局唯一归属**：同一 SYN 只能确认一个外部目标；
+  多个外部目标共享同一 SYN 或单目标多条候选时全部保持 `terminated_at_host=unconfirmed`，
+  并在报告 note 标 `inbound_ambiguous=true`、detail 说明无法唯一归属，不再重复使用同一 SYN。
+- 支持灯塔回传的 `source_port`（`wist-contracts 0.27.2`）：带源端口时只匹配该源端口的入站 SYN，
+  让并发探测的外部目标各自唯一确认；NAT 改写源端口或旧灯塔缺字段时宁可不确认。
+
 ## [0.88.1-alpha] - 2026-12-28
 
 ### 修复
