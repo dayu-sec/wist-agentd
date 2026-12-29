@@ -529,7 +529,7 @@ probe_id=… class=… detail=…` 的 warn 日志（detail 过调查脱敏策�
 两者都无时只显示 vantage id（旧任务兼容）。认领失败没有观测源 IP 时显示
 `internal-DAYU01（灯塔侧 10.168.0.0/24）`。`network` 非法（非 CIDR / 超长 / 非字符串）会让命令参数解析拒绝。
 
-**方向结论进扩展事实（v2）**：`wist.extfact.exposure/v2` 的 `reachability[]` 每行带 `vantage_network?` 与
+**方向结论进扩展事实（v2/v3）**：`wist.extfact.exposure/v3` 的 `reachability[]` 每行带 `vantage_network?` 与
 `direction?`（稳定 token：`bidirectional` / `outbound_only` / `outbound_partial_inbound` /
 `outbound_inbound_unconfirmed` / `outbound_inbound_unmeasured` / `outbound_blocked` /
 `outbound_tls_failed` / `unknown`）；顶层 `reachability_directions[]` 每台灯塔一条（含认领失败 /
@@ -552,7 +552,8 @@ LISTEN 快照中）；存在 `timeout` 目标时，finding `detail` 追加「本
 
 **本机入站观测（2026-12-28）**：`terminated_at_host` 不再只靠事后关联，而是在本次灯塔认领
 （`probe-tasks:claim`）期间当场做本机观测：每次认领前启动、认领返回后结束。Linux 下用
-`AF_INET / SOCK_RAW / IPPROTO_TCP`（需 root 或 `CAP_NET_RAW`）只读解析 IPv4/TCP 头，识别
+`AF_INET / SOCK_RAW / IPPROTO_TCP`（需 root 或 `CAP_NET_RAW`），Windows 下用
+`SOCK_RAW / SIO_RCVALL`（需管理员）只读解析 IPv4/TCP 头，识别
 「目的地址为本机地址、目的端口属于本次提交的探测端口集合、SYN=1 且 ACK=0」的入站包；不读取、
 不落盘应用层载荷，窗口内最多保留 512 条且去重（重传不挤占其它端口名额）。
 
@@ -562,7 +563,7 @@ LISTEN 快照中）；存在 `timeout` 目标时，finding `detail` 追加「本
   `local_inbound=syn_from_<src_ip>:<src_port>`；
 - 观测正常运行但未看到该端口入站 SYN：保持 `terminated_at_host=unconfirmed`，附
   `local_inbound=not_observed`；
-- 非 Linux / 无权限 / 取不到本机地址：保持 `unconfirmed`，附 `local_inbound=unavailable`，
+- 非 Linux/Windows / 无权限 / 取不到本机地址：保持 `unconfirmed`，附 `local_inbound=unavailable`，
   并在 `limits` 写明本机入站观测不可用（不做事后流量库关联，也不伪造成「未观察到」）。
 
 存在 `reachable` / `refused` 目标时，`detail` 追加一行「本机入站观测：…」列出已确认的端口与
@@ -587,15 +588,16 @@ LISTEN 快照中）；存在 `timeout` 目标时，finding `detail` 追加「本
 威胁等级 <threat>`。这只是**声明映射**，不是实测危险判定（`judged` 仍为 `false`）；主机暴露节
 `exposure.listeners` 不变，旧报告形状不变。
 
-**暴露面扩展事实（`wist.extfact.exposure/v2`）**：`exposure` 调查结束后，除 `IVSREP` 报告外再向
+**暴露面扩展事实（`wist.extfact.exposure/v3`）**：`exposure` 调查结束后，除 `IVSREP` 报告外再向
 数据面发一帧扩展事实（` DSNAP: ` 信封，`schema=atlas.in.extfact.v1`，topic `exposure`，与报告
 共用 seq/sink），供 Atlas 入库并在主机视图展示。正文见 `wist-contracts` 的
 `ExposureExtendedFact`：`host`、`network_exposure_level?`、`threat_level`、
 `listeners[]`（本次扫描的**完整**监听集合，不受报告 `top` 截断）、`reachability[]`
 （每个 vantage 的 `(proto, family, port)` 可达性结果，含 `egress_attribution` 与
 `binding_outcome`/`binding_port`，v2 另带 `vantage_network?` / `direction?`；缺省/越界值收敛到闭集）、
-`reachability_directions[]`（逐灯塔方向结论，含认领失败 / 无目标灯塔）。旧消费方仍可按 v1 读取旧事实；
-消费方必须同时接受 v1 / v2。扩展事实是**观测快照**，
+`reachability_directions[]`（逐灯塔方向结论，含认领失败 / 无目标灯塔）、
+`external_reachability[]`（v3 的客户外部地址可达性及本机入站归属证据）。旧消费方仍可按 v1 读取旧事实；
+消费方必须同时接受 v1 / v2 / v3。扩展事实是**观测快照**，
 不改变报告本身的形状与判定；发送失败只记 detail，不回滚已生成的报告。
 
 ### 10.4 只读与预算
