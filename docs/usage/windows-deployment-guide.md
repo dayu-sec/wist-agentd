@@ -144,14 +144,23 @@ wevtutil gl Microsoft-Windows-Sysmon/Operational | Select-String "enabled"
 
 采集通道名必须**逐字**一致：`Microsoft-Windows-Sysmon/Operational`。
 
+**Sysmon 事件覆盖（与 agentd 边界）**：`windows-evtlog-sysmon` 读取完整
+`Microsoft-Windows-Sysmon/Operational` 通道，agentd 不对 Event ID 3 / 11 / 23 做过滤。
+如果库内缺少这些事件，先查终端 `sysmonconfig.xml`：至少应保留 Web/脚本进程
+（`w3wp.exe`、`powershell.exe`、`cmd.exe`、`mshta.exe`）的出向 `NetworkConnect`（ID 3），
+以及 Web 根目录（如 `C:\inetpub\wwwroot\`）下的 `FileCreate`（ID 11）/`FileDelete`（ID 23）规则；
+被 Sysmon XML 排除或未配置的事件，agentd 不会凭空生成。agentd 当前没有 Sysmon 配置下发通道，
+该配置需由终端管理/MDM 或安装流程标准化投放。
+
 边界（重要）：
 
 - 没装 Sysmon 时，agentd 会报**通道相关**的失败（不是假造事件、也不是"没有日志"）；
 - `Security` 通道与 Sysmon 通道需要管理员权限 —— 服务身份是 SYSTEM，满足；
 - 通道名里不允许 `*` / `?` / `:`（前者能一次问遍全系统，后者是 `exporter:arg` 分隔符）。
 
-知识库侧已登记五个 Windows 采集单元（`windows-evtlog-system` / `windows-evtlog-application` /
-`windows-evtlog-sysmon` / `windows-evtlog-security` / `windows-host-metrics`）与 `windows-base` 包（基线）；
+知识库侧已登记按面拆分的 Windows 采集单元（登录、账号审计、服务、PowerShell、
+Sysmon、`windows-evtlog-process` 的 4688 进程创建兜底等）；`windows-base` 包默认包含
+`windows-evtlog-process` 作为 Sysmon Event 1 的正交兜底；
 Sysmon 单元直接读 `Microsoft-Windows-Sysmon/Operational`，通道缺失/被禁由 agentd 如实报
 `channel_missing` / `channel_disabled`（目录里不做路径预判）。
 

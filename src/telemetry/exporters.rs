@@ -144,7 +144,10 @@ pub const EXPORTERS: &[ExporterDef] = &[
         // 附加通道：具体通道名由 work 的 `arg` 指定（`win-evtx-channel:Acme/Operational`）。
         id: wist_contracts::work::WIN_EVTX_CHANNEL,
         bin: "",
-        period_secs: 60,
+        // PowerShell/Security/Sysmon 都走这个附加通道。30s 周期配合
+        // `run_with_cursor_fallback_filtered` 的多批追平，避免 4104 高流量来的时候
+        // 每条通道只有 500 条/60s 的追平上限。
+        period_secs: 30,
         timeout_secs: 30,
     },
 ];
@@ -801,19 +804,44 @@ pub async fn run_with_cursor_fallback_filtered(
                 ));
             }
         };
-        let after = crate::telemetry::eventlog::cursor_to_record_id(cursor);
-        let batch =
-            crate::telemetry::eventlog_windows::collect_filtered(channel, after, 500, event_filter)
-                .map_err(crate::telemetry::eventlog_windows::EvtFailure::into_io)?;
-        if let Some(gap) = &batch.gap {
-            log::warn!(
-                "event=EventLogGap channel={channel} reason={} expected_after={} observed_first={}",
-                gap.reason.as_str(),
-                gap.expected_after,
-                gap.observed_first
-            );
+        // 一次导出器运行尽量追平当前积压：高流量通道（尤其 PowerShell 4104）如果
+        // 每 30/60s 只取 500 条，上游日志写入速度接近窗口容量时游标会持续落后。
+        // 单次运行最多 4 批；同时设总输出上限，避免脚本块很大时把内存/上送帧撑爆。
+        // 游标只在整段输出交给 sink 之后由调用方推进，失败仍会完整重读。
+        const MAX_BATCHES_PER_RUN: usize = 4;
+        const MAX_OUTPUT_BYTES_PER_RUN: usize = 32 * 1024 * 1024;
+        let mut after = crate::telemetry::eventlog::cursor_to_record_id(cursor);
+        let mut output = String::new();
+        for _ in 0..MAX_BATCHES_PER_RUN {
+            let batch = crate::telemetry::eventlog_windows::collect_filtered(
+                channel,
+                after,
+                crate::telemetry::eventlog_windows::MAX_BATCH,
+                event_filter,
+            )
+            .map_err(crate::telemetry::eventlog_windows::EvtFailure::into_io)?;
+            if let Some(gap) = &batch.gap {
+                log::warn!(
+                    "event=EventLogGap channel={channel} reason={} expected_after={} observed_first={}",
+                    gap.reason.as_str(),
+                    gap.expected_after,
+                    gap.observed_first
+                );
+            }
+            if batch.events.is_empty() {
+                break;
+            }
+            let full = batch.events.len() >= crate::telemetry::eventlog_windows::MAX_BATCH;
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&batch.render());
+            after = batch.next;
+            if !full || output.len() >= MAX_OUTPUT_BYTES_PER_RUN {
+                break;
+            }
         }
-        return Ok((batch.render(), false));
+        return Ok((output, false));
     }
 
     let argv = argv_for_run(id, arg, cursor)?;
@@ -1243,6 +1271,34 @@ mod tests {
                 def.id
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extra_eventlog_channel_runs_every_30_seconds() {
+        let def = def(wist_contracts::work::WIN_EVTX_CHANNEL).expect("extra eventlog exporter");
+        assert_eq!(def.period_secs, 30);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires a populated System event log (Windows)"]
+    async fn eventlog_exporter_drains_multiple_batches_per_run() {
+        let (output, fell_back) = run_with_cursor_fallback_filtered(
+            wist_contracts::work::WIN_EVTX_SYSTEM,
+            None,
+            None,
+            Some("0"),
+            30,
+        )
+        .await
+        .expect("eventlog run");
+        assert!(!fell_back);
+        assert!(
+            output.lines().count() > 500,
+            "catch-up should drain more than one 500-event batch, got {} lines",
+            output.lines().count()
+        );
     }
 
     #[test]

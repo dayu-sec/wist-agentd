@@ -36,7 +36,7 @@ UserSid、**参数数组**」。**最后一项是错的**：
   或**字段静默错位**（比解析失败更难发现）；
 * XML 的 `<System>` 块元素名是**固定的**，可用纯函数解析并单测，不必引 XML 依赖；
 * 代价是每事件一次字符串渲染：真机实测 **20 条 2.0ms**（`live_system_channel_smoke`），
-  按 500 条/批约 50ms，相对 60s 周期可忽略。
+  按 500 条/批约 50ms，相对 30s/60s 周期可忽略。
 
 保留原决策记录是为了留痕：这不是"选错了"，而是在"正确性风险"和"性能"之间换了取舍。
 单批条数如果将来升到几千，再回头评估 Values。
@@ -95,6 +95,8 @@ state/exporters/<run_id>.cursor  ← 文本，内容 = 十进制 EventRecordID
 规则：
 
 1. 查询条件 `*[System[(EventRecordID > N)]]`，按 `EventRecordID` 升序，单次最多 `MAX_BATCH`（默认 500）条；
+   一次导出器运行最多连续追 4 批（总输出上限 32 MiB），避免 PowerShell 4104 等高流量通道
+   在周期内积压后只能以每周期 500 条缓慢追平；
 2. **只有这一段真的交付出去**才推进游标（与 journalctl exporter 同一条纪律：宁可下一轮重读，不能丢）；
 3. 首次运行（无游标）走**窗口回看**（默认 5 分钟 / 最多 500 条），避免把整本日志灌进网关；
 4. **清空检测**：若本轮读到的第一条 `record_id` **小于**游标，说明通道被 `wevtutil cl` 清过 → 上报一条缺口（`gap`）并把游标重置到当前值。没有这条，现场看到的是"日志突然不来了"；
@@ -167,7 +169,9 @@ host.audit.channel.security   = enabled | disabled
 1. **契约发版顺序**：4 个新 kind 必须先进 `wist-contracts` 并发网关；否则 `detail` 前缀方案要一直保留。
 2. **`EvtRenderEventValues` 的 `UserData` 解析**：不同 Provider 的 XML 结构差异大，抽取器只保证"常见 `Data Name=...`"；解析失败不能丢事件。
 3. **WEC**：网关已有多日志源接入（§4.6），本 exporter 只保证 `computer` 字段正确，不做 WEC 订阅。
-4. **性能**：单通道一次最多 500 条；`EvtNext` 是批量的，但要防止"首次运行整本日志"——用窗口回看兜住。
+4. **性能**：单批最多 500 条，单次运行最多 4 批；`EvtNext` 是批量的，但要防止"首次运行整本日志"——
+   无游标时仍只取最新一段，不是把整本历史日志一次灌出去。附加通道（Security / Sysmon / PowerShell）
+   默认 30s 周期，固定 System / Application 通道保持 60s。
 5. **审计基线的 LSA 调用**：`AuditQuerySystemPolicy` 需要打开 LSA 策略句柄（`LsaOpenPolicy`），失败要降级为"未知"而不是"未开"。
 
 ## 11. 接线（进程内 exporter，已落地）
