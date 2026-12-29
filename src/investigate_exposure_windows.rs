@@ -50,8 +50,13 @@ fn listeners_finding(limit: usize) -> (Finding, Vec<ExposureListenerFact>) {
                 "无法读取监听端点",
                 format!("endpoint discovery: {err}"),
             )
+            .title_en("Unable to read listening endpoints")
+            .detail_en(format!("endpoint discovery: {err}"))
             .coverage(Coverage::new(0, 0, 0))
-            .limit("Windows 上用 GetExtendedTcpTable/UDP 表；读不到时不会当作\"没有监听\""),
+            .limit_en(
+                "Windows 上用 GetExtendedTcpTable/UDP 表；读不到时不会当作\"没有监听\"",
+                "Uses GetExtendedTcpTable/UDP tables on Windows; unreadable is never reported as \"no listeners\"",
+            ),
             Vec::new(),
         ),
     }
@@ -67,17 +72,13 @@ fn listeners_finding_from(
         .iter()
         .filter(|endpoint| endpoint.binding_confidence.as_deref() == Some("shared_socket"))
         .count();
-    endpoints.sort_by(|left, right| {
+    endpoints.sort_by_key(|endpoint| {
         (
-            left.protocol.as_str(),
-            left.local_ip.as_str(),
-            left.local_port,
+            sys_sockets::scope_rank(&endpoint.local_ip),
+            endpoint.local_port,
+            endpoint.protocol.clone(),
+            endpoint.local_ip.clone(),
         )
-            .cmp(&(
-                right.protocol.as_str(),
-                right.local_ip.as_str(),
-                right.local_port,
-            ))
     });
 
     // 扩展事实的监听条目从**完整**集合算（不受 `limit` 展示截断影响）。
@@ -126,7 +127,7 @@ fn listeners_finding_from(
             if let Some(count) = endpoint.owner_count {
                 note.push_str(&format!(" owners={count}"));
             }
-            Row::new(address, endpoint.protocol.clone(), note)
+            Row::new(address, endpoint.protocol.clone(), note.clone()).note_en(note)
         })
         .collect();
     let hidden = total.saturating_sub(rows.len());
@@ -149,29 +150,56 @@ fn listeners_finding_from(
         ports
     };
 
+    let title = if total == 0 {
+        "没有监听端点"
+    } else {
+        "监听端口已列出"
+    };
+    let title_en = if total == 0 {
+        "No listening endpoints"
+    } else {
+        "Listening ports listed"
+    };
+    let detail = format!("共 {total} 个监听端点（最多列 {limit} 条）");
+    let detail_en = format!("{total} listening endpoints (up to {limit} shown)");
     let mut finding = Finding::new(
         "exposure.listeners",
         Status::Ok,
-        if total == 0 {
-            "没有监听端点".to_string()
-        } else {
-            "监听端口已列出".to_string()
-        },
-        format!("共 {total} 个监听端点（最多列 {limit} 条）"),
+        title,
+        detail,
     )
+    .title_en(title_en)
+    .detail_en(detail_en)
     .rows(rows)
     .with_discovered_ports(discovered_ports)
     .coverage(Coverage::new(total, 0, 0))
-    .limit("这是一次快照：生命周期短于一次枚举的连接不会出现在报告里")
-    .limit("只覆盖本机；容器或嵌套命名空间里的监听端口不在本报告里")
-    .limit("SMB 共享见 exposure.smb_shares 节");
+    .limit_en(
+        "这是一次快照：生命周期短于一次枚举的连接不会出现在报告里",
+        "This is a snapshot: connections shorter than one enumeration may not appear",
+    )
+    .limit_en(
+        "只覆盖本机；容器或嵌套命名空间里的监听端口不在本报告里",
+        "Covers only this host; listeners inside containers or nested namespaces are not included",
+    )
+    .limit_en(
+        "SMB 共享见 exposure.smb_shares 节",
+        "See the exposure.smb_shares section for SMB shares",
+    );
     if shared > 0 {
-        finding = finding.limit(format!(
-            "有 {shared} 个端点被多个进程共享（shared_socket），归属不能只取第一个"
-        ));
+        finding = finding.limit_en(
+            format!(
+                "有 {shared} 个端点被多个进程共享（shared_socket），归属不能只取第一个"
+            ),
+            format!(
+                "{shared} endpoints are shared by multiple processes (shared_socket); attribution cannot use only the first owner"
+            ),
+        );
     }
     if hidden > 0 {
-        finding = finding.limit(format!("另有 {hidden} 个监听端点未展示（用 `--top` 调大）"));
+        finding = finding.limit_en(
+            format!("另有 {hidden} 个监听端点未展示（用 `--top` 调大）"),
+            format!("{hidden} more listening endpoints not shown (increase --top)"),
+        );
     }
     (finding, listener_facts)
 }
@@ -221,27 +249,49 @@ fn smb_shares_finding(limit: usize) -> Finding {
                     if !share.remark.is_empty() {
                         note.push_str(&format!(" remark={}", truncate_chars(&share.remark, 120)));
                     }
-                    Row::new(share.name.clone(), share.kind, note)
+                    Row::new(share.name.clone(), share.kind, note.clone()).note_en(note)
                 })
                 .collect();
             let hidden = total.saturating_sub(rows.len());
+            let title = if total == 0 {
+                "没有配置 SMB 共享"
+            } else {
+                "SMB 共享已列出"
+            };
+            let title_en = if total == 0 {
+                "No SMB shares configured"
+            } else {
+                "SMB shares listed"
+            };
             let mut finding = Finding::new(
                 "exposure.smb_shares",
                 Status::Ok,
-                if total == 0 {
-                    "没有配置 SMB 共享".to_string()
-                } else {
-                    "SMB 共享已列出".to_string()
-                },
+                title,
                 format!("共 {total} 个本机 SMB 共享（最多列 {limit} 条）"),
             )
+            .title_en(title_en)
+            .detail_en(format!(
+                "{total} local SMB shares (up to {limit} shown)"
+            ))
             .rows(rows)
             .coverage(Coverage::new(total, 0, 0))
-            .limit("通过 NetShareEnum(level=2) 只读枚举本机共享；不读取共享目录中的文件内容")
-            .limit("Windows 不支持 share-level security，shi2_permissions 不表示有效读写权限；实际访问由共享权限与 NTFS ACL 决定（本检查未采集）")
-            .limit("拒绝访问通常表示当前账户无权枚举 SMB 共享（不是“没有共享”）");
+            .limit_en(
+                "通过 NetShareEnum(level=2) 只读枚举本机共享；不读取共享目录中的文件内容",
+                "Reads local shares with NetShareEnum(level=2); never reads shared file contents",
+            )
+            .limit_en(
+                "Windows 不支持 share-level security，shi2_permissions 不表示有效读写权限；实际访问由共享权限与 NTFS ACL 决定（本检查未采集）",
+                "Windows has no share-level security; shi2_permissions is not an effective permission check. Actual access is determined by share permissions and NTFS ACLs (not collected here)",
+            )
+            .limit_en(
+                "拒绝访问通常表示当前账户无权枚举 SMB 共享（不是“没有共享”）",
+                "Access denied usually means the current account cannot enumerate shares, not that no shares exist",
+            );
             if hidden > 0 {
-                finding = finding.limit(format!("另有 {hidden} 个共享未展示（用 `--top` 调大）"));
+                finding = finding.limit_en(
+                    format!("另有 {hidden} 个共享未展示（用 `--top` 调大）"),
+                    format!("{hidden} more shares not shown (increase --top)"),
+                );
             }
             finding
         }
@@ -251,8 +301,13 @@ fn smb_shares_finding(limit: usize) -> Finding {
             "无法枚举 SMB 共享（不等于没有共享）",
             format!("NetShareEnum 失败：{err}"),
         )
+        .title_en("Unable to enumerate SMB shares (not the same as no shares)")
+        .detail_en(format!("NetShareEnum failed: {err}"))
         .coverage(Coverage::new(0, 0, 0))
-        .limit("需要本机权限；可改用管理员/PowerShell `Get-SmbShare` 交叉核对"),
+        .limit_en(
+            "需要本机权限；可改用管理员/PowerShell `Get-SmbShare` 交叉核对",
+            "Requires local privileges; cross-check with an administrator/PowerShell Get-SmbShare",
+        ),
     }
 }
 
@@ -364,15 +419,40 @@ fn firewall_finding_with(read: impl Fn(&str, &str) -> Option<u32>) -> Finding {
     let mut unreadable = 0usize;
     for (label, subkey) in PROFILES {
         match read(&format!(r"{ROOT}\{subkey}"), "EnableFirewall") {
-            Some(0) => rows.push(Row::new(label, "disabled", "EnableFirewall = 0")),
-            Some(_) => rows.push(Row::new(label, "enabled", "EnableFirewall = 1")),
+            Some(0) => rows.push(
+                Row::new(label, "disabled", "EnableFirewall = 0").note_en("EnableFirewall = 0"),
+            ),
+            Some(_) => rows.push(
+                Row::new(label, "enabled", "EnableFirewall = 1").note_en("EnableFirewall = 1"),
+            ),
             None => {
                 unreadable += 1;
-                rows.push(Row::new(label, "unknown", "读不到 EnableFirewall"));
+                rows.push(
+                    Row::new(label, "unknown", "读不到 EnableFirewall")
+                        .note_en("Unable to read EnableFirewall"),
+                );
             }
         }
     }
     let all_unreadable = unreadable == PROFILES.len();
+    let detail = if all_unreadable {
+        "三个配置文件的 EnableFirewall 都读不到".to_string()
+    } else {
+        format!(
+            "已读 {} / {} 个配置",
+            PROFILES.len() - unreadable,
+            PROFILES.len()
+        )
+    };
+    let detail_en = if all_unreadable {
+        "None of the three profiles' EnableFirewall values could be read".to_string()
+    } else {
+        format!(
+            "Read {} / {} profiles",
+            PROFILES.len() - unreadable,
+            PROFILES.len()
+        )
+    };
     Finding::new(
         "exposure.firewall",
         if all_unreadable {
@@ -381,19 +461,16 @@ fn firewall_finding_with(read: impl Fn(&str, &str) -> Option<u32>) -> Finding {
             Status::Ok
         },
         "防火墙配置",
-        if all_unreadable {
-            "三个配置文件的 EnableFirewall 都读不到".to_string()
-        } else {
-            format!(
-                "已读 {} / {} 个配置",
-                PROFILES.len() - unreadable,
-                PROFILES.len()
-            )
-        },
+        detail,
     )
+    .title_en("Firewall configuration")
+    .detail_en(detail_en)
     .rows(rows)
     .coverage(Coverage::new(PROFILES.len(), 0, 0))
-    .limit("只读注册表的三份配置文件开关；不含规则明细、入站/出站策略与第三方防火墙")
+    .limit_en(
+        "只读注册表的三份配置文件开关；不含规则明细、入站/出站策略与第三方防火墙",
+        "Reads only the three profile switches from the registry; no rules, inbound/outbound policy, or third-party firewall is included",
+    )
 }
 
 /// 读 HKLM 下的 DWORD 值；读不到返回 `None`。
@@ -473,9 +550,22 @@ mod tests {
         assert_eq!(finding.status, Status::Ok);
         assert_eq!(finding.rows.len(), 2);
         assert_eq!(finding.coverage.checked, 3);
-        // 排序键 protocol → ip → port：tcp 135 在 tcp 445 之前
+        // 排序键与 Linux 对齐：bind scope → port → protocol → address
         assert_eq!(finding.rows[0].label, "0.0.0.0:135");
         assert_eq!(finding.rows[1].label, "0.0.0.0:445");
+        assert_eq!(finding.title_en.as_deref(), Some("Listening ports listed"));
+        assert!(
+            finding
+                .detail_en
+                .as_deref()
+                .is_some_and(|detail| detail.contains("3 listening endpoints")),
+            "{:?}",
+            finding.detail_en
+        );
+        assert!(
+            finding.rows.iter().all(|row| row.note_en.is_some()),
+            "Windows exposure rows should carry English notes"
+        );
         // 截断要有说明
         assert!(
             finding
@@ -515,6 +605,7 @@ mod tests {
         assert_eq!(finding.status, Status::Ok);
         assert!(finding.rows.is_empty());
         assert_eq!(finding.coverage.checked, 0);
+        assert_eq!(finding.title_en.as_deref(), Some("No listening endpoints"));
     }
 
     #[test]
@@ -523,6 +614,15 @@ mod tests {
         assert_eq!(finding.status, Status::Ok);
         assert_eq!(finding.rows.len(), 3);
         assert!(finding.rows.iter().all(|row| row.value == "enabled"));
+        assert_eq!(finding.title_en.as_deref(), Some("Firewall configuration"));
+        assert!(
+            finding
+                .detail_en
+                .as_deref()
+                .is_some_and(|detail| detail.contains("Read 3 / 3 profiles")),
+            "{:?}",
+            finding.detail_en
+        );
     }
 
     #[test]

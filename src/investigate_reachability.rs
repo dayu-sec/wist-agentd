@@ -1333,9 +1333,9 @@ fn external_unconfirmed_reason(
 ) -> String {
     if !observer_available {
         return if english {
-            "local inbound observation unavailable (requires Linux + CAP_NET_RAW), inbound SYN could not be compared".to_string()
+            "local inbound observation unavailable (requires elevated raw-socket capture: root/CAP_NET_RAW on Linux or Administrator on Windows), inbound SYN could not be compared".to_string()
         } else {
-            "本机入站观测不可用（需要 Linux + CAP_NET_RAW），无法比对入站 SYN".to_string()
+            "本机入站观测不可用（需要提权原始套接字：Linux root/CAP_NET_RAW 或 Windows 管理员），无法比对入站 SYN".to_string()
         };
     }
     if item.ambiguous {
@@ -2031,8 +2031,8 @@ fn finding_from_external_targets(
         result.finished_at.trim(),
     ));
     if !observer_available && total_results > 0 {
-        detail.push_str("\n本机入站观测：不可用（需要 Linux + CAP_NET_RAW）→ terminated_at_host 保持 unconfirmed");
-        detail_en.push_str("\nLocal inbound observation: unavailable (requires Linux + CAP_NET_RAW) → terminated_at_host stays unconfirmed");
+        detail.push_str("\n本机入站观测：不可用（需要提权原始套接字：Linux root/CAP_NET_RAW 或 Windows 管理员）→ terminated_at_host 保持 unconfirmed");
+        detail_en.push_str("\nLocal inbound observation: unavailable (requires elevated raw-socket capture: root/CAP_NET_RAW on Linux or Administrator on Windows) → terminated_at_host stays unconfirmed");
     }
     if ambiguous_matches > 0 {
         detail.push_str(&format!(
@@ -3491,7 +3491,7 @@ fn finding_from_result_with_inbound(
     if has_inbound_outcome {
         let inbound_line = if !inbound_observer_available {
             format!(
-                "本机入站观测：本机观测不可用（需要 Linux + CAP_NET_RAW）→ 端口 {} 是否到达本机未确认",
+                "本机入站观测：本机观测不可用（需要提权原始套接字：Linux root/CAP_NET_RAW 或 Windows 管理员）→ 端口 {} 是否到达本机未确认",
                 format_port_list(&inbound_scope_ports)
             )
         } else if inbound_confirmed.is_empty() {
@@ -3515,7 +3515,7 @@ fn finding_from_result_with_inbound(
         detail.push_str(&inbound_line);
         let inbound_line_en = if !inbound_observer_available {
             format!(
-                "Local inbound observation: local observation unavailable (requires Linux + CAP_NET_RAW) → whether port(s) {} reached this host is unconfirmed",
+                "Local inbound observation: local observation unavailable (requires elevated raw-socket capture: root/CAP_NET_RAW on Linux or Administrator on Windows) → whether port(s) {} reached this host is unconfirmed",
                 format_port_list_en(&inbound_scope_ports)
             )
         } else if inbound_confirmed.is_empty() {
@@ -3604,8 +3604,8 @@ fn finding_from_result_with_inbound(
     );
     if has_inbound_outcome && !inbound_observer_available {
         finding = finding.limit_en(
-            "本机入站观测不可用：原始套接字观测需要 Linux + CAP_NET_RAW；本报告不做事后流量库关联",
-            "Local inbound observation unavailable: raw socket observation requires Linux + CAP_NET_RAW; this report does not correlate with flow data after the fact",
+            "本机入站观测不可用：原始套接字观测需要提权（Linux root/CAP_NET_RAW 或 Windows 管理员）；本报告不做事后流量库关联",
+            "Local inbound observation unavailable: raw socket observation requires elevated privileges (root/CAP_NET_RAW on Linux or Administrator on Windows); this report does not correlate with flow data after the fact",
         );
     }
     if result
@@ -4193,7 +4193,7 @@ mod tests {
         );
         assert!(
             unavailable.detail.contains(
-                "本机入站观测：本机观测不可用（需要 Linux + CAP_NET_RAW）→ 端口 443 是否到达本机未确认"
+                "本机入站观测：本机观测不可用（需要提权原始套接字：Linux root/CAP_NET_RAW 或 Windows 管理员）→ 端口 443 是否到达本机未确认"
             ),
             "{}",
             unavailable.detail
