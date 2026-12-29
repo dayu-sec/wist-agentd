@@ -13,6 +13,13 @@ name: Windows GlobalSign signing (Azure Key Vault)
 # 不是签名坏了，见 docs/usage/code-signing-setup.md 路线 D。
 on:
   workflow_dispatch:
+  # workflow_dispatch 只对默认分支上存在的 workflow 开放；本文件合并进
+  # 默认分支前，用分支 push 触发测试。合并后可删掉这段 push 触发。
+  push:
+    branches:
+      - feat/globalsign-azure-signing
+    paths:
+      - .github/workflows/signing-azure.yml
 
 permissions:
   contents: read
