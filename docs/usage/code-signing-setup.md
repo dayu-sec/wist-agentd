@@ -89,9 +89,11 @@ CI 用 GitHub OIDC 联合凭据换短期 Azure 令牌，AzureSignTool 调 Key Va
   证书 `codesigning4096`，GlobalSign OV，指纹
   `FC3EC213AF5FDCBA2FF9B42B3E8DEBBAED0028B0`，有效期至 2027-12-30；
 - Entra 应用 `wist-agentd-signing`，联合凭据主体限定：
-  `repo:dayu-sec/wist-agentd:ref:refs/tags/v*`（正式发版）与
-  `repo:dayu-sec/wist-agentd:ref:refs/heads/feat/globalsign-azure-signing`
-  （签名测试分支；合并回 alpha 后把这一条换成 alpha 或删掉）；
+  `repo:dayu-sec@267215319/wist-agentd@1368345856:ref:refs/tags/v*`（正式发版）与
+  `repo:dayu-sec@267215319/wist-agentd@1368345856:ref:refs/heads/alpha`（发版分支）。
+  注意本仓库已启用不可变 OIDC subject（`use_immutable_subject: true`），
+  主体必须带 `@<owner-id>/<repo>@<repo-id>` 前缀，写成
+  `repo:dayu-sec/wist-agentd:...` 会报 `AADSTS700213`；
 - Key Vault access policy（最小权限）：证书 Get、密钥 Sign/Get、机密 Get
   （AzureSignTool 读证书时要 secret get，缺了会 403）。
 

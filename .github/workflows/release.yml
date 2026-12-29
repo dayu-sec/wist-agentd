@@ -281,7 +281,8 @@ jobs:
       # 开关用 vars 而不是 secrets：GitHub 的 `if:` 读不到 secrets 是否存在。
       # 需要的 vars（非机密）：ENABLE_CODE_SIGNING=true、AZURE_CLIENT_ID、
       # AZURE_TENANT_ID、AZURE_SUBSCRIPTION_ID。OIDC 联合凭据主体限定本仓库的
-      # release tag（repo:dayu-sec/wist-agentd:ref:refs/tags/v*）与签名测试分支，
+      # release tag（repo:dayu-sec@267215319/wist-agentd@1368345856:ref:refs/tags/v*）与 alpha 分支，
+      # 注意本仓库已启用不可变 OIDC subject，主体必须带 @<owner-id>/<repo>@<repo-id> 前缀；
       # 见 docs/usage/code-signing-setup.md「路线 D」。
       # 注意 build-matrix 已有 id-token: write（attestations 在用）；签名步骤只在
       # Windows 矩阵项跑，其他平台不会登录 Azure。
