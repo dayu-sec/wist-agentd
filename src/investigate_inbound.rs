@@ -22,6 +22,10 @@ pub(crate) struct InboundSyn {
     pub src_ip: Ipv4Addr,
     pub src_port: u16,
     pub dst_port: u16,
+    /// IP 头 TTL（供探测信标匹配：`marker_ttl - ttl = hops`）。
+    pub ttl: u8,
+    /// IP 头 TOS 字节（DSCP 在高 6 位；用于逐目标信标）。
+    pub tos: u8,
     /// 观测到该包的本机时刻（用于与外部目标探测时间窗对齐）。
     pub observed_at: time::OffsetDateTime,
 }
@@ -100,6 +104,8 @@ fn parse_inbound_syn_inner(
     }
     let src = [packet[12], packet[13], packet[14], packet[15]];
     let dst = [packet[16], packet[17], packet[18], packet[19]];
+    let tos = packet[1];
+    let ttl = packet[8];
     // 只认进入本机的包：目的地址必须是本机地址；本机自发/回环流量不算入站证据。
     if local_addrs.is_empty() || !local_addrs.contains(&dst) || local_addrs.contains(&src) {
         return None;
@@ -118,6 +124,8 @@ fn parse_inbound_syn_inner(
         src_ip: Ipv4Addr::from(src),
         src_port,
         dst_port,
+        ttl,
+        tos,
         observed_at: time::OffsetDateTime::now_utc(),
     })
 }
@@ -290,6 +298,8 @@ mod tests {
             src_ip: Ipv4Addr::new(1, 2, 3, 4),
             src_port: 51000,
             dst_port: 443,
+            ttl: 64,
+            tos: 0,
             observed_at: time::OffsetDateTime::UNIX_EPOCH,
         };
         let mut hits = Vec::new();
@@ -321,6 +331,8 @@ mod tests {
                     src_ip: Ipv4Addr::new(1, 2, 3, 4),
                     src_port: 51000,
                     dst_port: port,
+                    ttl: 64,
+                    tos: 0,
                     observed_at: time::OffsetDateTime::UNIX_EPOCH,
                 },
             );

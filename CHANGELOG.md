@@ -3,6 +3,28 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.88.4-alpha] - 2026-12-29
+
+### 新增
+
+- 外部可达性本机入站归属改为三层判定：
+  1. 灯塔本地源 IP + 源端口完全匹配 → `confirmed`（`inbound_match=source_tuple`）；
+  2. 探测信标（IP TTL 跳数 `1..=64` + DSCP 高 6 位）匹配 → `confirmed`（`inbound_match=probe_marker`；
+     DSCP 被清零时退回 TTL 并标 `dscp_cleared=true`）；
+  3. 0 条可归属入站 SYN、观测器可用且时间窗可验证 → `terminated_at_host=not_exposed`；
+     多条候选/被他目标共享 → `inbound_ambiguous=true` + `unconfirmed`。
+- 认领请求新增 `probe_marker { ttl_base, tos_base }`（`ttl_base ∈ 190..=205` 随机）；
+  旧灯塔因 `deny_unknown_fields` 返回 400/422 时自动去掉该字段重试一次。
+- 报告：全部目标 `not_exposed`（无部分扫描/未测地址）时标题与结论写「本机无暴露面」；
+  扫描已完成且 `open_ports_count=0` 的地址不阻塞该结论；
+  note 新增 `inbound_match` / `marker_hops` / `dscp_cleared`，事实闭集接受 `not_exposed`（contracts 0.27.3）。
+
+### 修复
+
+- 信标命中支持未知端口映射（外部端口 → 内网端口不同且无 `port_mappings` 时仍可归属）；
+  同 IP 多端口结果优先归属到目的端口命中的结果，避免共享信标互相争抢导致全歧义。
+- 入站观测解析 IP 头 TTL/TOS；新灯塔未落实信标时保持可验证=false（不误判 `not_exposed`）。
+
 ## [0.88.3-alpha] - 2026-12-28
 
 ### 变更
