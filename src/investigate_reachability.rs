@@ -8167,10 +8167,13 @@ mod tests {
         assert_eq!(external.rows.len(), 1);
         assert_eq!(external.rows[0].label, "tcp/v4/203.0.113.10:443");
         assert_eq!(external.rows[0].value, "reachable");
+        let note = &external.rows[0].note;
+        // 观测器能力随平台/权限而变：Linux 非 root 是 unconfirmed；Windows 管理员下新入站观测
+        // 可用（0 条可归属 SYN）则是 not_exposed。两种都不能错写成 confirmed。
         assert!(
-            external.rows[0]
-                .note
-                .contains("terminated_at_host=unconfirmed")
+            note.contains("terminated_at_host=unconfirmed")
+                || note.contains("terminated_at_host=not_exposed"),
+            "{note}"
         );
         assert!(external.rows[0].note.contains("external_ip=203.0.113.10"));
         assert_eq!(external_facts.len(), 1);
