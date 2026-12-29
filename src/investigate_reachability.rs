@@ -555,6 +555,8 @@ struct LightExternalTargetResult {
     #[serde(default)]
     detail: Option<String>,
     #[serde(default)]
+    source_port: Option<u16>,
+    #[serde(default)]
     started_at: String,
     #[serde(default)]
     finished_at: String,
@@ -871,6 +873,8 @@ fn reachability_facts(
 #[derive(Debug, Clone)]
 struct ExternalInboundMatch {
     confirmed_terminated: bool,
+    /// 命中无法唯一归属（多条候选，或同一 SYN 被多个外部目标共享）。
+    ambiguous: bool,
     local_port: Option<u16>,
     local_inbound: String,
 }
@@ -900,60 +904,120 @@ fn external_mapping_ports(target: &LightExternalTarget, external_port: u16) -> V
     ports
 }
 
-/// 把外部目标结果与同一时间窗内的本机入站 SYN 对齐（§18.5）。
+/// 计算某条外部目标结果在时间窗/端口上的候选本机入站 SYN 下标。
 ///
-/// 判定规则：
-/// - 有 `port_mappings` 提示时优先在 `internal_port` 集合里匹配，否则按外部端口匹配；
-/// - 只有 `outcome=reachable` 且窗口内**唯一**匹配才 `confirmed`（有歧义/无匹配保持 `unconfirmed`）；
-/// - 观测不可用时 `local_inbound=unavailable`；没有时间窗（或解析失败）时不确认。
-fn external_inbound_match(
+/// - 灯塔报告了 `source_port` 时只接受同源端口的 SYN（NAT 改写源端口时宁可不确认）；
+/// - 否则按 `port_mappings` 提示端口或外部端口匹配。
+fn external_candidate_hit_indices(
     target: &LightExternalTarget,
     result: &LightExternalTargetResult,
     inbound_hits: &[InboundSyn],
-    observer_available: bool,
-) -> ExternalInboundMatch {
+) -> Vec<usize> {
     let mapping_ports = external_mapping_ports(target, result.port);
-    let local_port_hint = (mapping_ports.len() == 1).then(|| mapping_ports[0]);
     let proto = result.proto.trim();
     let family = result.family.trim();
     let tcp_ipv4 = (proto.is_empty() || proto == "tcp") && (family.is_empty() || family == "v4");
     let outcome = result.outcome.trim();
-    let mut candidate_hits: Vec<&InboundSyn> = Vec::new();
-    if tcp_ipv4 && matches!(outcome, "reachable" | "refused") && result.port != 0 {
-        let candidates: Vec<u16> = if mapping_ports.is_empty() {
-            vec![result.port]
-        } else {
-            mapping_ports.clone()
-        };
-        if let Some((start, end)) = parse_rfc3339_utc(&result.started_at)
-            .zip(parse_rfc3339_utc(&result.finished_at))
-            .filter(|(start, end)| start <= end)
-        {
-            candidate_hits = inbound_hits
+    if !tcp_ipv4 || !matches!(outcome, "reachable" | "refused") || result.port == 0 {
+        return Vec::new();
+    }
+    let candidates: Vec<u16> = if mapping_ports.is_empty() {
+        vec![result.port]
+    } else {
+        mapping_ports
+    };
+    let Some((start, end)) = parse_rfc3339_utc(&result.started_at)
+        .zip(parse_rfc3339_utc(&result.finished_at))
+        .filter(|(start, end)| start <= end)
+    else {
+        return Vec::new();
+    };
+    inbound_hits
+        .iter()
+        .enumerate()
+        .filter_map(|(index, hit)| {
+            let source_matches = result
+                .source_port
+                .is_none_or(|source_port| hit.src_port == source_port);
+            (source_matches
+                && hit.observed_at >= start
+                && hit.observed_at <= end
+                && candidates.contains(&hit.dst_port))
+            .then_some(index)
+        })
+        .collect()
+}
+
+/// 把整份外部目标结果与本机入站 SYN 对齐（§18.5），做全局唯一归属。
+///
+/// - 有 `port_mappings` 提示时优先在 `internal_port` 集合里匹配，否则按外部端口匹配；
+///   灯塔带 `source_port` 时再要求源端口一致；
+/// - 只有 `outcome=reachable`、候选恰好 1 条、且没有任何其它外部目标也命中同一条 SYN
+///   才 `confirmed`；共享/多条候选都属于歧义，保持 `unconfirmed`；
+/// - 观测不可用时 `local_inbound=unavailable`。
+fn external_inbound_matches(
+    result: &LightProbeResult,
+    inbound_hits: &[InboundSyn],
+    observer_available: bool,
+) -> Vec<Vec<ExternalInboundMatch>> {
+    let mut candidates: Vec<Vec<Vec<usize>>> = result
+        .external_targets
+        .iter()
+        .map(|target| {
+            target
+                .results
                 .iter()
-                .filter(|hit| {
-                    hit.observed_at >= start
-                        && hit.observed_at <= end
-                        && candidates.contains(&hit.dst_port)
-                })
-                .collect();
+                .map(|item| external_candidate_hit_indices(target, item, inbound_hits))
+                .collect()
+        })
+        .collect();
+    let mut claim_counts = vec![0usize; inbound_hits.len()];
+    for target_candidates in &candidates {
+        for hit_indices in target_candidates {
+            for &index in hit_indices {
+                claim_counts[index] += 1;
+            }
         }
     }
-    let hit = candidate_hits.first().copied();
-    let confirmed_terminated = outcome == "reachable" && candidate_hits.len() == 1;
-    let local_port = hit.map(|hit| hit.dst_port).or(local_port_hint);
-    let local_inbound = if !observer_available {
-        "unavailable".to_string()
-    } else if let Some(hit) = hit {
-        format!("syn_from_{}:{}", hit.src_ip, hit.src_port)
-    } else {
-        "not_observed".to_string()
-    };
-    ExternalInboundMatch {
-        confirmed_terminated,
-        local_port,
-        local_inbound,
-    }
+    result
+        .external_targets
+        .iter()
+        .zip(candidates.drain(..))
+        .map(|(target, target_candidates)| {
+            target
+                .results
+                .iter()
+                .zip(target_candidates)
+                .map(|(item, hit_indices)| {
+                    let mapping_ports = external_mapping_ports(target, item.port);
+                    let local_port_hint = (mapping_ports.len() == 1).then(|| mapping_ports[0]);
+                    let hit = hit_indices
+                        .first()
+                        .copied()
+                        .map(|index| &inbound_hits[index]);
+                    let ambiguous = hit_indices.len() > 1
+                        || (hit_indices.len() == 1 && claim_counts[hit_indices[0]] > 1);
+                    let confirmed_terminated = item.outcome.trim() == "reachable"
+                        && hit_indices.len() == 1
+                        && claim_counts[hit_indices[0]] == 1;
+                    let local_port = hit.map(|hit| hit.dst_port).or(local_port_hint);
+                    let local_inbound = if !observer_available {
+                        "unavailable".to_string()
+                    } else if let Some(hit) = hit {
+                        format!("syn_from_{}:{}", hit.src_ip, hit.src_port)
+                    } else {
+                        "not_observed".to_string()
+                    };
+                    ExternalInboundMatch {
+                        confirmed_terminated,
+                        ambiguous,
+                        local_port,
+                        local_inbound,
+                    }
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// 外部地址可达性报告节（`exposure.external_reachability`）；无外部目标时省略。
@@ -974,7 +1038,9 @@ fn finding_from_external_targets(
     let mut targets_without_results = 0usize;
     let mut scan_summaries: Vec<String> = Vec::new();
     let mut has_partial_scan = false;
-    for target in &result.external_targets {
+    let mut ambiguous_matches = 0usize;
+    let inbound_matches = external_inbound_matches(result, inbound_hits, observer_available);
+    for (target_index, target) in result.external_targets.iter().enumerate() {
         let ip = target.ip.trim();
         let external_kind = if target.kind.trim().is_empty() {
             "unknown"
@@ -1017,14 +1083,17 @@ fn finding_from_external_targets(
         if target.results.is_empty() {
             targets_without_results += 1;
         }
-        for item in &target.results {
+        for (result_index, item) in target.results.iter().enumerate() {
             total_results += 1;
             let outcome = if item.outcome.trim().is_empty() {
                 "unknown"
             } else {
                 item.outcome.trim()
             };
-            let matched = external_inbound_match(target, item, inbound_hits, observer_available);
+            let matched = &inbound_matches[target_index][result_index];
+            if matched.ambiguous {
+                ambiguous_matches += 1;
+            }
             let terminated_at_host = if matched.confirmed_terminated {
                 "confirmed"
             } else {
@@ -1074,6 +1143,9 @@ fn finding_from_external_targets(
                     "; lighthouse_id={}",
                     lighthouse.lighthouse_id.trim()
                 ));
+            }
+            if matched.ambiguous {
+                note.push_str("; inbound_ambiguous=true");
             }
             note.push_str(&format!(
                 "; observed_source_ip={}; latency_ms={}; started_at={}; finished_at={}; side_effect=tcp_handshake_only",
@@ -1180,6 +1252,14 @@ fn finding_from_external_targets(
         detail.push_str("\n本机入站观测：不可用（需要 Linux + CAP_NET_RAW）→ terminated_at_host 保持 unconfirmed");
         detail_en.push_str("\nLocal inbound observation: unavailable (requires Linux + CAP_NET_RAW) → terminated_at_host stays unconfirmed");
     }
+    if ambiguous_matches > 0 {
+        detail.push_str(&format!(
+            "\n本机入站观测：{ambiguous_matches} 个目标的本机 SYN 候选重叠或与其它外部目标共享，无法唯一归属 → terminated_at_host 保持 unconfirmed"
+        ));
+        detail_en.push_str(&format!(
+            "\nLocal inbound observation: {ambiguous_matches} target(s) had overlapping or shared inbound SYN candidates that cannot be uniquely attributed → terminated_at_host stays unconfirmed"
+        ));
+    }
     if !scan_summaries.is_empty() {
         let summary = scan_summaries.join(" | ");
         detail.push_str("\n扫描：");
@@ -1268,7 +1348,8 @@ fn external_reachability_facts(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     let mut facts = Vec::new();
-    for target in &result.external_targets {
+    let inbound_matches = external_inbound_matches(result, inbound_hits, observer_available);
+    for (target_index, target) in result.external_targets.iter().enumerate() {
         let external_ip = target.ip.trim();
         if external_ip.parse::<Ipv4Addr>().is_err() {
             continue;
@@ -1302,7 +1383,7 @@ fn external_reachability_facts(
             .map(|scan| scan.expires_at.trim())
             .filter(|value| !value.is_empty())
             .map(str::to_string);
-        for item in &target.results {
+        for (result_index, item) in target.results.iter().enumerate() {
             if item.port == 0 {
                 continue;
             }
@@ -1316,7 +1397,7 @@ fn external_reachability_facts(
             } else {
                 "unknown".to_string()
             };
-            let matched = external_inbound_match(target, item, inbound_hits, observer_available);
+            let matched = &inbound_matches[target_index][result_index];
             let terminated_at_host = if matched.confirmed_terminated {
                 "confirmed"
             } else {
@@ -1339,7 +1420,7 @@ fn external_reachability_facts(
                 outcome,
                 local_port,
                 terminated_at_host: terminated_at_host.to_string(),
-                local_inbound: Some(matched.local_inbound),
+                local_inbound: Some(matched.local_inbound.clone()),
                 port_source: port_source.to_string(),
                 scan_state: scan_state.clone(),
                 scan_expires_at: scan_expires_at.clone(),
@@ -5614,6 +5695,7 @@ mod tests {
             outcome: outcome.into(),
             latency_ms: 3,
             detail: None,
+            source_port: None,
             started_at: started_at.into(),
             finished_at: finished_at.into(),
         }
@@ -5754,6 +5836,121 @@ mod tests {
             fact.scan_expires_at.as_deref(),
             Some("2026-12-28T08:00:00Z")
         );
+    }
+
+    #[test]
+    fn external_shared_syn_is_not_reused_across_targets() {
+        let lighthouse = light(
+            "internet-lh1",
+            "vantage-1",
+            "internet",
+            "https://lighthouse.example",
+            "prb_1",
+        );
+        let started = "2026-12-28T07:00:01Z";
+        let finished = "2026-12-28T07:00:02Z";
+        let res = external_result_with_targets(vec![
+            external_target(
+                "203.0.113.10",
+                "eip",
+                "dedicated",
+                "scan_cache",
+                external_scan("cache_hit", false),
+                Vec::new(),
+                vec![external_http_result(443, "reachable", started, finished)],
+            ),
+            external_target(
+                "203.0.113.11",
+                "eip",
+                "dedicated",
+                "scan_cache",
+                external_scan("cache_hit", false),
+                Vec::new(),
+                vec![external_http_result(443, "reachable", started, finished)],
+            ),
+        ]);
+        // 同一时间窗、同一本地端口只有一个 SYN：不能同时归属两个外部目标。
+        let hits = vec![syn_at(443, 1897, "2026-12-28T07:00:01Z")];
+        let finding = finding_from_external_targets(&lighthouse, &res, &hits, true)
+            .expect("external section");
+        assert_eq!(finding.rows.len(), 2);
+        for row in &finding.rows {
+            assert!(row.note.contains("terminated_at_host=unconfirmed"));
+            assert!(row.note.contains("inbound_ambiguous=true"));
+        }
+        assert!(finding.detail.contains("无法唯一归属"));
+        let facts = external_reachability_facts(&lighthouse, &res, &hits, true);
+        assert_eq!(facts.len(), 2);
+        assert!(
+            facts
+                .iter()
+                .all(|fact| fact.terminated_at_host == "unconfirmed")
+        );
+    }
+
+    #[test]
+    fn external_source_port_pins_each_syn_to_one_target() {
+        let lighthouse = light(
+            "internet-lh1",
+            "vantage-1",
+            "internet",
+            "https://lighthouse.example",
+            "prb_1",
+        );
+        let started = "2026-12-28T07:00:01Z";
+        let finished = "2026-12-28T07:00:02Z";
+        let mut first = external_http_result(443, "reachable", started, finished);
+        first.source_port = Some(51001);
+        let mut second = external_http_result(443, "reachable", started, finished);
+        second.source_port = Some(51002);
+        let res = external_result_with_targets(vec![
+            external_target(
+                "203.0.113.10",
+                "eip",
+                "dedicated",
+                "scan_cache",
+                external_scan("cache_hit", false),
+                Vec::new(),
+                vec![first],
+            ),
+            external_target(
+                "203.0.113.11",
+                "eip",
+                "dedicated",
+                "scan_cache",
+                external_scan("cache_hit", false),
+                Vec::new(),
+                vec![second],
+            ),
+        ]);
+        let hits = vec![
+            syn_at(443, 51001, "2026-12-28T07:00:01Z"),
+            syn_at(443, 51002, "2026-12-28T07:00:01Z"),
+        ];
+        let finding = finding_from_external_targets(&lighthouse, &res, &hits, true)
+            .expect("external section");
+        assert_eq!(finding.rows.len(), 2);
+        assert!(
+            finding.rows[0]
+                .note
+                .contains("local_inbound=syn_from_198.51.100.7:51001")
+        );
+        assert!(
+            finding.rows[0]
+                .note
+                .contains("terminated_at_host=confirmed")
+        );
+        assert!(
+            finding.rows[1]
+                .note
+                .contains("local_inbound=syn_from_198.51.100.7:51002")
+        );
+        assert!(
+            finding.rows[1]
+                .note
+                .contains("terminated_at_host=confirmed")
+        );
+        assert!(!finding.rows[0].note.contains("inbound_ambiguous=true"));
     }
 
     #[test]
