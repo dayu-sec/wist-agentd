@@ -291,7 +291,9 @@ jobs:
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          # 签名身份只访问 Key Vault 数据面，没有订阅 RBAC 角色；
+          # 不加这行 azure/login 会因 No subscriptions found 失败。
+          allow-no-subscriptions: true
 
       - name: Sign binaries (GlobalSign via Azure Key Vault)
         if: runner.os == 'Windows' && vars.ENABLE_CODE_SIGNING == 'true'
