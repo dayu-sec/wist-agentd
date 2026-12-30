@@ -1324,6 +1324,9 @@ pub(crate) async fn execute_with_extended_fact(
     let mut reachability_facts = Vec::new();
     let mut reachability_directions = Vec::new();
     let mut external_reachability_facts = Vec::new();
+    let mut external_probes = Vec::new();
+    let mut external_targets = Vec::new();
+    let mut external_claims = Vec::new();
     // `exposure.reachability` 是可选节：只有命令里带了灯塔取件号才执行/上报（D16）。
     // 每台灯塔各自成一节（按 vantage 分栏）；认领失败的那台落成 `unknown`，不影响其它 vantage
     // 与本机调查（D8）。
@@ -1348,7 +1351,10 @@ pub(crate) async fn execute_with_extended_fact(
         findings.extend(reachability_findings);
         reachability_facts = facts;
         reachability_directions = directions;
-        external_reachability_facts = external_facts;
+        external_reachability_facts = external_facts.results;
+        external_probes = external_facts.probes;
+        external_targets = external_facts.targets;
+        external_claims = external_facts.claims;
     }
     let observed_at = now_rfc3339();
     let extended_fact = (topic == TOPIC_EXPOSURE).then(|| {
@@ -1363,6 +1369,9 @@ pub(crate) async fn execute_with_extended_fact(
             reachability: reachability_facts,
             reachability_directions,
             external_reachability: external_reachability_facts,
+            external_probes,
+            external_targets,
+            external_claims,
         }
     });
     Ok((
@@ -2771,7 +2780,7 @@ mod tests {
         let fact = draft.into_fact("cmd-exposure-extfact", &report.observed_at);
         fact.validate()
             .expect("extended fact must be contract-valid");
-        assert_eq!(fact.schema, "wist.extfact.exposure/v3");
+        assert_eq!(fact.schema, "wist.extfact.exposure/v4");
         assert_eq!(fact.topic, "exposure");
         assert_eq!(fact.command_id, "cmd-exposure-extfact");
     }

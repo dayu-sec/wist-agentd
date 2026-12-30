@@ -591,6 +591,15 @@ pub async fn investigate(
         .0
 }
 
+/// 外部地址实测的扩展事实集合（v4）：探测会话元信息 + 地址清单 + 逐端口结果 + 命题。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExternalReachabilityFacts {
+    pub probes: Vec<wist_contracts::extended_fact::ExposureExternalProbeFact>,
+    pub targets: Vec<wist_contracts::extended_fact::ExposureExternalTargetFact>,
+    pub results: Vec<wist_contracts::extended_fact::ExposureExternalReachabilityFact>,
+    pub claims: Vec<wist_contracts::extended_fact::ExposureExternalClaimFact>,
+}
+
 /// 与 [`investigate`] 同一次执行，额外返回结构化可达性事实（扩展事实用）。
 pub(crate) async fn investigate_with_facts(
     config: Option<&AgentConfig>,
@@ -601,7 +610,7 @@ pub(crate) async fn investigate_with_facts(
     Vec<Finding>,
     Vec<wist_contracts::extended_fact::ExposureReachabilityFact>,
     Vec<wist_contracts::extended_fact::ExposureReachabilityDirectionFact>,
-    Vec<wist_contracts::extended_fact::ExposureExternalReachabilityFact>,
+    ExternalReachabilityFacts,
 ) {
     // 监听扫描不完整（读不到 / 非 root / 部分行解析失败）：不能拿部分发现的端口去认领，
     // 也不能写成“没有端口”；按设计统一写未执行 + unknown。
@@ -616,7 +625,12 @@ pub(crate) async fn investigate_with_facts(
                 )
             })
             .collect();
-        return (findings, Vec::new(), Vec::new(), Vec::new());
+        return (
+            findings,
+            Vec::new(),
+            Vec::new(),
+            ExternalReachabilityFacts::default(),
+        );
     }
 
     let (submitted_ports, unique_port_count) = bounded_submitted_ports(discovered_ports);
@@ -632,7 +646,12 @@ pub(crate) async fn investigate_with_facts(
                 )
             })
             .collect();
-        return (findings, Vec::new(), Vec::new(), Vec::new());
+        return (
+            findings,
+            Vec::new(),
+            Vec::new(),
+            ExternalReachabilityFacts::default(),
+        );
     }
     let truncated_ports = unique_port_count.saturating_sub(submitted_ports.len());
     // 一次调查只开一个临时验证监听（同端口 + 同 nonce），所有灯塔认领共用；
@@ -661,7 +680,7 @@ pub(crate) async fn investigate_with_facts(
     let mut findings = Vec::with_capacity(task.lighthouses.len());
     let mut facts = Vec::new();
     let mut directions = Vec::new();
-    let mut external_facts = Vec::new();
+    let mut external_facts = ExternalReachabilityFacts::default();
     for lighthouse in &task.lighthouses {
         // 认领期间开关本机入站 SYN 观测：灯塔的探针就在这次请求的处理期间发出，
         // 同窗口内本机看到的入站 SYN 才能把 `terminated_at_host` 升成 confirmed。
@@ -678,27 +697,26 @@ pub(crate) async fn investigate_with_facts(
         let observed_inbound = inbound_observer.and_then(|observer| observer.finish());
         let inbound_observer_available = observed_inbound.is_some();
         let inbound_hits = observed_inbound.unwrap_or_default();
-        let (finding, target_facts, direction_fact, external_finding, external_target_facts) =
-            match claim_result {
-                Ok(result) => {
-                    let mut finding = finding_from_result_with_inbound(
-                        lighthouse,
-                        &result,
-                        &submitted_ports,
-                        &inbound_hits,
-                        inbound_observer_available,
-                    );
-                    // 灯塔按许可 `max_targets` / 本地安全上限可能截断：提交 N 个、只回 M 个时
-                    // 明确写出未测端口数，不把截断后的列表当作完整清单。
-                    let returned_ports: std::collections::HashSet<u16> =
-                        result.targets.iter().map(|target| target.port).collect();
-                    let missing = submitted_ports
-                        .iter()
-                        .filter(|port| !returned_ports.contains(port))
-                        .count();
-                    if missing > 0 {
-                        finding.coverage.skipped = finding.coverage.skipped.saturating_add(missing);
-                        finding = finding.limit_en(
+        let (finding, target_facts, direction_fact, external_section) = match claim_result {
+            Ok(result) => {
+                let mut finding = finding_from_result_with_inbound(
+                    lighthouse,
+                    &result,
+                    &submitted_ports,
+                    &inbound_hits,
+                    inbound_observer_available,
+                );
+                // 灯塔按许可 `max_targets` / 本地安全上限可能截断：提交 N 个、只回 M 个时
+                // 明确写出未测端口数，不把截断后的列表当作完整清单。
+                let returned_ports: std::collections::HashSet<u16> =
+                    result.targets.iter().map(|target| target.port).collect();
+                let missing = submitted_ports
+                    .iter()
+                    .filter(|port| !returned_ports.contains(port))
+                    .count();
+                if missing > 0 {
+                    finding.coverage.skipped = finding.coverage.skipped.saturating_add(missing);
+                    finding = finding.limit_en(
                             format!(
                                 "本次提交 {} 个端口，灯塔只返回 {} 个探测结果；其余 {missing} 个未探测（可能被许可 max_targets 或灯塔单任务上限截断）",
                                 submitted_ports.len(),
@@ -710,67 +728,61 @@ pub(crate) async fn investigate_with_facts(
                                 result.targets.len()
                             ),
                         );
-                    }
-                    let tally = outcome_tally(&result);
-                    let verdict = direction_conclusion(&result, &tally).verdict;
-                    let target_facts = reachability_facts(lighthouse, &result, verdict.token());
-                    let direction = lighthouse_direction_fact(
-                        lighthouse,
-                        Some(result.vantage_id.as_str()),
-                        verdict,
-                        Some(result.observed_source_ip.as_str()),
-                        result.binding.as_ref(),
-                        None,
-                    );
-                    let external_finding = finding_from_external_targets(
-                        lighthouse,
-                        &result,
-                        &inbound_hits,
-                        inbound_observer_available,
-                    );
-                    let external_target_facts = external_reachability_facts(
-                        lighthouse,
-                        &result,
-                        &inbound_hits,
-                        inbound_observer_available,
-                    );
-                    (
-                        finding,
-                        target_facts,
-                        direction,
-                        external_finding,
-                        external_target_facts,
-                    )
                 }
-                Err(error) => {
-                    log::warn!(
-                        "event=LightClaimFailed lighthouse={} kind={} probe_id={} class={} detail={}",
-                        lighthouse_label(lighthouse),
-                        lighthouse.kind.trim(),
-                        lighthouse.probe_id,
-                        error.kind.as_str(),
-                        log_safe_detail(&error.detail),
-                    );
-                    let verdict = claim_failure_direction(&error).verdict;
-                    let direction = lighthouse_direction_fact(
-                        lighthouse,
-                        None,
-                        verdict,
-                        None,
-                        None,
-                        Some(error.kind.as_str()),
-                    );
-                    (
-                        unavailable_finding(lighthouse, &error),
-                        Vec::new(),
-                        direction,
-                        None,
-                        Vec::new(),
-                    )
-                }
-            };
+                let tally = outcome_tally(&result);
+                let verdict = direction_conclusion(&result, &tally).verdict;
+                let target_facts = reachability_facts(lighthouse, &result, verdict.token());
+                let direction = lighthouse_direction_fact(
+                    lighthouse,
+                    Some(result.vantage_id.as_str()),
+                    verdict,
+                    Some(result.observed_source_ip.as_str()),
+                    result.binding.as_ref(),
+                    None,
+                );
+                let external_section = external_section(
+                    lighthouse,
+                    &result,
+                    &inbound_hits,
+                    inbound_observer_available,
+                );
+                (finding, target_facts, direction, external_section)
+            }
+            Err(error) => {
+                log::warn!(
+                    "event=LightClaimFailed lighthouse={} kind={} probe_id={} class={} detail={}",
+                    lighthouse_label(lighthouse),
+                    lighthouse.kind.trim(),
+                    lighthouse.probe_id,
+                    error.kind.as_str(),
+                    log_safe_detail(&error.detail),
+                );
+                let verdict = claim_failure_direction(&error).verdict;
+                let direction = lighthouse_direction_fact(
+                    lighthouse,
+                    None,
+                    verdict,
+                    None,
+                    None,
+                    Some(error.kind.as_str()),
+                );
+                (
+                    unavailable_finding(lighthouse, &error),
+                    Vec::new(),
+                    direction,
+                    None,
+                )
+            }
+        };
         facts.extend(target_facts);
-        external_facts.extend(external_target_facts);
+        let mut external_finding = None;
+        if let Some(section) = external_section {
+            external_facts.probes.push(section.probe);
+            external_facts.targets.extend(section.targets);
+            external_facts.claims.extend(section.claims);
+            external_facts.results.extend(section.results);
+            external_finding = Some(section.finding);
+        }
         if let Some(direction) = direction_fact {
             directions.push(direction);
         }
@@ -1228,6 +1240,11 @@ struct ExternalEvidenceItem {
     finished_at: String,
 }
 
+fn nonempty_string(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 fn external_join_limited(items: &[String]) -> String {
     if items.len() <= EXTERNAL_DETAIL_LIST_LIMIT {
         items.join("、")
@@ -1403,12 +1420,33 @@ fn push_claim_section(
     }
 }
 
+/// 一次灯塔的外部地址实测投影：报告节 + v4 结构化事实素材。
+struct ExternalSection {
+    finding: Finding,
+    probe: wist_contracts::extended_fact::ExposureExternalProbeFact,
+    targets: Vec<wist_contracts::extended_fact::ExposureExternalTargetFact>,
+    results: Vec<wist_contracts::extended_fact::ExposureExternalReachabilityFact>,
+    claims: Vec<wist_contracts::extended_fact::ExposureExternalClaimFact>,
+}
+
+/// 报告节（只取 finding）；测试与报告路径使用。
+#[cfg(test)]
 fn finding_from_external_targets(
     lighthouse: &ProbeLighthouse,
     result: &LightProbeResult,
     inbound_hits: &[InboundSyn],
     observer_available: bool,
 ) -> Option<Finding> {
+    external_section(lighthouse, result, inbound_hits, observer_available).map(|s| s.finding)
+}
+
+/// 外部地址实测：报告节 + 扩展事实（v4）。
+fn external_section(
+    lighthouse: &ProbeLighthouse,
+    result: &LightProbeResult,
+    inbound_hits: &[InboundSyn],
+    observer_available: bool,
+) -> Option<ExternalSection> {
     if result.external_targets.is_empty() {
         return None;
     }
@@ -2097,10 +2135,127 @@ fn finding_from_external_targets(
             "Some external addresses have partial/pending/failed/truncated scans: scan_state and scan.truncated are reported as observed and do not mean the address is not exposed",
         );
     }
-    Some(finding)
+    let mut claims = Vec::new();
+    for (claim, evidence) in &proof {
+        claims.push(wist_contracts::extended_fact::ExposureExternalClaimFact {
+            verdict: "proof".to_string(),
+            claim: claim.clone(),
+            evidence: evidence.clone(),
+        });
+    }
+    for (claim, evidence) in &disproof {
+        claims.push(wist_contracts::extended_fact::ExposureExternalClaimFact {
+            verdict: "disproof".to_string(),
+            claim: claim.clone(),
+            evidence: evidence.clone(),
+        });
+    }
+    for (claim, evidence) in &undecided {
+        claims.push(wist_contracts::extended_fact::ExposureExternalClaimFact {
+            verdict: "undecided".to_string(),
+            claim: claim.clone(),
+            evidence: evidence.clone(),
+        });
+    }
+    let nonempty = |value: &str| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    let mode = {
+        let raw = result.mode.trim();
+        wist_contracts::extended_fact::EXTERNAL_PROBE_MODES
+            .contains(&raw)
+            .then(|| raw.to_string())
+    };
+    let probe = wist_contracts::extended_fact::ExposureExternalProbeFact {
+        vantage_id: vantage_label.clone(),
+        vantage_kind: nonempty(vantage_kind),
+        lighthouse_id: nonempty(lighthouse.lighthouse_id.as_str()),
+        lighthouse_label: lighthouse_endpoint_display(lighthouse).map(str::to_string),
+        vantage_network: effective_vantage_network(lighthouse).map(str::to_string),
+        observed_source_ip: nonempty(observed_source),
+        probe_id: nonempty(result.probe_id.as_str()),
+        mode,
+        started_at: nonempty(result.started_at.as_str()),
+        finished_at: nonempty(result.finished_at.as_str()),
+        coverage: wist_contracts::extended_fact::ExposureCoverageFact {
+            read: total_results as u32,
+            rejected: 0,
+            skipped: targets_without_results as u32,
+        },
+    };
+    Some(ExternalSection {
+        finding,
+        probe,
+        targets: external_target_facts(result),
+        results: external_reachability_facts(lighthouse, result, inbound_hits, observer_available),
+        claims,
+    })
 }
 
-/// 把外部地址实测结果转成扩展事实 `external_reachability[]`（v3）。
+/// 外部地址清单（地址粒度，含 0 开放端口被跳过的地址）。
+fn external_target_facts(
+    result: &LightProbeResult,
+) -> Vec<wist_contracts::extended_fact::ExposureExternalTargetFact> {
+    use wist_contracts::extended_fact::ExposureExternalTargetFact;
+    use wist_contracts::investigation::{
+        ADDRESS_SHARING_VALUES, EXTERNAL_ADDRESS_KINDS, EXTERNAL_PORT_SOURCES, EXTERNAL_SCAN_STATES,
+    };
+    let mut facts = Vec::new();
+    for target in &result.external_targets {
+        let external_ip = target.ip.trim();
+        if external_ip.parse::<Ipv4Addr>().is_err() {
+            continue;
+        }
+        let family = target.family.trim();
+        if !family.is_empty() && family != "v4" {
+            continue;
+        }
+        let kind = target.kind.trim();
+        let kind = if EXTERNAL_ADDRESS_KINDS.contains(&kind) {
+            kind.to_string()
+        } else {
+            "unknown".to_string()
+        };
+        let sharing = Some(target.sharing.trim())
+            .filter(|value| ADDRESS_SHARING_VALUES.contains(value))
+            .map(str::to_string);
+        let port_source = target.port_source.trim();
+        if !EXTERNAL_PORT_SOURCES.contains(&port_source) {
+            continue;
+        }
+        let scan = target.scan.as_ref();
+        let scan_state = scan
+            .map(|scan| scan.state.trim())
+            .filter(|state| EXTERNAL_SCAN_STATES.contains(state))
+            .map(str::to_string);
+        let scan_scanned_at = scan
+            .map(|scan| scan.scanned_at.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let scan_expires_at = scan
+            .map(|scan| scan.expires_at.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let scan_open_ports_count = scan.map(|scan| scan.open_ports_count as u32);
+        let scan_truncated = scan.map(|scan| scan.truncated);
+        facts.push(ExposureExternalTargetFact {
+            external_ip: external_ip.to_string(),
+            family: "v4".to_string(),
+            kind,
+            sharing,
+            port_source: port_source.to_string(),
+            scan_state,
+            scan_scanned_at,
+            scan_expires_at,
+            scan_open_ports_count,
+            scan_truncated,
+        });
+    }
+    facts
+}
+
+/// 把外部地址实测结果转成扩展事实 `external_reachability[]`（v3 起；v4 补逐目标证据）。
 fn external_reachability_facts(
     lighthouse: &ProbeLighthouse,
     result: &LightProbeResult,
@@ -2211,6 +2366,18 @@ fn external_reachability_facts(
                 dscp_cleared: (matched.match_kind == Some(InboundMatchKind::ProbeMarker))
                     .then_some(matched.dscp_cleared),
                 inbound_ambiguous: matched.ambiguous.then_some(true),
+                latency_ms: Some(item.latency_ms),
+                started_at: nonempty_string(item.started_at.trim()),
+                finished_at: nonempty_string(item.finished_at.trim()),
+                hit_ttl: matched.hit_ttl,
+                hit_tos: matched.hit_tos,
+                source_ip: item
+                    .source_ip
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| value.parse::<std::net::IpAddr>().is_ok())
+                    .map(str::to_string),
+                source_port: item.source_port.filter(|port| *port > 0),
             });
         }
     }
@@ -6233,7 +6400,10 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert!(facts.is_empty());
         assert!(directions.is_empty());
-        assert!(external_facts.is_empty());
+        assert!(external_facts.results.is_empty());
+        assert!(external_facts.probes.is_empty());
+        assert!(external_facts.targets.is_empty());
+        assert!(external_facts.claims.is_empty());
     }
 
     #[test]
@@ -8176,10 +8346,165 @@ mod tests {
             "{note}"
         );
         assert!(external.rows[0].note.contains("external_ip=203.0.113.10"));
-        assert_eq!(external_facts.len(), 1);
-        assert_eq!(external_facts[0].external_ip, "203.0.113.10");
-        assert_eq!(external_facts[0].outcome, "reachable");
-        assert_eq!(external_facts[0].port_source, "scan_fresh");
-        assert_eq!(external_facts[0].scan_state.as_deref(), Some("scanned"));
+        assert_eq!(external_facts.results.len(), 1);
+        assert_eq!(external_facts.results[0].external_ip, "203.0.113.10");
+        assert_eq!(external_facts.results[0].outcome, "reachable");
+        assert_eq!(external_facts.results[0].port_source, "scan_fresh");
+        assert_eq!(
+            external_facts.results[0].scan_state.as_deref(),
+            Some("scanned")
+        );
+        assert_eq!(external_facts.probes.len(), 1);
+        let probe = &external_facts.probes[0];
+        assert_eq!(probe.vantage_id, "vantage-1");
+        assert_eq!(probe.vantage_kind.as_deref(), Some("internet"));
+        assert_eq!(probe.lighthouse_id.as_deref(), Some("internet-lh1"));
+        assert_eq!(probe.observed_source_ip.as_deref(), Some("198.51.100.7"));
+        assert_eq!(probe.probe_id.as_deref(), Some("prb_1"));
+        assert_eq!(probe.mode.as_deref(), Some("existing_listener"));
+        assert_eq!(probe.started_at.as_deref(), Some("2026-12-28T07:00:00Z"));
+        assert_eq!(probe.finished_at.as_deref(), Some("2026-12-28T07:00:05Z"));
+        assert_eq!(probe.coverage.read, 1);
+        assert_eq!(probe.coverage.rejected, 0);
+        assert_eq!(probe.coverage.skipped, 0);
+        assert_eq!(external_facts.targets.len(), 1);
+        let target = &external_facts.targets[0];
+        assert_eq!(target.external_ip, "203.0.113.10");
+        assert_eq!(target.kind, "eip");
+        assert_eq!(target.sharing.as_deref(), Some("dedicated"));
+        assert_eq!(target.port_source, "scan_fresh");
+        assert_eq!(target.scan_state.as_deref(), Some("scanned"));
+        assert_eq!(
+            target.scan_scanned_at.as_deref(),
+            Some("2026-12-28T07:00:00Z")
+        );
+        assert_eq!(
+            target.scan_expires_at.as_deref(),
+            Some("2026-12-28T08:00:00Z")
+        );
+        assert_eq!(target.scan_open_ports_count, Some(1));
+        assert_eq!(target.scan_truncated, Some(false));
+        assert_eq!(external_facts.results[0].latency_ms, Some(3));
+        assert_eq!(
+            external_facts.results[0].started_at.as_deref(),
+            Some("2026-12-28T07:00:01Z")
+        );
+        assert_eq!(
+            external_facts.results[0].finished_at.as_deref(),
+            Some("2026-12-28T07:00:02Z")
+        );
+        assert!(!external_facts.claims.is_empty());
+        assert!(
+            external_facts
+                .claims
+                .iter()
+                .all(|claim| !claim.claim.trim().is_empty() && !claim.evidence.trim().is_empty())
+        );
+        // 从真实 mock 产出的 v4 事实素材拼成完整扩展事实，必须过契约校验并可往返。
+        let draft = crate::exposure_extended_fact::ExposureExtendedFactDraft {
+            host: wist_contracts::extended_fact::ExtendedFactHost {
+                host_name: "node-02".into(),
+                machine_id: None,
+            },
+            network_exposure_level: None,
+            threat_level: "unknown".into(),
+            listeners: Vec::new(),
+            reachability: Vec::new(),
+            reachability_directions: Vec::new(),
+            external_reachability: external_facts.results.clone(),
+            external_probes: external_facts.probes.clone(),
+            external_targets: external_facts.targets.clone(),
+            external_claims: external_facts.claims.clone(),
+        };
+        let fact = draft.into_fact("cmd-exposure-v4", "2026-12-28T07:00:05Z");
+        fact.validate()
+            .expect("mock v4 fact must be contract-valid");
+        let wire = serde_json::to_value(&fact).expect("encode v4 fact");
+        let back: wist_contracts::extended_fact::ExposureExtendedFact =
+            serde_json::from_value(wire).expect("decode v4 fact");
+        assert_eq!(back, fact);
+        assert!(back.external_reachability[0].started_at.is_some());
+    }
+
+    #[test]
+    fn external_section_v4_keeps_skipped_addresses_and_applies_closed_sets() {
+        let lighthouse = light(
+            "internet-lh1",
+            "vantage-1",
+            "internet",
+            "https://light.example:2034",
+            "prb_1",
+        );
+        let mut zero_ports = external_scan("cache_hit", false).expect("scan");
+        zero_ports.open_ports_count = 0;
+        let res = external_result_with_targets(vec![
+            external_target(
+                "203.0.113.10",
+                "eip",
+                "dedicated",
+                "scan_fresh",
+                external_scan("scanned", false),
+                Vec::new(),
+                vec![external_http_result(
+                    443,
+                    "reachable",
+                    "2026-12-28T07:00:01Z",
+                    "2026-12-28T07:00:02Z",
+                )],
+            ),
+            // 扫描完成且无开放端口：0 条结果，但必须进入 external_targets[]。
+            external_target(
+                "203.0.113.11",
+                "wan_ip",
+                "unknown",
+                "scan_cache",
+                Some(zero_ports),
+                Vec::new(),
+                Vec::new(),
+            ),
+            // 非 IPv4：不进入事实，也不能拖死整份事实。
+            external_target(
+                "2001:db8::1",
+                "eip",
+                "dedicated",
+                "scan_fresh",
+                external_scan("scanned", false),
+                Vec::new(),
+                vec![external_http_result(
+                    80,
+                    "reachable",
+                    "2026-12-28T07:00:01Z",
+                    "2026-12-28T07:00:02Z",
+                )],
+            ),
+        ]);
+        let section = external_section(&lighthouse, &res, &[], true).expect("section");
+        // probe：灯塔展示名 / 模式 / 任务号 / 窗口 / 覆盖（读到 1、跳过 2）。
+        assert_eq!(
+            section.probe.lighthouse_label.as_deref(),
+            Some("light.example:2034")
+        );
+        assert_eq!(section.probe.mode.as_deref(), Some("existing_listener"));
+        assert_eq!(section.probe.probe_id.as_deref(), Some("prb_1"));
+        assert_eq!(section.probe.coverage.read, 2);
+        assert_eq!(section.probe.coverage.rejected, 0);
+        assert_eq!(section.probe.coverage.skipped, 1);
+        // targets：两个合法 IPv4 地址（含无开放端口的那个），非法 IPv6 被丢弃。
+        assert_eq!(section.targets.len(), 2);
+        assert_eq!(section.targets[0].external_ip, "203.0.113.10");
+        assert_eq!(section.targets[1].external_ip, "203.0.113.11");
+        assert_eq!(section.targets[1].scan_open_ports_count, Some(0));
+        assert_eq!(section.targets[1].scan_state.as_deref(), Some("cache_hit"));
+        // results：只保留 IPv4 可达结果。
+        assert_eq!(section.results.len(), 1);
+        assert_eq!(section.results[0].external_ip, "203.0.113.10");
+        // claims：至少有未决/证伪一条。
+        assert!(!section.claims.is_empty());
+        assert!(
+            section
+                .claims
+                .iter()
+                .all(|claim| ["proof", "disproof", "undecided"].contains(&claim.verdict.as_str()))
+        );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "wist-agentd"
-version = "0.89.2" #@gxl:set(version)
+version = "0.90.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 description = "Edge controller daemon and bundled executor for the wist agent runtime"
@@ -62,7 +62,7 @@ tokio = { version = "1.48", features = ["full"] }
 # 下限必须是 0.10.4：本仓用 `AgentLocalStandingWork.collection`（采集面采集结果），
 # 0.10.3 没这个字段。写成 `0.10.3` 时一个 `cargo update -Z minimal-versions`
 # 或 CI 的最小版本任务就能解析到编译不过的版本。
-wist-contracts = { version = "0.27.5" }
+wist-contracts = { version = "0.27.6" }
 # 本地联调：切 path（整条链一起切）
 #wist-contracts = { version = "0.12", path = "../wist-contracts" }
 # 跨进程 seam 报文（enrollment / agent_status / gateway / work / agent_uplink）。
@@ -193,9 +193,8 @@ path = "src/bin/wist-upgrader.rs"
 # 2026-12-28：contracts 0.27.0 / api 0.26.0 / metrics 0.35.0 / validate 0.25.0 均已发布，patch 注回。
 # 2026-12-29：合同新增 `EXTERNAL_TERMINATED_AT_HOST=not_exposed` —— contracts **0.27.3 已发布**，
 # patch 已切回 registry（保留注释，否则 CI 报 `patch location ... does not contain packages`）。
-# 2026-12-29（软件资产跨平台）：`GovernedSoftware.product_id` 是 contracts 的追加内容 ——
-# contracts **0.27.5 已发布**，patch 已注回 registry（保留注释，否则 CI 报 `patch location ... does not contain packages`）。
-#wist-contracts = { path = "../wist-contracts" }
+# 2026-12-30（exposure v4）：外部地址实测补探测会话元信息/地址清单/命题 —— 联调期走 path。
+wist-contracts = { path = "../wist-contracts" }
 #wist-api = { path = "../wist-api" }
 #wist-validate = { path = "../wist-validate" }
 #

@@ -3,6 +3,20 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.90.0-alpha] - 2026-12-30
+
+### 新增
+
+- 暴露面调查产出的扩展事实升到 `wist.extfact.exposure/v4`，把调查报告里已有的证据
+  补进结构化事实，Atlas 面板不再只能靠反推：
+  - 顶层 `external_probes[]`：灯塔展示名、探测模式、灯塔任务号、探测窗口与覆盖
+    （读到 / 被拒 / 跳过）；
+  - 顶层 `external_targets[]`：全量外部地址扫描清单（含 0 开放端口被跳过的地址、
+    `scan_state` / `scan_open_ports_count` / `scan_scanned_at` / `scan_truncated`）；
+  - 顶层 `external_claims[]`：报告「证明 / 证伪 / 未决」的命题与证据；
+  - `external_reachability[]` 逐目标补 `latency_ms` / `started_at` / `finished_at` /
+    `hit_ttl` / `hit_tos` / `source_ip` / `source_port`（灯塔侧源元组）。
+
 ## [0.89.2-alpha] - 2026-12-30
 
 ### 修复

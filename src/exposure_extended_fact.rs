@@ -1,14 +1,16 @@
-//! 暴露面扩展事实草稿（`wist.extfact.exposure/v3`）。
+//! 暴露面扩展事实草稿（`wist.extfact.exposure/v4`）。
 //!
 //! 设计见 `wist-design/doc/design/center/exposure-reachability-lighthouse.md` §14 / §18.5：
 //! `exposure` 调查任务完成时，除 `IVSREP` 调查报告外，再产出一份结构化资产事实
 //! （主机监听 + 网络可达性 + 方向结论/灯塔侧网段 + 网关声明的网络暴露等级/威胁等级 +
-//! 客户外部地址可达性），经数据面 ` DSNAP: `（信封 `schema=atlas.in.extfact.v1`）进 Atlas。
+//! 客户外部地址可达性及探测会话元信息/地址清单/命题），经数据面 ` DSNAP: `
+//! （信封 `schema=atlas.in.extfact.v1`）进 Atlas。
 //!
 //! 草稿在执行调查时产出；`command_id` 与 `observed_at` 在 daemon 收尾回传时注入。
 
 use wist_contracts::extended_fact::{
-    EXTFACT_EXPOSURE_SCHEMA_V3, ExposureExtendedFact, ExposureExternalReachabilityFact,
+    EXTFACT_EXPOSURE_SCHEMA_V4, ExposureExtendedFact, ExposureExternalClaimFact,
+    ExposureExternalProbeFact, ExposureExternalReachabilityFact, ExposureExternalTargetFact,
     ExposureListenerFact, ExposureReachabilityDirectionFact, ExposureReachabilityFact,
     ExtendedFactHost, TOPIC_EXPOSURE as EXTFACT_TOPIC_EXPOSURE,
 };
@@ -31,13 +33,19 @@ pub(crate) struct ExposureExtendedFactDraft {
     pub reachability_directions: Vec<ExposureReachabilityDirectionFact>,
     /// 客户外部地址可达性（v3 新增；无外部目标时为空并省略）。
     pub external_reachability: Vec<ExposureExternalReachabilityFact>,
+    /// 外部地址实测探测会话元信息（v4 新增；每台灯塔一条）。
+    pub external_probes: Vec<ExposureExternalProbeFact>,
+    /// 外部地址清单（v4 新增；含无开放端口被跳过的地址）。
+    pub external_targets: Vec<ExposureExternalTargetFact>,
+    /// 外部地址实测的报告命题与证据（v4 新增）。
+    pub external_claims: Vec<ExposureExternalClaimFact>,
 }
 
 impl ExposureExtendedFactDraft {
-    /// 注入命令 id 与观测时刻，得到可校验/可上行的 `wist.extfact.exposure/v3`。
+    /// 注入命令 id 与观测时刻，得到可校验/可上行的 `wist.extfact.exposure/v4`。
     pub(crate) fn into_fact(self, command_id: &str, observed_at: &str) -> ExposureExtendedFact {
         ExposureExtendedFact {
-            schema: EXTFACT_EXPOSURE_SCHEMA_V3.to_string(),
+            schema: EXTFACT_EXPOSURE_SCHEMA_V4.to_string(),
             observed_at: observed_at.to_string(),
             command_id: command_id.to_string(),
             topic: EXTFACT_TOPIC_EXPOSURE.to_string(),
@@ -48,6 +56,9 @@ impl ExposureExtendedFactDraft {
             reachability: self.reachability,
             reachability_directions: self.reachability_directions,
             external_reachability: self.external_reachability,
+            external_probes: self.external_probes,
+            external_targets: self.external_targets,
+            external_claims: self.external_claims,
         }
     }
 }
@@ -99,6 +110,13 @@ mod tests {
             marker_hops: Some(6),
             dscp_cleared: Some(false),
             inbound_ambiguous: None,
+            latency_ms: Some(3),
+            started_at: Some("2026-12-26T06:13:36Z".into()),
+            finished_at: Some("2026-12-26T06:13:37Z".into()),
+            hit_ttl: Some(189),
+            hit_tos: Some(28),
+            source_ip: Some("198.51.100.7".into()),
+            source_port: Some(51234),
         }
     }
 
@@ -137,10 +155,44 @@ mod tests {
             }],
             reachability_directions: vec![sample_direction()],
             external_reachability: vec![sample_external_fact()],
+            external_probes: vec![ExposureExternalProbeFact {
+                vantage_id: "internet-lh1".into(),
+                vantage_kind: Some("internet".into()),
+                lighthouse_id: Some("internet-lh1".into()),
+                vantage_network: None,
+                lighthouse_label: Some("light.example:2034".into()),
+                observed_source_ip: Some("198.51.100.7".into()),
+                probe_id: Some("prb_fixture".into()),
+                mode: Some("existing_listener".into()),
+                started_at: Some("2026-12-26T06:13:36Z".into()),
+                finished_at: Some("2026-12-26T06:13:37Z".into()),
+                coverage: wist_contracts::extended_fact::ExposureCoverageFact {
+                    read: 1,
+                    rejected: 0,
+                    skipped: 0,
+                },
+            }],
+            external_targets: vec![ExposureExternalTargetFact {
+                external_ip: "203.0.113.10".into(),
+                family: "v4".into(),
+                kind: "eip".into(),
+                sharing: Some("dedicated".into()),
+                port_source: "scan_fresh".into(),
+                scan_state: Some("scanned".into()),
+                scan_scanned_at: Some("2026-12-26T06:00:00Z".into()),
+                scan_expires_at: Some("2026-12-26T07:00:00Z".into()),
+                scan_open_ports_count: Some(1),
+                scan_truncated: Some(false),
+            }],
+            external_claims: vec![ExposureExternalClaimFact {
+                verdict: "proof".into(),
+                claim: "tcp/v4/203.0.113.10:443 经 NAT/转发终止在本机".into(),
+                evidence: "入站 SYN 匹配探测信标".into(),
+            }],
         };
         let fact = draft.into_fact("cmd-exposure-1", "2026-12-26T06:13:37Z");
         fact.validate().expect("draft fact must be contract-valid");
-        assert_eq!(fact.schema, EXTFACT_EXPOSURE_SCHEMA_V3);
+        assert_eq!(fact.schema, EXTFACT_EXPOSURE_SCHEMA_V4);
         assert_eq!(fact.topic, "exposure");
         assert_eq!(fact.command_id, "cmd-exposure-1");
         assert_eq!(fact.threat_level, "medium");
@@ -175,6 +227,9 @@ mod tests {
                 failure_class: Some(FAILURE_CLASS_TIMEOUT.into()),
             }],
             external_reachability: Vec::new(),
+            external_probes: Vec::new(),
+            external_targets: Vec::new(),
+            external_claims: Vec::new(),
         };
         let fact = draft.into_fact("cmd-exposure-2", "2026-12-26T06:13:37Z");
         fact.validate().expect("unset exposure fact valid");
