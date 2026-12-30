@@ -514,13 +514,13 @@ async fn renewal_decision(
             CertificateValidity::Valid => {
                 // 有效期内只有两种理由会主动续：
                 // · 排障强制（`refresh --only credentials`）；
-                // · 缺中间 CA 链（网关 ≥0.32.0 才会拼链；存量 leaf-only 证书在只信中心
-                //   CA-G 根的共享互联网灯塔会 UnknownCA）。同一张证书只试一次，防止对
-                //   不会签链的旧网关每个周期都空转。
+                // · 缺中间 CA 链（网关 ≥0.32.0 才会拼链；存量 leaf-only 证书在只信
+                //   中心 CA-G 根的共享互联网灯塔会 UnknownCA）；
+                //   同一张证书失败后按冷却期重试，网关后来具备拼链能力时可自愈。
                 let forced = trigger == RenewalTrigger::Forced;
                 let chain_repair = trigger == RenewalTrigger::Due
                     && !status.has_chain
-                    && !chain_repair_already_attempted(&paths, &status.not_after);
+                    && leaf_only_repair_due(&paths, &status.not_after);
                 if !forced && !chain_repair {
                     return RenewalDecision::NotDue;
                 }
@@ -544,16 +544,34 @@ async fn renewal_decision(
     renew_now(config, state_dir).await
 }
 
-/// 同一张 leaf-only 证书（按 `not_after` 识别）是否已经做过一次补链尝试。
-fn chain_repair_already_attempted(
+/// 缺链补链的冷却期：同一张 leaf-only 证书失败后按此周期重试（网关后来具备拼链能力时能自愈）。
+const LEAF_ONLY_REPAIR_COOLDOWN: time::Duration = time::Duration::hours(6);
+
+/// 这次巡检是否该尝试「缺链补链」。
+///
+/// - 没台账 / 换了新证书（`not_after` 不同，含已带链的新证书）→ 可以试；
+/// - 同一张证书且冷却期已过 → 再试一次；
+/// - 旧台账只有 `leaf_only_repair_not_after`、没有 `leaf_only_repair_at`（本修复前升级上
+///   来的存量）→ 允许立即试一次，让存量 leaf-only 证书有机会愈合。
+fn leaf_only_repair_due(
     paths: &state_store::client_identity::ClientIdentityPaths,
     not_after: &str,
 ) -> bool {
-    state_store::client_identity::read_renewal_ledger(paths)
-        .ok()
-        .flatten()
-        .and_then(|ledger| ledger.leaf_only_repair_not_after)
-        .is_some_and(|attempted| attempted == not_after)
+    let Ok(Some(ledger)) = state_store::client_identity::read_renewal_ledger(paths) else {
+        return true;
+    };
+    if ledger.leaf_only_repair_not_after.as_deref() != Some(not_after) {
+        return true;
+    }
+    let Some(attempted_at) = ledger.leaf_only_repair_at.as_deref() else {
+        return true;
+    };
+    let Ok(attempted) =
+        time::OffsetDateTime::parse(attempted_at, &time::format_description::well_known::Rfc3339)
+    else {
+        return true;
+    };
+    time::OffsetDateTime::now_utc() - attempted >= LEAF_ONLY_REPAIR_COOLDOWN
 }
 
 async fn renew_now(config: &mut AgentConfig, state_dir: &Path) -> RenewalDecision {
@@ -589,18 +607,31 @@ fn record_renewal_ledger(state_dir: &Path, decision: &RenewalDecision) {
         .as_ref()
         .map(|status| status.not_after.clone())
         .unwrap_or_default();
-    // 补链防抖标记：`Renewed` 后看新证书是否仍缺链（缺 → 记下新证书的 not_after；
-    // 带链了 → 清掉）；非 `Renewed` 的判定必须原样保留上一次的标记，否则 `NotDue`
-    // 的每次巡检都会把防抖抹掉。
-    let leaf_only_repair_not_after = match decision {
-        RenewalDecision::Renewed => status
-            .as_ref()
-            .filter(|status| !status.has_chain)
-            .map(|status| status.not_after.clone()),
-        _ => state_store::client_identity::read_renewal_ledger(&paths)
-            .ok()
-            .flatten()
-            .and_then(|ledger| ledger.leaf_only_repair_not_after),
+    // 补链防抖标记：`Renewed` 后看新证书是否仍缺链（缺 → 记下新证书的 not_after
+    // 与本次尝试时刻；带链了 → 清掉）；非 `Renewed` 的判定必须原样保留上一次的标记，
+    // 否则 `NotDue` 的每次巡检都会把防抖抹掉。
+    let previous = state_store::client_identity::read_renewal_ledger(&paths)
+        .ok()
+        .flatten();
+    let preserved = || {
+        (
+            previous
+                .as_ref()
+                .and_then(|ledger| ledger.leaf_only_repair_not_after.clone()),
+            previous
+                .as_ref()
+                .and_then(|ledger| ledger.leaf_only_repair_at.clone()),
+        )
+    };
+    let (leaf_only_repair_not_after, leaf_only_repair_at) = match (&decision, &status) {
+        // 续期成功且读到新证书：带链 → 清标记；仍缺链 → 记下新证书与本次尝试时刻。
+        (RenewalDecision::Renewed, Some(status)) if status.has_chain => (None, None),
+        (RenewalDecision::Renewed, Some(status)) => {
+            (Some(status.not_after.clone()), Some(now_rfc3339()))
+        }
+        // 续期成功但新证书状态读不到（或非 `Renewed`）：无法判断，原样保留，
+        // 避免把冷却标记抹掉后每个巡检周期都重复续期。
+        _ => preserved(),
     };
     let ledger = state_store::client_identity::RenewalLedger {
         checked_at: now_rfc3339(),
@@ -608,6 +639,7 @@ fn record_renewal_ledger(state_dir: &Path, decision: &RenewalDecision) {
         detail: decision.ledger_detail(),
         not_after,
         leaf_only_repair_not_after,
+        leaf_only_repair_at,
     };
     if let Err(err) = state_store::client_identity::store_renewal_ledger(&paths, &ledger) {
         eprintln!("wist-agentd cannot record the renewal ledger: {err}");
@@ -1705,9 +1737,9 @@ state_dir = "state"
         let _ = fs::remove_dir_all(state_dir);
     }
 
-    /// 旧网关（续回来的仍只有 leaf）：补链只试一次 —— 下一轮直接 `NotDue`，不重复打网关。
+    /// 旧网关（续回来的仍只有 leaf）：冷却期内不重复打网关（补链按冷却期重试，不再永久放弃）。
     #[tokio::test]
-    async fn leaf_only_repair_is_attempted_once_when_gateway_still_returns_leaf_only() {
+    async fn leaf_only_repair_is_not_retried_within_cooldown() {
         let state_dir = temp_dir("renewal-chain-repair-once");
         let mut config = config();
         config.paths.state_dir = state_dir.display().to_string();
@@ -1750,6 +1782,116 @@ state_dir = "state"
             ledger.leaf_only_repair_not_after.as_deref(),
             Some(after_first.not_after.as_str()),
             "NotDue 巡检必须保留补链防抖标记"
+        );
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    /// 冷却期过后重试：网关后来具备拼链能力时 leaf-only 证书能自愈；
+    /// 旧台账（只有 `not_after` 无尝试时间）应允许立即重试一次（存量证书修复路径）。
+    #[tokio::test]
+    async fn leaf_only_repair_retries_after_cooldown_and_self_heals() {
+        let state_dir = temp_dir("renewal-chain-repair-cooldown");
+        let mut config = config();
+        config.paths.state_dir = state_dir.display().to_string();
+        config.agent.agent_id = Some("agent-x".to_string());
+        let paths = crate::state_store::client_identity::ClientIdentityPaths::under(&state_dir);
+        let (leaf_only_pem, key_pem) = self_signed_identity_pem(37);
+        fs::create_dir_all(paths.key_file.parent().expect("parent")).expect("key dir");
+        fs::write(&paths.key_file, &key_pem).expect("write key");
+        crate::state_store::client_identity::store_client_certificate(&paths, &leaf_only_pem)
+            .expect("store certificate");
+
+        // 旧台账：记过 `leaf_only_repair_not_after`、但没有尝试时刻（升级前写下的）。
+        let before = crate::state_store::client_identity::client_certificate_status(&paths)
+            .expect("status")
+            .expect("cert");
+        crate::state_store::client_identity::store_renewal_ledger(
+            &paths,
+            &crate::state_store::client_identity::RenewalLedger {
+                checked_at: "2026-12-28T00:00:00Z".to_string(),
+                outcome: "not_due".to_string(),
+                detail: "credential is not due for renewal".to_string(),
+                not_after: before.not_after.clone(),
+                leaf_only_repair_not_after: Some(before.not_after.clone()),
+                leaf_only_repair_at: None,
+            },
+        )
+        .expect("store legacy ledger");
+
+        // 旧台账 → 立即再试一次（网关这轮仍回 leaf-only）。
+        let still_leaf_only_pem = cert_for_key(&key_pem, 37);
+        let (endpoint, server) = spawn_renew_gateway(still_leaf_only_pem).await;
+        config.control_plane.endpoint = Some(endpoint);
+        let first = super::renew_credential_if_due(&mut config, &state_dir).await;
+        server.await.expect("server task");
+        assert_eq!(first, super::RenewalDecision::Renewed);
+        let mut ledger = crate::state_store::client_identity::read_renewal_ledger(&paths)
+            .expect("read ledger")
+            .expect("ledger");
+        assert!(ledger.leaf_only_repair_at.is_some());
+
+        // 冷却期内：不再打网关。
+        let second = super::renew_credential_if_due(&mut config, &state_dir).await;
+        assert_eq!(second, super::RenewalDecision::NotDue);
+
+        // 冷却期已过（把尝试时刻回溯），网关这次返回带链证书 → 自愈。
+        ledger.leaf_only_repair_at = Some("2020-01-01T00:00:00Z".to_string());
+        crate::state_store::client_identity::store_renewal_ledger(&paths, &ledger)
+            .expect("store ledger");
+        let (repaired_pem, _) = self_signed_identity_pem_with_chain(37);
+        let (endpoint, server) = spawn_renew_gateway(repaired_pem).await;
+        config.control_plane.endpoint = Some(endpoint);
+        let third = super::renew_credential_if_due(&mut config, &state_dir).await;
+        server.await.expect("server task");
+        assert_eq!(third, super::RenewalDecision::Renewed);
+        let after = crate::state_store::client_identity::client_certificate_status(&paths)
+            .expect("status")
+            .expect("cert");
+        assert!(after.has_chain, "renewed certificate must carry the chain");
+        let ledger = crate::state_store::client_identity::read_renewal_ledger(&paths)
+            .expect("read ledger")
+            .expect("ledger");
+        assert_eq!(ledger.leaf_only_repair_not_after, None);
+        assert_eq!(ledger.leaf_only_repair_at, None);
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    /// 续期成功但新证书状态读不到（`status = None`）时，不能把已有的补链冷却标记抹掉 ——
+    /// 否则下一个巡检周期会重复续期（网关没配链时形成每个周期一次的空转）。
+    #[test]
+    fn record_renewal_ledger_preserves_repair_markers_when_status_unreadable() {
+        let state_dir = temp_dir("renewal-ledger-preserve");
+        let paths = crate::state_store::client_identity::ClientIdentityPaths::under(&state_dir);
+        fs::create_dir_all(paths.renewal_file.parent().expect("parent")).expect("state dir");
+        crate::state_store::client_identity::store_renewal_ledger(
+            &paths,
+            &crate::state_store::client_identity::RenewalLedger {
+                checked_at: "2026-01-01T00:00:00Z".to_string(),
+                outcome: "renewed".to_string(),
+                detail: "credential renewed".to_string(),
+                not_after: "2026-02-01T00:00:00Z".to_string(),
+                leaf_only_repair_not_after: Some("2026-02-01T00:00:00Z".to_string()),
+                leaf_only_repair_at: Some("2026-01-01T00:00:00Z".to_string()),
+            },
+        )
+        .expect("store legacy ledger");
+
+        // 没有 client.crt.pem → 续期后读不到新证书状态。
+        super::record_renewal_ledger(&state_dir, &super::RenewalDecision::Renewed);
+
+        let ledger = crate::state_store::client_identity::read_renewal_ledger(&paths)
+            .expect("read ledger")
+            .expect("ledger");
+        assert_eq!(ledger.outcome, "renewed");
+        assert_eq!(
+            ledger.leaf_only_repair_not_after.as_deref(),
+            Some("2026-02-01T00:00:00Z"),
+            "markers must be preserved when the renewed certificate cannot be read"
+        );
+        assert_eq!(
+            ledger.leaf_only_repair_at.as_deref(),
+            Some("2026-01-01T00:00:00Z"),
+            "cooldown timestamp must be preserved"
         );
         let _ = fs::remove_dir_all(state_dir);
     }
@@ -2162,6 +2304,7 @@ state_dir = "state"
                 detail: String::new(),
                 not_after: String::new(),
                 leaf_only_repair_not_after: None,
+                leaf_only_repair_at: None,
             },
         )
         .expect("ledger");

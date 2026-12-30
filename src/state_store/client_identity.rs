@@ -171,11 +171,15 @@ pub struct RenewalLedger {
     pub detail: String,
     /// 最近一次已知的证书到期时间（RFC3339）；没有证书时为空串。
     pub not_after: String,
-    /// 「缺链补链」只对同一张证书试一次：若续期回来的新证书仍然只有 leaf
-    /// （旧网关 / 未配 `[agent].ca_chain_file`），把新证书的 `not_after` 记在这里，
-    /// 换新证书前不再按缺链重复续期（避免对不会签链的网关每个周期空转）。
+    /// 「缺链补链」的防抖标记：若续期回来的新证书仍然只有 leaf
+    /// （旧网关 / 未配 `[agent].ca_chain_file`），把新证书的 `not_after` 记在这里。
+    /// Note：它不再永久阻止重试，而是配合 `leaf_only_repair_at` 按冷却期重试（网关
+    /// 后来具备了拼链能力时能自愈）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_only_repair_not_after: Option<String>,
+    /// 最近一次「缺链补链」尝试的时刻（RFC3339）；冷却期内不重复试。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_only_repair_at: Option<String>,
 }
 
 pub fn store_renewal_ledger(paths: &ClientIdentityPaths, ledger: &RenewalLedger) -> io::Result<()> {
@@ -416,6 +420,7 @@ mod tests {
             detail: "renewed until 2026-11-04T00:00:00+00:00".to_string(),
             not_after: "2026-11-04T00:00:00+00:00".to_string(),
             leaf_only_repair_not_after: Some("2026-11-04T00:00:00+00:00".to_string()),
+            leaf_only_repair_at: Some("2026-09-28T00:00:00+00:00".to_string()),
         };
         store_renewal_ledger(&paths, &ledger).expect("store");
         assert_eq!(read_renewal_ledger(&paths).expect("read"), Some(ledger));
@@ -430,6 +435,7 @@ mod tests {
         )
         .expect("deserialize legacy ledger");
         assert_eq!(ledger.leaf_only_repair_not_after, None);
+        assert_eq!(ledger.leaf_only_repair_at, None);
     }
 
     /// 只有 leaf 的证书 `has_chain=false`；拼上第二张证书后 `has_chain=true`。

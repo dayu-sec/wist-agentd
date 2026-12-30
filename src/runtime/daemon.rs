@@ -5644,6 +5644,7 @@ mod tests {
                 detail: "credential renewed".to_string(),
                 not_after: "2026-11-04T00:00:00Z".to_string(),
                 leaf_only_repair_not_after: None,
+                leaf_only_repair_at: None,
             },
         )
         .expect("store renewal ledger");

@@ -3996,6 +3996,7 @@ mod tests {
                 detail: "http\n  -> Info: enrollment http error".to_string(),
                 not_after: String::new(),
                 leaf_only_repair_not_after: None,
+                leaf_only_repair_at: None,
             },
         )
         .expect("store renewal ledger");
