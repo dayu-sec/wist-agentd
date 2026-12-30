@@ -377,9 +377,9 @@ pub(crate) fn local_cpu_cores() -> Option<u32> {
 ///   的干净文件页算进来——这些页内核随时可回收，不构成内存压力，实测同一个进程
 ///   RSS 53.8 MB vs footprint 9.4 MB，差近 6 倍，上报 RSS 会让面板和用户看到的工具对不上。
 /// - **Linux**：`VmRSS`，与 `top` 的 `RES`、`ps` 的 `rss` 是同一个数，无需换算。
-/// - **Windows**：`GetProcessMemoryInfo` 的 `WorkingSetSize`（任务管理器 / Process Explorer
-///   的「工作集」口径）。没有取「专用工作集」是因为它需要额外查询 working set 明细，
-///   而这个值就是与 RSS 对等的常用口径。
+/// - **Windows**：`GetProcessMemoryInfo` 的 `WorkingSetSize`（资源监视器 / Process Explorer
+///   的「工作集」口径）。没有取「专用工作集」（任务管理器「内存」列）是因为它需要额外查询
+///   working set 明细；工作集是与 Linux RSS / macOS footprint 对等的常用口径。
 pub(crate) fn current_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -488,17 +488,9 @@ pub(crate) fn cpu_ticks() -> Option<u64> {
 /// Windows：本进程累计内核 + 用户态时间（单位 100ns，与 `ticks_per_sec()` 对应）。
 #[cfg(windows)]
 fn windows_cpu_ticks() -> Option<u64> {
-    use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
-    fn to_u64(ft: FILETIME) -> u64 {
-        ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
-    }
-
-    let mut creation = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
+    let mut creation = empty_filetime();
     let mut exit = creation;
     let mut kernel = creation;
     let mut user = creation;
@@ -512,7 +504,21 @@ fn windows_cpu_ticks() -> Option<u64> {
             &mut user,
         )
     };
-    (ok != 0).then(|| to_u64(kernel) + to_u64(user))
+    (ok != 0).then(|| filetime_to_u64(kernel) + filetime_to_u64(user))
+}
+
+#[cfg(windows)]
+fn empty_filetime() -> windows_sys::Win32::Foundation::FILETIME {
+    windows_sys::Win32::Foundation::FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    }
+}
+
+/// `FILETIME` 是低/高两个 32 位字，必须按 64 位无符号拼回（单位 100ns）。
+#[cfg(windows)]
+fn filetime_to_u64(ft: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
 }
 
 #[cfg(target_os = "linux")]
@@ -611,13 +617,65 @@ mod tests {
         );
     }
 
+    /// 支持自观测的平台都必须能读到本进程的 CPU 计数与内存。
+    ///
+    /// 钉的是「平台分支不能静默退化成 `None`」：Windows 曾落到兜底分支返回 `None`，
+    /// 页面上的「内存」「CPU 单核」就全变 `—`。
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn supported_platforms_expose_process_cpu_and_memory() {
+        assert!(cpu_ticks().is_some(), "应能读到本进程 CPU 累计时间");
+        assert!(ticks_per_sec() > 0, "tick 频率必须为正");
+        let memory = current_memory_bytes().expect("应能读到本进程内存");
+        assert!(memory > 0, "本进程内存应大于 0，得到 {memory}");
+        assert!(
+            local_cpu_cores().is_some_and(|cores| cores > 0),
+            "应能读到本机逻辑核数"
+        );
+        // snapshot 是同一条组装链，单独过一遍，避开「函数有值、组装时丢字段」。
+        let snapshot = snapshot();
+        assert!(
+            snapshot.memory_bytes.is_some_and(|bytes| bytes > 0),
+            "snapshot 必须带上本进程内存"
+        );
+        assert!(
+            snapshot.cpu_cores.is_some_and(|cores| cores > 0),
+            "snapshot 必须带上逻辑核数"
+        );
+    }
+
     /// Windows 上自观测必须能读到本进程的 CPU 计数与内存（否则机队列显示 `—`）。
     #[cfg(windows)]
     #[test]
     fn windows_self_observation_reads_cpu_and_memory() {
-        assert!(cpu_ticks().is_some(), "Windows 应能读到本进程 CPU 时间");
+        let first = cpu_ticks().expect("Windows 应能读到本进程 CPU 时间");
+        let second = cpu_ticks().expect("Windows 应能读到本进程 CPU 时间");
+        assert!(second >= first, "进程 CPU 时间不应回退：{first} → {second}");
         let memory = current_memory_bytes().expect("Windows 应能读到本进程内存");
         assert!(memory > 0, "Windows 本进程内存应大于 0，得到 {memory}");
+        // GetProcessTimes 的 FILETIME 是 100ns，比例换算必须用同一个单位。
+        assert_eq!(ticks_per_sec(), 10_000_000);
+    }
+
+    /// FILETIME 是低/高两个 32 位字：高位的进位不能丢，也不能只取低位。
+    #[cfg(windows)]
+    #[test]
+    fn windows_filetime_combines_low_and_high_words() {
+        use windows_sys::Win32::Foundation::FILETIME;
+        assert_eq!(
+            filetime_to_u64(FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            }),
+            0
+        );
+        assert_eq!(
+            filetime_to_u64(FILETIME {
+                dwLowDateTime: 0x89AB_CDEF,
+                dwHighDateTime: 0x0123_4567,
+            }),
+            0x0123_4567_89AB_CDEF
+        );
     }
 
     #[test]

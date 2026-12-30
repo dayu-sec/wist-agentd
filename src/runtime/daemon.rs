@@ -7713,6 +7713,17 @@ mod tests {
         assert_eq!(ticks_per_sec(), 1_000_000);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_resource_measurements_return_values() {
+        let memory = current_memory_bytes().expect("current_memory_bytes on windows");
+        assert!(memory > 0, "working set should be positive, got {memory}");
+        let first = cpu_ticks().expect("cpu_ticks on windows");
+        let second = cpu_ticks().expect("cpu_ticks on windows");
+        assert!(second >= first, "cpu time should not decrease");
+        assert_eq!(ticks_per_sec(), 10_000_000);
+    }
+
     // ── 一次性工作的执行结果上报 ──────────────────────────────────────
 
     fn upgrade_record_at(status: &str, step: &str, detail: &str) -> crate::upgrade::UpgradeRecord {

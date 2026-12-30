@@ -1627,6 +1627,22 @@ mod tests {
         );
     }
 
+    /// 真实 `snapshot()` 产出的内存 / 核数必须能变成自观测序列（防「函数有值、组装时丢字段」）。
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn real_snapshot_feeds_memory_and_cpu_cores_into_samples() {
+        let samples = super::build_self_observation_samples(&super::self_obs::snapshot());
+        let names: Vec<&str> = samples.iter().map(|sample| sample.name.as_str()).collect();
+        assert!(
+            names.contains(&"agent_memory_bytes"),
+            "缺少 agent_memory_bytes：{names:?}"
+        );
+        assert!(
+            names.contains(&"agent_cpu_cores"),
+            "缺少 agent_cpu_cores：{names:?}"
+        );
+    }
+
     #[test]
     fn self_observation_samples_skip_unknown_readings() {
         let obs = super::self_obs::SelfObservation {
