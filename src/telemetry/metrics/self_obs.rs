@@ -377,6 +377,9 @@ pub(crate) fn local_cpu_cores() -> Option<u32> {
 ///   的干净文件页算进来——这些页内核随时可回收，不构成内存压力，实测同一个进程
 ///   RSS 53.8 MB vs footprint 9.4 MB，差近 6 倍，上报 RSS 会让面板和用户看到的工具对不上。
 /// - **Linux**：`VmRSS`，与 `top` 的 `RES`、`ps` 的 `rss` 是同一个数，无需换算。
+/// - **Windows**：`GetProcessMemoryInfo` 的 `WorkingSetSize`（任务管理器 / Process Explorer
+///   的「工作集」口径）。没有取「专用工作集」是因为它需要额外查询 working set 明细，
+///   而这个值就是与 RSS 对等的常用口径。
 pub(crate) fn current_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -390,10 +393,31 @@ pub(crate) fn current_memory_bytes() -> Option<u64> {
         // 老系统上 `proc_pid_rusage` 可能不可用，退回到 resident；两者都拿不到才不发序列。
         phys_footprint().or_else(resident_size)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows_memory_bytes()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
+}
+
+/// Windows：本进程工作集字节数（`PROCESS_MEMORY_COUNTERS.WorkingSetSize`）。
+#[cfg(windows)]
+fn windows_memory_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: 传当前进程伪句柄（无需关闭）与已初始化、`cb` 正确的计数器结构。
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    (ok != 0).then_some(counters.WorkingSetSize as u64)
 }
 
 /// macOS 的 `phys_footprint`：与 `top` 的 `MEM` 列、活动监视器同口径。
@@ -451,10 +475,44 @@ pub(crate) fn cpu_ticks() -> Option<u64> {
         let system_us = usage.ru_stime.tv_sec as i64 * 1_000_000 + usage.ru_stime.tv_usec as i64;
         Some((user_us + system_us) as u64)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows_cpu_ticks()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
+}
+
+/// Windows：本进程累计内核 + 用户态时间（单位 100ns，与 `ticks_per_sec()` 对应）。
+#[cfg(windows)]
+fn windows_cpu_ticks() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    fn to_u64(ft: FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
+    }
+
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = creation;
+    let mut kernel = creation;
+    let mut user = creation;
+    // SAFETY: 传当前进程伪句柄与四个可写 FILETIME 输出参数。
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    (ok != 0).then(|| to_u64(kernel) + to_u64(user))
 }
 
 #[cfg(target_os = "linux")]
@@ -468,7 +526,13 @@ pub(crate) fn ticks_per_sec() -> u64 {
     1_000_000
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+pub(crate) fn ticks_per_sec() -> u64 {
+    // GetProcessTimes 的 FILETIME 单位是 100ns。
+    10_000_000
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn ticks_per_sec() -> u64 {
     100
 }
@@ -545,6 +609,15 @@ mod tests {
             drift * 10 < footprint,
             "reported {reported} should track footprint {footprint}"
         );
+    }
+
+    /// Windows 上自观测必须能读到本进程的 CPU 计数与内存（否则机队列显示 `—`）。
+    #[cfg(windows)]
+    #[test]
+    fn windows_self_observation_reads_cpu_and_memory() {
+        assert!(cpu_ticks().is_some(), "Windows 应能读到本进程 CPU 时间");
+        let memory = current_memory_bytes().expect("Windows 应能读到本进程内存");
+        assert!(memory > 0, "Windows 本进程内存应大于 0，得到 {memory}");
     }
 
     #[test]

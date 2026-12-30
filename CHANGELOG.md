@@ -3,6 +3,15 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.90.1-alpha] - 2026-12-30
+
+### 修复
+
+- Windows 补上 agent 自观测的 CPU / 内存读数：机队列里的「内存」「CPU 单核」不再显示 `—`。
+  此前 `self_obs` 只在 Linux / macOS 实现，Windows 恒返回 `None`，导致 `agent_memory_bytes`
+  与 `agent_cpu_ratio` 序列缺失。现通过 `GetProcessMemoryInfo`（工作集）与 `GetProcessTimes`
+  （内核 + 用户态累计时间，100ns tick）采集。
+
 ## [0.90.0-alpha] - 2026-12-30
 
 ### 新增

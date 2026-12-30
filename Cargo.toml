@@ -1,6 +1,6 @@
 [package]
 name = "wist-agentd"
-version = "0.90.0" #@gxl:set(version)
+version = "0.90.1" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 description = "Edge controller daemon and bundled executor for the wist agent runtime"
@@ -229,6 +229,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_Performance",
+    # 自观测内存：`GetProcessMemoryInfo`（`PROCESS_MEMORY_COUNTERS`）。
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_EventLog",
     "Win32_System_SystemInformation",
