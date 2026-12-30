@@ -193,8 +193,9 @@ path = "src/bin/wist-upgrader.rs"
 # 2026-12-28：contracts 0.27.0 / api 0.26.0 / metrics 0.35.0 / validate 0.25.0 均已发布，patch 注回。
 # 2026-12-29：合同新增 `EXTERNAL_TERMINATED_AT_HOST=not_exposed` —— contracts **0.27.3 已发布**，
 # patch 已切回 registry（保留注释，否则 CI 报 `patch location ... does not contain packages`）。
-# 2026-12-30（exposure v4）：外部地址实测补探测会话元信息/地址清单/命题 —— 联调期走 path。
-wist-contracts = { path = "../wist-contracts" }
+# 2026-12-30（exposure v4）：外部地址实测补探测会话元信息/地址清单/命题 —— contracts **0.27.6 已发布**，
+# patch 已切回 registry（保留注释，否则 CI 报 `patch location ... does not contain packages`）。
+#wist-contracts = { path = "../wist-contracts" }
 #wist-api = { path = "../wist-api" }
 #wist-validate = { path = "../wist-validate" }
 #
