@@ -3,6 +3,16 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.89.1-alpha] - 2026-12-30
+
+### 修复
+
+- 缺中间 CA 链的客户端证书（leaf-only）不再「一张证书只试一次」：
+  `renewal_ledger` 新增 `leaf_only_repair_at`，同一张 leaf-only 证书失败后按
+  **6 小时冷却期**重试（旧台账无时间戳的允许立即重试一次）。网关后来具备拼链能力
+  （`agent-ca.center.pem` 到位 / 网关 ≥ 0.32.0）时，存量 leaf-only 证书无需人工干预即可
+  在下一轮 1 小时巡检中自愈。
+
 ## [0.89.0-alpha] - 2026-12-29
 
 ### 新增
