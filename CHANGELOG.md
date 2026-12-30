@@ -3,6 +3,14 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.90.2-alpha] - 2026-12-30
+
+### 文档
+
+- 补齐 Windows 新增安全事件采集说明与本地前置条件：覆盖 Security（4776、4699、4946、4947、
+  5140、5145）、RDP（1149）、WinRM（91）、WMI（5858）、TaskScheduler（106/140/141）与
+  Defender（1150/1151/5001/5007/5013）及对应审计策略 / 日志通道要求。
+
 ## [0.90.1-alpha] - 2026-12-30
 
 ### 修复
