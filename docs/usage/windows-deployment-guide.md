@@ -152,6 +152,18 @@ wevtutil gl Microsoft-Windows-Sysmon/Operational | Select-String "enabled"
 被 Sysmon XML 排除或未配置的事件，agentd 不会凭空生成。agentd 当前没有 Sysmon 配置下发通道，
 该配置需由终端管理/MDM 或安装流程标准化投放。
 
+**新增安全事件的本地前置条件**：
+
+- Security：`4776`（凭据验证）、`5140`/`5145`（网络共享访问，需详细文件共享审核）、
+  `4697`/`4698`/`4699`（服务安装、计划任务创建/删除）、`4946`/`4947`（防火墙规则变更）
+  需要在组策略/高级审核策略中开启对应子类；否则 Event Viewer 不会产生这些事件。
+- RDP：`Microsoft-Windows-TerminalServices-LocalSessionManager/Operational` 的
+  `21/22/24/25` 与 `TerminalServices-RemoteConnectionManager/Operational` 的 `1149`
+  需要 RDP 服务启用。
+- WinRM `91`、WMI `5858`、TaskScheduler `106/140/141`、Defender
+  `1150/1151/5001/5007/5013` 分别依赖对应服务/日志通道；通道缺失或被禁用时 agentd
+  会报 `channel_missing` / `channel_disabled`，不会用空结果冒充“没有事件”。
+
 边界（重要）：
 
 - 没装 Sysmon 时，agentd 会报**通道相关**的失败（不是假造事件、也不是"没有日志"）；

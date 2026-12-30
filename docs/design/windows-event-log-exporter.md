@@ -279,12 +279,17 @@ daemon 用 `eventlog::failure_tag` 归类——**不依赖本地化文本**。`f
 
 | 单元 | 面 | 来源与过滤 |
 |---|---|---|
-| `windows-evtlog-logon` | LoginSession | Security：4624/4625/4634/4648/4672 |
+| `windows-evtlog-logon` | LoginSession | Security：4624/4625/4634/4648/4672/4776 |
 | `windows-evtlog-identity-audit` | PrivilegeExecution | Security：账号/组/审计策略事件 |
-| `windows-evtlog-service` | ServiceLifecycle | System 7045 + Security 4697/4698/4702 |
+| `windows-evtlog-service` | ServiceLifecycle | System 7045 + Security 4697/4698/4699/4702/4946/4947 |
 | `windows-evtlog-powershell` | PrivilegeExecution | PowerShell/Operational：4104 |
-| `windows-evtlog-rdp` | LoginSession | RDP 21/22/24/25（P1 `draft`，不进基线，需手写 spec） |
-| `windows-evtlog-process` | PrivilegeExecution | Security 4688（P1 `draft`，不进基线，需手写 spec） |
+| `windows-evtlog-rdp` | LoginSession | RDP LocalSessionManager 21/22/24/25 + RemoteConnectionManager 1149（默认基线） |
+| `windows-evtlog-process` | PrivilegeExecution | Security 4688（默认基线；与 Sysmon 1 正交兜底） |
+| `windows-evtlog-object-access` | LoginSession | Security 5140/5145 |
+| `windows-evtlog-winrm` | LoginSession | WinRM/Operational：91 |
+| `windows-evtlog-wmi` | PrivilegeExecution | WMI-Activity/Operational：5858 |
+| `windows-evtlog-taskscheduler` | ServiceLifecycle | TaskScheduler/Operational：106/140/141 |
+| `windows-evtlog-defender` | ApplicationLog | Windows Defender/Operational：5001/5007/5013/1150/1151 |
 
 `windows-evtlog-sysmon` 保持原有全量 Sysmon 日志；`windows-sysmon-flow` 仍是独立流单元。
 旧全量 `windows-evtlog-system/application/security` 带 `max_agentd_version = "0.75.0"`，
