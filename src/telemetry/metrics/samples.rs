@@ -1952,7 +1952,7 @@ mod tests {
                     ],
                     timestamp_ms: Some(1_700_000_000_123),
                 }],
-                family: "CustomMetrics".to_string(),
+                family: "ApplicationMetrics".to_string(),
                 unit: "file-metrics-wparse".to_string(),
                 sensitivity: None,
             }],

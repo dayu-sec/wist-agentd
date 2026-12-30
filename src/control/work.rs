@@ -4218,7 +4218,7 @@ mod tests {
             1,
             vec![standing(
                 "w-file-metrics",
-                "CustomMetrics",
+                "ApplicationMetrics",
                 1,
                 "active",
                 spec,
@@ -4226,7 +4226,7 @@ mod tests {
         ));
         let grants = applied.file_metrics_grants();
         assert_eq!(grants.len(), 1);
-        assert_eq!(grants[0].family, "CustomMetrics");
+        assert_eq!(grants[0].family, "ApplicationMetrics");
         assert_eq!(grants[0].unit_id, "file-metrics-wparse");
         assert_eq!(
             grants[0].source.path,

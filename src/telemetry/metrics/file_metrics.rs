@@ -539,7 +539,7 @@ mod tests {
     fn target(path: &Path) -> FileMetricsTarget {
         FileMetricsTarget {
             source: source(path),
-            family: "CustomMetrics".to_string(),
+            family: "ApplicationMetrics".to_string(),
             unit_id: "file-metrics-test".to_string(),
             sensitivity: None,
         }
