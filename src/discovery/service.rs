@@ -61,6 +61,11 @@ impl DiscoveryProbe for ServiceDiscoveryProbe {
                 attributes.insert("service.start_type".to_string(), start_type.to_string());
             }
             if let Some(path) = service.executable_path {
+                if let Some(application) =
+                    super::service_windows::application_path(&service.name, Some(path.as_str()))
+                {
+                    attributes.insert("service.application.path".to_string(), application);
+                }
                 attributes.insert("service.executable.path".to_string(), path);
             }
             if let Some(account) = service.account {

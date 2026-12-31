@@ -12,14 +12,22 @@
 //! - 只处理 [`TargetKind::Executable`]（`process.executable.path` 的完整路径）；
 //! - 用条目的 `install_location` 做**目录前缀**匹配（大小写不敏感、最长前缀优先）；
 //! - `os` / `os_update`（系统版本 / KB）不是“装了什么软件”，不进索引；
-//! - 没有 `install_location` 的条目匹配不到可执行文件，如实落空（后续可按 `DisplayIcon` 补）。
+//! - 没有 `InstallLocation` 时，`package` 面已按 `DisplayIcon` / `UninstallString` 推安装目录
+//!   （宽目录与通用卸载器直接丢弃）。仍然没有安装目录的条目匹配不到可执行文件，
+//!   由下面的 PE 版本资源解析器兜底。
 //!
-//! 服务锚点（`windows_service`）只提供“部署位身份”，身份解析仍靠该服务进程的
-//! 可执行路径；`TargetKind::Service` 本解析器不回答。
+//! 解析器（按注册顺序）：
+//! 1. [`WindowsInstalledResolver`] — Uninstall 注册表 + Appx（`install_location` 前缀匹配）；
+//! 2. [`WindowsFileVersionResolver`] — exe 的 PE 版本资源（`FileVersionInfo`），
+//!    覆盖便携 / bundled / 包装器拉起的 exe。
+//!
+//! 两者都只回答 [`TargetKind::Executable`]；服务锚点（`windows_service`）由渲染层
+//! 把服务二进制 / 包装器目标 exe 放进候选后自然走同样的解析。
 //!
 //! 注册表不可读时 [`SoftwareResolver::status`] 为 `permission`（非 `ok`），
 //! 与“问到了但没有装软件”区分开；非 Windows 上是 `unsupported`。
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -194,8 +202,12 @@ fn build_index(apps: Vec<InstalledApp>) -> AppIndex {
 }
 
 fn normalize_path(raw: &str) -> String {
-    raw.trim()
-        .trim_matches('"')
+    let trimmed = raw.trim().trim_matches('"').trim();
+    let trimmed = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix(r"\??\"))
+        .unwrap_or(trimmed);
+    trimmed
         .replace('/', "\\")
         .to_ascii_lowercase()
         .trim_end_matches('\\')
@@ -212,6 +224,292 @@ fn lookup_app<'a>(index: &'a AppIndex, executable: &str) -> Option<&'a Installed
         .iter()
         .find(|(location, _)| path == *location || path.starts_with(&format!("{location}\\")))
         .map(|(_, app)| app)
+}
+
+/// PE 文件版本资源里自报的名字 / 版本。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FileVersionInfo {
+    pub product_name: String,
+    pub file_description: String,
+    pub product_version: String,
+    pub file_version: String,
+}
+
+impl FileVersionInfo {
+    fn claim(&self) -> Option<SoftwareClaim> {
+        let name = [&self.product_name, &self.file_description]
+            .into_iter()
+            .map(|value| value.trim())
+            .find(|value| !value.is_empty())?;
+        let version = [&self.product_version, &self.file_version]
+            .into_iter()
+            .map(|value| value.trim())
+            .find(|value| !value.is_empty())
+            .unwrap_or("");
+        Some(
+            SoftwareClaim::new(name, version, ClaimSource::FileVersion)
+                .with_normalized_product_id(),
+        )
+    }
+}
+
+struct FileVersionState {
+    /// 路径 → (自报信息, 探测时刻)；带 TTL 缓存，避免每轮对同一批系统 exe 重复读版本资源。
+    index: HashMap<String, (Option<FileVersionInfo>, Instant)>,
+    status: &'static str,
+}
+
+/// Windows exe 自报身份（PE 版本资源）。不依赖安装器：便携 / bundled 的 exe 也能解出名字与版本。
+pub(crate) struct WindowsFileVersionResolver {
+    state: Mutex<FileVersionState>,
+}
+
+impl WindowsFileVersionResolver {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(FileVersionState {
+                index: HashMap::new(),
+                status: if cfg!(windows) { "ok" } else { "unsupported" },
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_probed(entries: Vec<(&str, Option<FileVersionInfo>)>) -> Self {
+        let now = Instant::now();
+        let index = entries
+            .into_iter()
+            .map(|(path, info)| (normalize_path(path), (info, now)))
+            .collect();
+        Self {
+            state: Mutex::new(FileVersionState {
+                index,
+                status: "ok",
+            }),
+        }
+    }
+}
+
+impl SoftwareResolver for WindowsFileVersionResolver {
+    fn platform(&self) -> &'static str {
+        "windows-file-version"
+    }
+
+    fn status(&self) -> &'static str {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .status
+    }
+
+    fn prepare(&self, targets: &[ResolveTarget<'_>]) {
+        let _ = targets;
+        if !cfg!(windows) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let executables: Vec<String> = targets
+                .iter()
+                .filter(|target| target.kind == TargetKind::Executable)
+                .map(|target| normalize_path(target.value))
+                .collect();
+            if executables.is_empty() {
+                return;
+            }
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.index.len() > 2048 {
+                state
+                    .index
+                    .retain(|_, (_, probed_at)| probed_at.elapsed() < PACKAGE_CACHE_TTL);
+            }
+            for key in executables {
+                if state
+                    .index
+                    .get(&key)
+                    .is_some_and(|(_, probed_at)| probed_at.elapsed() < PACKAGE_CACHE_TTL)
+                {
+                    continue;
+                }
+                let info = if is_generic_system_host(&key) {
+                    None
+                } else {
+                    probe_file_version(&key)
+                };
+                state.index.insert(key, (info, Instant::now()));
+            }
+            state.status = "ok";
+        }
+    }
+
+    fn resolve(&self, target: &ResolveTarget<'_>) -> Option<SoftwareClaim> {
+        if target.kind != TargetKind::Executable {
+            return None;
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let info = state.index.get(&normalize_path(target.value))?.0.as_ref()?;
+        info.claim()
+    }
+}
+
+/// Windows 系统宿主进程（svchost 等）的 PE 版本只说明“是 Windows”，不是它承载的服务软件。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn is_generic_system_host(path: &str) -> bool {
+    let base = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "svchost.exe"
+            | "services.exe"
+            | "lsass.exe"
+            | "csrss.exe"
+            | "smss.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "taskhostw.exe"
+            | "dllhost.exe"
+            | "conhost.exe"
+            | "rundll32.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+    )
+}
+
+#[cfg(windows)]
+fn wide_cstr(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn probe_file_version(path: &str) -> Option<FileVersionInfo> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW};
+
+    let path_w = wide_cstr(path);
+    let mut handle = 0u32;
+    let size = unsafe { GetFileVersionInfoSizeW(path_w.as_ptr(), &mut handle) };
+    if size == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; size as usize];
+    if unsafe { GetFileVersionInfoW(path_w.as_ptr(), 0, size, buffer.as_mut_ptr() as *mut c_void) }
+        == 0
+    {
+        return None;
+    }
+    let translations = version_translations(&buffer).unwrap_or_else(|| vec![(0x0409, 0x04b0)]);
+    let mut info = FileVersionInfo::default();
+    for (language, codepage) in translations {
+        let prefix = format!("\\StringFileInfo\\{language:04x}{codepage:04x}\\");
+        info.product_name =
+            query_version_string(&buffer, &format!("{prefix}ProductName")).unwrap_or_default();
+        info.file_description =
+            query_version_string(&buffer, &format!("{prefix}FileDescription")).unwrap_or_default();
+        info.product_version =
+            query_version_string(&buffer, &format!("{prefix}ProductVersion")).unwrap_or_default();
+        info.file_version =
+            query_version_string(&buffer, &format!("{prefix}FileVersion")).unwrap_or_default();
+        if !info.product_name.is_empty() || !info.file_description.is_empty() {
+            break;
+        }
+    }
+    if info.product_version.is_empty() && info.file_version.is_empty() {
+        if let Some((product, file)) = version_fixed_numbers(&buffer) {
+            info.product_version = product;
+            info.file_version = file;
+        }
+    }
+    Some(info)
+}
+
+#[cfg(windows)]
+fn version_translations(buffer: &[u8]) -> Option<Vec<(u16, u16)>> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Storage::FileSystem::VerQueryValueW;
+
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    let mut len = 0u32;
+    let sub = wide_cstr(r"\VarFileInfo\Translation");
+    let ok = unsafe {
+        VerQueryValueW(
+            buffer.as_ptr() as *const c_void,
+            sub.as_ptr(),
+            &mut ptr,
+            &mut len,
+        )
+    };
+    if ok == 0 || ptr.is_null() || len < 4 {
+        return None;
+    }
+    let words = unsafe { std::slice::from_raw_parts(ptr as *const u16, len as usize / 2) };
+    let translations: Vec<(u16, u16)> = words
+        .chunks_exact(2)
+        .map(|pair| (pair[0], pair[1]))
+        .collect();
+    (!translations.is_empty()).then_some(translations)
+}
+
+#[cfg(windows)]
+fn query_version_string(buffer: &[u8], key: &str) -> Option<String> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Storage::FileSystem::VerQueryValueW;
+
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    let mut len = 0u32;
+    let sub = wide_cstr(key);
+    let ok = unsafe {
+        VerQueryValueW(
+            buffer.as_ptr() as *const c_void,
+            sub.as_ptr(),
+            &mut ptr,
+            &mut len,
+        )
+    };
+    if ok == 0 || ptr.is_null() || len == 0 {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, len as usize) };
+    let text = String::from_utf16_lossy(slice);
+    let text = text.trim_end_matches('\0').trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+#[cfg(windows)]
+fn version_fixed_numbers(buffer: &[u8]) -> Option<(String, String)> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Storage::FileSystem::{VS_FIXEDFILEINFO, VerQueryValueW};
+
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    let mut len = 0u32;
+    let root = wide_cstr("\\");
+    let ok = unsafe {
+        VerQueryValueW(
+            buffer.as_ptr() as *const c_void,
+            root.as_ptr(),
+            &mut ptr,
+            &mut len,
+        )
+    };
+    if ok == 0 || ptr.is_null() || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() {
+        return None;
+    }
+    let fixed = unsafe { &*(ptr as *const VS_FIXEDFILEINFO) };
+    let format =
+        |ms: u32, ls: u32| format!("{}.{}.{}.{}", ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff);
+    Some((
+        format(fixed.dwProductVersionMS, fixed.dwProductVersionLS),
+        format(fixed.dwFileVersionMS, fixed.dwFileVersionLS),
+    ))
 }
 
 #[cfg(test)]
@@ -360,6 +658,91 @@ mod tests {
         );
         if !cfg!(windows) {
             assert_eq!(WindowsInstalledResolver::new().status(), "unsupported");
+        }
+    }
+
+    #[test]
+    fn file_version_prefers_product_name_and_version() {
+        let resolver = WindowsFileVersionResolver::with_probed(vec![
+            (
+                r"D:\Seeyon\NginxServer\nginx\nginx.exe",
+                Some(FileVersionInfo {
+                    product_name: "nginx".to_string(),
+                    file_description: "nginx web server".to_string(),
+                    product_version: "1.26.3".to_string(),
+                    file_version: "1.26.3.0".to_string(),
+                }),
+            ),
+            (r"C:\Windows\System32\svchost.exe", None),
+        ]);
+        let claim = resolver
+            .resolve(&ResolveTarget::executable(
+                r"d:\seeyon\nginxserver\nginx\NGINX.EXE",
+            ))
+            .expect("命中");
+        assert_eq!(claim.package_name, "nginx");
+        assert_eq!(claim.product_id, "nginx");
+        assert_eq!(claim.version, "1.26.3");
+        assert_eq!(claim.source, ClaimSource::FileVersion);
+
+        assert_eq!(
+            resolver.resolve(&ResolveTarget::executable(r"C:\app\unknown.exe")),
+            None
+        );
+        assert_eq!(resolver.resolve(&ResolveTarget::service("nginx")), None);
+    }
+
+    #[test]
+    fn file_version_falls_back_to_file_description_and_file_version() {
+        let resolver = WindowsFileVersionResolver::with_probed(vec![(
+            r"C:\Program Files\erl-24.2\erts-12.2\bin\erl.exe",
+            Some(FileVersionInfo {
+                product_name: String::new(),
+                file_description: "Erlang Runtime".to_string(),
+                product_version: String::new(),
+                file_version: "12.2.0".to_string(),
+            }),
+        )]);
+        let claim = resolver
+            .resolve(&ResolveTarget::executable(
+                r"C:\Program Files\erl-24.2\erts-12.2\bin\erl.exe",
+            ))
+            .expect("命中");
+        assert_eq!(claim.package_name, "Erlang Runtime");
+        assert_eq!(claim.product_id, "erlang-runtime");
+        assert_eq!(claim.version, "12.2.0");
+    }
+
+    #[test]
+    fn generic_windows_hosts_are_not_reported_as_software() {
+        assert!(is_generic_system_host(r"C:\Windows\System32\svchost.exe"));
+        assert!(is_generic_system_host("cmd.exe"));
+        assert!(!is_generic_system_host(
+            r"D:\Seeyon\NginxServer\nginx\nginx.exe"
+        ));
+    }
+
+    #[test]
+    fn file_version_paths_are_normalized_case_insensitively() {
+        assert_eq!(
+            normalize_path(r#""\\?\D:\Seeyon\NginxServer\nginx\nginx.exe""#),
+            r"d:\seeyon\nginxserver\nginx\nginx.exe"
+        );
+        assert_eq!(
+            normalize_path(r"D:/Seeyon/NginxServer/nginx/nginx.exe"),
+            r"d:\seeyon\nginxserver\nginx\nginx.exe"
+        );
+    }
+
+    #[test]
+    fn non_windows_file_version_resolver_is_unsupported_and_never_guesses() {
+        if !cfg!(windows) {
+            let resolver = WindowsFileVersionResolver::new();
+            assert_eq!(resolver.status(), "unsupported");
+            assert_eq!(
+                resolver.resolve(&ResolveTarget::executable(r"C:\nginx\nginx.exe")),
+                None
+            );
         }
     }
 }

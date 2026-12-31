@@ -143,7 +143,6 @@ pub(crate) struct ExecutableCandidate {
 /// 规则：尊重双引号（`"C:\Program Files\nginx\nginx.exe" -g ...`）；只取 basename
 /// 以 `.exe` 结尾的 token —— 包装器命令行里的目标 exe 也会取出（`nssm.exe C:\nginx\nginx.exe`
 /// 给出两个），再交给白名单筛选。
-#[cfg(any(windows, test))]
 pub(crate) fn executable_candidates(command: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     for token in split_windows_command_line(command) {
@@ -171,7 +170,6 @@ pub(crate) fn executable_candidates(command: &str) -> Vec<(String, Option<String
     out
 }
 
-#[cfg(any(windows, test))]
 fn split_windows_command_line(command: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -193,7 +191,6 @@ fn split_windows_command_line(command: &str) -> Vec<String> {
     tokens
 }
 
-#[cfg(any(windows, test))]
 fn normalize_windows_path(raw: &str) -> String {
     let trimmed = raw.trim().trim_matches('"').trim();
     let trimmed = trimmed
@@ -201,6 +198,193 @@ fn normalize_windows_path(raw: &str) -> String {
         .or_else(|| trimmed.strip_prefix(r"\??\"))
         .unwrap_or(trimmed);
     trimmed.replace('/', "\\")
+}
+
+/// 从 Windows 命令行 / 可执行路径里取完整可执行路径（供治理软件身份解析用）。
+pub(crate) fn executable_paths_from_command(command: &str) -> Vec<String> {
+    executable_candidates(command)
+        .into_iter()
+        .map(|(name, dir)| match dir {
+            Some(dir) => format!("{dir}\\{name}"),
+            None => name,
+        })
+        .collect()
+}
+
+/// 从 WinSW 配置 XML 里取 `<executable>` 路径（WinSW 配置在服务 exe 同目录、同名 `.xml`）。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn winsw_executable_path_from_xml(xml: &str) -> Option<String> {
+    let (start, end) = find_tag_ci(xml, "executable")?;
+    let raw = xml[start..end].trim().trim_matches('"');
+    let decoded = raw
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'");
+    let decoded = decoded.trim();
+    (!decoded.is_empty()).then(|| decoded.to_string())
+}
+
+/// 在 XML 里找 `<tag ...>...</tag>` 内容区间（不区分大小写；不引入 XML 依赖）。
+fn find_tag_ci(xml: &str, tag: &str) -> Option<(usize, usize)> {
+    let lower = xml.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let open_at = lower.find(&open)?;
+    let after_open = lower[open_at..].find('>')? + open_at + 1;
+    let close = format!("</{tag}>");
+    let close_at = lower[after_open..].find(&close)? + after_open;
+    (after_open <= close_at).then_some((after_open, close_at))
+}
+
+/// 从 Uninstall 注册表字段推安装目录（`InstallLocation` 缺失时的兼容回退）：
+/// `InstallLocation` → `DisplayIcon` 去图标索引 → `UninstallString` 首个可执行文件的父目录。
+///
+/// 拒绝宽目录（盘根 / `Windows` / `System32` / `Program Files` / `ProgramData`）与通用
+/// 卸载器（`msiexec.exe` / `rundll32.exe` / `cmd.exe` 等）：按前缀匹配会把这些当成所有
+/// 软件的安装目录，比认不出更糟。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn windows_registry_install_location(
+    install_location: Option<&str>,
+    display_icon: Option<&str>,
+    uninstall_string: Option<&str>,
+) -> Option<String> {
+    if let Some(location) = install_location
+        .map(str::trim)
+        .map(|value| value.trim_matches('"').trim())
+        .filter(|value| !value.is_empty())
+    {
+        if !is_broad_install_dir(location) {
+            return Some(location.to_string());
+        }
+    }
+    if let Some(icon) = display_icon.and_then(display_icon_path)
+        && let Some(dir) = install_dir_from_file_path(&icon)
+        && !is_broad_install_dir(&dir)
+    {
+        return Some(dir);
+    }
+    let command = uninstall_string.and_then(first_command_path)?;
+    if is_generic_uninstaller(&command) {
+        return None;
+    }
+    let dir = install_dir_from_file_path(&command)?;
+    (!is_broad_install_dir(&dir)).then_some(dir)
+}
+
+fn display_icon_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let unquoted = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(rest).trim()
+    } else {
+        trimmed
+    };
+    if unquoted.is_empty() {
+        return None;
+    }
+    let path = match unquoted.rsplit_once(',') {
+        Some((head, tail))
+            if !tail.trim().is_empty()
+                && tail
+                    .trim()
+                    .trim_start_matches('-')
+                    .chars()
+                    .all(|c| c.is_ascii_digit()) =>
+        {
+            head.trim()
+        }
+        _ => unquoted,
+    };
+    let normalized = normalize_windows_path(path);
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn first_command_path(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    let first = split_windows_command_line(trimmed).into_iter().next()?;
+    let candidate = normalize_windows_path(&first);
+    if candidate.contains('\\') && candidate.to_ascii_lowercase().ends_with(".exe") {
+        return Some(candidate);
+    }
+    // 未加引号但路径含空格（`C:\Program Files\App\unins000.exe /S`）：取到第一个 `.exe` 为止。
+    let lower = trimmed.to_ascii_lowercase();
+    let index = lower.find(".exe")?;
+    let end = index + 4;
+    let next = trimmed[end..].chars().next();
+    if next.is_some_and(|c| !c.is_whitespace() && c != '"' && c != ',') {
+        return None;
+    }
+    let path = normalize_windows_path(trimmed[..end].trim().trim_matches('"'));
+    path.contains('\\').then_some(path)
+}
+
+fn install_dir_from_file_path(path: &str) -> Option<String> {
+    let path = normalize_windows_path(path);
+    let trimmed = path.trim_end_matches('\\');
+    let index = trimmed.rfind('\\')?;
+    let dir = trimmed[..index].trim();
+    (!dir.is_empty()).then(|| dir.to_string())
+}
+
+fn is_generic_uninstaller(path: &str) -> bool {
+    let base = path
+        .rsplit('\\')
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "msiexec.exe"
+            | "rundll32.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+    )
+}
+
+fn is_broad_install_dir(path: &str) -> bool {
+    let dir = normalize_windows_path(path)
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if dir.is_empty() || dir.contains('%') {
+        return true;
+    }
+    // 盘根：`c:`（规范化时已去掉尾 `\`）。
+    if dir.len() == 2 && dir.ends_with(':') {
+        return true;
+    }
+    // 任意盘符上的系统/公共目录都算宽（不只 C 盘）。
+    let rest = if dir.len() > 2 && dir.as_bytes()[1] == b':' {
+        &dir[2..]
+    } else {
+        dir.as_str()
+    };
+    matches!(
+        rest,
+        "\\windows"
+            | "\\windows\\system32"
+            | "\\windows\\syswow64"
+            | "\\program files"
+            | "\\program files (x86)"
+            | "\\program files\\common files"
+            | "\\program files (x86)\\common files"
+            | "\\programdata"
+            | "\\users"
+    )
+}
+
+/// WinSW 配置路径：`myapp.exe` → `myapp.xml`（与服务 exe 同目录、同名非 `.exe` 后缀）。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn winsw_config_path(executable: &str) -> String {
+    let path = normalize_windows_path(executable);
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        format!("{}.xml", &path[..path.len() - 4])
+    } else {
+        format!("{path}.xml")
+    }
 }
 
 /// `path` 是否落在 `install_location` 目录下（大小写不敏感，按目录边界匹配）。
@@ -224,6 +408,8 @@ pub(crate) fn path_is_under_install_location(path: &str, install_location: &str)
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ServiceExecutable {
     pub executable_path: Option<String>,
+    /// 包装器目标可执行路径（nssm `Parameters\Application` / WinSW XML 解析结果）。
+    pub application_path: Option<String>,
     pub display_name: String,
     pub service_name: String,
     /// 服务是否正在运行（运行中的包装器服务由进程来源盖，不再用显示名兜底）。
@@ -284,7 +470,13 @@ pub(crate) fn executable_package_entries(
     let mut unresolved_services: Vec<&ServiceExecutable> = Vec::new();
     for service in services {
         let mut handled = false;
-        if let Some(command) = service.executable_path.as_deref() {
+        for command in [
+            service.executable_path.as_deref(),
+            service.application_path.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             for (name, dir) in executable_candidates(command) {
                 handled |= push(name, dir, "windows_service", &mut entries);
             }
@@ -1053,6 +1245,7 @@ mod tests {
     ) -> ServiceExecutable {
         ServiceExecutable {
             executable_path: command.map(str::to_string),
+            application_path: None,
             display_name: display.to_string(),
             service_name: name.to_string(),
             running,
@@ -1120,6 +1313,134 @@ mod tests {
             .find(|entry| entry.name == "node.exe")
             .expect("node");
         assert_eq!(node.source, "process");
+    }
+
+    #[test]
+    fn wrapper_application_path_is_used_before_display_name_fallback() {
+        let services = vec![ServiceExecutable {
+            executable_path: Some(r"C:\tools\nssm.exe".to_string()),
+            application_path: Some(r"D:\nginx\nginx.exe".to_string()),
+            display_name: "nginx".to_string(),
+            service_name: "nginx".to_string(),
+            running: false,
+        }];
+        let entries = executable_package_entries(&[], &services, &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].name, "nginx.exe");
+        assert_eq!(entries[0].install_location.as_deref(), Some(r"D:\nginx"));
+        assert_eq!(entries[0].source, "windows_service");
+    }
+
+    #[test]
+    fn windows_install_location_falls_back_to_display_icon_and_uninstall_string() {
+        // InstallLocation 缺失时：DisplayIcon 的 exe 父目录。
+        assert_eq!(
+            windows_registry_install_location(
+                None,
+                Some(r#""C:\Program Files\Nginx\nginx.exe",0"#),
+                None,
+            ),
+            Some(r"C:\Program Files\Nginx".to_string())
+        );
+        assert_eq!(
+            windows_registry_install_location(
+                Some(r#""D:\Seeyon\A8""#),
+                Some(r"C:\ignored\x.exe"),
+                None,
+            ),
+            Some(r"D:\Seeyon\A8".to_string())
+        );
+        // UninstallString 是 unins000.exe（在应用目录里）→ 取父目录；不是通用卸载器。
+        assert_eq!(
+            windows_registry_install_location(
+                None,
+                None,
+                Some(r#""D:\Program Files\Redis\unins000.exe" /SILENT"#),
+            ),
+            Some(r"D:\Program Files\Redis".to_string())
+        );
+        // 通用卸载器 / 宽目录不能当安装目录（否则 System32 下所有 exe 都归给它）。
+        assert_eq!(
+            windows_registry_install_location(
+                None,
+                None,
+                Some(r"C:\Windows\System32\msiexec.exe /X{ABC}")
+            ),
+            None
+        );
+        assert_eq!(
+            windows_registry_install_location(None, Some(r"C:\Windows\System32\app.exe,0"), None),
+            None
+        );
+        assert_eq!(windows_registry_install_location(None, None, None), None);
+    }
+
+    #[test]
+    fn winsw_xml_executable_is_extracted_case_insensitively() {
+        let xml = r#"<service>
+            <id>nginx</id>
+            <Executable>D:\nginx\nginx.exe</Executable>
+            <arguments>-g &quot;daemon off;&quot;</arguments>
+        </service>"#;
+        assert_eq!(
+            winsw_executable_path_from_xml(xml).as_deref(),
+            Some(r"D:\nginx\nginx.exe")
+        );
+        assert_eq!(winsw_executable_path_from_xml("<service></service>"), None);
+        assert_eq!(windows_registry_install_location(None, None, None), None);
+        // 任意盘符上的系统/公共目录也算宽目录。
+        assert_eq!(
+            windows_registry_install_location(Some(r"D:\Windows\System32"), None, None),
+            None
+        );
+        assert_eq!(
+            windows_registry_install_location(Some(r"D:\Program Files"), None, None),
+            None
+        );
+        assert_eq!(
+            windows_registry_install_location(Some(r"%ProgramFiles%\App"), None, None),
+            None
+        );
+        // 未加引号的 UninstallString 路径带空格：仍能取到 `.exe` 为止。
+        assert_eq!(
+            windows_registry_install_location(
+                None,
+                None,
+                Some(r"C:\Program Files\My App\unins000.exe /VERYSILENT")
+            ),
+            Some(r"C:\Program Files\My App".to_string())
+        );
+    }
+
+    #[test]
+    fn winsw_config_path_replaces_exe_suffix() {
+        assert_eq!(
+            winsw_config_path(r"C:\nginx\nginx-service.exe"),
+            r"C:\nginx\nginx-service.xml"
+        );
+        assert_eq!(
+            winsw_config_path(r"C:\nginx\nginx-service.EXE"),
+            r"C:\nginx\nginx-service.xml"
+        );
+        assert_eq!(
+            winsw_config_path(r"C:\nginx\nginx-service"),
+            r"C:\nginx\nginx-service.xml"
+        );
+    }
+
+    #[test]
+    fn command_executables_keep_full_windows_paths() {
+        assert_eq!(
+            executable_paths_from_command(r#""C:\Program Files\nginx\nginx.exe" -g x"#),
+            vec![r"C:\Program Files\nginx\nginx.exe".to_string()]
+        );
+        assert_eq!(
+            executable_paths_from_command(r"C:\tools\nssm.exe C:\nginx\nginx.exe"),
+            vec![
+                r"C:\tools\nssm.exe".to_string(),
+                r"C:\nginx\nginx.exe".to_string()
+            ]
+        );
     }
 
     #[test]

@@ -79,9 +79,24 @@ struct Unit {
     executables: BTreeSet<String>,
     /// JVM 应用身份（主类 / jar 名，已小写）：用于治理类别匹配。
     jvm_candidates: BTreeSet<String>,
+    /// 部署位自己的别名（Windows 服务的显示名）：只用于分类匹配。
+    aliases: BTreeSet<String>,
+    /// 首选可执行文件（服务包装器的 application 目标）：解析身份与写出路径优先用它，
+    /// 避免把 nssm.exe 这种包装器当成软件本体。
+    primary: Option<String>,
     /// 容器镜像引用（只在 `anchor_kind == container` 时有值）。
     image: Option<String>,
     listeners: Vec<SoftwareListener>,
+}
+
+/// 一条 Windows SCM 服务的元数据（来自 `service` 发现面）。
+///
+/// 与进程表的 `pid → 服务名` 是两条互补证据：进程表能给出运行中的服务，
+/// 服务面能给出**停止状态/共享 svchost** 的服务及其二进制路径（含包装器目标）。
+#[derive(Debug, Default)]
+struct ServiceFacts {
+    display_name: Option<String>,
+    executables: Vec<String>,
 }
 
 fn attr<'a>(
@@ -89,6 +104,32 @@ fn attr<'a>(
     key: &str,
 ) -> Option<&'a str> {
     resource.attributes.get(key).map(String::as_str)
+}
+
+/// 服务是否命中治理软件分类规则（用服务名 / 显示名 / 可执行名做子串匹配）。
+///
+/// 用来决定要不要为没有进程证据的服务（停止 / 共享 svchost）建 unit：
+/// 否则上百个 Windows 内置服务都会进渲染，且逐个查身份。
+fn service_is_interesting(name: &str, facts: &ServiceFacts) -> bool {
+    let mut candidates = vec![name.to_lowercase()];
+    if let Some(display) = &facts.display_name {
+        candidates.push(display.to_lowercase());
+    }
+    for executable in &facts.executables {
+        let base = exe_basename(executable).to_lowercase();
+        if !base.is_empty() {
+            candidates.push(base);
+        }
+    }
+    let table =
+        crate::control::pattern_table::active(&crate::control::pattern_table::GOVERNED_SOFTWARE);
+    table.categories.iter().any(|category| {
+        category.items.iter().any(|pattern| {
+            candidates
+                .iter()
+                .any(|candidate| candidate.contains(pattern.as_str()))
+        })
+    })
 }
 
 fn anchor_of(facts: &ProcessFacts) -> Option<(&'static str, String)> {
@@ -170,6 +211,42 @@ fn collect_units(snapshot: &DiscoverySnapshot) -> Vec<Unit> {
             .push(name.to_string());
     }
 
+    let mut services: BTreeMap<String, ServiceFacts> = BTreeMap::new();
+    for resource in &snapshot.resources {
+        if resource.kind != "service" {
+            continue;
+        }
+        let Some(name) = attr(resource, "service.name")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let mut executables = Vec::new();
+        if let Some(command) = attr(resource, "service.application.path") {
+            executables.extend(super::package::executable_paths_from_command(command));
+        }
+        if executables.is_empty()
+            && let Some(command) = attr(resource, "service.executable.path")
+        {
+            executables.extend(super::package::executable_paths_from_command(command));
+        }
+        let facts = services.entry(name.to_string()).or_default();
+        facts.display_name = attr(resource, "service.display_name")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        for executable in executables {
+            if !facts
+                .executables
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&executable))
+            {
+                facts.executables.push(executable);
+            }
+        }
+    }
+
     let mut processes: BTreeMap<u32, ProcessFacts> = BTreeMap::new();
     for resource in &snapshot.resources {
         if resource.kind != "process" {
@@ -216,11 +293,20 @@ fn collect_units(snapshot: &DiscoverySnapshot) -> Vec<Unit> {
         };
         let entry = units.entry((kind, value.clone())).or_insert_with(|| Unit {
             anchor_kind: kind,
-            anchor_value: value,
+            anchor_value: value.clone(),
             ..Unit::default()
         });
         if let Some(exe) = facts.executable_identity() {
             entry.executables.insert(exe.to_string());
+        }
+        // 服务有 application 目标时，目标 exe 优先于进程里的包装器 exe（nssm.exe / WinSW）。
+        if let Some(service_facts) = services.get(&value)
+            && let Some(preferred) = service_facts.executables.first()
+        {
+            entry.primary = Some(preferred.clone());
+            for executable in &service_facts.executables {
+                entry.executables.insert(executable.clone());
+            }
         }
         for value in [facts.jvm_main.as_deref(), facts.jvm_jar.as_deref()]
             .into_iter()
@@ -229,6 +315,33 @@ fn collect_units(snapshot: &DiscoverySnapshot) -> Vec<Unit> {
             .filter(|value| !value.is_empty())
         {
             entry.jvm_candidates.insert(value.to_lowercase());
+        }
+    }
+
+    // 服务面补充：把服务二进制路径（含 nssm/WinSW 包装器的目标 exe）挂到已有服务 unit 上；
+    // 停止状态/共享 svchost 的服务没有进程证据，按治理规则/显示名相关的服务建 unit。
+    for (name, facts) in &services {
+        let key = (ANCHOR_WINDOWS_SERVICE, name.clone());
+        let mut interesting = units.contains_key(&key);
+        if !interesting {
+            interesting = service_is_interesting(name, facts);
+        }
+        if !interesting {
+            continue;
+        }
+        let unit = units.entry(key).or_insert_with(|| Unit {
+            anchor_kind: ANCHOR_WINDOWS_SERVICE,
+            anchor_value: name.clone(),
+            ..Unit::default()
+        });
+        if let Some(display_name) = &facts.display_name {
+            unit.aliases.insert(display_name.to_lowercase());
+        }
+        if unit.primary.is_none() {
+            unit.primary = facts.executables.first().cloned();
+        }
+        for executable in &facts.executables {
+            unit.executables.insert(executable.clone());
         }
     }
 
@@ -419,7 +532,7 @@ fn collect_targets(units: &[Unit]) -> Vec<ResolveTarget<'_>> {
         if let Some(target) = anchor_target(unit) {
             targets.push(target);
         }
-        for exe in &unit.executables {
+        for exe in ordered_executables(unit) {
             targets.push(ResolveTarget::executable(exe));
         }
     }
@@ -442,7 +555,7 @@ fn resolve_claim(unit: &Unit, resolvers: &ResolverSet<'_>) -> Option<SoftwareCla
     {
         return Some(claim);
     }
-    for exe in &unit.executables {
+    for exe in ordered_executables(unit) {
         if let Some(claim) = resolvers.resolve(&ResolveTarget::executable(exe)) {
             return Some(claim);
         }
@@ -450,13 +563,28 @@ fn resolve_claim(unit: &Unit, resolvers: &ResolverSet<'_>) -> Option<SoftwareCla
     None
 }
 
+/// 可执行候选的解析顺序：服务包装器的目标 exe 在最前，其余按字典序稳定排列。
+fn ordered_executables(unit: &Unit) -> Vec<&str> {
+    let mut ordered = Vec::new();
+    if let Some(primary) = unit.primary.as_deref() {
+        ordered.push(primary);
+    }
+    for exe in &unit.executables {
+        if unit.primary.as_deref() != Some(exe.as_str()) {
+            ordered.push(exe.as_str());
+        }
+    }
+    ordered
+}
+
 /// 写进契约的 `executable`：有完整路径的优先（Windows 是完整路径），否则取第一个。
 fn primary_executable(unit: &Unit) -> String {
-    unit.executables
-        .iter()
+    ordered_executables(unit)
+        .into_iter()
         .find(|exe| exe.contains('/') || exe.contains('\\'))
-        .or_else(|| unit.executables.iter().next())
-        .cloned()
+        .map(str::to_string)
+        .or_else(|| unit.primary.clone())
+        .or_else(|| unit.executables.iter().next().cloned())
         .unwrap_or_default()
 }
 
@@ -472,6 +600,7 @@ fn classify(unit: &Unit, package: Option<&str>) -> Option<String> {
     if unit.anchor_kind != ANCHOR_ARGV0 {
         candidates.push(unit.anchor_value.to_lowercase());
     }
+    candidates.extend(unit.aliases.iter().cloned());
     for exe in &unit.executables {
         let name = exe_basename(exe);
         if !name.is_empty() {
@@ -576,6 +705,142 @@ mod tests {
     ) -> Vec<GovernedSoftware> {
         let resolvers = ResolverSet::new(vec![Box::new(FnResolver(resolve))]);
         render(collect_units(snap), &resolvers)
+    }
+
+    #[test]
+    fn stopped_windows_service_is_listed_from_the_service_probe() {
+        // 停止的 Redis 服务：没有进程，但服务面有二进制路径 → 仍能归入治理清单并拿到身份。
+        let snapshot = make_snapshot(vec![resource(
+            "service",
+            &[
+                ("service.name", "Redis"),
+                ("service.display_name", "Redis"),
+                (
+                    "service.executable.path",
+                    r#""D:\Redis\redis-server.exe" redis.windows.conf"#,
+                ),
+                ("service.state", "stopped"),
+            ],
+        )]);
+        let rows = build_with(&snapshot, &|target| {
+            target
+                .contains("redis-server.exe")
+                .then(|| ("Redis".to_string(), "7.2".to_string()))
+        });
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.anchor_kind, ANCHOR_WINDOWS_SERVICE);
+        assert_eq!(row.anchor_value, "Redis");
+        assert_eq!(row.executable, r"D:\Redis\redis-server.exe");
+        assert_eq!(row.package_name, "Redis");
+        assert_eq!(row.version, "7.2");
+        assert!(row.roles.contains(&"middleware".to_string()));
+    }
+
+    #[test]
+    fn wrapper_service_prefers_the_application_executable() {
+        // nssm 包装的服务：服务二进制是 nssm.exe，真实应用在 application.path。
+        let snapshot = make_snapshot(vec![resource(
+            "service",
+            &[
+                ("service.name", "seeyon-nginx"),
+                ("service.display_name", "Seeyon Nginx"),
+                ("service.executable.path", r"C:\tools\nssm.exe"),
+                (
+                    "service.application.path",
+                    r"D:\Seeyon\NginxServer\nginx\nginx.exe",
+                ),
+            ],
+        )]);
+        let rows = build_with(&snapshot, &|target| {
+            target
+                .contains("nginx.exe")
+                .then(|| ("nginx".to_string(), "1.26.3".to_string()))
+        });
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.anchor_kind, ANCHOR_WINDOWS_SERVICE);
+        assert_eq!(row.executable, r"D:\Seeyon\NginxServer\nginx\nginx.exe");
+        assert_eq!(row.package_name, "nginx");
+        assert_eq!(row.version, "1.26.3");
+    }
+
+    #[test]
+    fn wrapper_service_prefers_application_target_over_process_wrapper() {
+        let snapshot = make_snapshot(vec![
+            resource(
+                "process",
+                &[
+                    ("process.pid", "900"),
+                    ("process.executable.name", r"C:\tools\nssm.exe"),
+                    ("process.executable.path", r"C:\tools\nssm.exe"),
+                ],
+            ),
+            resource(
+                "service",
+                &[
+                    ("service.name", "seeyon-nginx"),
+                    ("service.display_name", "Seeyon Nginx"),
+                    ("service.pid", "900"),
+                    ("service.executable.path", r"C:\tools\nssm.exe"),
+                    (
+                        "service.application.path",
+                        r"D:\Seeyon\NginxServer\nginx\nginx.exe",
+                    ),
+                ],
+            ),
+        ]);
+        let rows = build_with(&snapshot, &|target| {
+            if target.to_ascii_lowercase().contains("nginx.exe") {
+                Some(("nginx".to_string(), "1.26.3".to_string()))
+            } else if target.to_ascii_lowercase().ends_with("nssm.exe") {
+                Some(("NSSM".to_string(), "2.24".to_string()))
+            } else {
+                None
+            }
+        });
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].anchor_kind, ANCHOR_WINDOWS_SERVICE);
+        assert_eq!(rows[0].executable, r"D:\Seeyon\NginxServer\nginx\nginx.exe");
+        assert_eq!(rows[0].package_name, "nginx");
+        assert_eq!(rows[0].version, "1.26.3");
+    }
+
+    #[test]
+    fn service_display_name_can_classify_a_generic_service_name() {
+        // 服务名本身无语义，但显示名包含治理规则里的产品词 → 仍归入类别。
+        let snapshot = make_snapshot(vec![resource(
+            "service",
+            &[
+                ("service.name", "svc-001"),
+                ("service.display_name", "My Redis Cache"),
+                ("service.executable.path", r"C:\tools\wrapper.exe"),
+            ],
+        )]);
+        let rows = build_with(&snapshot, &|_| None);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].anchor_kind, ANCHOR_WINDOWS_SERVICE);
+        assert!(rows[0].roles.contains(&"middleware".to_string()));
+    }
+
+    #[test]
+    fn unrelated_windows_services_are_not_turned_into_units() {
+        // 内置服务（svchost 承载、名字/显示名/路径都不命中治理规则）不能进清单。
+        let snapshot = make_snapshot(vec![resource(
+            "service",
+            &[
+                ("service.name", "Winmgmt"),
+                ("service.display_name", "Windows Management Instrumentation"),
+                (
+                    "service.executable.path",
+                    r"C:\Windows\System32\svchost.exe -k netsvcs",
+                ),
+            ],
+        )]);
+        let rows = build_with(&snapshot, &|_| {
+            Some(("Something".to_string(), "1.0".to_string()))
+        });
+        assert!(rows.is_empty(), "{rows:?}");
     }
 
     #[test]

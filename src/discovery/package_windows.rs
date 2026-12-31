@@ -132,6 +132,10 @@ pub(crate) fn collect() -> PackageScan {
             ScanStatus::Ok,
             rows.into_iter()
                 .map(|row| crate::discovery::package::ServiceExecutable {
+                    application_path: super::service_windows::application_path(
+                        &row.name,
+                        row.executable_path.as_deref(),
+                    ),
                     executable_path: row.executable_path,
                     display_name: row.display_name,
                     service_name: row.name,
@@ -218,9 +222,12 @@ fn uninstall_entries() -> Vec<PackageEntry> {
                 publisher: query_string(root, &path, "Publisher").filter(|v| !v.trim().is_empty()),
                 install_date: query_string(root, &path, "InstallDate")
                     .and_then(|raw| normalize_install_date(&raw)),
-                install_location: query_string(root, &path, "InstallLocation")
-                    .filter(|v| !v.trim().is_empty())
-                    .map(|v| truncate(&v, MAX_LOCATION_CHARS)),
+                install_location: crate::discovery::package::windows_registry_install_location(
+                    query_string(root, &path, "InstallLocation").as_deref(),
+                    query_string(root, &path, "DisplayIcon").as_deref(),
+                    query_string(root, &path, "UninstallString").as_deref(),
+                )
+                .map(|v| truncate(&v, MAX_LOCATION_CHARS)),
                 source: "registry_uninstall",
                 signature_kind: None,
                 architecture: None,

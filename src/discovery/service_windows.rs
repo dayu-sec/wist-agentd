@@ -129,6 +129,72 @@ unsafe fn enumerate(
     Ok(services)
 }
 
+/// 服务实际拉起的应用可执行路径（包装器 nssm / WinSW 背后那个 exe）。
+///
+/// * nssm：`HKLM\SYSTEM\CurrentControlSet\Services\<svc>\Parameters\Application`；
+/// * WinSW：服务 exe 同目录同名 `.xml` 里的 `<executable>`。
+///
+/// 只读，不做猜测：两处都没有就返回 `None`。
+pub(crate) fn application_path(
+    service_name: &str,
+    executable_path: Option<&str>,
+) -> Option<String> {
+    if let Some(application) = registry_application_path(service_name) {
+        return Some(application);
+    }
+    winsw_application_path(executable_path?)
+}
+
+fn registry_application_path(service_name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RegGetValueW};
+
+    let subkey = format!(r"SYSTEM\CurrentControlSet\Services\{service_name}\Parameters");
+    let subkey_w = to_wide(&subkey);
+    let value_w = to_wide("Application");
+    let mut buffer = [0u16; 1024];
+    let mut size = (buffer.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey_w.as_ptr(),
+            value_w.as_ptr(),
+            0x0000_0002, // RRF_RT_REG_SZ
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            &mut size,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let len = (size as usize / 2).min(buffer.len());
+    let end = buffer[..len]
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(len);
+    let text = String::from_utf16_lossy(&buffer[..end]);
+    let text = text.trim().trim_matches('"').trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn winsw_application_path(executable_path: &str) -> Option<String> {
+    let exe = crate::discovery::package::executable_paths_from_command(executable_path)
+        .into_iter()
+        .next()?;
+    let xml_path = crate::discovery::package::winsw_config_path(&exe);
+    let metadata = std::fs::metadata(&xml_path).ok()?;
+    if !metadata.is_file() || metadata.len() > 256 * 1024 {
+        return None;
+    }
+    let xml = std::fs::read_to_string(&xml_path).ok()?;
+    let target = crate::discovery::package::winsw_executable_path_from_xml(&xml)?;
+    if target.contains(':') || target.starts_with(r"\\") {
+        return Some(target);
+    }
+    let parent = std::path::Path::new(&exe).parent()?;
+    Some(parent.join(target).display().to_string())
+}
+
 /// 供 diagnose 使用的轻量服务清单：读取状态/启动类型/路径，但不解析账户 SID，
 /// 避免逐个服务触发网络域控查询；调用方只关心单个服务的健康时也不要走全量 SID 路径。
 pub(crate) fn list_services_without_sid() -> io::Result<Vec<ServiceRow>> {

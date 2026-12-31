@@ -334,7 +334,7 @@ fn read_process_comm(pid: u32) -> Option<String> {
 ///
 /// 只看主类与 jar 名，**不看整条命令行**：参数里出现 `kafka` 字样
 /// （`--bootstrap-server`）不代表这台机在跑 Kafka。
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn jvm_identity(command_line: &str) -> (Option<String>, Option<String>) {
     let tokens: Vec<&str> = command_line.split_whitespace().collect();
     let mut jar: Option<String> = None;
@@ -349,7 +349,7 @@ fn jvm_identity(command_line: &str) -> (Option<String>, Option<String>) {
         }
         if *token == "-jar" {
             if let Some(path) = tokens.get(index + 1) {
-                jar = path.rsplit('/').next().map(str::to_string);
+                jar = path.rsplit(['/', '\\']).next().map(str::to_string);
             }
             continue;
         }
@@ -362,6 +362,8 @@ fn jvm_identity(command_line: &str) -> (Option<String>, Option<String>) {
             && jar.is_none()
             && !token.starts_with('-')
             && !token.starts_with('/')
+            && !token.contains('\\')
+            && !token.contains(':')
             && token.contains('.')
             && !token.ends_with(".jar")
             && !token.ends_with(".properties")
@@ -373,6 +375,29 @@ fn jvm_identity(command_line: &str) -> (Option<String>, Option<String>) {
         }
     }
     (main, jar)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_java_executable(executable: Option<&str>, name: &str) -> bool {
+    let base = executable
+        .or(Some(name))
+        .and_then(|value| value.rsplit(['/', '\\']).next())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(base.as_str(), "java.exe" | "javaw.exe" | "java")
+}
+
+/// Windows 的 JVM 身份：从磁盘上的 `java.exe` + 已拿到的命令行推主类/jar（与 Linux 同口径）。
+#[cfg(any(target_os = "windows", test))]
+fn jvm_identity_for_command_line(
+    executable: Option<&str>,
+    name: &str,
+    command_line: &str,
+) -> (Option<String>, Option<String>) {
+    if !is_java_executable(executable, name) {
+        return (None, None);
+    }
+    jvm_identity(command_line)
 }
 
 #[cfg(target_os = "linux")]
@@ -487,6 +512,14 @@ fn list_processes_with_extras() -> io::Result<(Vec<ObservedProcess>, BTreeMap<u3
         }
         let start_time = process.start_time();
         let name = process.name().to_string_lossy().to_string();
+        let cmd: Vec<String> = process
+            .cmd()
+            .iter()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        let executable_path = process.exe().map(|exe| exe.display().to_string());
+        let (jvm_main, jvm_jar) =
+            jvm_identity_for_command_line(executable_path.as_deref(), &name, &cmd.join(" "));
         processes.push(ObservedProcess {
             pid,
             // 身份令牌用启动时刻：pid 会被复用，启动时刻不会。
@@ -496,15 +529,10 @@ fn list_processes_with_extras() -> io::Result<(Vec<ObservedProcess>, BTreeMap<u3
             container_id: None,
             // 服务归属由 P4 的服务面单独采；这里不猜。
             service_unit: None,
-            jvm_main: None,
-            jvm_jar: None,
+            jvm_main,
+            jvm_jar,
         });
 
-        let cmd: Vec<String> = process
-            .cmd()
-            .iter()
-            .map(|arg| arg.to_string_lossy().to_string())
-            .collect();
         let (account_sid, account_status) = match process_windows::process_sid(pid) {
             Ok(sid) => (Some(sid), Some("ok")),
             // 打不开不是错误：PPL / 系统进程本来就不允许查令牌。
@@ -514,7 +542,7 @@ fn list_processes_with_extras() -> io::Result<(Vec<ObservedProcess>, BTreeMap<u3
             pid,
             ProcessExtras {
                 ppid: process.parent().map(|parent| parent.as_u32()),
-                executable_path: process.exe().map(|exe| exe.display().to_string()),
+                executable_path,
                 command_line: (!cmd.is_empty()).then(|| cmd.join(" ")),
                 start_time: (start_time > 0).then_some(start_time),
                 account_sid,
@@ -795,6 +823,47 @@ mod tests {
         assert_eq!(
             super::jvm_identity("java -Dkafka.bootstrap.servers=x -jar /opt/tool.jar"),
             (None, Some("tool.jar".to_string()))
+        );
+    }
+
+    #[test]
+    fn jvm_identity_handles_windows_paths_and_java_exe_names() {
+        assert_eq!(
+            super::jvm_identity(r"java -jar D:\Seeyon\SearchService\app.jar"),
+            (None, Some("app.jar".to_string()))
+        );
+        assert_eq!(
+            super::jvm_identity(r"java -cp D:\app\lib\* com.seeyon.Main"),
+            (Some("com.seeyon.Main".to_string()), None)
+        );
+        assert_eq!(
+            super::jvm_identity_for_command_line(
+                Some(r"D:\Seeyon\A8\jdk\bin\javaw.exe"),
+                "javaw.exe",
+                r"javaw -Xmx2g -jar D:\Seeyon\A8\app\seeyon.jar"
+            ),
+            (None, Some("seeyon.jar".to_string()))
+        );
+        assert_eq!(
+            super::jvm_identity_for_command_line(
+                Some(r"C:\Windows\System32\notepad.exe"),
+                "notepad.exe",
+                "notepad java.class.Name"
+            ),
+            (None, None)
+        );
+        // Windows 路径参数（带盘符/反斜杠）不能被当成主类。
+        assert_eq!(
+            super::jvm_identity(r"java -cp D:\app\lib\* D:\app\conf\server.cfg com.seeyon.Main"),
+            (Some("com.seeyon.Main".to_string()), None)
+        );
+        assert_eq!(
+            super::jvm_identity_for_command_line(
+                Some(r"D:\Seeyon\A8\jdk\bin\java.exe"),
+                "java.exe",
+                r"java -Dseeyon.home=D:\Seeyon\A8 -Dfile.encoding=UTF-8 com.seeyon.Main"
+            ),
+            (Some("com.seeyon.Main".to_string()), None)
         );
     }
 

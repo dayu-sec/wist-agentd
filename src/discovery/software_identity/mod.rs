@@ -93,6 +93,10 @@ pub(crate) enum ClaimSource {
     /// Windows Appx / MSIX（`windows::WindowsInstalledResolver`）。
     #[allow(dead_code)]
     Appx,
+    /// Windows 可执行文件 PE 版本资源（`windows::WindowsFileVersionResolver`）。
+    /// 不依赖装法：便携/bundled 的 exe 也能自报名字与版本。
+    #[allow(dead_code)]
+    FileVersion,
 }
 
 impl ClaimSource {
@@ -105,6 +109,7 @@ impl ClaimSource {
             Self::ImageTag => "image_tag",
             Self::RegistryUninstall => "registry_uninstall",
             Self::Appx => "appx",
+            Self::FileVersion => "file_version",
         }
     }
 }
@@ -257,6 +262,7 @@ pub(crate) fn default_resolvers() -> ResolverSet<'static> {
     }
     if cfg!(windows) {
         resolvers.push(Box::new(windows::WindowsInstalledResolver::new()));
+        resolvers.push(Box::new(windows::WindowsFileVersionResolver::new()));
     }
     ResolverSet::new(resolvers)
 }
@@ -364,6 +370,11 @@ mod tests {
     #[test]
     fn default_resolvers_register_the_current_platform() {
         let statuses = default_resolvers().statuses();
+        if cfg!(windows) {
+            let platforms: Vec<&str> = statuses.iter().map(|(platform, _)| *platform).collect();
+            assert_eq!(platforms, vec!["windows-installed", "windows-file-version"]);
+            return;
+        }
         assert_eq!(
             statuses.len(),
             1,
@@ -374,8 +385,6 @@ mod tests {
             assert_eq!(platform, "linux-package");
         } else if cfg!(target_os = "macos") {
             assert_eq!(platform, "macos-bundle");
-        } else if cfg!(windows) {
-            assert_eq!(platform, "windows-installed");
         }
     }
 
@@ -389,6 +398,7 @@ mod tests {
             "registry_uninstall"
         );
         assert_eq!(ClaimSource::Appx.as_str(), "appx");
+        assert_eq!(ClaimSource::FileVersion.as_str(), "file_version");
     }
 
     #[test]

@@ -3,6 +3,20 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- Windows 软件身份解析补齐（解决常见服务/便携部署拿不到程序名与版本）：
+  - Uninstall 注册表 `InstallLocation` 缺失时按 `DisplayIcon` / `UninstallString` 推安装目录
+    （宽目录与 `msiexec.exe` 等通用卸载器直接丢弃）；
+  - 新增 PE 版本资源解析器（`file_version` 来源）：便携 / bundled / 包装器拉起的 exe
+    也能自报 ProductName / ProductVersion；
+  - 服务发现补充 `service.application.path`：nssm（注册表 `Parameters\Application`）与
+    WinSW（同名 `.xml` 的 `<executable>`）背后真实 exe，服务停止也能识别，治理软件清单
+    不再只依赖进程 PID 映射；
+  - Windows 进程发现补 JVM 主类 / jar 提取（支持 `java.exe` / `javaw.exe` 与反斜杠路径）。
+
 ## [0.91.0-alpha] - 2026-12-31
 
 ### 修复
