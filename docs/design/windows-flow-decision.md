@@ -54,8 +54,10 @@
 
 - **不自建 ETW 会话**（B 不立项）：kernel ETW 的会话单例限制与 EDR 共存问题，需先在客户实际环境验证；
   在验证通过前不承诺。
-- 不把 Sysmon 的可执行文件/配置打进我们的安装包——那是第三方（Sysinternals）分发，
-  基线只做**检测与提示**，安装由客户 MDM/Intune 完成。
+- 不把 Sysmon 二进制/配置放进 agent 安装包或 `wist-knowledge`。安装与配置由**安全基线**集中管理
+  （[`endpoint-security-baseline-design.md`](./endpoint-security-baseline-design.md)，B0 决策 2026-12-30）：
+  官方发布包不在包内再分发 Sysmon 二进制（按官方来源锁定，EULA 通过激活基线确认）；
+  客户 MDM/Intune 预装仍支持，此时基线跳过安装、只收敛配置与服务开通。
 - 不建议双开：装了 Sysmon 就不要再让 agentd 开一份等价的 kernel 会话。
 - `watch_flow`（限时观测）仅 Linux eBPF；Windows 的 flow 只走 Sysmon 事件，不做 WatchFlow。
 - 知识库 flow 家族：`NetworkFlow` 已加 `windows`（`InternalFlow` 仍仅 Linux）；Windows flow 只有 Sysmon 连接事件（无字节/包数），不是 HostFlow 的等价物。
@@ -67,4 +69,5 @@
 | 1 | flow 映射设计：Sysmon Event ID 3 → flow 记录 | ✅ `windows-sysmon-flow-design.md` |
 | 2 | 契约 / 知识库 / agentd 实现（新记录 schema + `SysmonFlow` 来源 + flow 单元 + 采集器） | ✅ 已落地：contracts 0.24.0 / knowledge 0.24.0 / gateway 0.92.0-alpha / agentd 0.74.0-alpha（见设计文档 §8） |
 | 3 | 知识库：为 Sysmon 列最小事件集（ID 1/3/22）与配置建议 | 0.5–1 人日 |
-| 4 | 客户侧：MDM 下发 Sysmon 安装与配置（文档 + 包） | 外部依赖 |
+| 4 | 安全基线：集中安装/配置/开通 Sysmon（issue #95；设计见 `endpoint-security-baseline-design.md`） | 方案/实施计划已定（B0/B1 已完成） |
+| 5 | 客户侧：MDM 预装或网关 vendor 拉取（按 EULA/环境选择） | 外部/部署依赖 |

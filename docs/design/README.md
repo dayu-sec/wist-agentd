@@ -87,6 +87,11 @@ wist-agentd（edge daemon）实现时最重要的设计文档。
 不能返回空集或假装成功——`service print` 的拒绝文案、`audit_policy_off` 与 `no_content`
 的分家、`plan_review` 在排队前拒掉平台跑不了的 op，都是这条纪律的具体化。
 
+## 安全基线（Windows Sysmon / Linux audit）
+
+- [endpoint-security-baseline-design.md](./endpoint-security-baseline-design.md) — **方案稿（待评审）**：安全基线 = 配置 + 相关服务的安装与开通；`wist-baseline` 签名包、gateway 下发/激活/回滚/状态、agentd 窄 reconciler（`windows_sysmon`、`linux_audit` recipe），含失败回滚、漂移、验收与估工；对应 issue #95 的边界修订。
+- [endpoint-security-baseline-development-plan.md](./endpoint-security-baseline-development-plan.md) — **实施计划（待评审）**：B0–B7 批次、现状代码落点、接口/状态/夹具契约、PR 切分、测试与真机验收矩阵、风险与部署顺序。
+
 ## 平台采集能力对比（Linux / Windows，持续维护）
 
 - [platform-collection-capabilities.md](./platform-collection-capabilities.md) — **Linux / Windows 采集能力对比（持续维护）**：发现面、指标、文件/事件日志、流记录、调查/执行、权限前提、已知差距与建议；含代码核对入口与更新约定，代码或知识库平台覆盖变化时同步维护。

@@ -129,7 +129,9 @@ HTTP/共享）后核对条数/字段/去重；没装 Sysmon 的机器上采集�
 ## 7. 不做 / 边界
 
 - 不抓包、不读应用层 payload；不自建 ETW 会话（决策 B 不立项）。
-- 不把 Sysmon 安装/配置打进我们的包（第三方分发；基线只做检测，已实现）。
+- 不把 Sysmon 二进制/配置放进 `wist-knowledge` 或 agent 安装包；Sysmon 安装与配置由
+  **安全基线**集中管理（见 [`endpoint-security-baseline-design.md`](./endpoint-security-baseline-design.md)，
+  B0 决策 2026-12-30）；Sysmon 二进制不在发布包再分发（按官方来源锁定，EULA 通过激活基线确认）。
 - 不在本 flow schema 中做 ID 1 / ID 22；它们的采集选型见 §9（走现有日志单元）。
   不做 WatchFlow（仅 Linux）；不做 Windows 的 `watch_flow` 通道。
 - **没有流量字节/包数**：`sysmon_flow` 不能回答「用了多少带宽」；那是 HostFlow/指标面的问题。
@@ -176,6 +178,8 @@ metrics 0.32.0 → gateway 0.92.0-alpha → knowledge 0.24.0 → agentd 0.74.0-a
 - 每个 Sysmon 单元一条独立游标、各读一遍通道；同机多个 Sysmon 单元会重复产记录（与多个 Exporter 运行同性质）。
 - 未做：`windows.sysmon.flow` 自检项、`state/flows/status.json` 的 Sysmon 面、聚合、`watch_flow`（仍仅 Linux）。
   ID 1 / ID 22 不产出 flow 记录，走日志单元（§9）。
+- 配置/安装已另立项：由安全基线集中下发与应用（issue #95，见
+  [`endpoint-security-baseline-design.md`](./endpoint-security-baseline-design.md)）；本 flow 采集设计不变。
 - 真机验证：本机（2026-12-20）已安装 Sysmon 15.31（`Sysmon64.exe -accepteula -i`，配置 4.90 启用
   `NetworkConnect` / `ProcessCreate` / `DnsQuery`）；`windows.sysmon` 基线满足（服务 Sysmon64 运行、
   驱动 SysmonDrv 存在、通道启用）；两条 `#[ignore]` 真机测试在管理员下通过（真实 Event ID 3 映射过
