@@ -3,7 +3,8 @@
 //! 契约里早就有这个面（`DISCOVERY_ASPECTS` 里的 `package`），但 agentd 一直没实现——
 //! 办公终端的"资产账单"缺的正是它。本模块只做平台分派与资源成形：
 //!
-//! - Windows → [`super::package_windows`]（Uninstall 注册表三视角 + 系统版本/UBR）；
+//! - Windows → [`super::package_windows`]（Uninstall 注册表三视角 + Appx + SCM 服务二进制路径 +
+//!   运行中进程映像名 + 系统版本/UBR）；
 //! - Linux → [`super::library`]（安全相关共享库白名单：`ldconfig -p` 已安装 +
 //!   `/proc/*/maps` 运行中加载；**不采全量包清单**）；
 //! - macOS → 暂未实现，**明确返回 `unobserved`**（不是空集）。
@@ -12,6 +13,8 @@
 
 #[cfg(windows)]
 use std::collections::BTreeMap;
+#[cfg(any(windows, test))]
+use std::collections::BTreeSet;
 
 #[cfg(not(target_os = "linux"))]
 use wist_contracts::discovery::DiscoveryOrigin;
@@ -123,6 +126,208 @@ fn pattern_matches(lower: &str, tokens: &[&str], pattern: &str) -> bool {
         start = end;
     }
     false
+}
+
+/// 由 Windows 服务 / 运行中进程推导出的软件条目候选。
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExecutableCandidate {
+    pub name: String,
+    pub install_location: Option<String>,
+    /// `windows_service` 或 `process`。
+    pub source: &'static str,
+}
+
+/// 从 Windows 命令行 / 可执行路径里提取 `(可执行名, 所在目录)`。
+///
+/// 规则：尊重双引号（`"C:\Program Files\nginx\nginx.exe" -g ...`）；只取 basename
+/// 以 `.exe` 结尾的 token —— 包装器命令行里的目标 exe 也会取出（`nssm.exe C:\nginx\nginx.exe`
+/// 给出两个），再交给白名单筛选。
+#[cfg(any(windows, test))]
+pub(crate) fn executable_candidates(command: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for token in split_windows_command_line(command) {
+        let token = token.trim();
+        if token.is_empty() || token.starts_with('-') {
+            continue;
+        }
+        let path = normalize_windows_path(token);
+        let name = path.rsplit('\\').next().unwrap_or(&path).trim();
+        if name.is_empty() || !name.to_ascii_lowercase().ends_with(".exe") {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|(existing, _): &(String, Option<String>)| existing.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        let dir = path
+            .rfind('\\')
+            .map(|index| path[..index].to_string())
+            .filter(|dir| !dir.is_empty());
+        out.push((name.to_string(), dir));
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn split_windows_command_line(command: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for ch in command.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    let trimmed = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix(r"\??\"))
+        .unwrap_or(trimmed);
+    trimmed.replace('/', "\\")
+}
+
+/// `path` 是否落在 `install_location` 目录下（大小写不敏感，按目录边界匹配）。
+#[cfg(any(windows, test))]
+pub(crate) fn path_is_under_install_location(path: &str, install_location: &str) -> bool {
+    let path = normalize_windows_path(path).to_ascii_lowercase();
+    let root = normalize_windows_path(install_location)
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if root.is_empty() {
+        return false;
+    }
+    path == root
+        || path
+            .strip_prefix(&root)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// 一条 Windows SCM 服务给软件清单的字段（跨平台单测也构造它）。
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ServiceExecutable {
+    pub executable_path: Option<String>,
+    pub display_name: String,
+    pub service_name: String,
+    /// 服务是否正在运行（运行中的包装器服务由进程来源盖，不再用显示名兜底）。
+    pub running: bool,
+}
+
+/// 把 Windows 服务命令行与运行中进程路径拼成软件条目候选（已去重、已过白名单与安装目录去重）。
+///
+/// 为什么需要：nginx / redis 等常见服务在 Windows 上常以 zip 解压 + 注册服务（或直接裸跑）
+/// 部署，不写 Uninstall 注册表，原来的 registry / Appx 两个来源看不到它们。
+///
+/// * 服务优先于进程（服务是稳定安装位）；去重键是 `(exe 名, 所在目录)` —— 同名 exe 装在不同目录
+///   是两份不同的安装，不能互相吞掉；
+/// * 服务二进制是包装器（`nssm.exe` / WinSW）或路径读不到时，**停止状态**的服务用显示名 / 服务名
+///   兜底（如 nssm 服务 `nginx` → 仍是 `nginx`）；运行中的包装器由进程来源认目标 exe；
+/// * 已命中白名单的 Uninstall / Appx 安装目录下的 exe 不再重复报；
+/// * 只保留命中 server-software 白名单的名字，否则 svchost / explorer 会灌满清单。
+#[cfg(any(windows, test))]
+pub(crate) fn executable_package_entries(
+    installed_locations: &[String],
+    services: &[ServiceExecutable],
+    process_paths: &[String],
+) -> Vec<ExecutableCandidate> {
+    let mut entries = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut push = |name: String,
+                    dir: Option<String>,
+                    source: &'static str,
+                    entries: &mut Vec<ExecutableCandidate>|
+     -> bool {
+        if !is_server_software(&name) {
+            return false;
+        }
+        let key = format!(
+            "{}|{}",
+            name.to_ascii_lowercase(),
+            normalize_windows_path(dir.as_deref().unwrap_or(""))
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        );
+        if !seen.insert(key) {
+            return true;
+        }
+        if let Some(dir) = dir.as_deref()
+            && installed_locations
+                .iter()
+                .any(|root| path_is_under_install_location(dir, root))
+        {
+            return true;
+        }
+        entries.push(ExecutableCandidate {
+            name,
+            install_location: dir,
+            source,
+        });
+        true
+    };
+    let mut unresolved_services: Vec<&ServiceExecutable> = Vec::new();
+    for service in services {
+        let mut handled = false;
+        if let Some(command) = service.executable_path.as_deref() {
+            for (name, dir) in executable_candidates(command) {
+                handled |= push(name, dir, "windows_service", &mut entries);
+            }
+        }
+        if !handled {
+            unresolved_services.push(service);
+        }
+    }
+    for path in process_paths {
+        for (name, dir) in executable_candidates(path) {
+            push(name, dir, "process", &mut entries);
+        }
+    }
+    // 停止状态的包装器服务：二进制名是 nssm.exe / 包装器，认不出被包装的软件。
+    // 用服务显示名 / 服务名兜底（如 nssm 服务显示名 nginx）——若同一软件已由进程来源报出
+    // （`nginx.exe`），不再重复加一条 `nginx`。
+    for service in unresolved_services {
+        if service.running {
+            continue;
+        }
+        for label in [service.display_name.trim(), service.service_name.trim()] {
+            if label.is_empty() || !is_server_software(label) {
+                continue;
+            }
+            let stem = name_stem_key(label);
+            if entries
+                .iter()
+                .any(|entry| name_stem_key(&entry.name) == stem)
+            {
+                break;
+            }
+            push(label.to_string(), None, "windows_service", &mut entries);
+            break;
+        }
+    }
+    entries
+}
+
+/// 去重比较用的名字规约：小写、去掉 `.exe` 后缀（`nginx.exe` 与 `nginx` 是同一个软件）。
+#[cfg(any(windows, test))]
+fn name_stem_key(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
 }
 
 pub(crate) struct PackageDiscoveryProbe;
@@ -301,6 +506,14 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
                 "package.hotfix_status".to_string(),
                 scan.hotfix.token().to_string(),
             );
+            summary.insert(
+                "package.service_status".to_string(),
+                scan.service.token().to_string(),
+            );
+            summary.insert(
+                "package.process_status".to_string(),
+                scan.process.token().to_string(),
+            );
             let summary_id = format!("{host_id}:package:summary");
             resources.push(DiscoveredResource {
                 resource_id: summary_id.clone(),
@@ -367,8 +580,8 @@ pub(crate) fn package_digest(entries: &[super::package_windows::PackageEntry]) -
     format!("sha256:{:x}", hasher.finalize())
 }
 
-/// 把子源（Appx / KB）的失败翻译成 `unobserved`：**读不到要说出来**，
-/// 不能让它表现成"这台机器没装 Appx / 没打过补丁"。
+/// 把子源（Appx / KB / SCM 服务 / 运行中进程）的失败翻译成 `unobserved`：**读不到要说出来**，
+/// 不能让它表现成"这台机器没装 Appx / 没打过补丁 / 没有服务软件"。
 #[cfg(windows)]
 fn sub_source_failures(scan: &super::package_windows::PackageScan) -> Vec<UnobservedSource> {
     use super::package_windows::ScanStatus;
@@ -391,6 +604,26 @@ fn sub_source_failures(scan: &super::package_windows::PackageScan) -> Vec<Unobse
             detail: format!(
                 "KB 明细读不到（{}）：补丁证据缺失，但补丁水平仍以 build+UBR 为准",
                 scan.hotfix.token()
+            ),
+        });
+    }
+    if scan.service != ScanStatus::Ok {
+        failures.push(UnobservedSource {
+            subject: "package.service".to_string(),
+            location: "SCM QueryServiceConfig".to_string(),
+            detail: format!(
+                "服务二进制路径读不到（{}）：以服务方式部署的软件可能漏报",
+                scan.service.token()
+            ),
+        });
+    }
+    if scan.process != ScanStatus::Ok {
+        failures.push(UnobservedSource {
+            subject: "package.process".to_string(),
+            location: "sys_proc::snapshot".to_string(),
+            detail: format!(
+                "运行中进程可执行名读不到（{}）：裸跑/服务包装器拉起的软件可能漏报",
+                scan.process.token()
             ),
         });
     }
@@ -496,7 +729,12 @@ mod tests {
         assert_eq!(truncated, count > MAX_PACKAGE_RESOURCES);
         assert!(summary.attributes["package.digest"].starts_with("sha256:"));
         // 子源状态必须出现在摘要里（读不到时能直接看出来，不用翻 unobserved）
-        for key in ["package.appx_status", "package.hotfix_status"] {
+        for key in [
+            "package.appx_status",
+            "package.hotfix_status",
+            "package.service_status",
+            "package.process_status",
+        ] {
             let value = summary
                 .attributes
                 .get(key)
@@ -509,6 +747,8 @@ mod tests {
                         | "timeout"
                         | "appx_failed"
                         | "hotfix_failed"
+                        | "service_failed"
+                        | "process_failed"
                         | "no_kb_entries"
                         | "empty_output"
                         | "parse_failed"
@@ -724,6 +964,199 @@ mod tests {
                 "{dropped} 不应该进服务器软件白名单"
             );
         }
+    }
+
+    #[test]
+    fn windows_service_executables_are_whitelisted() {
+        // 常见服务在 Windows 上的可执行名 / 服务名（Linux 上是 mysqld / nginx / openssh，
+        // Windows 上是 mysqld.exe / nginx.exe / sshd.exe / W3SVC …）。
+        for (name, category) in [
+            ("nginx.exe", "web"),
+            ("httpd.exe", "web"),
+            ("w3wp.exe", "web"),
+            ("W3SVC", "web"),
+            ("iisexpress.exe", "web"),
+            ("tomcat9.exe", "web"),
+            ("mysqld.exe", "database"),
+            ("postgres.exe", "database"),
+            ("mongod.exe", "database"),
+            ("redis-server.exe", "database"),
+            ("sqlservr.exe", "database"),
+            ("MSSQLSERVER", "database"),
+            ("python.exe", "runtime"),
+            ("node.exe", "runtime"),
+            ("sshd.exe", "remote_access"),
+            ("openvpnserv.exe", "remote_access"),
+            ("dockerd.exe", "virtualization"),
+            ("msmpeng.exe", "security"),
+            ("splunkd.exe", "monitoring"),
+        ] {
+            assert_eq!(
+                server_software_category(name).as_deref(),
+                Some(category),
+                "{name} 应归入 {category}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_executable_candidates_parse_quoted_and_wrapped_commands() {
+        let quoted =
+            executable_candidates(r#""C:\Program Files\nginx\nginx.exe" -g "daemon off;""#);
+        assert_eq!(
+            quoted,
+            vec![(
+                "nginx.exe".to_string(),
+                Some(r"C:\Program Files\nginx".to_string())
+            )]
+        );
+        let wrapped = executable_candidates(r"C:\tools\nssm.exe C:\nginx\nginx.exe");
+        assert_eq!(
+            wrapped,
+            vec![
+                ("nssm.exe".to_string(), Some(r"C:\tools".to_string())),
+                ("nginx.exe".to_string(), Some(r"C:\nginx".to_string())),
+            ]
+        );
+        assert!(executable_candidates("").is_empty());
+        assert!(executable_candidates(r"C:\nginx\nginx.conf").is_empty());
+        assert!(
+            executable_candidates(r"\??\C:\nginx\NGINX.EXE -g daemon")
+                .iter()
+                .any(|(name, _)| name == "NGINX.EXE")
+        );
+    }
+
+    #[test]
+    fn windows_install_location_prefix_matches_on_directory_boundary() {
+        assert!(path_is_under_install_location(
+            r"C:\nginx\nginx.exe",
+            r"C:\nginx"
+        ));
+        assert!(path_is_under_install_location(
+            r"c:\NGINX\sub\nginx.exe",
+            r"C:\nginx\"
+        ));
+        assert!(!path_is_under_install_location(
+            r"C:\nginx-backup\nginx.exe",
+            r"C:\nginx"
+        ));
+        assert!(!path_is_under_install_location(r"C:\nginx\nginx.exe", ""));
+    }
+
+    #[cfg(any(windows, test))]
+    fn service(
+        command: Option<&str>,
+        display: &str,
+        name: &str,
+        running: bool,
+    ) -> ServiceExecutable {
+        ServiceExecutable {
+            executable_path: command.map(str::to_string),
+            display_name: display.to_string(),
+            service_name: name.to_string(),
+            running,
+        }
+    }
+
+    #[test]
+    fn windows_executable_source_adds_only_whitelisted_and_deduplicates() {
+        let installed = vec![r"C:\Installed\Redis".to_string()];
+        let services = vec![
+            service(
+                Some(r#""C:\nginx\nginx.exe" -g "daemon off;""#),
+                "nginx",
+                "nginx",
+                false,
+            ),
+            service(
+                Some(r"C:\Windows\System32\svchost.exe -k netsvcs"),
+                "Windows Management Instrumentation",
+                "Winmgmt",
+                true,
+            ),
+            service(
+                Some(r"C:\Program Files\MySQL\MySQL Server 8.0\bin\mysqld.exe"),
+                "MySQL80",
+                "MySQL80",
+                false,
+            ),
+            service(
+                Some(r"C:\Installed\Redis\redis-server.exe"),
+                "Redis",
+                "Redis",
+                false,
+            ),
+        ];
+        let processes = vec![
+            r"C:\nginx\nginx.exe".to_string(),
+            r"C:\Windows\explorer.exe".to_string(),
+            r"C:\Program Files\Node\node.exe".to_string(),
+        ];
+        let entries = executable_package_entries(&installed, &services, &processes);
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert!(names.contains(&"nginx.exe"), "{names:?}");
+        assert!(names.contains(&"mysqld.exe"), "{names:?}");
+        assert!(names.contains(&"node.exe"), "{names:?}");
+        assert!(!names.contains(&"svchost.exe"), "{names:?}");
+        assert!(!names.contains(&"explorer.exe"), "{names:?}");
+        assert!(
+            !names.contains(&"redis-server.exe"),
+            "已在安装目录下，不能重复报：{names:?}"
+        );
+        assert_eq!(
+            names.iter().filter(|name| **name == "nginx.exe").count(),
+            1,
+            "服务与进程同名只报一条：{names:?}"
+        );
+        let nginx = entries
+            .iter()
+            .find(|entry| entry.name == "nginx.exe")
+            .expect("nginx");
+        assert_eq!(nginx.source, "windows_service");
+        assert_eq!(nginx.install_location.as_deref(), Some(r"C:\nginx"));
+        let node = entries
+            .iter()
+            .find(|entry| entry.name == "node.exe")
+            .expect("node");
+        assert_eq!(node.source, "process");
+    }
+
+    #[test]
+    fn stopped_wrapper_service_falls_back_to_display_name() {
+        let services = vec![service(Some(r"C:\tools\nssm.exe"), "nginx", "nginx", false)];
+        let entries = executable_package_entries(&[], &services, &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].name, "nginx");
+        assert_eq!(entries[0].source, "windows_service");
+        assert_eq!(entries[0].install_location, None);
+    }
+
+    #[test]
+    fn running_wrapper_service_prefers_the_process_executable() {
+        let services = vec![service(Some(r"C:\tools\nssm.exe"), "nginx", "nginx", true)];
+        let processes = vec![r"C:\nginx\nginx.exe".to_string()];
+        let entries = executable_package_entries(&[], &services, &processes);
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["nginx.exe"], "{entries:?}");
+        assert_eq!(entries[0].source, "process");
+    }
+
+    #[test]
+    fn same_exe_name_in_different_directories_is_kept_twice() {
+        let processes = vec![
+            r"C:\nginx\nginx.exe".to_string(),
+            r"D:\nginx\nginx.exe".to_string(),
+        ];
+        let entries = executable_package_entries(&[], &[], &processes);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.name == "nginx.exe")
+                .count(),
+            2
+        );
     }
 
     #[test]

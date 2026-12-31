@@ -174,11 +174,11 @@ pub(crate) fn investigate(
     Ok(findings)
 }
 
-/// 扫描根：显式给了就用它；否则 Windows 用系统盘，其它平台用**最紧张**的文件系统。
+/// 扫描根：显式给了就用它；否则用**最紧张**的那个文件系统的挂载点（所有平台同一口径）。
 ///
-/// 为什么 Unix 用「最紧张」而不是 `/`：盘满的现场常常是数据盘（`/data`、`/var/lib/docker`
-/// 单独挂）先报警，扫 `/` 只会在系统盘上浪费时间并给出一张无关的表。Windows 的盘符
-/// 语义里 `system`（系统盘）是调查的稳定入口，用户通常先想确认 `C:\`，因此默认落在系统盘。
+/// 为什么是「最紧张」而不是固定扫系统盘：盘满的现场常常是数据盘（`/data`、`/var/lib/docker`
+/// 单独挂，Windows 上可能是 `D:\`）先报警，扫系统盘只会在无关的卷上浪费时间并给出一张
+/// 答非所问的表 —— `disk.filesystems` 里第 1 行写着 `D:\ 92.1%`，下面却去扫 `C:\`。
 fn resolve_scan_root(requested: Option<&Path>, filesystems: &[FsUsage]) -> Result<PathBuf, String> {
     if let Some(path) = requested {
         let meta = fs::metadata(path)
@@ -188,42 +188,21 @@ fn resolve_scan_root(requested: Option<&Path>, filesystems: &[FsUsage]) -> Resul
         }
         return Ok(path.to_path_buf());
     }
-    #[cfg(target_os = "windows")]
-    let system_drive = std::env::var("SystemDrive").ok();
-    #[cfg(not(target_os = "windows"))]
-    let system_drive: Option<String> = None;
-    Ok(preferred_scan_root(filesystems, system_drive.as_deref()))
-}
-
-/// 选择默认扫描根：有系统盘信息时优先系统盘；未知时回落到最紧张的卷。
-fn preferred_scan_root(filesystems: &[FsUsage], system_drive: Option<&str>) -> PathBuf {
-    if let Some(drive) = system_drive {
-        let drive = drive.trim().trim_end_matches('\\');
-        if !drive.is_empty() {
-            let mount = format!("{drive}\\");
-            if let Some(filesystem) = filesystems
-                .iter()
-                .find(|filesystem| filesystem.mount.eq_ignore_ascii_case(&mount))
-            {
-                return PathBuf::from(&filesystem.mount);
-            }
-        }
-    }
-    filesystems
+    let mount = filesystems
         .iter()
         .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
         .map(|fs| fs.mount.clone())
-        .map(PathBuf::from)
         .unwrap_or_else(|| {
             #[cfg(target_os = "windows")]
             {
-                PathBuf::from(r"C:\")
+                r"C:\".to_string()
             }
             #[cfg(not(target_os = "windows"))]
             {
-                PathBuf::from("/")
+                "/".to_string()
             }
-        })
+        });
+    Ok(PathBuf::from(mount))
 }
 
 fn filesystem_finding(filesystems: &[FsUsage]) -> Finding {
@@ -2164,16 +2143,51 @@ mod tests {
     }
 
     #[test]
-    fn preferred_root_uses_the_system_drive_when_available() {
-        let filesystems = vec![fs_usage(r"D:\", 100, 3), fs_usage(r"C:\", 100, 80)];
+    fn windows_volumes_are_also_ranked_by_pressure() {
+        // 现场复现：C:\ 45.9% 已用、D:\ 92.1% 已用，扫描根必须是 D:\（不能按系统盘固定取 C:\）。
+        let filesystems = vec![fs_usage(r"D:\", 100, 8), fs_usage(r"C:\", 100, 54)];
+        let root = resolve_scan_root(None, &filesystems).expect("root");
+        assert_eq!(root, PathBuf::from(r"D:\"));
+
+        // 反过来 C:\ 更紧张时就扫 C:\ —— 口径是占用率，不是盘符。
+        let filesystems = vec![fs_usage(r"D:\", 100, 80), fs_usage(r"C:\", 100, 3)];
+        let root = resolve_scan_root(None, &filesystems).expect("root");
+        assert_eq!(root, PathBuf::from(r"C:\"));
+    }
+
+    #[test]
+    fn the_scan_root_does_not_depend_on_volume_listing_order() {
+        // 卷表枚举顺序不影响选择：占用率最高的那个才被扫。
+        let filesystems = vec![fs_usage(r"C:\", 100, 54), fs_usage(r"D:\", 100, 8)];
+        let root = resolve_scan_root(None, &filesystems).expect("root");
+        assert_eq!(root, PathBuf::from(r"D:\"));
+    }
+
+    #[test]
+    fn the_scan_root_falls_back_to_the_platform_root_with_no_filesystems() {
+        let root = resolve_scan_root(None, &[]).expect("root");
+        #[cfg(target_os = "windows")]
+        assert_eq!(root, PathBuf::from(r"C:\"));
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(root, PathBuf::from("/"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_default_scan_root_ignores_the_system_drive_when_another_volume_is_tighter() {
+        // 回归：曾经 Windows 固定扫 SystemDrive（C:\），导致「表里第 1 行是 D:\ 92.1%，
+        // 下面却扫 C:\」。即使 SystemDrive 存在，默认扫描根也必须是更紧张的那个卷。
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+        let system_mount = format!("{}\\", system.trim_end_matches('\\'));
+        let other = if system_mount.eq_ignore_ascii_case(r"C:\") {
+            r"D:\"
+        } else {
+            r"C:\"
+        };
+        let filesystems = vec![fs_usage(other, 100, 8), fs_usage(&system_mount, 100, 54)];
         assert_eq!(
-            preferred_scan_root(&filesystems, Some("C:")),
-            PathBuf::from(r"C:\")
-        );
-        // 系统盘不在卷表里时，仍回落到最紧张的卷，而不是硬猜一个不存在的盘符。
-        assert_eq!(
-            preferred_scan_root(&filesystems, Some("E:")),
-            PathBuf::from(r"D:\")
+            resolve_scan_root(None, &filesystems).expect("default root"),
+            PathBuf::from(other)
         );
     }
 
@@ -2211,18 +2225,6 @@ mod tests {
         assert_eq!(finding.rows[0].label, "/logs");
         assert!(finding.detail.contains("/logs"), "{}", finding.detail);
         assert!(finding.hint.is_some());
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn windows_system_drive_is_the_default_scan_root() {
-        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
-        let system_mount = format!("{}\\", system.trim_end_matches('\\'));
-        let filesystems = vec![fs_usage(r"D:\", 100, 5), fs_usage(&system_mount, 100, 90)];
-        assert_eq!(
-            resolve_scan_root(None, &filesystems).expect("default root"),
-            PathBuf::from(&system_mount)
-        );
     }
 
     #[cfg(target_os = "windows")]

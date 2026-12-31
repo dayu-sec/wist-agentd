@@ -3,6 +3,23 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- Windows `investigate disk` 默认扫描根不再固定系统盘（`C:\`）：所有平台统一取占用率最高的
+  文件系统挂载点（修复 `disk.filesystems` 第 1 行是 `D:\ 92.1%`、后面却去扫 `C:\` 的不一致）。
+
+### 新增
+
+- Windows `package` 软件清单新增「SCM 服务二进制路径」与「运行中进程映像名」两个来源：
+  常见服务（nginx / mysql / redis 等）以 zip 解压 + 注册服务或裸跑部署、不写 Uninstall 注册表时，
+  也能以可执行名（`nginx.exe` / `mysqld.exe` / `w3wp.exe` / `sqlservr.exe` …）进入软件清单；
+  只在命中 `server-software.toml` 白名单时上报，已在命中白名单的安装目录下不重复报；
+  去重键带安装目录（同名 exe 装在不同目录是两安装）；停止状态的包装器服务
+  （nssm/WinSW）按显示名/服务名兜底；摘要新增 `package.service_status` /
+  `package.process_status`，读取失败进 `unobserved`。进程列表只刷 exe 路径（不刷内存/CPU）。
+
 ## [0.90.2-alpha] - 2026-12-30
 
 ### 文档

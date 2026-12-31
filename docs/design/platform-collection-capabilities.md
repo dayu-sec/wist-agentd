@@ -67,7 +67,7 @@
 | autostart | ❌ 显式 `unobserved` | ✅ | 注册表 Run / 计划任务 / 服务 + 启动文件夹 `.lnk` 解析（目标/参数/工作目录）+ IFEO `Debugger`；`shortcut_unobserved` 如实标注读不到/解析失败 |
 | device | ❌ 显式 `unobserved` | ✅ | USBSTOR + SetupAPI |
 | endpoint | ✅ | ✅ | Linux 跨网络命名空间读 `/proc/<pid>/net/*` + socket inode 反查；Windows `GetExtendedTcpTable` + UDP 表，带 PID/进程身份与 `shared_socket` |
-| package | ✅ | ✅ | 两侧均采明细 + 摘要，明细只保留**服务器软件白名单**（名单由 `wist-knowledge` 的 `server-software.toml` 经 `/api/v1/agent/knowledge-tables:poll` 统一一次下发，agentd `control::pattern_table::active(SERVER_SOFTWARE)` 读取并落盘 `state/server_software.json`，未下发/拉取失败回落到内置最小集：数据库/Web/MQ/运行时/监控/安全/远程接入/虚拟化/备份/邮件目录/国产财务 ERP/办公 OA；`os`/`os_update` 补丁证据始终保留；`package.filtered_out` 记滤掉条数），上限 1000，摘要完整。Windows 采 Uninstall 注册表（含 WOW6432Node）+ Appx + 热修复；Linux 采 `dpkg-query -W` / `rpm -qa` 已装包（匹配前去包名词尾数字，保留原始包名）+ `/etc/os-release`，同时上报安全相关共享库（`kind = library`，见 §2.1）；Linux 软件明细见 §2.2 |
+| package | ✅ | ✅ | 两侧均采明细 + 摘要，明细只保留**服务器软件白名单**（名单由 `wist-knowledge` 的 `server-software.toml` 经 `/api/v1/agent/knowledge-tables:poll` 统一一次下发，agentd `control::pattern_table::active(SERVER_SOFTWARE)` 读取并落盘 `state/server_software.json`，未下发/拉取失败回落到内置最小集：数据库/Web/MQ/运行时/监控/安全/远程接入/虚拟化/备份/邮件目录/国产财务 ERP/办公 OA；`os`/`os_update` 补丁证据始终保留；`package.filtered_out` 记滤掉条数），上限 1000，摘要完整。Windows 采 Uninstall 注册表（含 WOW6432Node）+ Appx + 热修复 + SCM 服务二进制路径 + 运行中进程映像名（命中白名单才进明细：zip 解压 + 注册服务的 `nginx.exe` / `mysqld.exe` 等；已在命中白名单的安装目录下不重复报；摘要带 `package.service_status` / `package.process_status`）；Linux 采 `dpkg-query -W` / `rpm -qa` 已装包（匹配前去包名词尾数字，保留原始包名）+ `/etc/os-release`，同时上报安全相关共享库（`kind = library`，见 §2.1）；Linux 软件明细见 §2.2 |
 | container | ✅ | —（不注册探针） | 仅 Linux；Windows 不适用 |
 
 > 纪律：未实现的面返回 `unobserved` 并带原因，不返回空集伪装「没有」。
@@ -194,7 +194,7 @@ Windows 审计基线体检（`src/telemetry/audit_policy_windows.rs`）：`audit
 
 | 能力 | Linux | Windows |
 |---|---|---|
-| 调查题 | 7/7（disk/load/accounts/persistence/exposure/logins/telemetry-health）+ `weak-passwords`（仅 Linux） | 7/7（无 `weak-passwords`）；差异：disk 用固定盘卷枚举、默认扫描系统盘（支持 `--path C:\...`），无 Linux 的「已删除仍打开」一节；load 没有 load average，改用 CPU 使用率/每核占用/PDH 处理器队列与上下文切换，服务按 SCM 映射；exposure 新增 SMB 共享只读枚举（`NetShareEnum` level 2，权限不足与无共享可区分），防火墙仍只报三 profile 开关、不含规则明细；persistence 解析启动文件夹 `.lnk` 目标/参数/工作目录并新增 IFEO `Debugger` 来源，WMI 永久事件订阅未实现；logins 依赖 Security 4624/4625 + 审计策略，EventID 与 `since` 时间窗下推到 EvtQuery（单批最多 500 条） |
+| 调查题 | 7/7（disk/load/accounts/persistence/exposure/logins/telemetry-health）+ `weak-passwords`（仅 Linux） | 7/7（无 `weak-passwords`）；差异：disk 用固定盘卷枚举、默认扫描占用率最高的卷（支持 `--path C:\...`），无 Linux 的「已删除仍打开」一节；load 没有 load average，改用 CPU 使用率/每核占用/PDH 处理器队列与上下文切换，服务按 SCM 映射；exposure 新增 SMB 共享只读枚举（`NetShareEnum` level 2，权限不足与无共享可区分），防火墙仍只报三 profile 开关、不含规则明细；persistence 解析启动文件夹 `.lnk` 目标/参数/工作目录并新增 IFEO `Debugger` 来源，WMI 永久事件订阅未实现；logins 依赖 Security 4624/4625 + 审计策略，EventID 与 `since` 时间窗下推到 EvtQuery（单批最多 500 条） |
 | `exposure` 扩展事实 / 可达性 | 7/7 均支持；`exposure` 产出 `wist.extfact.exposure/v3` 扩展事实（完整监听集合 + 可达性 + 方向结论/灯塔侧网段 + 声明等级映射 + 外部可达性归属证据；消费方兼容旧字段） | ✅ 支持（监听集合来自 Windows 端点枚举、SMB 共享节已补、`exposure.listeners` 中英双语）；外部可达性实测需网关配置灯塔；`exposure.reachability` 可达性结果随报告/扩展事实上报；Windows 管理员可启用 `SOCK_RAW/SIO_RCVALL` 入站 SYN 观测，非管理员明确标 unavailable |
 | Windows 调查权限判定 | — | `running_as_root()` 用 `TokenElevation` 区分真正提权（管理员提权运行 / LocalSystem 服务）；UAC 下仅属 Administrators 组的非提权进程报 `privileged=false`（正确），不再把已提权进程误报为非提权（0.79.1 修复） |
 | `extract_fact process` | ✅ | ✅（Windows 用启动时间令牌 + SID） |

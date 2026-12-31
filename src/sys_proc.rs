@@ -112,6 +112,15 @@ pub fn snapshot() -> ProcSnapshot {
     imp::snapshot()
 }
 
+/// 只取运行中进程的可执行路径 / 文件名（不刷内存 / CPU）。
+///
+/// 供 `package` 面的软件清单找运行中进程用：只需要 exe 名，不必为它刷整张表的
+/// 内存 / CPU（与 [`snapshot`] 同一取数实现）。枚举失败返回 `Err`，由调用方标 `process_failed`。
+#[cfg(windows)]
+pub fn executable_paths() -> Result<Vec<String>, String> {
+    imp::executable_paths()
+}
+
 #[cfg(all(unix, not(target_os = "linux")))]
 mod imp {
     use std::process::Command;
@@ -216,6 +225,30 @@ mod imp {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
     use super::*;
+
+    /// 只刷可执行路径：`package` 面只需要进程 exe 名，内存 / CPU 对它无意义。
+    pub(super) fn executable_paths() -> Result<Vec<String>, String> {
+        let mut system = System::new();
+        let kind = ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet);
+        let refreshed = system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        if refreshed == 0 {
+            return Err("process enumeration returned no rows".to_string());
+        }
+        Ok(system
+            .processes()
+            .values()
+            .filter_map(|process| {
+                process
+                    .exe()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .filter(|path| !path.is_empty())
+                    .or_else(|| {
+                        let name = process.name().to_string_lossy().to_string();
+                        (!name.is_empty()).then_some(name)
+                    })
+            })
+            .collect())
+    }
 
     /// 一轮 sysinfo 刷新：拿 PID、内存、累计 CPU、可执行路径与启动时刻。
     ///

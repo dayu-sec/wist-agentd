@@ -1,10 +1,13 @@
 //! Windows 软件清单与补丁水平（`package` 面的实现）。
 //!
-//! 两个来源，都不需要管理员权限：
+//! 来源（都不需要管理员权限）：
 //!
 //! | 来源 | 位置 | 得到什么 |
 //! |---|---|---|
 //! | `registry_uninstall` | `HKLM/HKCU\…\CurrentVersion\Uninstall`（含 WOW6432Node） | 已安装应用：名称/版本/厂商/安装日期/安装位置 |
+//! | `appx` | `Get-AppxPackage` | Appx/MSIX（不写 Uninstall 注册表） |
+//! | `windows_service` | SCM 服务配置的二进制路径 | 服务可执行名（zip 解压 + 注册服务的 nginx.exe 等） |
+//! | `process` | 运行中进程表（`sys_proc::snapshot`） | 裸跑 / 包装器拉起服务的可执行名（进程匹配） |
 //! | `os` | `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion` | 系统版本与补丁水平（`CurrentBuild` + `UBR`） |
 //!
 //! 为什么补丁水平用 `build + UBR` 而不是枚举 KB：
@@ -13,6 +16,8 @@
 //!
 //! 边界：只读注册表；不读文件、不扫磁盘。`DisplayName` 为空的条目是系统组件/补丁残留，
 //! 不是"装了什么软件"，按规则跳过。
+
+use std::io;
 
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
@@ -31,7 +36,7 @@ pub(crate) struct PackageEntry {
     /// 归一成 `YYYY-MM-DD`（注册表里常见的是 `20240131`）。
     pub install_date: Option<String>,
     pub install_location: Option<String>,
-    /// `registry_uninstall` / `appx` / `os`
+    /// `registry_uninstall` / `appx` / `windows_service` / `process` / `os`
     pub source: &'static str,
     /// Appx：`store` / `system` / `developer` / `enterprise` / `none` / `unknown`
     pub signature_kind: Option<&'static str>,
@@ -81,6 +86,9 @@ pub(crate) struct PackageScan {
     pub uninstall_readable: bool,
     pub appx: ScanStatus,
     pub hotfix: ScanStatus,
+    /// 新子源（服务二进制 / 运行中进程可执行名）的读取状态。
+    pub service: ScanStatus,
+    pub process: ScanStatus,
 }
 
 impl Default for ScanStatus {
@@ -108,12 +116,76 @@ pub(crate) fn collect() -> PackageScan {
     if let Some(os) = os_release() {
         entries.push(os);
     }
+
+    // 补充来源：SCM 服务的二进制路径 + 运行中进程的映像名。
+    // 常见服务（nginx / redis / …）在 Windows 上常以 zip 解压 + 注册服务、或直接裸跑部署，
+    // 不写 Uninstall 注册表，原来的 registry / Appx 来源看不到它们。
+    // 只保留命中白名单的可执行名；已在命中白名单的安装记录目录下的 exe 不重复报。
+    let installed_locations: Vec<String> = entries
+        .iter()
+        .filter(|entry| matches!(entry.source, "registry_uninstall" | "appx"))
+        .filter(|entry| crate::discovery::package::is_server_software(&entry.name))
+        .filter_map(|entry| entry.install_location.clone())
+        .collect();
+    let (service, services) = match super::service_windows::list_services_without_sid() {
+        Ok(rows) => (
+            ScanStatus::Ok,
+            rows.into_iter()
+                .map(|row| crate::discovery::package::ServiceExecutable {
+                    executable_path: row.executable_path,
+                    display_name: row.display_name,
+                    service_name: row.name,
+                    running: row.state == "running",
+                })
+                .collect::<Vec<_>>(),
+        ),
+        Err(err) => (
+            classify_sub_source_error(&err, "service_failed"),
+            Vec::new(),
+        ),
+    };
+    // 只取 exe 路径（不刷内存/CPU）：package 面只需要运行中进程的映像名。
+    let (process, process_paths) = match crate::sys_proc::executable_paths() {
+        Ok(paths) => (ScanStatus::Ok, paths),
+        Err(_) => (ScanStatus::Failed("process_failed"), Vec::new()),
+    };
+    for candidate in crate::discovery::package::executable_package_entries(
+        &installed_locations,
+        &services,
+        &process_paths,
+    ) {
+        entries.push(PackageEntry {
+            kind: "application",
+            name: candidate.name,
+            version: None,
+            publisher: None,
+            install_date: None,
+            install_location: candidate
+                .install_location
+                .map(|dir| truncate(&dir, MAX_LOCATION_CHARS)),
+            source: candidate.source,
+            signature_kind: None,
+            architecture: None,
+        });
+    }
+
     sort_and_dedup(&mut entries);
     PackageScan {
         entries,
         uninstall_readable: uninstall_root_readable(),
         appx,
         hotfix,
+        service,
+        process,
+    }
+}
+
+/// 新子源的读取失败分类：拒绝访问（5）是 `Denied`，其余带稳定 token 的 `Failed`。
+fn classify_sub_source_error(err: &io::Error, token: &'static str) -> ScanStatus {
+    if err.raw_os_error() == Some(5) {
+        ScanStatus::Denied
+    } else {
+        ScanStatus::Failed(token)
     }
 }
 
@@ -486,7 +558,10 @@ fn truncate(value: &str, limit: usize) -> String {
 }
 
 /// 排序 + 去重：同一份软件可能同时出现在机器级与用户级（重复安装），按
-/// (kind, name, version) 去重后顺序稳定，前端 diff 才没有噪声。
+/// (kind, name, version, install_location) 去重后顺序稳定，前端 diff 才没有噪声。
+///
+/// 带上 `install_location`：同名 exe 装在不同目录是两份不同的安装（如 nginx 装在 C 盘与 D 盘、
+/// 或两份 `mysqld.exe`），不能被同名去重合二为一；没有安装位置时退化为按名字去重。
 fn sort_and_dedup(entries: &mut Vec<PackageEntry>) {
     // 排序键用**小写名**：`dedup_by` 只去掉相邻重复，若按原样大小写排，
     // "App" 与 "app" 会被 "Other" 隔开而漏掉去重。
@@ -495,13 +570,25 @@ fn sort_and_dedup(entries: &mut Vec<PackageEntry>) {
             entry.kind,
             entry.name.to_lowercase(),
             entry.version.clone().unwrap_or_default(),
+            install_location_key(entry),
         )
     });
     entries.dedup_by(|left, right| {
         left.kind == right.kind
             && left.name.eq_ignore_ascii_case(&right.name)
             && left.version == right.version
+            && install_location_key(left) == install_location_key(right)
     });
+}
+
+fn install_location_key(entry: &PackageEntry) -> String {
+    entry
+        .install_location
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
 }
 
 fn subkeys(root: HKEY, subkey: &str) -> Vec<String> {
@@ -666,6 +753,24 @@ mod tests {
             architecture: None,
         };
         let mut entries = vec![make("App"), make("app"), make("Other")];
+        sort_and_dedup(&mut entries);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+    }
+
+    #[test]
+    fn same_name_with_different_install_locations_are_kept_apart() {
+        let make = |location: &str| PackageEntry {
+            kind: "application",
+            name: "nginx.exe".to_string(),
+            version: None,
+            publisher: None,
+            install_date: None,
+            install_location: Some(location.to_string()),
+            source: "windows_service",
+            signature_kind: None,
+            architecture: None,
+        };
+        let mut entries = vec![make(r"C:\nginx"), make(r"D:\nginx"), make(r"c:\NGINX\\")];
         sort_and_dedup(&mut entries);
         assert_eq!(entries.len(), 2, "{entries:?}");
     }

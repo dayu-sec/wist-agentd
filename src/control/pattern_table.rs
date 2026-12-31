@@ -136,6 +136,17 @@ const SERVER_SOFTWARE_BUILTIN: &[(&str, &[&str])] = &[
             "influxdb",
             "neo4j",
             "tidb",
+            // Windows 常见数据库服务的可执行名 / 服务名（与 knowledge `server-software.toml` 同步）。
+            "mysqld.exe",
+            "mariadbd.exe",
+            "postgres.exe",
+            "mongod.exe",
+            "redis-server.exe",
+            "memcached.exe",
+            "sqlservr.exe",
+            "mssqlserver",
+            "influxd.exe",
+            "elasticsearch.exe",
             "kingbase",
             "oceanbase",
             "shentong",
@@ -179,6 +190,16 @@ const SERVER_SOFTWARE_BUILTIN: &[(&str, &[&str])] = &[
             "宝兰德",
             "东方通",
             "中创",
+            // Windows 常见 Web 服务的可执行名 / 服务名。
+            "nginx.exe",
+            "httpd.exe",
+            "w3wp.exe",
+            "w3svc",
+            "iisexpress.exe",
+            "tomcat8.exe",
+            "tomcat9.exe",
+            "tomcat10.exe",
+            "tomcat11.exe",
         ],
     ),
     (
@@ -217,6 +238,10 @@ const SERVER_SOFTWARE_BUILTIN: &[(&str, &[&str])] = &[
             "ruby",
             "erlang",
             "golang",
+            // Windows 常见运行时的可执行名。
+            "python.exe",
+            "node.exe",
+            "javaw.exe",
         ],
     ),
     (
@@ -242,6 +267,7 @@ const SERVER_SOFTWARE_BUILTIN: &[(&str, &[&str])] = &[
             "victoriametrics",
             "opentelemetry",
             "kibana",
+            "splunkd.exe",
         ],
     ),
     (
@@ -272,6 +298,7 @@ const SERVER_SOFTWARE_BUILTIN: &[(&str, &[&str])] = &[
             "绿盟",
             "安恒",
             "亚信",
+            "msmpeng.exe",
         ],
     ),
     (
@@ -284,6 +311,9 @@ const SERVER_SOFTWARE_BUILTIN: &[(&str, &[&str])] = &[
             "zerotier",
             "anyconnect",
             "globalprotect",
+            "sshd.exe",
+            "openvpnserv.exe",
+            "wireguardtunnel",
         ],
     ),
     (
@@ -296,6 +326,7 @@ const SERVER_SOFTWARE_BUILTIN: &[(&str, &[&str])] = &[
             "hyper-v",
             "virtualbox",
             "qemu",
+            "dockerd.exe",
         ],
     ),
     (
