@@ -3900,6 +3900,9 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
                 self_obs::record_admin_latency(latency);
             }
         }
+        // 一轮工作做完：Windows 把用不到的工作集页面还给系统（节流 60s，见 `win_mem`）。
+        #[cfg(windows)]
+        crate::win_mem::release_idle_working_set();
         if shutdown.idle(TICK_INTERVAL).await {
             break;
         }

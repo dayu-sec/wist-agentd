@@ -78,6 +78,10 @@ pub(crate) mod win_acl;
 /// Windows 控制台输出编码（UTF-8 → 控制台代码页，避免中文乱码）。
 #[cfg(windows)]
 pub mod win_console;
+/// Windows 进程空闲工作集回收（每轮工作后归还，避免把历史峰值当成常驻）。
+///
+/// 模块本身全平台可编译（节流逻辑有单测），Win32 调用仅 Windows 分支存在。
+pub(crate) mod win_mem;
 
 pub use config::config_runtime;
 pub use control::enrollment;

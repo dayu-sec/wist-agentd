@@ -379,7 +379,8 @@ pub(crate) fn local_cpu_cores() -> Option<u32> {
 /// - **Linux**：`VmRSS`，与 `top` 的 `RES`、`ps` 的 `rss` 是同一个数，无需换算。
 /// - **Windows**：`GetProcessMemoryInfo` 的 `WorkingSetSize`（资源监视器 / Process Explorer
 ///   的「工作集」口径）。没有取「专用工作集」（任务管理器「内存」列）是因为它需要额外查询
-///   working set 明细；工作集是与 Linux RSS / macOS footprint 对等的常用口径。
+///   working set 明细。注意它包含已驻留的系统 DLL 页，而 Linux 静态 musl 制品不链接共享库，
+///   所以它与 Linux 的 VmRSS 数值不能直接横向比较（同版本 Windows 通常高一截）。
 pub(crate) fn current_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {

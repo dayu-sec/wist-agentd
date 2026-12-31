@@ -447,6 +447,24 @@ pub(crate) fn process_account_sid(pid: u32) -> Option<String> {
     process_windows::process_sid(pid).ok()
 }
 
+/// 发现面（进程表 + 扩展字段）实际用到的 sysinfo 刷新字段：`exe` 与 `cmd`。
+///
+/// 不要退回 `refresh_processes`（等于 `everything()`）：那会把每个进程的 `environ` /
+/// `cwd` / `root` / `user` 也读一遍，Windows 上这些都要逐进程开句柄 + 读 PEB。
+#[cfg(windows)]
+fn process_extras_refresh_kind() -> sysinfo::ProcessRefreshKind {
+    use sysinfo::{ProcessRefreshKind, UpdateKind};
+    ProcessRefreshKind::nothing()
+        .with_exe(UpdateKind::OnlyIfNotSet)
+        .with_cmd(UpdateKind::OnlyIfNotSet)
+}
+
+/// 端点面回填身份只需要 `start_time` 与 `name`：两者由进程句柄 / Toolhelp 快照直接给出。
+#[cfg(windows)]
+fn process_identities_refresh_kind() -> sysinfo::ProcessRefreshKind {
+    sysinfo::ProcessRefreshKind::nothing()
+}
+
 /// Windows 进程表：`sysinfo` 一次刷新同时拿基础字段与额外字段。
 ///
 /// 为什么**同一趟**里把 SID 一起取：两次刷新等于把进程表枚举两遍，而 SID 要逐进程开令牌，
@@ -457,7 +475,7 @@ fn list_processes_with_extras() -> io::Result<(Vec<ObservedProcess>, BTreeMap<u3
     use sysinfo::{ProcessesToUpdate, System};
 
     let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All, true);
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, process_extras_refresh_kind());
 
     let mut processes = Vec::with_capacity(system.processes().len());
     let mut extras = BTreeMap::new();
@@ -518,7 +536,11 @@ pub(crate) fn process_identities_by_pid()
     use sysinfo::{ProcessesToUpdate, System};
 
     let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All, true);
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        process_identities_refresh_kind(),
+    );
     system
         .processes()
         .iter()
@@ -787,5 +809,70 @@ mod tests {
             super::jvm_identity("java --class-path app.jar:libs/* com.example.Main"),
             (Some("com.example.Main".to_string()), None)
         );
+    }
+
+    /// Windows 发现面的刷新字段必须保持「只用 exe + cmd」：
+    /// 退回 `everything()` 会把每个进程的 `environ` / `cwd` / `root` / `user` 全读一遍
+    /// （逐进程开句柄 + 读 PEB），Windows 上的常驻内存与句柄抖动会明显变高。
+    #[cfg(windows)]
+    #[test]
+    fn windows_discovery_refresh_reads_only_needed_fields() {
+        use sysinfo::UpdateKind;
+
+        let extras = super::process_extras_refresh_kind();
+        assert_eq!(extras.exe(), UpdateKind::OnlyIfNotSet);
+        assert_eq!(extras.cmd(), UpdateKind::OnlyIfNotSet);
+        assert_eq!(extras.environ(), UpdateKind::Never);
+        assert_eq!(extras.cwd(), UpdateKind::Never);
+        assert_eq!(extras.root(), UpdateKind::Never);
+        assert_eq!(extras.user(), UpdateKind::Never);
+        assert!(!extras.memory());
+        assert!(!extras.cpu());
+        assert!(!extras.disk_usage());
+
+        let identities = super::process_identities_refresh_kind();
+        assert_eq!(identities.exe(), UpdateKind::Never);
+        assert_eq!(identities.cmd(), UpdateKind::Never);
+        assert_eq!(identities.environ(), UpdateKind::Never);
+        assert_eq!(identities.cwd(), UpdateKind::Never);
+        assert_eq!(identities.root(), UpdateKind::Never);
+        assert_eq!(identities.user(), UpdateKind::Never);
+        assert!(!identities.memory());
+        assert!(!identities.cpu());
+        assert!(!identities.disk_usage());
+    }
+
+    /// 收窄字段后，Windows 发现面实际用到的取值仍须齐全
+    /// （身份令牌 start_time、名称、ppid、exe、cmd）。
+    #[cfg(windows)]
+    #[test]
+    fn windows_discovery_refresh_still_yields_identity_and_extras() {
+        use sysinfo::{ProcessesToUpdate, System};
+
+        let pid = sysinfo::get_current_pid().expect("current pid");
+        let pids = [pid];
+
+        let mut extras_system = System::new();
+        extras_system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&pids),
+            true,
+            super::process_extras_refresh_kind(),
+        );
+        let extras = extras_system.process(pid).expect("own process");
+        assert!(extras.start_time() > 0, "start_time 是发现面的进程身份令牌");
+        assert!(!extras.name().is_empty());
+        assert!(extras.parent().is_some(), "ppid 来自 Toolhelp 快照");
+        assert!(extras.exe().is_some(), "发现面要 executable_path");
+        assert!(!extras.cmd().is_empty(), "发现面要 command_line");
+
+        let mut identities_system = System::new();
+        identities_system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&pids),
+            true,
+            super::process_identities_refresh_kind(),
+        );
+        let identities = identities_system.process(pid).expect("own process");
+        assert!(identities.start_time() > 0);
+        assert!(!identities.name().is_empty());
     }
 }
