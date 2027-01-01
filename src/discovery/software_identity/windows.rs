@@ -17,9 +17,11 @@
 //!   由下面的 PE 版本资源解析器兜底。
 //!
 //! 解析器（按注册顺序）：
-//! 1. [`WindowsInstalledResolver`] — Uninstall 注册表 + Appx（`install_location` 前缀匹配）；
-//! 2. [`WindowsFileVersionResolver`] — exe 的 PE 版本资源（`FileVersionInfo`），
-//!    覆盖便携 / bundled / 包装器拉起的 exe。
+//! 1. [`WindowsFileVersionResolver`] — exe 的 PE 版本资源（`FileVersionInfo`），
+//!    覆盖便携 / bundled / 包装器拉起的 exe；**优先于外层安装器**（iWebEditor 内嵌的
+//!    `nginx.exe` 归到 nginx，而不是 iWebEditor）；
+//! 2. [`WindowsInstalledResolver`] — Uninstall 注册表 + Appx（`install_location` 前缀匹配），
+//!    PE 认不出（无版本资源 / Windows 系统产品）时回退。
 //!
 //! 两者都只回答 [`TargetKind::Executable`]；服务锚点（`windows_service`）由渲染层
 //! 把服务二进制 / 包装器目标 exe 放进候选后自然走同样的解析。
@@ -237,10 +239,22 @@ pub(crate) struct FileVersionInfo {
 
 impl FileVersionInfo {
     fn claim(&self) -> Option<SoftwareClaim> {
-        let name = [&self.product_name, &self.file_description]
-            .into_iter()
-            .map(|value| value.trim())
-            .find(|value| !value.is_empty())?;
+        let product_name = self.product_name.trim();
+        // ProductName 存在时它就是“这是什么产品”的权威声明；如果是 Windows 系统产品名，
+        // 不能退到 FileDescription（那会把 `Spooler SubSystem App` 这类系统组件描述当软件名），
+        // 直接交回给注册表解析器。
+        let name = if !product_name.is_empty() {
+            if is_generic_windows_product(product_name) {
+                return None;
+            }
+            product_name
+        } else {
+            let description = self.file_description.trim();
+            if description.is_empty() || is_generic_windows_product(description) {
+                return None;
+            }
+            description
+        };
         let version = [&self.product_version, &self.file_version]
             .into_iter()
             .map(|value| value.trim())
@@ -356,6 +370,25 @@ impl SoftwareResolver for WindowsFileVersionResolver {
         let info = state.index.get(&normalize_path(target.value))?.0.as_ref()?;
         info.claim()
     }
+}
+
+/// Windows 系统产品名：PE 自报里不能当软件名的值。
+///
+/// 例：`Microsoft® Windows® Operating System` / `Windows Operating System` / `Windows`。
+/// 命中时换下一个候选（`FileDescription`）或回落注册表解析器。
+fn is_generic_windows_product(name: &str) -> bool {
+    let normalized = name
+        .to_lowercase()
+        .replace('®', " ")
+        .replace('™', " ")
+        .replace('©', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    normalized.contains("windows operating system")
+        || normalized == "windows"
+        || normalized == "microsoft windows"
+        || normalized.starts_with("windows ")
 }
 
 /// Windows 系统宿主进程（svchost 等）的 PE 版本只说明“是 Windows”，不是它承载的服务软件。
@@ -515,6 +548,7 @@ fn version_fixed_numbers(buffer: &[u8]) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::software_identity::ResolverSet;
 
     fn app(name: &str, version: &str, location: Option<&str>, source: ClaimSource) -> InstalledApp {
         InstalledApp {
@@ -720,6 +754,106 @@ mod tests {
         assert!(!is_generic_system_host(
             r"D:\Seeyon\NginxServer\nginx\nginx.exe"
         ));
+    }
+
+    #[test]
+    fn generic_windows_products_are_not_used_as_software_names() {
+        assert!(is_generic_windows_product(
+            "Microsoft® Windows® Operating System"
+        ));
+        assert!(is_generic_windows_product("Windows Operating System"));
+        assert!(is_generic_windows_product("Windows"));
+        assert!(!is_generic_windows_product("nginx"));
+        assert!(!is_generic_windows_product("Java(TM) Platform SE 8"));
+        assert!(!is_generic_windows_product("Microsoft SQL Server"));
+        // product_name 命中系统产品名时不能退到 file_description（哪怕它看上去像软件名）。
+        let info = FileVersionInfo {
+            product_name: "Microsoft® Windows® Operating System".to_string(),
+            file_description: "Spooler SubSystem App".to_string(),
+            product_version: "10.0.14393.0".to_string(),
+            file_version: "10.0.14393.0".to_string(),
+        };
+        assert_eq!(info.claim(), None);
+        // 没 ProductName 时仍可用 FileDescription（第三方自报常见）。
+        let info = FileVersionInfo {
+            product_name: String::new(),
+            file_description: "nginx web server".to_string(),
+            product_version: String::new(),
+            file_version: "1.26.3".to_string(),
+        };
+        assert_eq!(
+            info.claim().map(|claim| claim.package_name),
+            Some("nginx web server".to_string())
+        );
+    }
+
+    #[test]
+    fn generic_file_version_falls_back_to_the_installed_resolver() {
+        let file_version = WindowsFileVersionResolver::with_probed(vec![(
+            r"D:\Program Files\iWebEditor\DocumentServer\nginx\nginx.exe",
+            Some(FileVersionInfo {
+                product_name: "Microsoft® Windows® Operating System".to_string(),
+                file_description: "Windows Service Host".to_string(),
+                product_version: "10.0.14393.0".to_string(),
+                file_version: "10.0.14393.0".to_string(),
+            }),
+        )]);
+        let installed = WindowsInstalledResolver::with_apps(
+            vec![app(
+                "iWebEditor DocumentServer 1.6.23",
+                "1.6.23.1",
+                Some(r"D:\Program Files\iWebEditor\DocumentServer"),
+                ClaimSource::RegistryUninstall,
+            )],
+            "ok",
+        );
+        let resolvers: ResolverSet<'_> = ResolverSet::new(vec![
+            Box::new(file_version) as Box<dyn SoftwareResolver>,
+            Box::new(installed) as Box<dyn SoftwareResolver>,
+        ]);
+        let claim = resolvers
+            .resolve(&ResolveTarget::executable(
+                r"D:\Program Files\iWebEditor\DocumentServer\nginx\nginx.exe",
+            ))
+            .expect("回落安装器");
+        assert_eq!(claim.package_name, "iWebEditor DocumentServer 1.6.23");
+        assert_eq!(claim.source, ClaimSource::RegistryUninstall);
+    }
+
+    #[test]
+    fn peer_self_identity_beats_the_enclosing_installer() {
+        // 模拟新的解析顺序：PE 自报（nginx）排在外层安装器（iWebEditor）之前。
+        let file_version = WindowsFileVersionResolver::with_probed(vec![(
+            r"D:\Program Files\iWebEditor\DocumentServer\nginx\nginx.exe",
+            Some(FileVersionInfo {
+                product_name: "nginx".to_string(),
+                file_description: "nginx".to_string(),
+                product_version: "1.24.0".to_string(),
+                file_version: "1.24.0.0".to_string(),
+            }),
+        )]);
+        let installed = WindowsInstalledResolver::with_apps(
+            vec![app(
+                "iWebEditor DocumentServer 1.6.23",
+                "1.6.23.1",
+                Some(r"D:\Program Files\iWebEditor\DocumentServer"),
+                ClaimSource::RegistryUninstall,
+            )],
+            "ok",
+        );
+        let resolvers: ResolverSet<'_> = ResolverSet::new(vec![
+            Box::new(file_version) as Box<dyn SoftwareResolver>,
+            Box::new(installed) as Box<dyn SoftwareResolver>,
+        ]);
+        let claim = resolvers
+            .resolve(&ResolveTarget::executable(
+                r"D:\Program Files\iWebEditor\DocumentServer\nginx\nginx.exe",
+            ))
+            .expect("命中");
+        assert_eq!(claim.package_name, "nginx");
+        assert_eq!(claim.product_id, "nginx");
+        assert_eq!(claim.version, "1.24.0");
+        assert_eq!(claim.source, ClaimSource::FileVersion);
     }
 
     #[test]

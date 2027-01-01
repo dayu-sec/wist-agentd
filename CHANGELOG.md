@@ -3,6 +3,16 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.92.1-alpha] - 2027-01-01
+
+### 变更
+
+- Windows 软件身份解析顺序调整为 **PE 自报优先**（`windows-file-version` → `windows-installed`）：
+  exe 自己的 ProductName / ProductVersion 优先于外层 Uninstall 安装器的 `InstallLocation`
+  前缀匹配（如 iWebEditor 内嵌的 `nginx.exe` 现在归到 `nginx`，不再被归成
+  `iWebEditor DocumentServer`）；Windows 系统产品名（`Microsoft® Windows® Operating System`
+  等）不作为软件名，仍回退注册表解析。
+
 ## [0.92.0-alpha] - 2027-01-01
 
 ### 新增

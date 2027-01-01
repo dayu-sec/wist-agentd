@@ -30,7 +30,7 @@
 //! | --- | --- | --- |
 //! | Linux | `linux::LinuxPackageResolver`（dpkg / rpm 路径反查 + systemd `ExecStart`） | 可用 |
 //! | macOS | `macos::MacosBundleResolver`（`.app` 的 `Info.plist`） | 可用（仅 `.app`；brew / launchd 待接） |
-//! | Windows | `windows::WindowsInstalledResolver`（Uninstall 注册表 + Appx，`install_location` 前缀匹配） | 已实现（未实机验证） |
+//! | Windows | `windows::WindowsFileVersionResolver`（PE 版本资源，**优先**）→ `windows::WindowsInstalledResolver`（Uninstall 注册表 + Appx，`install_location` 前缀匹配回退） | 已实现（未实机验证） |
 
 pub(crate) mod linux;
 pub(crate) mod macos;
@@ -261,8 +261,11 @@ pub(crate) fn default_resolvers() -> ResolverSet<'static> {
         resolvers.push(Box::new(macos::MacosBundleResolver::new()));
     }
     if cfg!(windows) {
-        resolvers.push(Box::new(windows::WindowsInstalledResolver::new()));
+        // PE 自报优先：exe 自己的 ProductName 比外层安装器的 `InstallLocation` 更接近
+        // “这个部署位实际跑的是哪个软件”（如 iWebEditor 内嵌的 nginx.exe）。
+        // PE 认不出（系统 exe / 无版本资源）时再回落到注册表 + Appx。
         resolvers.push(Box::new(windows::WindowsFileVersionResolver::new()));
+        resolvers.push(Box::new(windows::WindowsInstalledResolver::new()));
     }
     ResolverSet::new(resolvers)
 }
@@ -372,7 +375,7 @@ mod tests {
         let statuses = default_resolvers().statuses();
         if cfg!(windows) {
             let platforms: Vec<&str> = statuses.iter().map(|(platform, _)| *platform).collect();
-            assert_eq!(platforms, vec!["windows-installed", "windows-file-version"]);
+            assert_eq!(platforms, vec!["windows-file-version", "windows-installed"]);
             return;
         }
         assert_eq!(
