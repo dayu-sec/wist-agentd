@@ -18,7 +18,7 @@ use std::process::Command;
 
 use wist_contracts::discovery::{DiscoveredResource, DiscoveredTarget, DiscoveryOrigin};
 
-use super::package::{MAX_PACKAGE_RESOURCES, keep_package_entry};
+use super::package::{MAX_PACKAGE_RESOURCES, keep_package_entry, server_software_product};
 use super::{DiscoverySourceKind, ProbeOutput, UnobservedSource};
 
 /// 一条已装软件记录（平台中间形态，便于单测）。
@@ -368,10 +368,19 @@ pub(crate) fn render(
     for (index, entry) in kept.iter().take(MAX_PACKAGE_RESOURCES).enumerate() {
         let key = format!("{}:{}:#{index}", entry.kind, entry.name.to_lowercase());
         let resource_id = format!("{host_id}:package:{key}");
+        let product = if matches!(entry.kind, "os" | "os_update") {
+            None
+        } else {
+            server_software_product(&package_match_name(&entry.name))
+        };
         let mut attributes = std::collections::BTreeMap::new();
         attributes.insert("package.kind".to_string(), entry.kind.to_string());
         attributes.insert("package.name".to_string(), entry.name.clone());
         attributes.insert("package.source".to_string(), entry.source.to_string());
+        if let Some((product_id, category)) = product {
+            attributes.insert("package.product_id".to_string(), product_id);
+            attributes.insert("package.category".to_string(), category);
+        }
         if let Some(version) = &entry.version {
             attributes.insert("package.version".to_string(), version.clone());
         }
@@ -606,6 +615,89 @@ ID=ubuntu
         assert_eq!(summary.attributes["package.manager_status"], "ok");
         assert_eq!(summary.attributes["package.truncated"], "false");
         assert!(summary.attributes["package.digest"].starts_with("sha256:"));
+
+        // 保留的软件带上产品身份（中心按 product_id + version 匹配 advisory）。
+        let find = |name: &str| {
+            output
+                .resources
+                .iter()
+                .find(|resource| {
+                    resource.attributes.get("package.name").map(String::as_str) == Some(name)
+                })
+                .expect(name)
+        };
+        assert_eq!(
+            find("postgresql-16").attributes["package.product_id"],
+            "postgresql"
+        );
+        assert_eq!(
+            find("postgresql-16").attributes["package.category"],
+            "database"
+        );
+        assert_eq!(find("nginx-core").attributes["package.product_id"], "nginx");
+        assert_eq!(find("nginx-core").attributes["package.category"], "web");
+        assert_eq!(find("apache2").attributes["package.product_id"], "apache");
+        assert_eq!(find("apache2").attributes["package.category"], "web");
+        assert_eq!(
+            find("kingbase8").attributes["package.product_id"],
+            "kingbase"
+        );
+        assert_eq!(find("kingbase8").attributes["package.category"], "database");
+        // 系统版本条目不做产品匹配（任何业务产品都不算）。
+        assert!(
+            !find("Ubuntu 24.04")
+                .attributes
+                .contains_key("package.product_id")
+        );
+        assert!(
+            !find("Ubuntu 24.04")
+                .attributes
+                .contains_key("package.category")
+        );
+    }
+
+    #[test]
+    fn render_keeps_os_update_without_product_attributes() {
+        let os_update = LinuxPackageEntry {
+            kind: "os_update",
+            name: "security update 2026".to_string(),
+            version: Some("1".to_string()),
+            publisher: None,
+            architecture: None,
+            source: "dpkg",
+        };
+        let scan = LinuxPackageScan {
+            entries: vec![app("postgresql-16"), os_update],
+            manager: "dpkg",
+            manager_status: "ok",
+            unobserved: Vec::new(),
+        };
+        let output = render(
+            scan,
+            "package",
+            DiscoverySourceKind::LocalRuntime,
+            "2026-12-29T00:00:00Z".to_string(),
+            "host-1",
+        );
+        let update = output
+            .resources
+            .iter()
+            .find(|resource| {
+                resource.attributes.get("package.name").map(String::as_str)
+                    == Some("security update 2026")
+            })
+            .expect("os_update 应保留");
+        assert_eq!(update.attributes["package.kind"], "os_update");
+        assert!(!update.attributes.contains_key("package.product_id"));
+        assert!(!update.attributes.contains_key("package.category"));
+        let software = output
+            .resources
+            .iter()
+            .find(|resource| {
+                resource.attributes.get("package.name").map(String::as_str) == Some("postgresql-16")
+            })
+            .expect("postgresql-16");
+        assert_eq!(software.attributes["package.product_id"], "postgresql");
     }
 
     #[test]

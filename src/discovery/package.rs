@@ -65,49 +65,82 @@ pub(crate) fn is_server_software(name: &str) -> bool {
 }
 
 /// 命中则返回类别（`database` / `web` / `finance_erp` …），没命中 `None`。
-///
-/// 匹配规则（与知识库口径一致）：多词 / 带符号 / 中文写法按子串，纯 ASCII 单词按词元 /
-/// 词边界（避免 `iis` / `java` 误伤无关软件名）；先查排除项，再查分类。
-/// 表里的 pattern 已由 `control::pattern_table` 统一小写（内置表本身就小写）。
 #[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn server_software_category(name: &str) -> Option<String> {
+    server_software_product(name).map(|(_, category)| category)
+}
+
+/// 命中则返回 `(product_id, category)`，没命中 `None`。
+///
+/// 匹配规则（与知识库 `server-software.toml` 头部一致）：先查排除项；多词 / 带符号 /
+/// 中文写法按子串，纯 ASCII 单词按词边界（避免 `iis` / `java` 误伤无关软件名）；
+/// 多个产品同时命中取**匹配位置最靠右**的，同位置取更长 pattern，再按文件顺序。
+/// 表里的 pattern 已由 `control::pattern_table` 统一小写。
+#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn server_software_product(name: &str) -> Option<(String, String)> {
     let table =
         crate::control::pattern_table::active(&crate::control::pattern_table::SERVER_SOFTWARE);
     let lower = name.trim().to_lowercase();
     if lower.is_empty() {
         return None;
     }
-    let tokens: Vec<&str> = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .collect();
     if table
         .exclude
         .iter()
-        .any(|pattern| pattern_matches(&lower, &tokens, pattern))
+        .any(|pattern| pattern_match_position(&lower, pattern).is_some())
     {
         return None;
     }
-    table.categories.iter().find_map(|category| {
-        category
-            .items
-            .iter()
-            .any(|pattern| pattern_matches(&lower, &tokens, pattern))
-            .then(|| category.id.clone())
-    })
+    if table.products.is_empty() {
+        // 防御：未经 sanitize 的表只有扁平分类时，回退到按分类匹配。
+        return table.categories.iter().find_map(|category| {
+            category
+                .items
+                .iter()
+                .find(|pattern| pattern_match_position(&lower, pattern).is_some())
+                .map(|pattern| (pattern.clone(), category.id.clone()))
+        });
+    }
+    matching_product(&table, &lower).map(|product| (product.id.clone(), product.category.clone()))
 }
 
-fn pattern_matches(lower: &str, tokens: &[&str], pattern: &str) -> bool {
+/// 在一张已 sanitize 的表里按产品层选一个命中：最靠右 > 更长 > 文件顺序。
+fn matching_product<'a>(
+    table: &'a crate::control::pattern_table::PatternTable,
+    lower: &str,
+) -> Option<&'a crate::control::pattern_table::PatternProduct> {
+    let mut best: Option<(usize, usize, &crate::control::pattern_table::PatternProduct)> = None;
+    for product in &table.products {
+        for pattern in &product.patterns {
+            let Some(position) = pattern_match_position(lower, pattern) else {
+                continue;
+            };
+            let length = pattern.chars().count();
+            let replace = match &best {
+                None => true,
+                Some((best_position, best_length, _)) => {
+                    position > *best_position
+                        || (position == *best_position && length > *best_length)
+                }
+            };
+            if replace {
+                best = Some((position, length, product));
+            }
+        }
+    }
+    best.map(|(_, _, product)| product)
+}
+
+/// 返回 pattern 在 `lower` 里最靠右的匹配起点（字节偏移），不命中 `None`。
+fn pattern_match_position(lower: &str, pattern: &str) -> Option<usize> {
     if pattern.chars().any(|c| !c.is_ascii_alphanumeric()) {
         // 多词 / 带符号 / 中文写法走子串匹配（`sql server` / `node.js` / `达梦`）。
-        return lower.contains(pattern);
+        return lower.rfind(pattern);
     }
-    // 单词走词元精确相等：避免短词（`iis` / `java`）误中无关软件名里的片段。
-    if tokens.iter().any(|token| *token == pattern) {
-        return true;
-    }
+    // 单词走词边界：避免短词（`iis` / `java`）误中无关软件名里的片段。
     // 英文与中文粘连的写法（`TongWeb应用服务器` / `用友U8`）：边界只看 ASCII 字母数字，
     // 中文不算单词字符，所以 `tongweb` 后紧跟中文仍算命中。
+    let mut best = None;
     let mut start = 0usize;
     while let Some(relative) = lower[start..].find(pattern) {
         let index = start + relative;
@@ -121,11 +154,11 @@ fn pattern_matches(lower: &str, tokens: &[&str], pattern: &str) -> bool {
             .next()
             .is_none_or(|c| !c.is_ascii_alphanumeric());
         if before_ok && after_ok {
-            return true;
+            best = Some(index);
         }
         start = end;
     }
-    false
+    best
 }
 
 /// 由 Windows 服务 / 运行中进程推导出的软件条目候选。
@@ -630,10 +663,19 @@ impl DiscoveryProbe for PackageDiscoveryProbe {
                 // 系统版本与软件共用一个面：用 kind + 名字区分，序号兜底保证 id 唯一
                 let key = format!("{}:{}:#{index}", entry.kind, entry.name.to_lowercase());
                 let resource_id = format!("{host_id}:package:{key}");
+                let product = if matches!(entry.kind, "os" | "os_update") {
+                    None
+                } else {
+                    server_software_product(&entry.name)
+                };
                 let mut attributes = BTreeMap::new();
                 attributes.insert("package.kind".to_string(), entry.kind.to_string());
                 attributes.insert("package.name".to_string(), entry.name.clone());
                 attributes.insert("package.source".to_string(), entry.source.to_string());
+                if let Some((product_id, category)) = product {
+                    attributes.insert("package.product_id".to_string(), product_id);
+                    attributes.insert("package.category".to_string(), category);
+                }
                 if let Some(version) = entry.version {
                     attributes.insert("package.version".to_string(), version);
                 }
@@ -1563,5 +1605,87 @@ mod tests {
         // 客户端/非服务器产品不因为撞词进白名单。
         assert!(!is_server_software("SAP GUI for Windows 7.70"));
         assert!(!is_server_software("通达信金融终端"));
+    }
+
+    #[test]
+    fn server_software_product_returns_product_id_and_category() {
+        assert_eq!(
+            server_software_product("Nginx For Windows"),
+            Some(("nginx".to_string(), "web".to_string()))
+        );
+        assert_eq!(
+            server_software_product("PostgreSQL 16"),
+            Some(("postgresql".to_string(), "database".to_string()))
+        );
+        assert_eq!(server_software_product("Google Chrome"), None);
+        assert_eq!(
+            server_software_product("Microsoft SQL Server Management Studio 19"),
+            None,
+            "排除项优先于产品匹配"
+        );
+        assert_eq!(server_software_product(""), None);
+    }
+
+    #[test]
+    fn product_selection_prefers_rightmost_then_longer_pattern() {
+        use crate::control::pattern_table::{PatternProduct, PatternTable};
+
+        let table = PatternTable {
+            version: 4,
+            products: vec![
+                PatternProduct {
+                    id: "apache".to_string(),
+                    category: "web".to_string(),
+                    name: "Apache".to_string(),
+                    patterns: vec!["apache".to_string()],
+                    canonical: None,
+                },
+                PatternProduct {
+                    id: "tomcat".to_string(),
+                    category: "web".to_string(),
+                    name: "Apache Tomcat".to_string(),
+                    patterns: vec!["tomcat".to_string()],
+                    canonical: None,
+                },
+                PatternProduct {
+                    id: "node".to_string(),
+                    category: "runtime".to_string(),
+                    name: "Node".to_string(),
+                    patterns: vec!["node".to_string()],
+                    canonical: None,
+                },
+                PatternProduct {
+                    id: "nodejs".to_string(),
+                    category: "runtime".to_string(),
+                    name: "Node.js".to_string(),
+                    patterns: vec!["node.js".to_string()],
+                    canonical: None,
+                },
+                PatternProduct {
+                    id: "java".to_string(),
+                    category: "runtime".to_string(),
+                    name: "Java".to_string(),
+                    patterns: vec!["java".to_string()],
+                    canonical: None,
+                },
+            ],
+            ..Default::default()
+        };
+        // 两个产品同时命中：取匹配位置靠右的（apache 在 0，tomcat 在 7）。
+        assert_eq!(
+            matching_product(&table, "apache tomcat").map(|p| p.id.as_str()),
+            Some("tomcat")
+        );
+        // 同位置取更长的 pattern：node.js（7）优于 node（4）。
+        assert_eq!(
+            matching_product(&table, "node.js").map(|p| p.id.as_str()),
+            Some("nodejs")
+        );
+        // 纯 ASCII 单词按词边界，javascript 不命中 java。
+        assert!(matching_product(&table, "javascript runtime").is_none());
+        assert_eq!(
+            matching_product(&table, "java 17").map(|p| p.id.as_str()),
+            Some("java")
+        );
     }
 }

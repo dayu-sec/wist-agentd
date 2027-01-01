@@ -2825,6 +2825,17 @@ pub(crate) fn discovery_snapshot_interval(configured_secs: u64) -> Duration {
     Duration::from_secs(configured_secs.max(DISCOVERY_SNAPSHOT_MIN_INTERVAL_SECS))
 }
 
+/// 这一次 tick 要不要发一帧 DSNAP：开关生效前提下，强制重采（`refresh_facts`）
+/// 立刻发一帧（事件发现要马上看到新清单），否则按周期节流。
+fn discovery_snapshot_should_send(
+    uplink_active: bool,
+    force: bool,
+    last: Option<Instant>,
+    interval: Duration,
+) -> bool {
+    uplink_active && (force || discovery_snapshot_due(last, interval))
+}
+
 /// 本轮是否该发一帧原文快照。
 ///
 /// `None`（进程刚起来 / 从没发过）立即放行：重启后的第一件事就该是补一份当前快照，
@@ -3429,7 +3440,10 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
                 slept.as_secs()
             );
         }
-        let force_refresh = accepted_refresh.is_some() || force_facts || resumed.is_some();
+        // 强制重采（`refresh_facts` 或 `refresh` 点名 facts）：事件发现要求马上看到新清单，
+        // 这一拍除了重采还要立刻发一帧 DSNAP（仍受开关/授权/输出为 tcp 的前提约束）。
+        let force_fact_refresh = accepted_refresh.is_some() || force_facts;
+        let force_refresh = force_fact_refresh || resumed.is_some();
         // 到达拉取间隔就拉一次策略表并应用（启动首轮即拉）。必须在 refresh_due 之前，
         // 这样本轮采集就用上新周期。
         if let Some(result) = refresh_discovery_policy(
@@ -3683,11 +3697,12 @@ pub async fn run_forever_async(loop_ctx: DaemonLoop<'_>) -> RuntimeResult<()> {
                 discovery_output.kind
             );
         }
-        let send_discovery_snapshot = discovery_uplink_active
-            && discovery_snapshot_due(
-                last_discovery_uplink,
-                discovery_snapshot_interval(snapshot_policy_now.interval_seconds),
-            );
+        let send_discovery_snapshot = discovery_snapshot_should_send(
+            discovery_uplink_active,
+            force_fact_refresh,
+            last_discovery_uplink,
+            discovery_snapshot_interval(snapshot_policy_now.interval_seconds),
+        );
         if send_discovery_snapshot {
             last_discovery_uplink = Some(Instant::now());
         }
@@ -7140,6 +7155,36 @@ mod tests {
             return;
         };
         assert!(!discovery_snapshot_due(Some(recent), interval));
+    }
+
+    #[test]
+    fn forced_fact_refresh_sends_an_immediate_snapshot_but_respects_the_uplink_gate() {
+        let interval = Duration::from_secs(300);
+        let recent = Some(Instant::now());
+        // 刚发过也强制发（事件发现要马上看到重采后的清单）。
+        assert!(discovery_snapshot_should_send(true, true, recent, interval));
+        // 没有强制时仍然按周期节流。
+        assert!(!discovery_snapshot_should_send(
+            true, false, recent, interval
+        ));
+        // 上送开关/授权/输出不生效时，强制也不能绕过。
+        assert!(!discovery_snapshot_should_send(
+            false, true, recent, interval
+        ));
+        assert!(!discovery_snapshot_should_send(
+            false, false, None, interval
+        ));
+        // 未强制但已到周期（或首拍）仍然放行。
+        assert!(discovery_snapshot_should_send(true, false, None, interval));
+        let Some(past) = Instant::now().checked_sub(interval + Duration::from_secs(1)) else {
+            return;
+        };
+        assert!(discovery_snapshot_should_send(
+            true,
+            false,
+            Some(past),
+            interval
+        ));
     }
 
     #[test]
