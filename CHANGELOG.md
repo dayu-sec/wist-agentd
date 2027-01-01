@@ -3,6 +3,21 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.93.0-alpha] - 2027-01-01
+
+### 新增
+
+- 软件清单（`package` 面）明细上报 `package.product_id` / `package.category`：
+  Windows / Linux 按知识库 `server-software.toml` 产品层匹配，Linux 包名先做词尾数字归一
+  （`apache2` → `apache`）；`os` / `os_update` 条目不做产品匹配。
+- `refresh_facts` 被接受（或 `refresh --only facts`）时，在强制重采后立即上送一帧发现快照
+  （DSNAP），事件发现可立即拿到最新软件清单；仍受快照开关 / 上送授权 / tcp 输出约束。
+
+### 变更
+
+- 知识库模式表支持产品层（`products[]`）：按产品匹配（匹配位置最靠右 > 更长 pattern >
+  文件顺序）；旧网关 / 旧落盘 / 内置表自动从分类派生兼容产品层。
+
 ## [0.92.1-alpha] - 2027-01-01
 
 ### 变更
