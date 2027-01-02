@@ -3,6 +3,17 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.93.4-alpha] - 2027-01-03
+
+### 修复
+
+- Windows 服务软件身份解析支持未加引号的带空格可执行路径（如 SQL Server 服务），
+  服务不再因路径被截断而丢失包名/版本。
+- 治理软件同一部署位重复的监听地址按 `(protocol, bind_ip, port)` 去重，
+  多个 worker 共享端口时不再重复上报相同 listener。
+- Linux systemd 单元的软件身份解析按 `systemctl show` 实际属性顺序配对 `Id` 与
+  `ExecStart`，修复单元与软件包错配（如 `crond` 被识别成 `dbus-broker`、`sshd` 被识别成 `systemd`）。
+
 ## [0.93.3-alpha] - 2027-01-02
 
 ### 修复
