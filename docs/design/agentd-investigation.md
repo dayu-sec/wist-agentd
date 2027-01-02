@@ -580,6 +580,11 @@ VLAN 标签），Windows 下用 `SOCK_RAW / SIO_RCVALL`（需管理员）只读�
 `port_matched_syn_unattributed=true`（并输出观测到的 `hit_ttl` / `hit_tos` 与目标信标对比），
 不得判 `not_exposed`：「本机无暴露面」现在要求窗口内不存在任何端口匹配的入站 SYN。
 `sharing=shared` 的同地址目标不直接确认，但也保持 `unconfirmed` 而不是 `not_exposed`。
+**本机地址外部探测的预期连接数（2027-01-02 二轮）**：灯塔外部探测对每个外部地址:端口单独
+发起 connect，本机地址的外部探测 SYN 也落在本机同端口。其它主机地址的目标先按端口扣除
+「本机地址外部探测预期连接数」（每个本机地址外部结果一条），超过预算的未归属 SYN 才算未归属
+证据；本机地址目标自身保留该 SYN 证据。`证伪：「源 IP + 源端口可用于归属本机」`只统计非
+交叉确认项（交叉确认的 hit 来自探针目标连接，不是外部探测连接）。
 
 行级证据（仅 `tcp/v4` 且结果为 `reachable` / `refused` 的目标）：
 
