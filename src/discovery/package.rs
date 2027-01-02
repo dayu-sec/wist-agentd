@@ -178,50 +178,121 @@ pub(crate) struct ExecutableCandidate {
 /// 给出两个），再交给白名单筛选。
 pub(crate) fn executable_candidates(command: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
-    for token in split_windows_command_line(command) {
-        let token = token.trim();
-        if token.is_empty() || token.starts_with('-') {
-            continue;
-        }
-        let path = normalize_windows_path(token);
+    let push = |raw: &str, out: &mut Vec<(String, Option<String>)>| {
+        let path = normalize_windows_path(raw);
         let name = path.rsplit('\\').next().unwrap_or(&path).trim();
         if name.is_empty() || !name.to_ascii_lowercase().ends_with(".exe") {
-            continue;
+            return;
         }
         if out
             .iter()
             .any(|(existing, _): &(String, Option<String>)| existing.eq_ignore_ascii_case(name))
         {
-            continue;
+            return;
         }
         let dir = path
             .rfind('\\')
             .map(|index| path[..index].to_string())
             .filter(|dir| !dir.is_empty());
         out.push((name.to_string(), dir));
+    };
+
+    // 未加引号的 Windows 路径常带空格（服务 ImagePath 尤其常见：
+    // `C:\Program Files\Microsoft SQL Server\...\SQLAGENT.EXE -i MSSQLSERVER`）。
+    // 按空白切会把 `C:\Program` 和 `Files\...\SQLAGENT.EXE` 拆开，得到一个相对路径，
+    // 后续 PE / 注册表解析全部落空。这里把连续的未加引号 token 拼回一个路径，
+    // 直到遇到 `.exe` 边界。
+    let mut pending = String::new();
+    for token in split_windows_command_tokens(command) {
+        let text = token.text.trim();
+        if text.is_empty() || text.starts_with('-') {
+            pending.clear();
+            continue;
+        }
+        if token.quoted {
+            pending.clear();
+            push(text, &mut out);
+            continue;
+        }
+        let starts_new_path = !pending.is_empty() && looks_like_windows_path_start(text);
+        if starts_new_path {
+            pending.clear();
+        }
+        if pending.is_empty() {
+            if is_exe_token(text) {
+                push(text, &mut out);
+            } else if looks_like_windows_path_start(text) {
+                pending.push_str(text);
+            }
+            continue;
+        }
+        pending.push(' ');
+        pending.push_str(text);
+        if is_exe_token(&pending) {
+            push(&pending, &mut out);
+            pending.clear();
+        } else if pending.len() > 1024 {
+            pending.clear();
+        }
     }
     out
 }
 
-fn split_windows_command_line(command: &str) -> Vec<String> {
+fn is_exe_token(token: &str) -> bool {
+    token.trim().to_ascii_lowercase().ends_with(".exe")
+}
+
+/// 绝对路径起点（盘符 / UNC / `\??\` 前缀）。普通无路径词不应开启拼接，
+/// 否则 `nssm.exe service_name C:\...` 这类命令会把参数和后面的路径粘在一起。
+fn looks_like_windows_path_start(token: &str) -> bool {
+    token.contains(':')
+        || token.starts_with('\\')
+        || token.starts_with('/')
+        || token.starts_with('%')
+}
+
+struct CommandToken {
+    text: String,
+    quoted: bool,
+}
+
+fn split_windows_command_tokens(command: &str) -> Vec<CommandToken> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
+    let mut token_quoted = false;
     for ch in command.chars() {
         match ch {
-            '"' => quoted = !quoted,
+            '"' => {
+                quoted = !quoted;
+                token_quoted = true;
+            }
             c if c.is_whitespace() && !quoted => {
                 if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
+                    tokens.push(CommandToken {
+                        text: std::mem::take(&mut current),
+                        quoted: token_quoted,
+                    });
                 }
+                token_quoted = false;
             }
             c => current.push(c),
         }
     }
     if !current.is_empty() {
-        tokens.push(current);
+        tokens.push(CommandToken {
+            text: current,
+            quoted: token_quoted,
+        });
     }
     tokens
+}
+
+fn split_windows_command_line(command: &str) -> Vec<String> {
+    split_windows_command_tokens(command)
+        .into_iter()
+        .map(|token| token.text)
+        .collect()
 }
 
 fn normalize_windows_path(raw: &str) -> String {
@@ -1483,6 +1554,76 @@ mod tests {
                 r"C:\nginx\nginx.exe".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn unquoted_service_paths_with_spaces_are_kept_whole() {
+        // SQL Server Agent 等服务的 ImagePath 常常不加引号；按空白切会把路径截断成
+        // `Server\MSSQL16...\SQLAGENT.EXE`，导致 PE / 注册表身份解析全部失败。
+        let command = r"C:\Program Files\Microsoft SQL Server\MSSQL16.MSSQLSERVER\MSSQL\Binn\SQLAGENT.EXE -i MSSQLSERVER";
+        assert_eq!(
+            executable_candidates(command),
+            vec![(
+                "SQLAGENT.EXE".to_string(),
+                Some(
+                    r"C:\Program Files\Microsoft SQL Server\MSSQL16.MSSQLSERVER\MSSQL\Binn"
+                        .to_string()
+                )
+            )]
+        );
+        assert_eq!(
+            executable_paths_from_command(command),
+            vec![r"C:\Program Files\Microsoft SQL Server\MSSQL16.MSSQLSERVER\MSSQL\Binn\SQLAGENT.EXE".to_string()]
+        );
+        // 包装器本身也带空格：两个路径都要完整取出。
+        assert_eq!(
+            executable_paths_from_command(
+                r"C:\Program Files\nssm\nssm.exe C:\Program Files\nginx\nginx.exe -g off"
+            ),
+            vec![
+                r"C:\Program Files\nssm\nssm.exe".to_string(),
+                r"C:\Program Files\nginx\nginx.exe".to_string()
+            ]
+        );
+        // 参数名不能被误当成路径起点拼进去。
+        assert_eq!(
+            executable_paths_from_command(r"C:\tools\nssm.exe service_name C:\nginx\nginx.exe"),
+            vec![
+                r"C:\tools\nssm.exe".to_string(),
+                r"C:\nginx\nginx.exe".to_string()
+            ]
+        );
+        // 环境变量开头且未加引号的路径也要完整拼接。
+        assert_eq!(
+            executable_paths_from_command(r"%ProgramFiles%\My App\app.exe /service"),
+            vec![r"%ProgramFiles%\My App\app.exe".to_string()]
+        );
+        // 相对路径无盘符不能把后面的绝对路径粘进来。
+        assert_eq!(
+            executable_paths_from_command(r"bin\nssm.exe C:\Program Files\nginx\nginx.exe"),
+            vec![
+                r"bin\nssm.exe".to_string(),
+                r"C:\Program Files\nginx\nginx.exe".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn unquoted_whitelisted_service_path_keeps_full_install_dir() {
+        let services = vec![service(
+            Some(r"C:\Program Files\My Tools\nginx\nginx.exe -g daemon off;"),
+            "nginx",
+            "nginx",
+            false,
+        )];
+        let entries = executable_package_entries(&[], &services, &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].name, "nginx.exe");
+        assert_eq!(
+            entries[0].install_location.as_deref(),
+            Some(r"C:\Program Files\My Tools\nginx")
+        );
+        assert_eq!(entries[0].source, "windows_service");
     }
 
     #[test]

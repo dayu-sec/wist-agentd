@@ -215,33 +215,78 @@ fn query_systemctl(units: &[String]) -> HashMap<String, Vec<String>> {
 /// 老版本 / 简单格式没有花括号：`ExecStart=/usr/sbin/nginx -g ...`。
 fn parse_systemctl_show(text: &str) -> HashMap<String, Vec<String>> {
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    let mut current: Option<String> = None;
+    // `systemctl show -p Id -p ExecStart` 按**字母序**打印属性，多 unit 时实际是
+    // `ExecStart=` 在 `Id=` 之前（E < I）。按“上一个 Id”归属会把每个 unit 的
+    // ExecStart 关联给前一个 unit（crond 拿到 dbus-broker、sshd 拿到 systemd）。
+    // 这里先看第一条属性是哪一个，按实际顺序配对；两种顺序都兼容。
+    let id_first = text
+        .lines()
+        .map(str::trim_start)
+        .find(|line| line.starts_with("Id=") || line.starts_with("ExecStart="))
+        .is_some_and(|line| line.starts_with("Id="));
+
+    if id_first {
+        let mut current: Option<String> = None;
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                current = None;
+                continue;
+            }
+            if let Some(id) = line.strip_prefix("Id=") {
+                let key = unit_key(id.trim());
+                if !key.is_empty() {
+                    map.entry(key.clone()).or_default();
+                    current = Some(key);
+                }
+                continue;
+            }
+            if let Some(value) = line.strip_prefix("ExecStart=") {
+                let Some(key) = current.clone() else {
+                    continue;
+                };
+                add_exec_start_paths(&mut map, &key, value);
+            }
+        }
+        return map;
+    }
+
+    // ExecStart 先于 Id：先把 ExecStart 挂起，遇到对应 Id 时一起归属。
+    let mut pending: Vec<String> = Vec::new();
     for line in text.lines() {
+        if line.trim().is_empty() {
+            pending.clear();
+            continue;
+        }
         if let Some(id) = line.strip_prefix("Id=") {
-            let key = unit_key(id);
+            let key = unit_key(id.trim());
             if !key.is_empty() {
-                map.entry(key.clone()).or_default();
-                current = Some(key);
+                let entry = map.entry(key).or_default();
+                for path in pending.drain(..) {
+                    if !entry.contains(&path) {
+                        entry.push(path);
+                    }
+                }
             }
             continue;
         }
         if let Some(value) = line.strip_prefix("ExecStart=") {
-            let Some(key) = current.clone() else {
-                continue;
-            };
-            let paths = exec_start_paths(value);
-            if paths.is_empty() {
-                continue;
-            }
-            let entry = map.entry(key).or_default();
-            for path in paths {
-                if !entry.contains(&path) {
-                    entry.push(path);
-                }
-            }
+            pending.extend(exec_start_paths(value));
         }
     }
     map
+}
+
+fn add_exec_start_paths(map: &mut HashMap<String, Vec<String>>, key: &str, value: &str) {
+    let paths = exec_start_paths(value);
+    if paths.is_empty() {
+        return;
+    }
+    let entry = map.entry(key.to_string()).or_default();
+    for path in paths {
+        if !entry.contains(&path) {
+            entry.push(path);
+        }
+    }
 }
 
 /// 从一条 `ExecStart` 值里取出可执行路径（可能多条：systemd 允许多个 `ExecStart`）。
@@ -315,6 +360,36 @@ mod tests {
     }
 
     #[test]
+    fn service_resolution_uses_its_own_unit_exec_start() {
+        // 回归：ExecStart 按字母序先于 Id 时，crond 不能拿到下一个 unit（dbus-broker）的包。
+        let output = "\
+ExecStart={ path=/usr/sbin/crond ; argv[]=/usr/sbin/crond -n }
+Id=crond.service
+ExecStart={ path=/usr/bin/dbus-broker-launch ; argv[]=/usr/bin/dbus-broker-launch }
+Id=dbus-broker.service
+";
+        let services = parse_systemctl_show(output);
+        let mut map = HashMap::new();
+        map.insert(
+            "/usr/sbin/crond".to_string(),
+            ("cronie".to_string(), "1.5.7-1.oc9".to_string()),
+        );
+        map.insert(
+            "/usr/bin/dbus-broker-launch".to_string(),
+            ("dbus-broker".to_string(), "35-1.oc9".to_string()),
+        );
+        let resolver = resolver_with(map, services);
+        let crond = resolver
+            .resolve(&ResolveTarget::service("crond"))
+            .expect("crond 应命中自己的包");
+        assert_eq!(crond.package_name, "cronie");
+        let dbus = resolver
+            .resolve(&ResolveTarget::service("dbus-broker"))
+            .expect("dbus-broker 应命中自己的包");
+        assert_eq!(dbus.package_name, "dbus-broker");
+    }
+
+    #[test]
     fn resolve_only_answers_supported_target_kinds() {
         let mut map = HashMap::new();
         map.insert(
@@ -358,6 +433,67 @@ mod tests {
             assert_eq!(claim.product_id, "postgresql");
             assert_eq!(claim.version, "16.4-1");
         }
+    }
+
+    #[test]
+    fn systemctl_show_pairs_execstart_before_id_with_its_own_unit() {
+        // 真实 `systemctl show -p Id -p ExecStart a b c` 属性按字母序：ExecStart 在 Id 前。
+        let output = "\
+ExecStart={ path=/usr/sbin/crond ; argv[]=/usr/sbin/crond -n ; ignore_errors=no }
+Id=crond.service
+ExecStart={ path=/usr/bin/dbus-broker-launch ; argv[]=/usr/bin/dbus-broker-launch --scope system }
+Id=dbus-broker.service
+ExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D }
+Id=sshd.service
+ExecStart={ path=/usr/lib/systemd/systemd-journald ; argv[]=/usr/lib/systemd/systemd-journald }
+Id=systemd-journald.service
+";
+        let map = parse_systemctl_show(output);
+        assert_eq!(map.get("crond"), Some(&vec!["/usr/sbin/crond".to_string()]));
+        assert_eq!(
+            map.get("dbus-broker"),
+            Some(&vec!["/usr/bin/dbus-broker-launch".to_string()])
+        );
+        assert_eq!(map.get("sshd"), Some(&vec!["/usr/sbin/sshd".to_string()]));
+        assert_eq!(
+            map.get("systemd-journald"),
+            Some(&vec!["/usr/lib/systemd/systemd-journald".to_string()])
+        );
+    }
+
+    #[test]
+    fn systemctl_show_handles_blank_line_separated_units_in_both_orders() {
+        // 真实多 unit 输出里 unit 之间有否行分隔；无论 Id 在前还是在后，归属都不能串。
+        let execstart_first = "\
+ExecStart={ path=/usr/sbin/crond ; argv[]=/usr/sbin/crond -n }
+Id=crond.service
+
+ExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D }
+ExecStart={ path=/usr/lib/systemd/systemd-journald }
+Id=sshd.service
+
+";
+        let map = parse_systemctl_show(execstart_first);
+        assert_eq!(map.get("crond"), Some(&vec!["/usr/sbin/crond".to_string()]));
+        assert_eq!(
+            map.get("sshd"),
+            Some(&vec![
+                "/usr/sbin/sshd".to_string(),
+                "/usr/lib/systemd/systemd-journald".to_string()
+            ])
+        );
+
+        let id_first = "\
+Id=crond.service
+ExecStart={ path=/usr/sbin/crond ; argv[]=/usr/sbin/crond -n }
+
+Id=sshd.service
+ExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D }
+
+";
+        let map = parse_systemctl_show(id_first);
+        assert_eq!(map.get("crond"), Some(&vec!["/usr/sbin/crond".to_string()]));
+        assert_eq!(map.get("sshd"), Some(&vec!["/usr/sbin/sshd".to_string()]));
     }
 
     #[test]

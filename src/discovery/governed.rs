@@ -407,6 +407,15 @@ fn collect_units(snapshot: &DiscoverySnapshot) -> Vec<Unit> {
         if unit.anchor_kind == ANCHOR_CONTAINER {
             unit.image = container_images.get(&unit.anchor_value).cloned();
         }
+        // 同一进程名（如 nginx worker）会持有重复监听项；同一个地址/协议的端口只留一条，
+        // 否则 32 个 worker 会把 443 报成 32 条相同 listener。
+        unit.listeners.sort_by(|left, right| {
+            left.protocol
+                .cmp(&right.protocol)
+                .then(left.bind_ip.cmp(&right.bind_ip))
+                .then(left.port.cmp(&right.port))
+        });
+        unit.listeners.dedup();
     }
     units
 }
@@ -1322,6 +1331,66 @@ mod tests {
         assert_eq!(ports, vec![80, 443]);
         // 协议统一小写，中心不需要再归一。
         assert!(rows[0].listeners.iter().all(|item| item.protocol == "tcp"));
+    }
+
+    #[test]
+    fn duplicate_listeners_are_collapsed() {
+        // nginx 多个 worker 会各自报同一条 0.0.0.0:443；导出里 443 不能重复几十次。
+        let snapshot = make_snapshot(vec![
+            resource(
+                "process",
+                &[
+                    ("process.pid", "90"),
+                    (
+                        "process.executable.name",
+                        r"D:\Seeyon\NginxServer\nginx\nginx.exe",
+                    ),
+                ],
+            ),
+            resource(
+                "service_endpoint",
+                &[
+                    ("process.pid", "90"),
+                    ("endpoint.protocol", "tcp"),
+                    ("endpoint.bind.ip", "0.0.0.0"),
+                    ("endpoint.bind.port", "443"),
+                ],
+            ),
+            resource(
+                "service_endpoint",
+                &[
+                    ("process.pid", "90"),
+                    ("endpoint.protocol", "TCP"),
+                    ("endpoint.bind.ip", "0.0.0.0"),
+                    ("endpoint.bind.port", "443"),
+                ],
+            ),
+            // 同一端口不同绑定地址是不同监听，不能误去重。
+            resource(
+                "service_endpoint",
+                &[
+                    ("process.pid", "90"),
+                    ("endpoint.protocol", "tcp"),
+                    ("endpoint.bind.ip", "127.0.0.1"),
+                    ("endpoint.bind.port", "443"),
+                ],
+            ),
+        ]);
+        let rows = build_with(&snapshot, &|_| None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].listeners.len(), 2, "{rows:?}");
+        assert!(
+            rows[0]
+                .listeners
+                .iter()
+                .any(|item| item.bind_ip == "0.0.0.0" && item.port == 443)
+        );
+        assert!(
+            rows[0]
+                .listeners
+                .iter()
+                .any(|item| item.bind_ip == "127.0.0.1" && item.port == 443)
+        );
     }
 
     #[test]
