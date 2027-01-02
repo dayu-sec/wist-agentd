@@ -2,8 +2,8 @@
 //!
 //! 设计见 `wist-design/doc/design/center/exposure-reachability-lighthouse.md` §14 / §18.5：
 //! `exposure` 调查任务完成时，除 `IVSREP` 调查报告外，再产出一份结构化资产事实
-//! （主机监听 + 网络可达性 + 方向结论/灯塔侧网段 + 网关声明的网络暴露等级/威胁等级 +
-//! 客户外部地址可达性及探测会话元信息/地址清单/命题），经数据面 ` DSNAP: `
+//! （主机监听 + 网络可访问性 + 方向结论/灯塔侧网段 + 网关声明的网络暴露等级/威胁等级 +
+//! 客户外部地址可访问性及探测会话元信息/地址清单/命题），经数据面 ` DSNAP: `
 //! （信封 `schema=atlas.in.extfact.v1`）进 Atlas。
 //!
 //! 草稿在执行调查时产出；`command_id` 与 `observed_at` 在 daemon 收尾回传时注入。
@@ -31,7 +31,7 @@ pub(crate) struct ExposureExtendedFactDraft {
     pub listeners: Vec<ExposureListenerFact>,
     pub reachability: Vec<ExposureReachabilityFact>,
     pub reachability_directions: Vec<ExposureReachabilityDirectionFact>,
-    /// 客户外部地址可达性（v3 新增；无外部目标时为空并省略）。
+    /// 客户外部地址可访问性（v3 新增；无外部目标时为空并省略）。
     pub external_reachability: Vec<ExposureExternalReachabilityFact>,
     /// 外部地址实测探测会话元信息（v4 新增；每台灯塔一条）。
     pub external_probes: Vec<ExposureExternalProbeFact>,

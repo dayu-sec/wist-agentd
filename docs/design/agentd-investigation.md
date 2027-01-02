@@ -476,14 +476,14 @@ agentd 整机提成 root，二选一即可：
 `probe_token` 兼容：地址/信任锚回落 `[light].endpoint` / `[light].ca_file`）。
 agentd 用既有客户端证书（mTLS）逐台向 `endpoint` 的 `POST /api/v1/agent/probe-tasks:claim`
 认领（`{probe_id, token}`），把逐目标 `(协议, 地址族, 端口)` × vantage × 时刻结果写进报告；
-**每台灯塔各自一节** `exposure.reachability`（按 vantage 分栏）。某台灯塔不可达 / 认领失败 /
+**每台灯塔各自一节** `exposure.reachability`（按 vantage 分栏）。某台灯塔不可访问 / 认领失败 /
 未配置 `[light]` 只把该 vantage 记 `unknown`（**不是「未暴露」**），不影响其它 vantage、
 本机 `listeners` 节与 `judged=false`。目标地址由灯塔取认证会话观测到的源 IP，agentd 不扫端口、
 不能扩大范围。
 
 **认领失败分类（2026-12-27）**：认领失败时 findings 的 `title` 写成
-`外部可达性实测未完成：<人话摘要>`，`detail` 写成
-`结论：灯塔 <vantage>（kind=…）<人话摘要>，本次未完成外部可达性实测（class=<分类>）。` +
+`外部可访问性实测未完成：<人话摘要>`，`detail` 写成
+`结论：灯塔 <vantage>（kind=…）<人话摘要>，本次未完成外部可访问性实测（class=<分类>）。` +
 `\n原因：probe_id=… <错误链>`，并追加一条 `失败分类 <分类>：<下一步查什么>` 的 limit。分类固定为
 `config` / `dns` / `connect` / `timeout` / `tls` / `http_rejected` / `response` / `other`。
 错误链补齐 reqwest 的 `source()`（reqwest 0.13 的 `Display` 只给 kind + url，DNS / 建连 /
@@ -492,8 +492,8 @@ probe_id=… class=… detail=…` 的 warn 日志（detail 过调查脱敏策�
 分类只影响可诊断性，**不改变** `unknown` 口径（失败/未测仍不是「未暴露」，`judged` 仍为 `false`）。
 
 **结论先行（2026-12-27）**：成功实测的 `exposure.reachability` 以**结论**作为 `title`
-（如 `外部可达性实测：3 个目标均超时`），`detail` 改成多行可读结构：
-`结论：…` / `观测：…` / `目标：N 个 → 可达 X / 超时 Y / 拒绝 Z / 其它 W；…` /
+（如 `外部可访问性实测：3 个目标均超时`），`detail` 改成多行可读结构：
+`结论：…` / `观测：…` / `目标：N 个 → 可访问 X / 超时 Y / 拒绝 Z / 其它 W；…` /
 `本机侧判断：…`（有 timeout 时）/ `声明：网络暴露等级 …；威胁等级 …`（有声明等级时）。
 `结论` 第一行单独可读，且超长上行退化（`to_uplink_body` 截 `detail`）时仍先保住它；
 `Report::render_text` 逐行缩进，`Report::summary` 折成单行。
@@ -513,11 +513,11 @@ probe_id=… class=… detail=…` 的 warn 日志（detail 过调查脱敏策�
 
 - 出向（`agentd → 灯塔`）：`probe-tasks:claim` 认领请求本身就走这条流，认领成功即「可出」；
   认领失败按 `class` 区分——`dns`/`connect`/`timeout` → 不可出（入向未测）；`tls` →
-  出向网络可达但 TLS/证书校验失败（入向未测）；`http_rejected`/`response` → 已收到灯塔 HTTP 响应
+  出向网络可访问但 TLS/证书校验失败（入向未测）；`http_rejected`/`response` → 已收到灯塔 HTTP 响应
   （可出，入向未测）；`config`/`other` → 方向未确认；
 - 入向（`灯塔 → agentd`）：`reachable`/`refused` 都证明包能到主机；全 timeout 且验证端口也为
-  `timeout`/`unreachable` → 入向不可达；验证端口 `verified` → 仅该端口入向可达（部分可达）；
-  已有目标收到响应 → 按端口差异归因（部分可达）；未做路径绑定验证 → 入向未确认（不断言
+  `timeout`/`unreachable` → 入向不可访问；验证端口 `verified` → 仅该端口入向可访问（部分可访问）；
+  已有目标收到响应 → 按端口差异归因（部分可访问）；未做路径绑定验证 → 入向未确认（不断言
   主机级不可入）。
 
 方向结论只归纳本次两条流的观测，不改变 `judged=false`、不把 `timeout` 读成「未暴露」，
@@ -552,10 +552,22 @@ LISTEN 快照中）；存在 `timeout` 目标时，finding `detail` 追加「本
 
 **本机入站观测（2026-12-28）**：`terminated_at_host` 不再只靠事后关联，而是在本次灯塔认领
 （`probe-tasks:claim`）期间当场做本机观测：每次认领前启动、认领返回后结束。Linux 下用
-`AF_INET / SOCK_RAW / IPPROTO_TCP`（需 root 或 `CAP_NET_RAW`），Windows 下用
-`SOCK_RAW / SIO_RCVALL`（需管理员）只读解析 IPv4/TCP 头，识别
+`AF_PACKET / SOCK_RAW / ETH_P_IP` 链路层抓包（需 root 或 `CAP_NET_RAW`；剥掉 Ethernet 与
+VLAN 标签），Windows 下用 `SOCK_RAW / SIO_RCVALL`（需管理员）只读解析 IPv4/TCP 头，识别
 「目的地址为本机地址、目的端口属于本次提交的探测端口集合、SYN=1 且 ACK=0」的入站包；不读取、
 不落盘应用层载荷，窗口内最多保留 512 条且去重（重传不挤占其它端口名额）。
+**为什么 Linux 不直接用 `AF_INET / SOCK_RAW / IPPROTO_TCP`（2027-01-02 修正）**：该套接字只收到
+送到本机协议栈的包副本，而 `docker-proxy` / iptables 端口发布在 PREROUTING 就把目的地址改写成
+容器地址（随后转发，不再送给本机协议栈）。宿主上大量容器发布端口（如 `0.0.0.0:443 docker-proxy`）
+因此在入站观测里完全看不到 SYN → 可到达的自身公网 IP:端口被误判成 `terminated_at_host=not_exposed`
+并输出「本机无暴露面」。`AF_PACKET` 在 netfilter / DNAT 之前取包，目的地址仍是本机地址，可确认
+这类经转发到本机 container netns 的入站 SYN；`AF_PACKET` 不可用时退回 `AF_INET` raw 套接字。
+
+**时钟偏差（2027-01-02）**：灯塔的逐目标 `started_at..finished_at` 是**灯塔时钟**，而本机命中时刻是
+本机时钟；可访问目标的窗口常常只有几毫秒，两边时钟只要差几毫秒，真实到达的 SYN 就会被挤出窗口，
+被当成 0 条候选面输出 `not_exposed`。现在源元组/探测信标（本次认领内唯一）除了目标窗口，也接受
+**本机观测窗口**（认领前启动观测到认领结束，本机时钟）内的命中；旧灯塔（无 `source_ip`/`probe_marker`）
+无法唯一归属，仍只按灯塔目标窗口匹配。`not_exposed` 仍要求确实是观测器可用 + 可验证 + 0 候选。
 
 行级证据（仅 `tcp/v4` 且结果为 `reachable` / `refused` 的目标）：
 
@@ -593,10 +605,10 @@ LISTEN 快照中）；存在 `timeout` 目标时，finding `detail` 追加「本
 共用 seq/sink），供 Atlas 入库并在主机视图展示。正文见 `wist-contracts` 的
 `ExposureExtendedFact`：`host`、`network_exposure_level?`、`threat_level`、
 `listeners[]`（本次扫描的**完整**监听集合，不受报告 `top` 截断）、`reachability[]`
-（每个 vantage 的 `(proto, family, port)` 可达性结果，含 `egress_attribution` 与
+（每个 vantage 的 `(proto, family, port)` 可访问性结果，含 `egress_attribution` 与
 `binding_outcome`/`binding_port`，v2 另带 `vantage_network?` / `direction?`；缺省/越界值收敛到闭集）、
 `reachability_directions[]`（逐灯塔方向结论，含认领失败 / 无目标灯塔）、
-`external_reachability[]`（v3 的客户外部地址可达性及本机入站归属证据）。旧消费方仍可按 v1 读取旧事实；
+`external_reachability[]`（v3 的客户外部地址可访问性及本机入站归属证据）。旧消费方仍可按 v1 读取旧事实；
 消费方必须同时接受 v1 / v2 / v3。扩展事实是**观测快照**，
 不改变报告本身的形状与判定；发送失败只记 detail，不回滚已生成的报告。
 
@@ -709,7 +721,7 @@ SSH 爆破、口令喷洒、异常登录告警最常问的是「告警来源 IP 
   （`unchanged=true` 也回 `version`）。网关还没收到字典时 `available=false`（不是错误）。
 * agentd 在**调查启动时**向网关查最新版本（`control::weak_password_dictionary::resolve`），
   校验 sha256 后落盘到 `<state_dir>/weak-passwords/<sha256>.txt`（`current.json` 同时记 `version`）；
-  网关不可达/旧网关 404/无网络时回退本地缓存并在报告里写明。连缓存都没有 →
+  网关不可访问/旧网关 404/无网络时回退本地缓存并在报告里写明。连缓存都没有 →
   `weak-passwords.accounts` 是 `Unknown`（缺字典不能被读成“没有弱口令”）。
 
 ### 13.2 三节

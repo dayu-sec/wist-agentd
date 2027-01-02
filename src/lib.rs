@@ -17,7 +17,7 @@ pub(crate) mod investigate;
 pub(crate) mod investigate_accounts;
 #[cfg(windows)]
 pub(crate) mod investigate_accounts_windows;
-/// 暴露面外部可达性实测（向灯塔认领任务并把结果写成 `exposure.reachability` 节）。
+/// 暴露面外部可访问性实测（向灯塔认领任务并把结果写成 `exposure.reachability` 节）。
 pub(crate) mod investigate_binding;
 pub(crate) mod investigate_diagnose;
 pub(crate) mod investigate_disk;

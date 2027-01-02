@@ -58,7 +58,7 @@ snapshot_uplink_interval_seconds = 3600
 # tls_mode = "https"
 # trust_bundle = ""
 #
-# 可选：暴露面外部可达性实测（灯塔 `wist-light`）。
+# 可选：暴露面外部可访问性实测（灯塔 `wist-light`）。
 # 只有中心下发带灯塔取件号的 `exposure` 调查时才会连它；不配则仍做纯本机只读快照。
 # agentd 用既有客户端证书（mTLS）认领任务，不新增长期凭据。
 # [light]

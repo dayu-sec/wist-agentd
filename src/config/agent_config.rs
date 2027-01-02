@@ -53,7 +53,7 @@ pub struct AgentConfig {
     /// 与 `max_running_actions` 这类执行调优旋钮不是一件事；改它意味着换信任锚。
     #[serde(default)]
     pub attestation: AttestationSection,
-    /// 暴露面外部可达性实测（`[light]`）：agentd 用既有客户端证书去灯塔认领任务。
+    /// 暴露面外部可访问性实测（`[light]`）：agentd 用既有客户端证书去灯塔认领任务。
     #[serde(default)]
     pub light: LightSection,
 }

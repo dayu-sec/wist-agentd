@@ -1,4 +1,4 @@
-//! 暴露面外部可达性实测（`exposure.reachability`）：认领灯塔任务并把结果写进调查报告。
+//! 暴露面外部可访问性实测（`exposure.reachability`）：认领灯塔任务并把结果写进调查报告。
 //!
 //! 设计：`wist-design/doc/design/center/exposure-reachability-lighthouse.md`（D15/D16/D17）。
 //!
@@ -7,7 +7,7 @@
 //! 灯塔（`wist-light-ctrl`）才是**发起回连探测**的一方；agentd 只做三件事：
 //! 1. 用既有客户端证书（mTLS）去灯塔 `POST /api/v1/agent/probe-tasks:claim` 认领；
 //! 2. 把灯塔返回的逐目标结果作为报告的可选节 `exposure.reachability` 上报；
-//! 3. 认领失败 / 灯塔不可达 / 未配置时写 `unknown` 证据节 —— **不是「未暴露」**。
+//! 3. 认领失败 / 灯塔不可访问 / 未配置时写 `unknown` 证据节 —— **不是「未暴露」**。
 //!
 //! 目标地址由灯塔取认证会话观测到的源 IP；范围只在灯塔登记记录里，agentd 不能扩大。
 //! 本模块不在本机扫描、不触碰目标端口，也不新增第二套长期凭据。
@@ -201,7 +201,7 @@ impl ClaimFailureKind {
         match self {
             Self::Config => "灯塔配置或地址不可用",
             Self::Dns => "域名解析失败",
-            Self::Connect => "TCP 连接被拒绝或不可达",
+            Self::Connect => "TCP 连接被拒绝或不可访问",
             Self::Timeout => "请求超时",
             Self::Tls => "TLS 握手失败",
             Self::Rejected => "认领被灯塔拒绝",
@@ -576,8 +576,8 @@ struct LightExternalTargetResult {
     finished_at: String,
 }
 
-/// 跑一次外部可达性认领：**不返回 `Err`** —— 每台灯塔各自成一节 `exposure.reachability`
-/// （按 vantage 分栏）：成功写实测 rows；失败 / 不可达 / 未配置落 `unknown` 证据节，
+/// 跑一次外部可访问性认领：**不返回 `Err`** —— 每台灯塔各自成一节 `exposure.reachability`
+/// （按 vantage 分栏）：成功写实测 rows；失败 / 不可访问 / 未配置落 `unknown` 证据节，
 /// 不影响其它 vantage 与本机 `listeners` 节（D8：失败/未测 ≠ 未暴露）。
 #[cfg(test)]
 pub async fn investigate(
@@ -600,7 +600,7 @@ pub(crate) struct ExternalReachabilityFacts {
     pub claims: Vec<wist_contracts::extended_fact::ExposureExternalClaimFact>,
 }
 
-/// 与 [`investigate`] 同一次执行，额外返回结构化可达性事实（扩展事实用）。
+/// 与 [`investigate`] 同一次执行，额外返回结构化可访问性事实（扩展事实用）。
 pub(crate) async fn investigate_with_facts(
     config: Option<&AgentConfig>,
     task: &ProbeTask,
@@ -685,6 +685,7 @@ pub(crate) async fn investigate_with_facts(
         // 认领期间开关本机入站 SYN 观测：灯塔的探针就在这次请求的处理期间发出，
         // 同窗口内本机看到的入站 SYN 才能把 `terminated_at_host` 升成 confirmed。
         // 全端口模式：外部地址经端口映射后的本地端口不在提交端口集合里。
+        let capture_started_at = time::OffsetDateTime::now_utc();
         let inbound_observer = investigate_inbound::start_all();
         let claim_result = claim(
             config,
@@ -695,6 +696,10 @@ pub(crate) async fn investigate_with_facts(
         )
         .await;
         let observed_inbound = inbound_observer.and_then(|observer| observer.finish());
+        let capture_finished_at = time::OffsetDateTime::now_utc();
+        // 本机观测窗口（本机时钟）：灯塔的逐目标窗口是灯塔时钟，跨主机时钟偏差会让
+        // 真实到达的 SYN 落到窗口外；信标/源元组仍在本机窗口内可归属。
+        let capture_window = Some((capture_started_at, capture_finished_at));
         let inbound_observer_available = observed_inbound.is_some();
         let inbound_hits = observed_inbound.unwrap_or_default();
         let (finding, target_facts, direction_fact, external_section) = match claim_result {
@@ -745,6 +750,7 @@ pub(crate) async fn investigate_with_facts(
                     &result,
                     &inbound_hits,
                     inbound_observer_available,
+                    capture_window,
                 );
                 (finding, target_facts, direction, external_section)
             }
@@ -810,7 +816,7 @@ pub(crate) async fn investigate_with_facts(
     (findings, facts, directions, external_facts)
 }
 
-/// 把一次灯塔实测结果转成结构化可达性事实（逐目标）。
+/// 把一次灯塔实测结果转成结构化可访问性事实（逐目标）。
 ///
 /// 值域向契约闭集收口：outcome / binding_outcome 不在闭集内时分别回落 `unknown` / 省略，
 /// 端口 0 或无 vantage 的条目直接跳过 —— 不让一条脏数据拖死整份扩展事实。
@@ -916,6 +922,9 @@ impl InboundMatchKind {
     }
 }
 
+/// 本机观测窗口（本机时钟）：灯塔认领前启动观测 → 认领结束。用于避开灯塔/本机时钟偏差。
+type CaptureWindow = Option<(time::OffsetDateTime, time::OffsetDateTime)>;
+
 /// 外部目标与时间窗内本机入站 SYN 的匹配结果。
 #[derive(Debug, Clone)]
 struct ExternalInboundMatch {
@@ -990,12 +999,18 @@ struct ExternalCandidateSearch {
 ///    （`ProbeMarker`；DSCP 被清零时退回 TTL 并标记 `dscp_cleared`）；
 /// 3. 旧灯塔（无 `source_ip`/`probe_marker`）：维持源端口/目的端口+时间窗兼容匹配（`Legacy`）。
 ///
+/// 时间窗对齐：灯塔的 `started_at`/`finished_at` 是**灯塔时钟**，与本机 `observed_at` 的时钟偏差
+/// 可能把真实到达的 SYN 挤出只有几毫秒的窗口。信标 / 源元组都是本次认领内唯一的值，因此它们
+/// 还接受本机观测窗口（`capture_window`：认领前启动观测到认领结束）内的命中；旧灯塔无法唯一
+/// 归属，仍只按目标窗口匹配。
+///
 /// 三种候选都带 `port_matched`：信标匹配不强制目的端口命中（端口映射未知时也能到达），
 /// 但后续全局归属会优先保留端口命中的候选（见 [`external_inbound_matches`]）。
 fn external_candidate_hits(
     target: &LightExternalTarget,
     result: &LightExternalTargetResult,
     inbound_hits: &[InboundSyn],
+    capture_window: CaptureWindow,
 ) -> ExternalCandidateSearch {
     let mapping_ports = external_mapping_ports(target, result.port);
     let proto = result.proto.trim();
@@ -1034,7 +1049,10 @@ fn external_candidate_hits(
     let verifiable = !(source_ip.is_some() && !has_marker);
     let mut matched: Vec<ExternalCandidateHit> = Vec::new();
     for (index, hit) in inbound_hits.iter().enumerate() {
-        if hit.observed_at < start || hit.observed_at > end {
+        let in_target_window = hit.observed_at >= start && hit.observed_at <= end;
+        let in_capture_window = capture_window
+            .is_some_and(|(from, to)| hit.observed_at >= from && hit.observed_at <= to);
+        if !in_target_window && !in_capture_window {
             continue;
         }
         let port_matched = candidates.contains(&hit.dst_port);
@@ -1078,8 +1096,8 @@ fn external_candidate_hits(
                 }
             }
         }
-        // 旧灯塔兼容：没有 source_ip/probe_marker 时维持原匹配。
-        if legacy {
+        // 旧灯塔兼容：没有 source_ip/probe_marker 时维持原匹配（只认灯塔目标时间窗）。
+        if legacy && in_target_window {
             let source_matches = result
                 .source_port
                 .is_none_or(|source_port| hit.src_port == source_port);
@@ -1110,6 +1128,7 @@ fn external_inbound_matches(
     result: &LightProbeResult,
     inbound_hits: &[InboundSyn],
     observer_available: bool,
+    capture_window: CaptureWindow,
 ) -> Vec<Vec<ExternalInboundMatch>> {
     let mut candidates: Vec<Vec<ExternalCandidateSearch>> = result
         .external_targets
@@ -1118,7 +1137,7 @@ fn external_inbound_matches(
             target
                 .results
                 .iter()
-                .map(|item| external_candidate_hits(target, item, inbound_hits))
+                .map(|item| external_candidate_hits(target, item, inbound_hits, capture_window))
                 .collect()
         })
         .collect();
@@ -1212,7 +1231,7 @@ fn external_inbound_matches(
         .collect()
 }
 
-/// 外部地址可达性报告节（`exposure.external_reachability`）；无外部目标时省略。
+/// 外部地址可访问性报告节（`exposure.external_reachability`）；无外部目标时省略。
 /// 报告正文超出时需要收敛的列表长度（完整逐目标证据仍在 `rows`）。
 const EXTERNAL_DETAIL_LIST_LIMIT: usize = 8;
 
@@ -1437,7 +1456,7 @@ fn finding_from_external_targets(
     inbound_hits: &[InboundSyn],
     observer_available: bool,
 ) -> Option<Finding> {
-    external_section(lighthouse, result, inbound_hits, observer_available).map(|s| s.finding)
+    external_section(lighthouse, result, inbound_hits, observer_available, None).map(|s| s.finding)
 }
 
 /// 外部地址实测：报告节 + 扩展事实（v4）。
@@ -1446,6 +1465,7 @@ fn external_section(
     result: &LightProbeResult,
     inbound_hits: &[InboundSyn],
     observer_available: bool,
+    capture_window: CaptureWindow,
 ) -> Option<ExternalSection> {
     if result.external_targets.is_empty() {
         return None;
@@ -1464,7 +1484,8 @@ fn external_section(
     let mut evidence_items: Vec<ExternalEvidenceItem> = Vec::new();
     let mut zero_open_port_addresses: Vec<(String, String)> = Vec::new();
     let mut unmeasured_addresses: Vec<(String, String)> = Vec::new();
-    let inbound_matches = external_inbound_matches(result, inbound_hits, observer_available);
+    let inbound_matches =
+        external_inbound_matches(result, inbound_hits, observer_available, capture_window);
     for (target_index, target) in result.external_targets.iter().enumerate() {
         let ip = target.ip.trim();
         let external_kind = if target.kind.trim().is_empty() {
@@ -1672,7 +1693,7 @@ fn external_section(
         (
             Status::Unknown,
             format!(
-                "外部地址可达性实测未返回结果（{network}，{} 个外部地址）",
+                "外部地址可访问性实测未返回结果（{network}，{} 个外部地址）",
                 result.external_targets.len()
             ),
             format!(
@@ -1684,7 +1705,7 @@ fn external_section(
         (
             Status::Ok,
             format!(
-                "外部地址可达性实测（{network}）：{total_results} 个目标可达 {reachable}，本机无暴露面"
+                "外部地址可访问性实测（{network}）：{total_results} 个目标可访问 {reachable}，本机无暴露面"
             ),
             format!(
                 "External address reachability ({network_en}): {total_results} targets, {reachable} reachable, no host exposure"
@@ -1694,7 +1715,7 @@ fn external_section(
         (
             Status::Ok,
             format!(
-                "外部地址可达性实测（{network}）：{total_results} 个目标可达 {reachable}（确认到达本机 {confirmed}）"
+                "外部地址可访问性实测（{network}）：{total_results} 个目标可访问 {reachable}（确认到达本机 {confirmed}）"
             ),
             format!(
                 "External address reachability ({network_en}): {total_results} targets, {reachable} reachable ({confirmed} confirmed at host)"
@@ -1790,11 +1811,11 @@ fn external_section(
             .collect();
         disproof.push((
             format!(
-                "其余 {} 个可达的外部 IP:端口 终止在本机",
+                "其余 {} 个可访问的外部 IP:端口 终止在本机",
                 reachable_not_exposed.len()
             ),
             format!(
-                "{}在各自探测窗口内均无可归属本机入站 SYN → terminated_at_host=not_exposed（可达 ≠ 终止在本机，可能停在客户其他主机 / LB / 反代 / NAT）",
+                "{}在各自探测窗口内均无可归属本机入站 SYN → terminated_at_host=not_exposed（可访问 ≠ 终止在本机，可能停在客户其他主机 / LB / 反代 / NAT）",
                 external_join_limited(&labels)
             ),
         ));
@@ -1820,7 +1841,7 @@ fn external_section(
             .collect();
         disproof.push((
             format!(
-                "其余 {} 个探测不可达的外部 IP:端口 终止在本机",
+                "其余 {} 个探测不可访问的外部 IP:端口 终止在本机",
                 unreachable_not_exposed.len()
             ),
             format!(
@@ -2001,7 +2022,7 @@ fn external_section(
         ));
     } else if all_not_exposed {
         detail.push_str(&format!(
-            "结论：{total_results} 个外部地址端口实测结果中 {reachable} 个 reachable；本机入站观测（观测器可用）未收到可归属到本机的入站 SYN（0 条匹配）；判定这些可达连接未终止在本机（可能停在客户其他主机 / LB / 反代 / NAT），本机在这些外部地址:端口上无暴露面。"
+            "结论：{total_results} 个外部地址端口实测结果中 {reachable} 个 reachable；本机入站观测（观测器可用）未收到可归属到本机的入站 SYN（0 条匹配）；判定这些可访问连接未终止在本机（可能停在客户其他主机 / LB / 反代 / NAT），本机在这些外部地址:端口上无暴露面。"
         ));
         detail_en.push_str(&format!(
             "Conclusion: of {total_results} external address port probe results, {reachable} were reachable; local inbound observation (observer available) saw no attributable inbound SYN (0 matches); the reachable connections did not terminate on this host (likely another customer host, LB, reverse proxy or NAT); this host has no exposure on these external address:ports."
@@ -2013,14 +2034,14 @@ fn external_section(
             .collect::<Vec<_>>()
             .join("、");
         detail.push_str(&format!(
-            "结论：本机对互联网暴露面：确认暴露 {confirmed} 个端口（{exposed_labels}）；{total_results} 个外部地址端口实测结果中 {reachable} 个 reachable：确认到达本机 {confirmed} 个、判定未到达本机 {not_exposed} 个、无法确认 {unconfirmed_results} 个；可达不等于终止在本机（可能是客户其他主机 / LB / 反代 / NAT）。"
+            "结论：本机对互联网暴露面：确认暴露 {confirmed} 个端口（{exposed_labels}）；{total_results} 个外部地址端口实测结果中 {reachable} 个 reachable：确认到达本机 {confirmed} 个、判定未到达本机 {not_exposed} 个、无法确认 {unconfirmed_results} 个；可访问不等于终止在本机（可能是客户其他主机 / LB / 反代 / NAT）。"
         ));
         detail_en.push_str(&format!(
             "Conclusion: this host's internet exposure: {confirmed} port(s) confirmed exposed ({exposed_labels}); of {total_results} external address port probe results, {reachable} were reachable: {confirmed} confirmed at host, {not_exposed} judged not reaching this host, {unconfirmed_results} unconfirmed; reachability does not prove termination on this host (could be another customer host, LB, reverse proxy or NAT)."
         ));
     } else {
         detail.push_str(&format!(
-            "结论：{total_results} 个外部地址端口实测结果中 {reachable} 个 reachable：确认到达本机 {confirmed} 个、判定未到达本机 {not_exposed} 个、无法确认 {unconfirmed_results} 个；可达不等于终止在本机（可能是客户其他主机 / LB / 反代 / NAT）。"
+            "结论：{total_results} 个外部地址端口实测结果中 {reachable} 个 reachable：确认到达本机 {confirmed} 个、判定未到达本机 {not_exposed} 个、无法确认 {unconfirmed_results} 个；可访问不等于终止在本机（可能是客户其他主机 / LB / 反代 / NAT）。"
         ));
         detail_en.push_str(&format!(
             "Conclusion: of {total_results} external address port probe results, {reachable} were reachable: {confirmed} confirmed at host, {not_exposed} judged not reaching this host, {unconfirmed_results} unconfirmed; reachability does not prove termination on this host (could be another customer host, LB, reverse proxy or NAT)."
@@ -2116,18 +2137,18 @@ fn external_section(
             "Port mappings are only local-port matching hints, not proof of ownership; without a mapping the external port is matched against the inbound SYN destination port",
         )
         .limit_en(
-            "可达不等于终止在本机：只有 reachable 且目标时间窗内唯一匹配到本机入站 SYN（灯塔源 IP+源端口，或 TTL/DSCP 探测信标）才 terminated_at_host=confirmed；0 条可归属入站 SYN 且观测器可用则 terminated_at_host=not_exposed；多条候选/观测不可用保持 unconfirmed",
-            "Reachable does not mean terminated on this host: only reachable plus a unique matching inbound SYN within the target time window (lighthouse source IP+port, or the TTL/DSCP probe marker) is terminated_at_host=confirmed; zero attributable inbound SYN with the observer available is terminated_at_host=not_exposed; multiple candidates or an unavailable observer stays unconfirmed",
+            "可访问不等于终止在本机：只有 reachable 且唯一匹配到本机入站 SYN（目标时间窗内，唯一信标/源元组还可用本机观测窗口避开时钟偏差）才 terminated_at_host=confirmed；0 条可归属入站 SYN 且观测器可用则 terminated_at_host=not_exposed；多条候选/观测不可用保持 unconfirmed",
+            "Reachable does not mean terminated on this host: only reachable plus a unique matching inbound SYN (within the target time window; the unique probe marker/source tuple may also use the local capture window to tolerate clock skew) is terminated_at_host=confirmed; zero attributable inbound SYN with the observer available is terminated_at_host=not_exposed; multiple candidates or an unavailable observer stays unconfirmed",
         )
         .limit_en(
-            "sharing=shared 的地址不推断该 IP 独占属于本机；时钟偏差或时间窗缺失时保持 unconfirmed",
-            "For sharing=shared, this host does not claim exclusive ownership of the IP; clock skew or a missing time window keeps it unconfirmed",
+            "sharing=shared 的地址不推断该 IP 独占属于本机；时间窗缺失/非法或旧灯塔无信标时保持 unconfirmed（时钟偏差由本机观测窗口兜底）",
+            "For sharing=shared, this host does not claim exclusive ownership of the IP; a missing/invalid time window or a legacy lighthouse without a probe marker keeps it unconfirmed (clock skew is covered by the local capture window)",
         )
         .limit_en(
             "探测方式 tcp_handshake_only：只发起 TCP 连接，成功则握手后立即关闭，不发送应用层数据",
             "Probe method tcp_handshake_only: only initiates a TCP connection; on success the handshake is closed immediately with no application data sent",
         )
-        .hint("外部地址可达性按源元组或探测信标（TTL+DSCP）归属本机；0 条可归属入站 SYN 且观测器可用时判定该目标未到达本机；本报告只出证据，不做安全判定")
+        .hint("外部地址可访问性按源元组或探测信标（TTL+DSCP）归属本机；0 条可归属入站 SYN 且观测器可用时判定该目标未到达本机；本报告只出证据，不做安全判定")
         .hint_en("Combine external address reachability with the customer external address snapshot, scan state and local inbound SYN evidence; zero attributable inbound SYN with the observer available is judged as not reaching this host; this report provides evidence only and makes no security judgment");
     if has_partial_scan {
         finding = finding.limit_en(
@@ -2188,7 +2209,13 @@ fn external_section(
         finding,
         probe,
         targets: external_target_facts(result),
-        results: external_reachability_facts(lighthouse, result, inbound_hits, observer_available),
+        results: external_reachability_facts_with_capture(
+            lighthouse,
+            result,
+            inbound_hits,
+            observer_available,
+            capture_window,
+        ),
         claims,
     })
 }
@@ -2256,11 +2283,29 @@ fn external_target_facts(
 }
 
 /// 把外部地址实测结果转成扩展事实 `external_reachability[]`（v3 起；v4 补逐目标证据）。
+/// 测试与旧调用方使用：无本机观测窗口（只按灯塔目标时间窗匹配）。
+#[cfg(test)]
 fn external_reachability_facts(
     lighthouse: &ProbeLighthouse,
     result: &LightProbeResult,
     inbound_hits: &[InboundSyn],
     observer_available: bool,
+) -> Vec<wist_contracts::extended_fact::ExposureExternalReachabilityFact> {
+    external_reachability_facts_with_capture(
+        lighthouse,
+        result,
+        inbound_hits,
+        observer_available,
+        None,
+    )
+}
+
+fn external_reachability_facts_with_capture(
+    lighthouse: &ProbeLighthouse,
+    result: &LightProbeResult,
+    inbound_hits: &[InboundSyn],
+    observer_available: bool,
+    capture_window: CaptureWindow,
 ) -> Vec<wist_contracts::extended_fact::ExposureExternalReachabilityFact> {
     use wist_contracts::extended_fact::{ExposureExternalReachabilityFact, REACHABILITY_OUTCOMES};
     use wist_contracts::investigation::{
@@ -2285,7 +2330,8 @@ fn external_reachability_facts(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     let mut facts = Vec::new();
-    let inbound_matches = external_inbound_matches(result, inbound_hits, observer_available);
+    let inbound_matches =
+        external_inbound_matches(result, inbound_hits, observer_available, capture_window);
     for (target_index, target) in result.external_targets.iter().enumerate() {
         let external_ip = target.ip.trim();
         if external_ip.parse::<Ipv4Addr>().is_err() {
@@ -2856,7 +2902,7 @@ fn parse_local_ipv4_addresses(entries: &[String]) -> Vec<String> {
 /// 出口归属判定（四态）：
 /// - `direct_interface`：灯塔观测到的源 IP 在本机地址集合里；
 /// - `verified_path`：验证端口挑战应答成功（仅证明该端口上的回程路径）；
-/// - `reachable_but_unauthenticated`：验证端口 TCP 可达但不是 agentd（A 上是另一个服务）；
+/// - `reachable_but_unauthenticated`：验证端口 TCP 可访问但不是 agentd（A 上是另一个服务）；
 /// - `egress_only`：只有出站观测，未验证回程归属（NAT/代理/未尝试验证）。
 fn classify_attribution(
     observed_source_ip: &str,
@@ -2878,7 +2924,7 @@ fn human_egress_attribution(value: &str) -> &str {
     match value {
         "direct_interface" => "源 IP 在本机网卡",
         "verified_path" => "验证端口挑战成功",
-        "reachable_but_unauthenticated" => "可达但非 agentd",
+        "reachable_but_unauthenticated" => "可访问但非 agentd",
         "egress_only" => "仅出站观测（未验证本机归属）",
         other => other,
     }
@@ -2887,9 +2933,9 @@ fn human_egress_attribution(value: &str) -> &str {
 fn human_binding_outcome(value: &str) -> &str {
     match value {
         "verified" => "验证成功",
-        "unauthenticated" => "可达但非 agentd",
+        "unauthenticated" => "可访问但非 agentd",
         "timeout" => "超时",
-        "unreachable" => "不可达",
+        "unreachable" => "不可访问",
         "unsupported" => "不支持",
         "unknown" => "未知",
         other => other,
@@ -2980,15 +3026,15 @@ fn outcome_tally(result: &LightProbeResult) -> OutcomeTally {
 /// 这只是对本次两条流观测的归纳，不是安全判定；`timeout` 仍不等于「未暴露」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirectionVerdict {
-    /// 出向可达，入向也能到达（目标可达 / 端口拒绝说明到达主机）。
+    /// 出向可访问，入向也能到达（目标可访问 / 端口拒绝说明到达主机）。
     Bidirectional,
-    /// 出向可达，入向整体不通（目标全无响应且验证端口也被挡）。
+    /// 出向可访问，入向整体不通（目标全无响应且验证端口也被挡）。
     OutboundOnly,
-    /// 出向可达，入向仅部分目标/仅验证端口可达。
+    /// 出向可访问，入向仅部分目标/仅验证端口可访问。
     OutboundPartialInbound,
-    /// 出向可达，入向未能确认（未做路径绑定或结果无法归因）。
+    /// 出向可访问，入向未能确认（未做路径绑定或结果无法归因）。
     OutboundInboundUnconfirmed,
-    /// 出向可达，灯塔未返回目标或认领已到达 HTTP 但未完成实测。
+    /// 出向可访问，灯塔未返回目标或认领已到达 HTTP 但未完成实测。
     OutboundInboundUnmeasured,
     /// 出向请求失败（超时 / 建连 / DNS），入向未测。
     OutboundBlocked,
@@ -3003,11 +3049,11 @@ impl DirectionVerdict {
         match self {
             Self::Bidirectional => "可出可入",
             Self::OutboundOnly => "可出不可入",
-            Self::OutboundPartialInbound => "可出，入向部分可达",
+            Self::OutboundPartialInbound => "可出，入向部分可访问",
             Self::OutboundInboundUnconfirmed => "可出，入向未确认",
             Self::OutboundInboundUnmeasured => "可出，入向未测",
             Self::OutboundBlocked => "不可出，入向未测",
-            Self::OutboundTlsFailed => "出向网络可达但 TLS 失败，入向未测",
+            Self::OutboundTlsFailed => "出向网络可访问但 TLS 失败，入向未测",
             Self::Unknown => "方向未确认",
         }
     }
@@ -3078,7 +3124,7 @@ impl DirectionConclusion {
 
 /// 认领成功时的方向结论：出向已达；入向按目标与验证端口归因。
 fn direction_conclusion(result: &LightProbeResult, tally: &OutcomeTally) -> DirectionConclusion {
-    let outbound = "出向（agentd→灯塔）认领成功=可达";
+    let outbound = "出向（agentd→灯塔）认领成功=可访问";
     let outbound_en = "outbound (agentd→lighthouse) claim succeeded = reachable";
     if tally.total == 0 {
         return DirectionConclusion {
@@ -3093,7 +3139,7 @@ fn direction_conclusion(result: &LightProbeResult, tally: &OutcomeTally) -> Dire
         return DirectionConclusion {
             verdict: DirectionVerdict::Bidirectional,
             detail: format!(
-                "{outbound}；入向（灯塔→agentd）全部 {} 个目标可达",
+                "{outbound}；入向（灯塔→agentd）全部 {} 个目标可访问",
                 tally.total
             ),
             detail_en: format!(
@@ -3126,7 +3172,7 @@ fn direction_conclusion(result: &LightProbeResult, tally: &OutcomeTally) -> Dire
         return DirectionConclusion {
             verdict: DirectionVerdict::OutboundPartialInbound,
             detail: format!(
-                "{outbound}；入向（灯塔→agentd）{} 个目标中 {} 个可达/拒绝、{} 个未建立连接（入向按端口差异，不是主机级全不通）",
+                "{outbound}；入向（灯塔→agentd）{} 个目标中 {} 个可访问/拒绝、{} 个未建立连接（入向按端口差异，不是主机级全不通）",
                 tally.total, answered, unanswered
             ),
             detail_en: format!(
@@ -3135,7 +3181,7 @@ fn direction_conclusion(result: &LightProbeResult, tally: &OutcomeTally) -> Dire
             ),
         };
     }
-    // 没有目标收到响应（超时 / 不可达 / 其它），再看临时验证端口能否到达 agentd。
+    // 没有目标收到响应（超时 / 不可访问 / 其它），再看临时验证端口能否到达 agentd。
     let binding = result.binding.as_ref();
     let binding_port = binding.map(|binding| binding.port).unwrap_or(0);
     let binding_outcome = binding.map(|binding| binding.outcome.trim()).unwrap_or("");
@@ -3154,7 +3200,7 @@ fn direction_conclusion(result: &LightProbeResult, tally: &OutcomeTally) -> Dire
         "verified" => DirectionConclusion {
             verdict: DirectionVerdict::OutboundPartialInbound,
             detail: format!(
-                "{outbound}；入向（灯塔→agentd）目标端口均未收到响应，但验证端口 {} 可从灯塔挑战成功（仅该端口入向可达，目标端口更像逐端口过滤）",
+                "{outbound}；入向（灯塔→agentd）目标端口均未收到响应，但验证端口 {} 可从灯塔挑战成功（仅该端口入向可访问，目标端口更像逐端口过滤）",
                 binding_port
             ),
             detail_en: format!(
@@ -3164,7 +3210,7 @@ fn direction_conclusion(result: &LightProbeResult, tally: &OutcomeTally) -> Dire
         "unauthenticated" => DirectionConclusion {
             verdict: DirectionVerdict::OutboundInboundUnconfirmed,
             detail: format!(
-                "{outbound}；入向（灯塔→agentd）目标端口均未收到响应；验证端口 {} 可达但不是 agentd，无法据此确认入向",
+                "{outbound}；入向（灯塔→agentd）目标端口均未收到响应；验证端口 {} 可访问但不是 agentd，无法据此确认入向",
                 binding_port
             ),
             detail_en: format!(
@@ -3193,19 +3239,19 @@ fn direction_conclusion(result: &LightProbeResult, tally: &OutcomeTally) -> Dire
     }
 }
 
-/// 认领失败时的方向结论：按失败分类判断出向是否可达，入向未测。
+/// 认领失败时的方向结论：按失败分类判断出向是否可访问，入向未测。
 fn claim_failure_direction(error: &ClaimError) -> DirectionConclusion {
     match error.kind {
         ClaimFailureKind::Config => DirectionConclusion {
             verdict: DirectionVerdict::Unknown,
-            detail: "未发起认领请求（配置/参数问题），无法判断与灯塔网络的方向可达性".to_string(),
+            detail: "未发起认领请求（配置/参数问题），无法判断与灯塔网络的方向可访问性".to_string(),
             detail_en: "No claim request was sent (configuration/parameter issue); direction reachability to the lighthouse network cannot be judged".to_string(),
         },
         ClaimFailureKind::Dns | ClaimFailureKind::Connect | ClaimFailureKind::Timeout => {
             DirectionConclusion {
                 verdict: DirectionVerdict::OutboundBlocked,
                 detail: format!(
-                    "出向（agentd→灯塔）认领请求失败（class={}），本机到灯塔网络不可达；入向（灯塔→agentd）未实测",
+                    "出向（agentd→灯塔）认领请求失败（class={}），本机到灯塔网络不可访问；入向（灯塔→agentd）未实测",
                     error.kind.as_str()
                 ),
                 detail_en: format!(
@@ -3217,7 +3263,7 @@ fn claim_failure_direction(error: &ClaimError) -> DirectionConclusion {
         ClaimFailureKind::Tls => DirectionConclusion {
             verdict: DirectionVerdict::OutboundTlsFailed,
             detail: format!(
-                "出向（agentd→灯塔）已能建连但 TLS/证书校验失败（class={}），不能说网络不可达；入向（灯塔→agentd）未实测",
+                "出向（agentd→灯塔）已能建连但 TLS/证书校验失败（class={}），不能说网络不可访问；入向（灯塔→agentd）未实测",
                 error.kind.as_str()
             ),
             detail_en: format!(
@@ -3228,7 +3274,7 @@ fn claim_failure_direction(error: &ClaimError) -> DirectionConclusion {
         ClaimFailureKind::Rejected | ClaimFailureKind::Response => DirectionConclusion {
             verdict: DirectionVerdict::OutboundInboundUnmeasured,
             detail: format!(
-                "出向（agentd→灯塔）已到达灯塔并收到 HTTP 响应（class={}），本机到灯塔网络可达；入向（灯塔→agentd）未实测",
+                "出向（agentd→灯塔）已到达灯塔并收到 HTTP 响应（class={}），本机到灯塔网络可访问；入向（灯塔→agentd）未实测",
                 error.kind.as_str()
             ),
             detail_en: format!(
@@ -3239,7 +3285,7 @@ fn claim_failure_direction(error: &ClaimError) -> DirectionConclusion {
         ClaimFailureKind::Other => DirectionConclusion {
             verdict: DirectionVerdict::Unknown,
             detail: format!(
-                "认领请求失败原因未归类（class={}），方向可达性未确认；入向未实测",
+                "认领请求失败原因未归类（class={}），方向可访问性未确认；入向未实测",
                 error.kind.as_str()
             ),
             detail_en: format!(
@@ -3255,14 +3301,14 @@ fn claim_failure_direction(error: &ClaimError) -> DirectionConclusion {
 /// 不往前写安全判定（`judged=false`）：“全部超时”不等于“未暴露”，只是本次没建立连接。
 fn result_conclusion(result: &LightProbeResult, tally: &OutcomeTally) -> String {
     if tally.total == 0 {
-        return "灯塔返回空目标列表，本次无可达性结论".to_string();
+        return "灯塔返回空目标列表，本次无可访问性结论".to_string();
     }
     if tally.reachable == tally.total {
-        return format!("本次回连的 {} 个目标全部可达。", tally.total);
+        return format!("本次回连的 {} 个目标全部可访问。", tally.total);
     }
     if tally.reachable > 0 {
         return format!(
-            "{} 个目标中 {} 个可达、{} 个未建立连接；入向并非全不通，更像逐端口过滤或对应服务未监听。",
+            "{} 个目标中 {} 个可访问、{} 个未建立连接；入向并非全不通，更像逐端口过滤或对应服务未监听。",
             tally.total,
             tally.reachable,
             tally.total - tally.reachable
@@ -3279,11 +3325,11 @@ fn result_conclusion(result: &LightProbeResult, tally: &OutcomeTally) -> String 
                 tally.total
             ),
             Some("verified") => format!(
-                "全部 {} 个目标均超时，但验证端口从灯塔侧可到达 agentd：更像逐端口过滤，不是主机级入向不可达。",
+                "全部 {} 个目标均超时，但验证端口从灯塔侧可到达 agentd：更像逐端口过滤，不是主机级入向不可访问。",
                 tally.total
             ),
             Some("unauthenticated") => format!(
-                "全部 {} 个目标均超时；验证端口可达但不是 agentd，无法据此归因。",
+                "全部 {} 个目标均超时；验证端口可访问但不是 agentd，无法据此归因。",
                 tally.total
             ),
             _ => format!(
@@ -3294,12 +3340,12 @@ fn result_conclusion(result: &LightProbeResult, tally: &OutcomeTally) -> String 
     }
     if tally.refused > 0 {
         return format!(
-            "{} 个目标均未建立可达连接：超时 {} 个、拒绝 {} 个（拒绝说明能到主机，端口未监听或被拒）。",
+            "{} 个目标均未建立可访问连接：超时 {} 个、拒绝 {} 个（拒绝说明能到主机，端口未监听或被拒）。",
             tally.total, tally.timeout, tally.refused
         );
     }
     format!(
-        "{} 个目标均未建立可达连接：超时 {} 个、其它 {} 个。",
+        "{} 个目标均未建立可访问连接：超时 {} 个、其它 {} 个。",
         tally.total, tally.timeout, tally.other
     )
 }
@@ -3364,12 +3410,12 @@ fn result_conclusion_en(result: &LightProbeResult, tally: &OutcomeTally) -> Stri
 /// 标题先给方向结论（与哪台灯塔所在网络、可出/可入），再给逐目标计数。
 fn result_title(tally: &OutcomeTally, verdict: DirectionVerdict, network: &str) -> String {
     if tally.total == 0 {
-        return "外部可达性实测无目标结果".to_string();
+        return "外部可访问性实测无目标结果".to_string();
     }
     let counts = if tally.reachable == tally.total {
-        format!("{} 个目标可达", tally.total)
+        format!("{} 个目标可访问", tally.total)
     } else if tally.reachable > 0 {
-        format!("{}/{} 个目标可达", tally.reachable, tally.total)
+        format!("{}/{} 个目标可访问", tally.reachable, tally.total)
     } else if tally.timeout == tally.total {
         format!("{} 个目标均超时", tally.total)
     } else if tally.refused == tally.total {
@@ -3378,7 +3424,7 @@ fn result_title(tally: &OutcomeTally, verdict: DirectionVerdict, network: &str) 
         format!("{} 个目标均未建立连接", tally.total)
     };
     format!(
-        "外部可达性实测（{network}）：{}（{counts}）",
+        "外部可访问性实测（{network}）：{}（{counts}）",
         verdict.label()
     )
 }
@@ -3618,7 +3664,7 @@ fn finding_from_result_with_inbound(
     // 结论先行：第一行必须能单独读懂；观测/本机侧判断/声明各占一行，
     // 超长上行被截断时（`to_uplink_body`）也能保住结论。
     let mut detail = format!(
-        "结论：{conclusion}\n观测：灯塔 {}（{kind_text}模式：{}，任务号 {}）\n目标：{} 个 → 可达 {} / 超时 {} / 拒绝 {} / 其它 {}；观测源 IP {}（出口归属：{}）；{}；窗口 {} .. {}",
+        "结论：{conclusion}\n观测：灯塔 {}（{kind_text}模式：{}，任务号 {}）\n目标：{} 个 → 可访问 {} / 超时 {} / 拒绝 {} / 其它 {}；观测源 IP {}（出口归属：{}）；{}；窗口 {} .. {}",
         result.vantage_id,
         human_mode(result.mode.trim()),
         result.probe_id,
@@ -3786,13 +3832,13 @@ fn finding_from_result_with_inbound(
         );
     }
     finding = finding
-        .hint("外部可达性要结合本机监听快照、云侧入口与入站流联合判断；本报告只出证据，不做安全判定")
+        .hint("外部可访问性要结合本机监听快照、云侧入口与入站流联合判断；本报告只出证据，不做安全判定")
         .hint_en("Combine external reachability with the local listener snapshot, cloud-side ingress and inbound flow evidence; this report provides evidence only and makes no security judgment");
     if result.targets.is_empty() {
         finding = Finding::new(
             "exposure.reachability",
             Status::Unknown,
-            "外部可达性实测无目标结果",
+            "外部可访问性实测无目标结果",
             format!("灯塔 {} 返回了空目标列表", result.vantage_id),
         )
         .title_en("External reachability not measured: no target results")
@@ -3958,7 +4004,7 @@ fn local_timeout_analysis(
         }
         Some(binding) if binding_outcome == "verified" => {
             parts.push(format!(
-                "验证端口 {} 从灯塔侧挑战成功（入向能到达 agentd），超时目标更像逐端口过滤，而非主机级入向不可达",
+                "验证端口 {} 从灯塔侧挑战成功（入向能到达 agentd），超时目标更像逐端口过滤，而非主机级入向不可访问",
                 binding.port
             ));
             parts_en.push(format!(
@@ -3968,7 +4014,7 @@ fn local_timeout_analysis(
         }
         Some(binding) if binding_outcome == "unauthenticated" => {
             parts.push(format!(
-                "验证端口 {} 在灯塔侧可达但不是 agentd（可能到达 NAT/其它服务），超时目标无法据此归因",
+                "验证端口 {} 在灯塔侧可访问但不是 agentd（可能到达 NAT/其它服务），超时目标无法据此归因",
                 binding.port
             ));
             parts_en.push(format!(
@@ -3978,7 +4024,7 @@ fn local_timeout_analysis(
         }
         Some(binding) if binding_outcome == "unreachable" && host_answered => {
             parts.push(format!(
-                "验证端口 {} 在灯塔侧不可达，但本次已有目标收到响应（reachable/refused）→ 入向按端口差异（{} 被过滤/映射差异）",
+                "验证端口 {} 在灯塔侧不可访问，但本次已有目标收到响应（reachable/refused）→ 入向按端口差异（{} 被过滤/映射差异）",
                 binding.port, binding.port
             ));
             parts_en.push(format!(
@@ -3988,7 +4034,7 @@ fn local_timeout_analysis(
         }
         Some(binding) if binding_outcome == "unreachable" => {
             parts.push(format!(
-                "验证端口 {} 在灯塔侧不可达 → 更像本机入向路径被挡（路由/防火墙/安全组）",
+                "验证端口 {} 在灯塔侧不可访问 → 更像本机入向路径被挡（路由/防火墙/安全组）",
                 binding.port
             ));
             parts_en.push(format!(
@@ -4039,11 +4085,11 @@ fn unavailable_finding(lighthouse: &ProbeLighthouse, error: &ClaimError) -> Find
         "exposure.reachability",
         Status::Unknown,
         format!(
-            "外部可达性实测未完成：{summary}（{}）",
+            "外部可访问性实测未完成：{summary}（{}）",
             direction.verdict.label()
         ),
         format!(
-            "结论：{}。灯塔 {label}{kind_note}{summary}，本次未完成外部可达性实测（class={}）。\n原因：probe_id={} {}",
+            "结论：{}。灯塔 {label}{kind_note}{summary}，本次未完成外部可访问性实测（class={}）。\n原因：probe_id={} {}",
             direction.render(&label),
             error.kind.as_str(),
             lighthouse.probe_id,
@@ -4065,7 +4111,7 @@ fn unavailable_finding(lighthouse: &ProbeLighthouse, error: &ClaimError) -> Find
         "Not measured / failed is recorded as unknown, not 'not exposed'",
     )
     .limit_en(
-        "原因可能是灯塔不可达、任务已过期/撤销、身份不匹配或本机未配置 [light]",
+        "原因可能是灯塔不可访问、任务已过期/撤销、身份不匹配或本机未配置 [light]",
         "Possible causes: lighthouse unreachable, task expired/revoked, identity mismatch, or [light] not configured locally",
     )
     .limit_en(
@@ -4087,7 +4133,7 @@ pub fn supports_topic(topic: &str) -> bool {
     topic == TOPIC_EXPOSURE
 }
 
-/// 从本次暴露面调查的发现结果中取出可做外部可达性实测的端口。
+/// 从本次暴露面调查的发现结果中取出可做外部可访问性实测的端口。
 ///
 /// 端口来自 `exposure.listeners` 节在**完整监听集合**上算出的 `discovered_ports`
 /// （TCP IPv4、非 loopback、去重），不受报告 `rows` 展示截断（`top`）影响。
@@ -4119,7 +4165,7 @@ fn no_listener_ports_finding(lighthouse: &ProbeLighthouse) -> Finding {
     Finding::new(
         "exposure.reachability",
         Status::Unknown,
-        "外部可达性实测未执行",
+        "外部可访问性实测未执行",
         format!(
             "结论：未发现非回环 TCP IPv4 监听端口，没有可测目标；灯塔 {}{} probe_id={} 未认领",
             label, kind_note, lighthouse.probe_id
@@ -4131,7 +4177,7 @@ fn no_listener_ports_finding(lighthouse: &ProbeLighthouse) -> Finding {
         label_en, kind_note, lighthouse.probe_id
     ))
     .limit_en(
-        "没有可测端口不是「未暴露」；外部可达性未被证明",
+        "没有可测端口不是「未暴露」；外部可访问性未被证明",
         "No testable port is not 'not exposed'; external reachability is not proven",
     )
     .limit_en(
@@ -4152,7 +4198,7 @@ fn listener_scan_unavailable_finding(lighthouse: &ProbeLighthouse) -> Finding {
     Finding::new(
         "exposure.reachability",
         Status::Unknown,
-        "外部可达性实测未执行",
+        "外部可访问性实测未执行",
         format!(
             "结论：监听扫描不可用或不完整（exposure.listeners 无法判定），不能确定可测端口；灯塔 {}{} probe_id={} 未认领",
             label, kind_note, lighthouse.probe_id
@@ -4164,7 +4210,7 @@ fn listener_scan_unavailable_finding(lighthouse: &ProbeLighthouse) -> Finding {
         label_en, kind_note, lighthouse.probe_id
     ))
     .limit_en(
-        "扫描失败/不完整不是「未暴露」；外部可达性未被证明",
+        "扫描失败/不完整不是「未暴露」；外部可访问性未被证明",
         "Scan failure/incompleteness is not 'not exposed'; external reachability is not proven",
     )
     .limit_en(
@@ -4692,7 +4738,7 @@ mod tests {
         );
         let lines: Vec<&str> = finding.detail.lines().collect();
         assert!(lines[0].starts_with("结论："), "{:?}", lines);
-        assert!(lines[0].contains("2 个目标中 1 个可达"), "{:?}", lines);
+        assert!(lines[0].contains("2 个目标中 1 个可访问"), "{:?}", lines);
         assert!(
             lines.iter().any(|line| line.starts_with("观测：")),
             "{:?}",
@@ -4709,7 +4755,7 @@ mod tests {
             lines
         );
         assert!(
-            finding.title.contains("1/2 个目标可达"),
+            finding.title.contains("1/2 个目标可访问"),
             "{}",
             finding.title
         );
@@ -4883,7 +4929,7 @@ mod tests {
         assert!(
             finding
                 .title
-                .starts_with("外部可达性实测（internal-DAYU01）：可出不可入"),
+                .starts_with("外部可访问性实测（internal-DAYU01）：可出不可入"),
             "{}",
             finding.title
         );
@@ -4895,7 +4941,9 @@ mod tests {
             finding.detail
         );
         assert!(
-            finding.detail.contains("出向（agentd→灯塔）认领成功=可达"),
+            finding
+                .detail
+                .contains("出向（agentd→灯塔）认领成功=可访问"),
             "{}",
             finding.detail
         );
@@ -4912,7 +4960,7 @@ mod tests {
         assert!(
             finding
                 .detail
-                .contains("与 internal-DAYU01 网络：可出，入向部分可达"),
+                .contains("与 internal-DAYU01 网络：可出，入向部分可访问"),
             "{}",
             finding.detail
         );
@@ -4932,12 +4980,12 @@ mod tests {
             finding.detail
         );
 
-        // 验证端口可从灯塔到达 → 入向存在可达路径，不是主机级不可入。
+        // 验证端口可从灯塔到达 → 入向存在可访问路径，不是主机级不可入。
         let mut verified = blocked.clone();
         verified.binding = Some(binding(8443, "verified"));
         let finding = finding_from_result(&light, &verified, &[22, 2379]);
         assert!(
-            finding.detail.contains("网络：可出，入向部分可达"),
+            finding.detail.contains("网络：可出，入向部分可访问"),
             "{}",
             finding.detail
         );
@@ -4979,7 +5027,7 @@ mod tests {
             ),
             (
                 ClaimFailureKind::Tls,
-                "出向网络可达但 TLS 失败，入向未测",
+                "出向网络可访问但 TLS 失败，入向未测",
                 "class=tls",
             ),
             (
@@ -5130,7 +5178,7 @@ mod tests {
         );
     }
 
-    /// `refused`（主机回 RST）同样证明到主机的 TCP 路径可达：不能算“主机级入向全不通”。
+    /// `refused`（主机回 RST）同样证明到主机的 TCP 路径可访问：不能算“主机级入向全不通”。
     #[test]
     fn timeout_analysis_treats_refused_as_host_answered() {
         let light = light(
@@ -5261,7 +5309,7 @@ mod tests {
         assert_eq!(finding.id, "exposure.reachability");
         assert_eq!(finding.status, Status::Unknown);
         assert!(
-            finding.title.starts_with("外部可达性实测未完成："),
+            finding.title.starts_with("外部可访问性实测未完成："),
             "{}",
             finding.title
         );
@@ -5533,7 +5581,7 @@ mod tests {
         assert!(!format!("{finding:?}").contains("plt_secret"));
     }
 
-    /// 灯塔不可达 / 拒绝认领：落 `unknown` 证据节，不把整份 exposure 报告打失败。
+    /// 灯塔不可访问 / 拒绝认领：落 `unknown` 证据节，不把整份 exposure 报告打失败。
     #[tokio::test]
     async fn claim_rejection_becomes_unknown_evidence() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -5907,7 +5955,7 @@ mod tests {
         let finding = &findings[0];
         assert_eq!(finding.id, "exposure.reachability");
         assert_eq!(finding.status, Status::Unknown);
-        assert_eq!(finding.title, "外部可达性实测未执行");
+        assert_eq!(finding.title, "外部可访问性实测未执行");
         assert!(finding.detail.contains("未发现非回环 TCP IPv4 监听端口"));
         assert!(!finding.detail.contains("认领失败"));
     }
@@ -6062,7 +6110,7 @@ mod tests {
         assert_eq!(findings.len(), 1);
         let finding = &findings[0];
         assert_eq!(finding.status, Status::Unknown);
-        assert_eq!(finding.title, "外部可达性实测未执行");
+        assert_eq!(finding.title, "外部可访问性实测未执行");
         assert!(finding.detail.contains("监听扫描不可用或不完整"));
         assert!(!finding.detail.contains("未发现非回环 TCP IPv4 监听端口"));
 
@@ -6070,7 +6118,7 @@ mod tests {
         let findings = investigate(Some(&config), &task, &[443, 8443], false).await;
         let finding = &findings[0];
         assert_eq!(finding.status, Status::Unknown);
-        assert_eq!(finding.title, "外部可达性实测未执行");
+        assert_eq!(finding.title, "外部可访问性实测未执行");
         assert!(finding.detail.contains("监听扫描不可用或不完整"));
         assert!(
             !finding.detail.contains("class="),
@@ -6471,7 +6519,7 @@ mod tests {
         let finding = finding_from_result(&light, &blocked, &[22, 2379]);
         assert!(
             finding.title.starts_with(
-                "外部可达性实测（internal-DAYU01（灯塔侧 10.168.0.0/24 → 本机 10.158.0.10））：可出不可入"
+                "外部可访问性实测（internal-DAYU01（灯塔侧 10.168.0.0/24 → 本机 10.158.0.10））：可出不可入"
             ),
             "{}",
             finding.title
@@ -6865,7 +6913,7 @@ mod tests {
         }
         assert_eq!(row.note_en.as_deref(), Some(row.note.as_str()));
         assert!(finding.detail.contains("确认到达本机"));
-        assert!(finding.detail.contains("可达不等于终止在本机"));
+        assert!(finding.detail.contains("可访问不等于终止在本机"));
         let detail_en = finding.detail_en.as_deref().expect("detail_en");
         assert!(detail_en.contains("reachability does not prove termination on this host"));
         assert!(
@@ -7361,6 +7409,228 @@ mod tests {
     }
 
     #[test]
+    fn external_probe_marker_matches_capture_window_under_clock_skew() {
+        let lighthouse = light(
+            "internet-lh1",
+            "vantage-1",
+            "internet",
+            "https://lighthouse.example",
+            "prb_1",
+        );
+        // 灯塔时钟比本机快 10s：灯塔窗口 07:00:01..07:00:02，本机观测到的 SYN 在 06:59:51。
+        let mut item = external_http_result(
+            443,
+            "reachable",
+            "2026-12-28T07:00:01Z",
+            "2026-12-28T07:00:02Z",
+        );
+        item.source_ip = Some("10.0.0.5".into());
+        item.source_port = Some(51001);
+        item.probe_marker = Some(LightProbeMarker {
+            ttl: 200,
+            tos: 0x28,
+        });
+        let res = external_result_with_targets(vec![external_target(
+            "203.0.113.10",
+            "eip",
+            "dedicated",
+            "scan_cache",
+            external_scan("cache_hit", false),
+            Vec::new(),
+            vec![item],
+        )]);
+        let mut hit = syn_at(443, 40000, "2026-12-28T06:59:51Z");
+        hit.src_ip = Ipv4Addr::new(198, 51, 100, 9);
+        hit.ttl = 194;
+        hit.tos = 0x28;
+        // 无本机窗口：只按灯塔时钟窗口匹配 → 时钟偏差把命中挤出窗口。
+        let finding = finding_from_external_targets(&lighthouse, &res, &[hit.clone()], true)
+            .expect("external");
+        assert!(
+            finding.rows[0]
+                .note
+                .contains("terminated_at_host=not_exposed"),
+            "{}",
+            finding.rows[0].note
+        );
+        // 本机观测窗口（本机时钟）覆盖该 SYN：信标唯一，直接归属本机。
+        let from = parse_rfc3339_utc("2026-12-28T06:59:49Z").expect("from");
+        let to = parse_rfc3339_utc("2026-12-28T06:59:53Z").expect("to");
+        let section = external_section(&lighthouse, &res, &[hit], true, Some((from, to)))
+            .expect("external section");
+        let note = &section.finding.rows[0].note;
+        assert!(note.contains("terminated_at_host=confirmed"), "{note}");
+        assert!(note.contains("inbound_match=probe_marker"), "{note}");
+        assert_eq!(section.results[0].terminated_at_host, "confirmed");
+    }
+
+    #[test]
+    fn external_capture_window_only_attributes_with_unique_marker_or_source_tuple() {
+        let lighthouse = light(
+            "internet-lh1",
+            "vantage-1",
+            "internet",
+            "https://lighthouse.example",
+            "prb_1",
+        );
+        let started = "2026-12-28T07:00:01Z";
+        let finished = "2026-12-28T07:00:02Z";
+        let from = parse_rfc3339_utc("2026-12-28T06:59:49Z").expect("from");
+        let to = parse_rfc3339_utc("2026-12-28T06:59:53Z").expect("to");
+        let window = Some((from, to));
+
+        // 旧灯塔（无 source_ip / probe_marker）：本机窗口内的命中不能归属（legacy 只认目标窗口）。
+        let legacy = external_result_with_targets(vec![external_target(
+            "203.0.113.10",
+            "eip",
+            "dedicated",
+            "scan_cache",
+            external_scan("cache_hit", false),
+            Vec::new(),
+            vec![external_http_result(443, "reachable", started, finished)],
+        )]);
+        let legacy_hit = syn_at(443, 40000, "2026-12-28T06:59:51Z");
+        let section = external_section(&lighthouse, &legacy, &[legacy_hit], true, window)
+            .expect("legacy section");
+        assert!(
+            section.finding.rows[0]
+                .note
+                .contains("terminated_at_host=not_exposed"),
+            "{}",
+            section.finding.rows[0].note
+        );
+
+        // 新灯塔 + 信标：本机窗口内命中但 DSCP 不匹配 → 仍 0 候选（not_exposed）。
+        let mut marker_item = external_http_result(443, "reachable", started, finished);
+        marker_item.source_ip = Some("10.0.0.5".into());
+        marker_item.source_port = Some(51001);
+        marker_item.probe_marker = Some(LightProbeMarker {
+            ttl: 200,
+            tos: 0x28,
+        });
+        let marked = external_result_with_targets(vec![external_target(
+            "203.0.113.10",
+            "eip",
+            "dedicated",
+            "scan_cache",
+            external_scan("cache_hit", false),
+            Vec::new(),
+            vec![marker_item],
+        )]);
+        let mut mismatched = syn_at(443, 40000, "2026-12-28T06:59:51Z");
+        mismatched.ttl = 194; // hops = 6
+        mismatched.tos = 0x10; // DSCP 不匹配
+        let section = external_section(&lighthouse, &marked, &[mismatched], true, window)
+            .expect("mismatched marker section");
+        assert!(
+            section.finding.rows[0]
+                .note
+                .contains("terminated_at_host=not_exposed"),
+            "{}",
+            section.finding.rows[0].note
+        );
+
+        // 新灯塔 + 信标：命中但 outcome=timeout → unconfirmed（本机窗口不放宽 outcome 条件）。
+        let mut timeout_item = external_http_result(443, "timeout", started, finished);
+        timeout_item.source_ip = Some("10.0.0.5".into());
+        timeout_item.source_port = Some(51001);
+        timeout_item.probe_marker = Some(LightProbeMarker {
+            ttl: 200,
+            tos: 0x28,
+        });
+        let timeout_res = external_result_with_targets(vec![external_target(
+            "203.0.113.10",
+            "eip",
+            "dedicated",
+            "scan_cache",
+            external_scan("cache_hit", false),
+            Vec::new(),
+            vec![timeout_item],
+        )]);
+        let mut marker_hit = syn_at(443, 40000, "2026-12-28T06:59:51Z");
+        marker_hit.ttl = 194;
+        marker_hit.tos = 0x28;
+        let section = external_section(
+            &lighthouse,
+            &timeout_res,
+            &[marker_hit.clone()],
+            true,
+            window,
+        )
+        .expect("timeout outcome section");
+        assert!(
+            section.finding.rows[0]
+                .note
+                .contains("terminated_at_host=unconfirmed"),
+            "{}",
+            section.finding.rows[0].note
+        );
+
+        // 新灯塔未落实信标：源 IP+端口完全匹配时，本机窗口内仍可确认。
+        let mut tuple_item = external_http_result(443, "reachable", started, finished);
+        tuple_item.source_ip = Some("198.51.100.7".into());
+        tuple_item.source_port = Some(40000);
+        let tuple_res = external_result_with_targets(vec![external_target(
+            "203.0.113.10",
+            "eip",
+            "dedicated",
+            "scan_cache",
+            external_scan("cache_hit", false),
+            Vec::new(),
+            vec![tuple_item],
+        )]);
+        let section = external_section(&lighthouse, &tuple_res, &[marker_hit], true, window)
+            .expect("source tuple section");
+        let note = &section.finding.rows[0].note;
+        assert!(note.contains("terminated_at_host=confirmed"), "{note}");
+        assert!(note.contains("inbound_match=source_tuple"), "{note}");
+    }
+
+    #[test]
+    fn external_capture_window_multiple_candidates_stay_unconfirmed() {
+        let lighthouse = light(
+            "internet-lh1",
+            "vantage-1",
+            "internet",
+            "https://lighthouse.example",
+            "prb_1",
+        );
+        let started = "2026-12-28T07:00:01Z";
+        let finished = "2026-12-28T07:00:02Z";
+        let mut item = external_http_result(443, "reachable", started, finished);
+        item.source_ip = Some("10.0.0.5".into());
+        item.source_port = Some(51001);
+        item.probe_marker = Some(LightProbeMarker {
+            ttl: 200,
+            tos: 0x28,
+        });
+        let res = external_result_with_targets(vec![external_target(
+            "203.0.113.10",
+            "eip",
+            "dedicated",
+            "scan_cache",
+            external_scan("cache_hit", false),
+            Vec::new(),
+            vec![item],
+        )]);
+        let mut first = syn_at(443, 40000, "2026-12-28T06:59:51Z");
+        first.ttl = 194;
+        first.tos = 0x28;
+        let mut second = syn_at(443, 40001, "2026-12-28T06:59:52Z");
+        second.ttl = 194;
+        second.tos = 0x28;
+        let from = parse_rfc3339_utc("2026-12-28T06:59:49Z").expect("from");
+        let to = parse_rfc3339_utc("2026-12-28T06:59:53Z").expect("to");
+        let section = external_section(&lighthouse, &res, &[first, second], true, Some((from, to)))
+            .expect("ambiguous section");
+        let note = &section.finding.rows[0].note;
+        assert!(note.contains("terminated_at_host=unconfirmed"), "{note}");
+        assert!(note.contains("inbound_ambiguous=true"), "{note}");
+        assert!(section.finding.detail.contains("无法唯一归属"));
+        assert_eq!(section.results[0].terminated_at_host, "unconfirmed");
+    }
+
+    #[test]
     fn external_report_body_uses_proof_and_disproof_structure() {
         let lighthouse = light(
             "internet-lh1",
@@ -7448,7 +7718,7 @@ mod tests {
         assert!(detail.contains("inbound_match=probe_marker"), "{detail}");
         assert!(detail.contains("\n证伪："), "{detail}");
         assert!(
-            detail.contains("其余 1 个可达的外部 IP:端口 终止在本机"),
+            detail.contains("其余 1 个可访问的外部 IP:端口 终止在本机"),
             "{detail}"
         );
         assert!(detail.contains("源 IP + 源端口可用于归属本机"), "{detail}");
@@ -8478,7 +8748,7 @@ mod tests {
                 )],
             ),
         ]);
-        let section = external_section(&lighthouse, &res, &[], true).expect("section");
+        let section = external_section(&lighthouse, &res, &[], true, None).expect("section");
         // probe：灯塔展示名 / 模式 / 任务号 / 窗口 / 覆盖（读到 1、跳过 2）。
         assert_eq!(
             section.probe.lighthouse_label.as_deref(),
@@ -8495,7 +8765,7 @@ mod tests {
         assert_eq!(section.targets[1].external_ip, "203.0.113.11");
         assert_eq!(section.targets[1].scan_open_ports_count, Some(0));
         assert_eq!(section.targets[1].scan_state.as_deref(), Some("cache_hit"));
-        // results：只保留 IPv4 可达结果。
+        // results：只保留 IPv4 可访问结果。
         assert_eq!(section.results.len(), 1);
         assert_eq!(section.results[0].external_ip, "203.0.113.10");
         // claims：至少有未决/证伪一条。

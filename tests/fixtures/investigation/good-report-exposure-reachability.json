@@ -30,9 +30,9 @@
     {
       "id": "exposure.reachability",
       "status": "ok",
-      "title": "外部可达性实测（vantage-1）：可出，入向部分可达（1/2 个目标可达）",
-      "detail": "结论：与 vantage-1 网络：可出，入向部分可达 —— 出向（agentd→灯塔）认领成功=可达；入向（灯塔→agentd）2 个目标中 1 个可达/拒绝、1 个未建立连接（入向按端口差异，不是主机级全不通）。2 个目标中 1 个可达、1 个未建立连接；入向并非全不通，更像逐端口过滤或对应服务未监听。\n观测：灯塔 vantage-1（mode=existing_listener）probe_id=prb_1\n目标：2 个 → 可达 1 / 超时 1 / 拒绝 0 / 其它 0；观测源 IP 203.0.113.10（出口归属 egress_only）；路径绑定未执行；窗口 2026-12-25T00:00:00Z .. 2026-12-25T00:00:02Z\n本机侧判断：超时目标 8080 在本次本机 LISTEN 快照中；未执行路径绑定验证，回程路径未验证；timeout 仍不等于「未暴露」\n声明：网络暴露等级 L1（office，网关声明）；威胁等级 medium",
-      "hint": "外部可达性要结合本机监听快照、云侧入口与入站流联合判断；本报告只出证据，不做安全判定",
+      "title": "外部可访问性实测（vantage-1）：可出，入向部分可访问（1/2 个目标可访问）",
+      "detail": "结论：与 vantage-1 网络：可出，入向部分可访问 —— 出向（agentd→灯塔）认领成功=可访问；入向（灯塔→agentd）2 个目标中 1 个可访问/拒绝、1 个未建立连接（入向按端口差异，不是主机级全不通）。2 个目标中 1 个可访问、1 个未建立连接；入向并非全不通，更像逐端口过滤或对应服务未监听。\n观测：灯塔 vantage-1（mode=existing_listener）probe_id=prb_1\n目标：2 个 → 可访问 1 / 超时 1 / 拒绝 0 / 其它 0；观测源 IP 203.0.113.10（出口归属 egress_only）；路径绑定未执行；窗口 2026-12-25T00:00:00Z .. 2026-12-25T00:00:02Z\n本机侧判断：超时目标 8080 在本次本机 LISTEN 快照中；未执行路径绑定验证，回程路径未验证；timeout 仍不等于「未暴露」\n声明：网络暴露等级 L1（office，网关声明）；威胁等级 medium",
+      "hint": "外部可访问性要结合本机监听快照、云侧入口与入站流联合判断；本报告只出证据，不做安全判定",
       "network_exposure_level": 1,
       "rows": [
         {
@@ -52,10 +52,10 @@
     {
       "id": "exposure.external_reachability",
       "status": "ok",
-      "title": "外部地址可达性实测（vantage-1）：1 个目标可达 1（确认到达本机 1）",
-      "detail": "结论：1 个外部地址端口实测结果中 1 个 reachable，其中 1 个在本机入站观测中确认到达本机、0 个未确认；可达不等于终止在本机（可能是客户其他主机 / LB / 反代 / NAT）。\n观测：灯塔 vantage-1（模式：existing_listener，任务号 prb_1）；外部地址 1 个；结果 1 个（确认到达本机 1 个）；窗口 2026-12-28T07:00:00Z .. 2026-12-28T07:00:05Z\n扫描：external_ip=203.0.113.10; port_source=scan_fresh; scan_state=scanned; truncated=false; open_ports_count=1; scanned_at=2026-12-28T07:00:00Z; scan_expires_at=2026-12-28T08:00:00Z\n声明：网络暴露等级 L1（office，网关声明）；威胁等级 medium",
+      "title": "外部地址可访问性实测（vantage-1）：1 个目标可访问 1（确认到达本机 1）",
+      "detail": "结论：1 个外部地址端口实测结果中 1 个 reachable，其中 1 个在本机入站观测中确认到达本机、0 个未确认；可访问不等于终止在本机（可能是客户其他主机 / LB / 反代 / NAT）。\n观测：灯塔 vantage-1（模式：existing_listener，任务号 prb_1）；外部地址 1 个；结果 1 个（确认到达本机 1 个）；窗口 2026-12-28T07:00:00Z .. 2026-12-28T07:00:05Z\n扫描：external_ip=203.0.113.10; port_source=scan_fresh; scan_state=scanned; truncated=false; open_ports_count=1; scanned_at=2026-12-28T07:00:00Z; scan_expires_at=2026-12-28T08:00:00Z\n声明：网络暴露等级 L1（office，网关声明）；威胁等级 medium",
       "detail_en": "Conclusion: of 1 external address port probe result, 1 was reachable; 1 was confirmed to reach this host via local inbound observation and 0 remain unconfirmed; reachability does not prove termination on this host (could be another customer host, LB, reverse proxy or NAT).\nObservation: lighthouse vantage-1 (mode: existing_listener, task prb_1); 1 external address(es); 1 result(s) (1 confirmed at host); window 2026-12-28T07:00:00Z .. 2026-12-28T07:00:05Z",
-      "hint": "外部地址可达性要结合客户外部地址快照、扫描状态与本机入站 SYN 判断；本报告只出证据，不做安全判定",
+      "hint": "外部地址可访问性要结合客户外部地址快照、扫描状态与本机入站 SYN 判断；本报告只出证据，不做安全判定",
       "hint_en": "Combine external address reachability with the customer external address snapshot, scan state and local inbound SYN evidence; this report provides evidence only and makes no security judgment",
       "network_exposure_level": 1,
       "rows": [

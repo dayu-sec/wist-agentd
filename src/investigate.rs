@@ -2290,7 +2290,7 @@ mod tests {
             ..Finding::new(
                 "exposure.reachability",
                 Status::Unknown,
-                "外部可达性实测未执行",
+                "外部可访问性实测未执行",
                 "未发现端口；网络暴露等级 L0（internet，网关声明）；威胁等级 high",
             )
         }
