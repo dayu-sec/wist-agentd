@@ -3,6 +3,21 @@
 本文件记录 `wist-agentd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.93.1-alpha] - 2027-01-02
+
+### 修复
+
+- 暴露面入站观测在 Linux 改用 `AF_PACKET` 链路层抓包（DNAT 之前），修复宿主机将端口发布到容器
+  （`docker-proxy` / iptables DNAT）时看不到入站 SYN、把真实到达的连接误判为
+  `terminated_at_host=not_exposed` /「本机无暴露面」的问题；`AF_PACKET` 不可用时退回
+  `AF_INET` raw 套接字。
+- 外部地址本机归属匹配除灯塔目标时间窗外，也接受本机观测窗口（认领前到认领结束），
+  避免本机与灯塔时钟偏差把真实到达的 SYN 挤出几毫秒窗口而错判 `not_exposed`。
+
+### 变更
+
+- 暴露面调查结果中文文案统一：探测结果「可达」改为「可访问」（机器 token `reachable` 等不变）。
+
 ## [0.93.0-alpha] - 2027-01-01
 
 ### 新增
