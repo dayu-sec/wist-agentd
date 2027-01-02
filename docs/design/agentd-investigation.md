@@ -567,7 +567,19 @@ VLAN 标签），Windows 下用 `SOCK_RAW / SIO_RCVALL`（需管理员）只读�
 本机时钟；可访问目标的窗口常常只有几毫秒，两边时钟只要差几毫秒，真实到达的 SYN 就会被挤出窗口，
 被当成 0 条候选面输出 `not_exposed`。现在源元组/探测信标（本次认领内唯一）除了目标窗口，也接受
 **本机观测窗口**（认领前启动观测到认领结束，本机时钟）内的命中；旧灯塔（无 `source_ip`/`probe_marker`）
-无法唯一归属，仍只按灯塔目标窗口匹配。`not_exposed` 仍要求确实是观测器可用 + 可验证 + 0 候选。
+无法唯一归属，仍只按灯塔目标窗口匹配。
+
+**`not_exposed` 收紧与同地址探针交叉确认（2027-01-02）**：`exposure.external_reachability` 里
+外部目标地址就是灯塔观测到的本机地址（`observed_source_ip`，即同一认领里探针目标 `targets[]` 探测的地址，
+按归一化 IP 比较、容错 IPv4-mapped IPv6）时，如果探针目标已在该端口（或映射后本地端口）确认本机入站 SYN
+（`result.targets` 有端口命中且本机观测到该端口 SYN），外部探测 `reachable` 直接
+`terminated_at_host=confirmed`（行 note 标 `probe_target_confirmed=true`，`inbound_match` 仍省略，
+不新增 wire token；已有唯一信标/源元组命中时保留原 `inbound_match`）。这条交叉确认不依赖信标，
+优先于外部候选的歧义。另外，探测窗口内存在端口（或映射端口）匹配、
+但源元组/信标未匹配、也不属于探针目标已认领的入站 SYN 时，只能 `unconfirmed` 并标
+`port_matched_syn_unattributed=true`（并输出观测到的 `hit_ttl` / `hit_tos` 与目标信标对比），
+不得判 `not_exposed`：「本机无暴露面」现在要求窗口内不存在任何端口匹配的入站 SYN。
+`sharing=shared` 的同地址目标不直接确认，但也保持 `unconfirmed` 而不是 `not_exposed`。
 
 行级证据（仅 `tcp/v4` 且结果为 `reachable` / `refused` 的目标）：
 
